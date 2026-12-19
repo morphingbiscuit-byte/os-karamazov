@@ -1,0 +1,39 @@
+<form>
+    <field>
+        <id>zone.enabled</id>
+        <label>Enabled</label>
+        <type>checkbox</type>
+        <help>Turn the zone off to keep it without using it. Its traffic then counts as outside every zone.</help>
+    </field>
+    <field>
+        <id>zone.name</id>
+        <label>Name</label>
+        <type>text</type>
+        <help>Short name shown in findings and filters, such as HOME, IOT, GUEST or SERVERS. Letters, digits and underscores, up to 16 characters. Stored in upper case.</help>
+        <hint>HOME</hint>
+    </field>
+    <field>
+        <id>zone.interfaces</id>
+        <label>Interfaces</label>
+        <type>select_multiple</type>
+        <help>One or more interfaces (or VLANs) that make up this zone. Traffic is placed in a zone by the interface it arrives on, and by the networks configured on these interfaces. An interface can be in only one zone.</help>
+    </field>
+    <field>
+        <id>zone.mode</id>
+        <label>Mode</label>
+        <type>dropdown</type>
+        <help>Monitor only logs findings. Enforce also blocks, once the global mode is Enforce. Disabled ignores the zone. Start on Monitor for a few days and check the alerts first.</help>
+    </field>
+    <field>
+        <id>zone.icap</id>
+        <label>Web proxy scanning</label>
+        <type>checkbox</type>
+        <help>Scan downloads from this zone through the web proxy (also needs "Scan downloads through the web proxy" on the Inspection page). Leave off for servers and for devices you cannot install a certificate on.</help>
+    </field>
+    <field>
+        <id>zone.description</id>
+        <label>Description</label>
+        <type>text</type>
+        <help>Optional note, up to 64 characters.</help>
+    </field>
+</form>

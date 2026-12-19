@@ -1,0 +1,31 @@
+#!/bin/sh
+#
+# PROVIDE: karamazov_enforcer
+# REQUIRE: NETWORKING pf
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=karamazov_enforcer
+rcvar=karamazov_enforcer_enable
+
+load_rc_config $name
+
+: ${karamazov_enforcer_enable:="NO"}
+: ${karamazov_enforcer_python:="/usr/local/bin/python3"}
+: ${karamazov_enforcer_script:="/usr/local/libexec/karamazov/karamazov_enforcer.py"}
+
+pidfile="/var/run/karamazov/karamazov_enforcer.pid"
+procname="${karamazov_enforcer_python}"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_enforcer_python} ${karamazov_enforcer_script}"
+
+extra_commands="status"
+start_precmd="karamazov_enforcer_prestart"
+
+karamazov_enforcer_prestart()
+{
+    install -d -m 0750 /var/run/karamazov /var/db/karamazov /usr/local/etc/karamazov
+}
+
+run_rc_command "$1"

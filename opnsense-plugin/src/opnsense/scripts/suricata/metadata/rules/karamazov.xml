@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<ruleset documentation_url="https://docs.opnsense.org/">
+    <location url="file:///usr/local/etc/suricata/rules.d/" prefix="Karamazov"/>
+    <files>
+        <file description="Karamazov NGFW custom JA4+, DoH, exploit, and filestore rules">karamazov-custom.rules</file>
+        <file description="Karamazov NGFW validated threat intelligence feed rules">karamazov-feeds.rules</file>
+    </files>
+</ruleset>

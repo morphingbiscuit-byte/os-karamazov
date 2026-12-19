@@ -1,0 +1,22 @@
+<metadata>
+    <karamazovstatus>
+        <filename>KaramazovStatus.js</filename>
+        <endpoints>
+            <endpoint>/api/karamazov/threats/summary</endpoint>
+            <endpoint>/api/karamazov/service/status</endpoint>
+        </endpoints>
+        <link>/ui/karamazov/index/dashboard</link>
+        <translations>
+            <title>Karamazov NGFW Status</title>
+            <service_status>Service Status</service_status>
+            <running>Running</running>
+            <stopped>Stopped</stopped>
+            <total_findings>Total Findings</total_findings>
+            <high_severity>High Severity</high_severity>
+            <blocked_actions>Blocked Actions</blocked_actions>
+            <active_feeds>Active Feeds</active_feeds>
+            <open_dashboard>Open Karamazov Dashboard</open_dashboard>
+            <unavailable>Telemetry unavailable</unavailable>
+        </translations>
+    </karamazovstatus>
+</metadata>

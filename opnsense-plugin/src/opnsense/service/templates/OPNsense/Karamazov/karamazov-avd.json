@@ -1,0 +1,23 @@
+{
+  "filestore_dir": "/var/spool/karamazov/filestore",
+  "quarantine_dir": "/var/db/karamazov/quarantine",
+  "quarantine_max_bytes": {{ (OPNsense.Karamazov.antivirus.quarantineMaxMb|default('500')|int) * 1048576 }},
+  "max_scan_bytes": {{ (OPNsense.Karamazov.antivirus.maxFileSizeMb|default('25')|int) * 1048576 }},
+  "yara_enabled": {{ (OPNsense.Karamazov.antivirus.yaraEnabled|default('1') == '1')|lower }},
+  "yara_compiled_path": "/var/db/karamazov/feeds/karamazov-compiled.yarc",
+  "clamav_enabled": {{ (OPNsense.Karamazov.antivirus.clamavEnabled|default('1') == '1')|lower }},
+  "clamd_mode": "{{ OPNsense.Karamazov.inspection.clamdMode|default('local') }}",
+  "clamd_socket": "/var/run/clamav/clamd.sock",
+  "clamd_host": "{{ OPNsense.Karamazov.inspection.clamdHost if (helpers.exists('OPNsense.Karamazov.inspection.clamdHost') and OPNsense.Karamazov.inspection.clamdHost != '') else '127.0.0.1' }}",
+  "clamd_port": {{ OPNsense.Karamazov.inspection.clamdPort|default('3310')|int }},
+  "cdr_lite_enabled": {{ (OPNsense.Karamazov.antivirus.cdrLiteEnabled|default('1') == '1')|lower }},
+  "vt_enabled": {{ (OPNsense.Karamazov.antivirus.vtEnabled|default('0') == '1')|lower }},
+  "yara_timeout_sec": {{ OPNsense.Karamazov.antivirus.yaraTimeoutSec|default('5')|int }},
+  "clamd_timeout_sec": {{ OPNsense.Karamazov.antivirus.clamavTimeoutSec|default('10')|int }},
+  "block_score": {{ OPNsense.Karamazov.antivirus.blockScore|default('75')|int }},
+  "ban_ttl": {{ (OPNsense.Karamazov.antivirus.malwareBanMinutes|default('15')|int) * 60 }},
+  "allow_internal_ban": {{ (OPNsense.Karamazov.zones.internalIsolationOptIn|default('0') == '1')|lower }},
+  "icap_listen_host": "127.0.0.1",
+  "icap_listen_port": 1344,
+  "icap_preview_size": 4096
+}

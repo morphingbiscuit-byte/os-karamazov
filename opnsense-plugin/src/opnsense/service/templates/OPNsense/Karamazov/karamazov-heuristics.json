@@ -1,0 +1,45 @@
+{% from 'OPNsense/Karamazov/karamazov-zones.macro' import zones_json with context %}
+{
+  "eve_sock": "/var/run/karamazov/eve.sock",
+  "eve_json": "/var/log/suricata/eve.json",
+  "dpi_sock": "/var/run/karamazov/dpi.sock",
+  "enforcer_sock": "/var/run/karamazov/enforcer.sock",
+  "db_path": "/var/db/karamazov/karamazov.db",
+  "max_db_bytes": {{ (OPNsense.Karamazov.general.telemetryDbMaxMb|default('250')|int) * 1048576 }},
+  "mode": "{{ OPNsense.Karamazov.general.mode|default('monitor') }}",
+  "default_zone_mode": "{{ OPNsense.Karamazov.zones.defaultMode|default('monitor') }}",
+  "zones": {{ zones_json() }},
+  "thresholds": {
+    "alert": {{ OPNsense.Karamazov.heuristics.alertThreshold|default('40')|int }},
+    "ban_short": {{ OPNsense.Karamazov.heuristics.banShortThreshold|default('70')|int }},
+    "ban_long": {{ OPNsense.Karamazov.heuristics.banLongThreshold|default('90')|int }}
+  },
+  "short_ban_ttl": {{ (OPNsense.Karamazov.heuristics.shortBanMinutes|default('15')|int) * 60 }},
+  "long_ban_ttl": {{ (OPNsense.Karamazov.heuristics.longBanHours|default('24')|int) * 3600 }},
+  "allow_internal_ban": {{ (OPNsense.Karamazov.zones.internalIsolationOptIn|default('0') == '1')|lower }},
+  "tuning": {
+    "beacon_min_callbacks": {{ OPNsense.Karamazov.heuristics.beaconMinCallbacks|default('10')|int }},
+    "nxdomain_burst": {{ OPNsense.Karamazov.heuristics.dnsNxdomainBurst|default('25')|int }},
+    "nod_window_sec": {{ (OPNsense.Karamazov.heuristics.newDomainWindowMinutes|default('60')|int) * 60 }},
+    "exfil_threshold_bytes": {{ (OPNsense.Karamazov.heuristics.exfilThresholdMb|default('10')|int) * 1048576 }},
+    "exfil_ratio": {{ OPNsense.Karamazov.heuristics.exfilRatio|default('5')|int }},
+    "recon_port_threshold": {{ OPNsense.Karamazov.heuristics.reconPortThreshold|default('15')|int }},
+    "recon_host_threshold": {{ OPNsense.Karamazov.heuristics.reconHostThreshold|default('8')|int }}
+  },
+  "canary_ports": "{{ OPNsense.Karamazov.heuristics.canaryPorts|default('31337')|replace('\r', '')|replace('\n', '')|replace('\t', '')|replace('"', '')|replace('\\', '') }}",
+  "dns_allowlist": "{{ OPNsense.Karamazov.heuristics.dnsAllowlist|default('')|replace('\r', '')|replace('\n', '')|replace('\t', '')|replace('"', '')|replace('\\', '') }}",
+  "detectors": {
+    "beacon": {"enabled": {{ (OPNsense.Karamazov.heuristics.beaconEnabled|default('1') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.beaconSensitivity|default('70')|int }}},
+    "dga": {"enabled": {{ (OPNsense.Karamazov.heuristics.dgaEnabled|default('1') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.dgaSensitivity|default('75')|int }}},
+    "ja4": {"enabled": {{ (OPNsense.Karamazov.heuristics.ja4Enabled|default('1') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.ja4Sensitivity|default('70')|int }}},
+    "nrd": {"enabled": {{ (OPNsense.Karamazov.heuristics.nrdEnabled|default('1') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.nrdSensitivity|default('65')|int }}},
+    "exfil": {"enabled": {{ (OPNsense.Karamazov.heuristics.exfilEnabled|default('1') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.exfilSensitivity|default('75')|int }}},
+    "doh": {"enabled": {{ (OPNsense.Karamazov.heuristics.dohEnabled|default('1') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.dohSensitivity|default('80')|int }}},
+    "deception": {"enabled": {{ (OPNsense.Karamazov.heuristics.deceptionEnabled|default('0') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.deceptionSensitivity|default('95')|int }}},
+    "recon": {"enabled": {{ (OPNsense.Karamazov.heuristics.reconEnabled|default('1') == '1')|lower }}, "sensitivity": {{ OPNsense.Karamazov.heuristics.reconSensitivity|default('80')|int }}}
+  },
+  "dns_resolver_ip": "{{ OPNsense.Karamazov.zones.dnsResolverIp|default('') }}",
+  "syslog_server_ip": "{{ OPNsense.Karamazov.zones.syslogServerIp|default('') }}",
+  "syslog_port": {{ OPNsense.Karamazov.zones.syslogPort|default('514')|int }},
+  "crowdsec_push": {{ (OPNsense.Karamazov.feeds.crowdsecPush|default('0') == '1')|lower }}
+}

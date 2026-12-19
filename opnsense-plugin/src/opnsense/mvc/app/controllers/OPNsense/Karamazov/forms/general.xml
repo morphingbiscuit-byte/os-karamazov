@@ -1,0 +1,109 @@
+<form>
+    <field>
+        <type>header</type>
+        <label>Engine</label>
+    </field>
+    <field>
+        <id>karamazov.general.enabled</id>
+        <label>Enable Karamazov</label>
+        <type>checkbox</type>
+        <help>Turns all Karamazov daemons on or off. Suricata and the normal firewall keep running when Karamazov is off.</help>
+    </field>
+    <field>
+        <id>karamazov.general.mode</id>
+        <label>Global mode</label>
+        <type>dropdown</type>
+        <help>Monitor only logs findings. Enforce lets zones set to enforce block traffic. Start with Monitor and switch once the alerts look right.</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Modules</label>
+    </field>
+    <field>
+        <id>karamazov.general.dpiEnabled</id>
+        <label>Application detection (DPI)</label>
+        <type>checkbox</type>
+        <help>Runs karamazov-dpid, which recognises applications with nDPI. Needs the ndpi package and a DPI interface (Inspection page). Turn off on small firewalls or if ndpi is not installed.</help>
+    </field>
+    <field>
+        <id>karamazov.general.heuristicsEnabled</id>
+        <label>Behaviour checks</label>
+        <type>checkbox</type>
+        <help>Runs karamazov-heuristics, which looks for beaconing, DNS tunnels, scans and data theft in Suricata's events. Needs Suricata (Services > Intrusion Detection) with EVE logging.</help>
+    </field>
+    <field>
+        <id>karamazov.general.antivirusEnabled</id>
+        <label>File scanning</label>
+        <type>checkbox</type>
+        <help>Runs karamazov-avd (YARA, ClamAV, file checks) and, if turned on, web proxy scanning. Local ClamAV needs about 1.4 GiB of RAM; use a remote ClamAV or turn this off on small firewalls.</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Safety</label>
+    </field>
+    <field>
+        <id>karamazov.general.failSafeBypass</id>
+        <label>Fail open if Karamazov stops</label>
+        <type>checkbox</type>
+        <help>Keeps traffic flowing if an Karamazov daemon crashes. Turn off only if you prefer an outage to uninspected traffic. Recommended: on.</help>
+    </field>
+    <field>
+        <id>karamazov.general.memoryCapMb</id>
+        <label>Memory budget (MiB)</label>
+        <type>text</type>
+        <help>Upper limit for all Karamazov daemons together. The watchdog restarts a daemon that pushes the total past this. 4096 suits an 8 GiB firewall; lower it on smaller VMs.</help>
+        <hint>4096</hint>
+    </field>
+    <field>
+        <id>karamazov.general.telemetryDbMaxMb</id>
+        <label>Findings database size (MiB)</label>
+        <type>text</type>
+        <help>Oldest findings are deleted once the database reaches this size. 16 to 250. Larger keeps more history but uses more disk.</help>
+        <hint>250</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Machine learning</label>
+    </field>
+    <field>
+        <id>karamazov.general.mlThreshold</id>
+        <label>Zero-day model threshold</label>
+        <type>text</type>
+        <help>Score (0 to 100) at which the local machine-learning model reports an unknown threat. Lower catches more but raises more false alerts. Default 75.</help>
+        <hint>75</hint>
+    </field>
+    <field>
+        <id>karamazov.general.mlAutoRollback</id>
+        <label>Roll back a noisy model automatically</label>
+        <type>checkbox</type>
+        <help>If a new model suddenly triples the false alerts, Karamazov switches back to the previous model within a second. Recommended: on.</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Threat feeds</label>
+    </field>
+    <field>
+        <id>karamazov.feeds.autoUpdate</id>
+        <label>Update feeds automatically</label>
+        <type>checkbox</type>
+        <help>Downloads blocklists and rules every 4 hours over HTTPS. Each download is checked before it replaces the current set.</help>
+    </field>
+    <field>
+        <id>karamazov.feeds.includeOptIn</id>
+        <label>Include opt-in feeds</label>
+        <type>checkbox</type>
+        <help>Adds feeds that need an account key or are more aggressive. They can block more, including some legitimate sites.</help>
+    </field>
+    <field>
+        <id>karamazov.feeds.disabledFeeds</id>
+        <label>Skip these feeds</label>
+        <type>text</type>
+        <help>Comma-separated feed IDs to leave out, for example abusech_feodo_ip. Use this if one feed blocks something you need.</help>
+    </field>
+    <field>
+        <id>karamazov.feeds.crowdsecPush</id>
+        <label>Share long bans with CrowdSec</label>
+        <type>checkbox</type>
+        <help>Sends 24-hour bans to the local CrowdSec agent so other machines using it block the same address.</help>
+    </field>
+</form>

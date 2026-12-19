@@ -1,0 +1,61 @@
+#ifndef KARAMAZOV_DPID_DPI_ENGINE_H
+#define KARAMAZOV_DPID_DPI_ENGINE_H
+
+#include "flow_table.h"
+#include "packet_parse.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct dpi_result {
+    uint16_t master_proto;
+    uint16_t app_proto;
+    uint16_t vlan_id;
+    uint16_t risk_score;
+    uint64_t risk_bitmap;
+    float payload_entropy;
+    char app_name[48];
+    char category[32];
+    char sni[256];
+    char ja4[64];
+    uint8_t detection_done;
+} dpi_result_t;
+
+typedef struct dpi_engine dpi_engine_t;
+
+/*
+ * Compute Shannon entropy [0.0f .. 8.0f] of data[0..len-1] using a tight
+ * integer byte-frequency histogram and a precomputed 256-entry log2 LUT
+ * (zero per-byte log2() calls in the hot path).
+ */
+float karamazov_shannon_entropy(const uint8_t *data, size_t len);
+
+/*
+ * Create and initialize the DPI engine.
+ * When compiled with HAVE_NDPI=1, initializes libndpi, enables JA4 client
+ * fingerprinting and flow_risk.any.info before finalizing initialization.
+ */
+dpi_engine_t *dpi_engine_create(void);
+
+/* Destroy the DPI engine and release global detection resources. */
+void dpi_engine_destroy(dpi_engine_t *eng);
+
+/*
+ * Flow cleanup callback compatible with flow_table_set_free_cb() /
+ * flow_table_destroy_with_cb().
+ */
+void dpi_engine_free_flow(void *ndpi_flow);
+
+/*
+ * Inspect a parsed packet within an active flow entry and populate *out.
+ * Strips L2/VLAN tags via pkt->l3_offset when passing L3 bytes to libndpi.
+ * Returns 0 on success, -1 on invalid arguments or allocation failure.
+ */
+int dpi_engine_inspect(dpi_engine_t *eng,
+                       flow_entry_t *flow,
+                       const parsed_packet_t *pkt,
+                       const uint8_t *frame,
+                       uint64_t now_ms,
+                       dpi_result_t *out);
+
+#endif /* KARAMAZOV_DPID_DPI_ENGINE_H */

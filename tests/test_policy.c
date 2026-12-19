@@ -1,0 +1,960 @@
+#include "dpi_engine.h"
+#include "flow_table.h"
+#include "packet_parse.h"
+#include "policy.h"
+#include "rst_inject.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int g_failures = 0;
+static int g_checks = 0;
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        g_checks++;                                                            \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+            g_failures++;                                                      \
+        }                                                                      \
+    } while (0)
+
+static uint32_t g_free_cb_calls = 0u;
+
+static void test_free_cb(void *ptr) {
+    if (ptr != NULL) {
+        g_free_cb_calls++;
+        free(ptr);
+    }
+}
+
+static flow_key_t make_ipv4_key(uint32_t id, uint16_t vlan_id) {
+    flow_key_t k;
+    memset(&k, 0, sizeof(k));
+    /* RFC 5737 TEST-NET-1 / TEST-NET-2 synthetic endpoints */
+    k.src_ip[0] = 192u;
+    k.src_ip[1] = 0u;
+    k.src_ip[2] = 2u;
+    k.src_ip[3] = (uint8_t)((id & 0xFEu) + 1u);
+
+    k.dst_ip[0] = 198u;
+    k.dst_ip[1] = 51u;
+    k.dst_ip[2] = 100u;
+    k.dst_ip[3] = (uint8_t)(((id >> 8) & 0xFEu) + 1u);
+
+    k.src_port = (uint16_t)(10000u + (id & 0x7FFFu));
+    k.dst_port = (uint16_t)(443u + (id >> 16));
+    k.vlan_id = vlan_id;
+    k.ip_version = 4u;
+    k.proto = 6u;
+    return k;
+}
+
+static void write_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void test_flow_table_capacity_and_lru_eviction(void) {
+    flow_table_t *ft = flow_table_create(64u);
+    CHECK(ft != NULL);
+    if (ft == NULL) {
+        return;
+    }
+
+    g_free_cb_calls = 0u;
+    flow_table_set_free_cb(ft, test_free_cb);
+
+    for (uint32_t i = 0u; i < 64u + 200u; i++) {
+        flow_key_t k = make_ipv4_key(i, 10u);
+        int is_new = 0;
+        flow_entry_t *e = flow_table_get_or_insert(ft, &k, 1000ULL + i, &is_new);
+        CHECK(e != NULL);
+        CHECK(is_new == 1);
+        if (e != NULL) {
+            CHECK(((uintptr_t)e % 64u) == 0u);
+            e->ndpi_flow = malloc(16u);
+            CHECK(e->ndpi_flow != NULL);
+        }
+    }
+
+    CHECK(flow_table_count(ft) == 64u);
+    CHECK(flow_table_evictions(ft) == 200ULL);
+    CHECK(g_free_cb_calls == 200u);
+
+    /* Verify newest 64 keys (200..263) are retained without incrementing evictions. */
+    for (uint32_t i = 200u; i < 264u; i++) {
+        flow_key_t k = make_ipv4_key(i, 10u);
+        int is_new = -1;
+        flow_entry_t *e = flow_table_get_or_insert(ft, &k, 2000ULL + i, &is_new);
+        CHECK(e != NULL);
+        CHECK(is_new == 0);
+    }
+    CHECK(flow_table_count(ft) == 64u);
+    CHECK(flow_table_evictions(ft) == 200ULL);
+
+    /* Verify oldest key (0) was evicted and inserts as new. */
+    {
+        flow_key_t k0 = make_ipv4_key(0u, 10u);
+        int is_new = 0;
+        flow_entry_t *e = flow_table_get_or_insert(ft, &k0, 3000ULL, &is_new);
+        CHECK(e != NULL);
+        CHECK(is_new == 1);
+        CHECK(flow_table_evictions(ft) == 201ULL);
+    }
+
+    flow_table_destroy(ft);
+    CHECK(g_free_cb_calls == 264u);
+}
+
+static void test_flow_table_lru_refresh(void) {
+    flow_table_t *ft = flow_table_create(4u);
+    CHECK(ft != NULL);
+    if (ft == NULL) {
+        return;
+    }
+
+    flow_key_t k0 = make_ipv4_key(1u, 20u);
+    flow_key_t k1 = make_ipv4_key(2u, 20u);
+    flow_key_t k2 = make_ipv4_key(3u, 20u);
+    flow_key_t k3 = make_ipv4_key(4u, 20u);
+    flow_key_t k4 = make_ipv4_key(5u, 20u);
+    int is_new = 0;
+
+    CHECK(flow_table_get_or_insert(ft, &k0, 100ULL, &is_new) != NULL && is_new == 1);
+    CHECK(flow_table_get_or_insert(ft, &k1, 101ULL, &is_new) != NULL && is_new == 1);
+    CHECK(flow_table_get_or_insert(ft, &k2, 102ULL, &is_new) != NULL && is_new == 1);
+    CHECK(flow_table_get_or_insert(ft, &k3, 103ULL, &is_new) != NULL && is_new == 1);
+
+    /* Touch k0 so it moves to MRU; k1 becomes the LRU victim. */
+    flow_entry_t *hit0 = flow_table_get_or_insert(ft, &k0, 104ULL, &is_new);
+    CHECK(hit0 != NULL);
+    CHECK(is_new == 0);
+    CHECK(hit0->last_seen_ms == 104ULL);
+
+    /* Insert k4 -> must evict k1, keeping k0, k2, k3, k4. */
+    CHECK(flow_table_get_or_insert(ft, &k4, 105ULL, &is_new) != NULL && is_new == 1);
+    CHECK(flow_table_count(ft) == 4u);
+    CHECK(flow_table_evictions(ft) == 1ULL);
+
+    CHECK(flow_table_get_or_insert(ft, &k0, 106ULL, &is_new) != NULL && is_new == 0);
+    CHECK(flow_table_get_or_insert(ft, &k2, 107ULL, &is_new) != NULL && is_new == 0);
+    CHECK(flow_table_get_or_insert(ft, &k3, 108ULL, &is_new) != NULL && is_new == 0);
+    CHECK(flow_table_get_or_insert(ft, &k4, 109ULL, &is_new) != NULL && is_new == 0);
+    CHECK(flow_table_evictions(ft) == 1ULL);
+
+    /* Confirm k1 is no longer present. */
+    CHECK(flow_table_get_or_insert(ft, &k1, 110ULL, &is_new) != NULL && is_new == 1);
+    CHECK(flow_table_evictions(ft) == 2ULL);
+
+    /* Test bidirectional key normalization helper. */
+    flow_key_t fwd = make_ipv4_key(10u, 30u);
+    flow_key_t rev = fwd;
+    memcpy(rev.src_ip, fwd.dst_ip, 16u);
+    memcpy(rev.dst_ip, fwd.src_ip, 16u);
+    rev.src_port = fwd.dst_port;
+    rev.dst_port = fwd.src_port;
+    flow_key_normalize_bidirectional(&fwd);
+    flow_key_normalize_bidirectional(&rev);
+    CHECK(memcmp(&fwd, &rev, sizeof(fwd)) == 0);
+
+    flow_table_destroy(ft);
+}
+
+static void test_flow_table_sweep_idle(void) {
+    flow_table_t *ft = flow_table_create(8u);
+    CHECK(ft != NULL);
+    if (ft == NULL) {
+        return;
+    }
+
+    flow_key_t k0 = make_ipv4_key(100u, 1u);
+    flow_key_t k1 = make_ipv4_key(101u, 1u);
+    flow_key_t k2 = make_ipv4_key(102u, 1u);
+    flow_key_t k3 = make_ipv4_key(103u, 1u);
+    int is_new = 0;
+
+    CHECK(flow_table_get_or_insert(ft, &k0, 1000ULL, &is_new) != NULL);
+    CHECK(flow_table_get_or_insert(ft, &k1, 1500ULL, &is_new) != NULL);
+    CHECK(flow_table_get_or_insert(ft, &k2, 5000ULL, &is_new) != NULL);
+    CHECK(flow_table_get_or_insert(ft, &k3, 6000ULL, &is_new) != NULL);
+    CHECK(flow_table_count(ft) == 4u);
+
+    /* Sweep at t=7000 with idle_ms=3000: k0 (6000ms) and k1 (5500ms) expire. */
+    size_t swept = flow_table_sweep_idle(ft, 7000ULL, 3000ULL);
+    CHECK(swept == 2u);
+    CHECK(flow_table_count(ft) == 2u);
+
+    /* k2 and k3 are still active; k0 is gone. */
+    CHECK(flow_table_get_or_insert(ft, &k2, 7100ULL, &is_new) != NULL && is_new == 0);
+    CHECK(flow_table_get_or_insert(ft, &k3, 7100ULL, &is_new) != NULL && is_new == 0);
+    CHECK(flow_table_get_or_insert(ft, &k0, 7100ULL, &is_new) != NULL && is_new == 1);
+    CHECK(flow_table_count(ft) == 3u);
+
+    flow_table_destroy(ft);
+}
+
+static size_t build_vlan_ipv4_tcp_frame(uint8_t *buf,
+                                        uint16_t vlan_id,
+                                        uint8_t ihl,
+                                        uint16_t total_len,
+                                        uint8_t tcp_doff,
+                                        uint16_t src_port,
+                                        uint16_t dst_port,
+                                        uint8_t tcp_flags,
+                                        const uint8_t *payload,
+                                        uint16_t payload_len) {
+    memset(buf, 0, 128u);
+    /* L2 Ethernet header (14 bytes) + 802.1Q tag (4 bytes) */
+    write_be16(buf + 12u, 0x8100u);
+    write_be16(buf + 14u, vlan_id);
+    write_be16(buf + 16u, 0x0800u);
+
+    /* IPv4 header at offset 18 */
+    uint8_t *ip = buf + 18u;
+    ip[0] = (uint8_t)((4u << 4) | (ihl & 0x0Fu));
+    write_be16(ip + 2u, total_len);
+    ip[8] = 64u;
+    ip[9] = 6u; /* TCP */
+    ip[12] = 192u;
+    ip[13] = 0u;
+    ip[14] = 2u;
+    ip[15] = 10u;
+    ip[16] = 203u;
+    ip[17] = 0u;
+    ip[18] = 113u;
+    ip[19] = 20u;
+
+    /* TCP header at 18 + ihl*4 */
+    uint8_t *tcp = ip + (size_t)ihl * 4u;
+    write_be16(tcp + 0u, src_port);
+    write_be16(tcp + 2u, dst_port);
+    tcp[12] = (uint8_t)(tcp_doff << 4);
+    tcp[13] = tcp_flags;
+
+    if (payload != NULL && payload_len > 0u) {
+        memcpy(tcp + (size_t)tcp_doff * 4u, payload, payload_len);
+    }
+    return 18u + (size_t)total_len;
+}
+
+static void test_packet_parse_bounds_and_invalid(void) {
+    parsed_packet_t out;
+    uint8_t frame[128];
+
+    CHECK(parse_l2_l3_l4(NULL, 64u, &out) == -1);
+    CHECK(parse_l2_l3_l4(frame, 64u, NULL) == -1);
+    CHECK(parse_l2_l3_l4(frame, 65536u, &out) == -1);
+
+    /* Truncated L2 (0..13 bytes) */
+    memset(frame, 0, sizeof(frame));
+    for (uint32_t len = 0u; len <= 13u; len++) {
+        CHECK(parse_l2_l3_l4(frame, len, &out) == -1);
+    }
+
+    /* Truncated 802.1Q VLAN tag */
+    write_be16(frame + 12u, 0x8100u);
+    CHECK(parse_l2_l3_l4(frame, 17u, &out) == -1);
+
+    /* Truncated IPv4 header */
+    write_be16(frame + 12u, 0x0800u);
+    CHECK(parse_l2_l3_l4(frame, 14u + 19u, &out) == -1);
+
+    /* Invalid IPv4: ihl < 5 */
+    build_vlan_ipv4_tcp_frame(frame, 100u, 4u, 40u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
+    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+
+    /* Invalid IPv4: ihl*4 (24) > total_len (20) */
+    build_vlan_ipv4_tcp_frame(frame, 100u, 6u, 20u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
+    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+
+    /* Invalid IPv4: total_len > caplen - l3_offset */
+    build_vlan_ipv4_tcp_frame(frame, 100u, 5u, 60u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
+    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+
+    /* Invalid TCP: doff < 5 */
+    build_vlan_ipv4_tcp_frame(frame, 100u, 5u, 40u, 4u, 1234u, 443u, 0x02u, NULL, 0u);
+    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+
+    /* Invalid TCP: truncated L4 (< 20 bytes) */
+    build_vlan_ipv4_tcp_frame(frame, 100u, 5u, 30u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
+    CHECK(parse_l2_l3_l4(frame, 18u + 30u, &out) == -1);
+
+    /* Invalid UDP: len < 8 */
+    memset(frame, 0, sizeof(frame));
+    write_be16(frame + 12u, 0x0800u);
+    frame[14] = 0x45u;
+    write_be16(frame + 16u, 28u);
+    frame[23] = 17u; /* UDP */
+    write_be16(frame + 34u, 5353u);
+    write_be16(frame + 36u, 53u);
+    write_be16(frame + 38u, 4u); /* invalid UDP len < 8 */
+    CHECK(parse_l2_l3_l4(frame, 42u, &out) == -1);
+
+    /* Invalid UDP: len > l4_avail */
+    write_be16(frame + 38u, 20u);
+    CHECK(parse_l2_l3_l4(frame, 42u, &out) == -1);
+}
+
+static void test_packet_parse_valid_vlan_ipv4_tcp(void) {
+    uint8_t frame[128];
+    const uint8_t payload[5] = {'H', 'E', 'L', 'L', 'O'};
+    parsed_packet_t out;
+
+    size_t frame_len = build_vlan_ipv4_tcp_frame(
+        frame, 42u, 5u, 45u, 5u, 51500u, 443u, 0x18u, payload, 5u);
+
+    CHECK(parse_l2_l3_l4(frame, (uint32_t)frame_len, &out) == 0);
+    CHECK(out.vlan_id == 42u);
+    CHECK(out.ethertype == 0x0800u);
+    CHECK(out.ip_version == 4u);
+    CHECK(out.l4_proto == 6u);
+    CHECK(out.l3_offset == 18u);
+    CHECK(out.l3_len == 45u);
+    CHECK(out.l4_offset == 38u);
+    CHECK(out.payload_offset == 58u);
+    CHECK(out.payload_len == 5u);
+    CHECK(out.src_port == 51500u);
+    CHECK(out.dst_port == 443u);
+    CHECK(out.tcp_flags == 0x18u);
+    CHECK(out.src_ip[0] == 192u && out.src_ip[1] == 0u &&
+          out.src_ip[2] == 2u && out.src_ip[3] == 10u);
+    CHECK(out.dst_ip[0] == 203u && out.dst_ip[1] == 0u &&
+          out.dst_ip[2] == 113u && out.dst_ip[3] == 20u);
+    CHECK(memcmp(frame + out.payload_offset, payload, 5u) == 0);
+    CHECK(out.key.vlan_id == 42u);
+    CHECK(out.key.ip_version == 4u);
+    CHECK(out.key.proto == 6u);
+    CHECK(out.key.src_port == 51500u);
+    CHECK(out.key.dst_port == 443u);
+}
+
+static size_t build_ipv6_ext_chain(uint8_t *buf,
+                                   uint8_t num_ext,
+                                   uint16_t src_port,
+                                   uint16_t dst_port) {
+    memset(buf, 0, 256u);
+    write_be16(buf + 12u, 0x86DDu);
+
+    uint8_t *ip6 = buf + 14u;
+    ip6[0] = 0x60u; /* version 6 */
+    uint16_t ext_bytes = (uint16_t)(num_ext * 8u);
+    uint16_t udp_bytes = 12u; /* 8-byte UDP hdr + 4-byte payload */
+    write_be16(ip6 + 4u, (uint16_t)(ext_bytes + udp_bytes));
+    ip6[6] = (num_ext > 0u) ? 0u : 17u; /* Hop-by-Hop (0) or UDP (17) */
+    ip6[7] = 64u;
+    /* RFC 3849 documentation IPv6 addresses */
+    ip6[8] = 0x20u;
+    ip6[9] = 0x01u;
+    ip6[10] = 0x0du;
+    ip6[11] = 0xb8u;
+    ip6[23] = 1u;
+
+    ip6[24] = 0x20u;
+    ip6[25] = 0x01u;
+    ip6[26] = 0x0du;
+    ip6[27] = 0xb8u;
+    ip6[39] = 2u;
+
+    uint8_t *cur = ip6 + 40u;
+    for (uint8_t i = 0u; i < num_ext; i++) {
+        uint8_t next = (uint8_t)((i + 1u < num_ext) ? 60u : 17u); /* DestOpts -> UDP */
+        cur[0] = next;
+        cur[1] = 0u; /* 8 bytes total */
+        cur += 8u;
+    }
+
+    /* UDP header + 4 bytes payload */
+    write_be16(cur + 0u, src_port);
+    write_be16(cur + 2u, dst_port);
+    write_be16(cur + 4u, udp_bytes);
+    cur[8] = 0xAAu;
+    cur[9] = 0xBBu;
+    cur[10] = 0xCCu;
+    cur[11] = 0xDDu;
+
+    return 14u + 40u + (size_t)ext_bytes + (size_t)udp_bytes;
+}
+
+static void test_packet_parse_ipv6_ext_depth(void) {
+    uint8_t frame[256];
+    parsed_packet_t out;
+
+    /* 8 extension headers -> valid (ext_depth == 8) */
+    size_t len8 = build_ipv6_ext_chain(frame, 8u, 40000u, 53u);
+    CHECK(parse_l2_l3_l4(frame, (uint32_t)len8, &out) == 0);
+    CHECK(out.ip_version == 6u);
+    CHECK(out.l4_proto == 17u);
+    CHECK(out.src_port == 40000u);
+    CHECK(out.dst_port == 53u);
+    CHECK(out.payload_len == 4u);
+
+    /* 9 extension headers -> rejected (ext_depth > 8) */
+    size_t len9 = build_ipv6_ext_chain(frame, 9u, 40000u, 53u);
+    CHECK(parse_l2_l3_l4(frame, (uint32_t)len9, &out) == -1);
+
+    /* Truncated IPv6 extension header */
+    CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 40u + 4u), &out) == -1);
+}
+
+static void run_flow_table_benchmark(void) {
+    enum { BENCH_CAP = 65536, BENCH_OPS = 200000 };
+    flow_table_t *ft = flow_table_create((size_t)BENCH_CAP);
+    CHECK(ft != NULL);
+    if (ft == NULL) {
+        return;
+    }
+
+    clock_t t0 = clock();
+    for (uint32_t i = 0u; i < (uint32_t)BENCH_OPS; i++) {
+        flow_key_t k = make_ipv4_key(i, (uint16_t)(i & 0x0FFFu));
+        int is_new = 0;
+        flow_entry_t *e = flow_table_get_or_insert(ft, &k, 100000ULL + i, &is_new);
+        if (e == NULL) {
+            CHECK(e != NULL);
+            break;
+        }
+        e->packets++;
+        e->bytes += 64ULL;
+    }
+    clock_t t1 = clock();
+
+    double elapsed_sec = (double)(t1 - t0) / (double)CLOCKS_PER_SEC;
+    double flows_per_sec = (elapsed_sec > 0.0)
+                               ? ((double)BENCH_OPS / elapsed_sec)
+                               : (double)BENCH_OPS;
+
+    CHECK(flow_table_count(ft) == (size_t)BENCH_CAP);
+    CHECK(flow_table_evictions(ft) == (uint64_t)(BENCH_OPS - BENCH_CAP));
+
+    printf("Benchmark: %d churn ops on %d-slot flow_table in %.4f s (%.0f flows/sec)\n",
+           BENCH_OPS, BENCH_CAP, elapsed_sec, flows_per_sec);
+
+    flow_table_destroy(ft);
+}
+
+static uint32_t g_alt_cb_calls = 0u;
+
+static void alt_free_cb(void *ptr) {
+    if (ptr != NULL) {
+        g_alt_cb_calls++;
+        free(ptr);
+    }
+}
+
+static void test_task1_reviewer_edge_cases(void) {
+    /* capacity=1 boundary test */
+    flow_table_t *ft1 = flow_table_create(1u);
+    CHECK(ft1 != NULL);
+    if (ft1 != NULL) {
+        flow_key_t ka = make_ipv4_key(1u, 10u);
+        flow_key_t kb = make_ipv4_key(2u, 10u);
+        int is_new = 0;
+
+        CHECK(flow_table_get_or_insert(ft1, &ka, 10ULL, &is_new) != NULL && is_new == 1);
+        CHECK(flow_table_count(ft1) == 1u);
+        CHECK(flow_table_get_or_insert(ft1, &kb, 11ULL, &is_new) != NULL && is_new == 1);
+        CHECK(flow_table_count(ft1) == 1u);
+        CHECK(flow_table_evictions(ft1) == 1ULL);
+        CHECK(flow_table_get_or_insert(ft1, &kb, 12ULL, &is_new) != NULL && is_new == 0);
+        CHECK(flow_table_get_or_insert(ft1, &ka, 13ULL, &is_new) != NULL && is_new == 1);
+        CHECK(flow_table_evictions(ft1) == 2ULL);
+        flow_table_destroy(ft1);
+    }
+
+    /* flow_table_destroy_with_cb override test */
+    flow_table_t *ft2 = flow_table_create(4u);
+    CHECK(ft2 != NULL);
+    if (ft2 != NULL) {
+        g_free_cb_calls = 0u;
+        g_alt_cb_calls = 0u;
+        flow_table_set_free_cb(ft2, test_free_cb);
+        for (uint32_t i = 0u; i < 3u; i++) {
+            int is_new = 0;
+            flow_key_t k = make_ipv4_key(50u + i, 5u);
+            flow_entry_t *e = flow_table_get_or_insert(ft2, &k, 100ULL + i, &is_new);
+            CHECK(e != NULL);
+            if (e != NULL) {
+                e->ndpi_flow = malloc(8u);
+                CHECK(e->ndpi_flow != NULL);
+            }
+        }
+        flow_table_destroy_with_cb(ft2, alt_free_cb);
+        CHECK(g_free_cb_calls == 0u);
+        CHECK(g_alt_cb_calls == 3u);
+    }
+
+    /* Double 802.1ad (0x88A8) + 802.1Q (0x8100) VLAN stack and 3-VLAN rejection */
+    {
+        uint8_t frame[128];
+        parsed_packet_t out;
+        memset(frame, 0, sizeof(frame));
+        write_be16(frame + 12u, 0x88A8u);
+        write_be16(frame + 14u, 100u);
+        write_be16(frame + 16u, 0x8100u);
+        write_be16(frame + 18u, 200u);
+        write_be16(frame + 20u, 0x0800u);
+        frame[22] = 0x45u;
+        write_be16(frame + 24u, 28u);
+        frame[31] = 17u; /* UDP */
+        frame[34] = 192u; frame[35] = 0u; frame[36] = 2u; frame[37] = 1u;
+        frame[38] = 198u; frame[39] = 51u; frame[40] = 100u; frame[41] = 2u;
+        write_be16(frame + 42u, 53000u);
+        write_be16(frame + 44u, 53u);
+        write_be16(frame + 46u, 8u);
+        CHECK(parse_l2_l3_l4(frame, 22u + 28u, &out) == 0);
+        CHECK(out.vlan_id == 200u);
+        CHECK(out.l3_offset == 22u);
+        CHECK(out.l4_proto == 17u);
+        CHECK(out.src_port == 53000u);
+        CHECK(out.dst_port == 53u);
+
+        /* 3 stacked VLAN tags must be rejected */
+        memset(frame, 0, sizeof(frame));
+        write_be16(frame + 12u, 0x88A8u);
+        write_be16(frame + 14u, 100u);
+        write_be16(frame + 16u, 0x8100u);
+        write_be16(frame + 18u, 200u);
+        write_be16(frame + 20u, 0x8100u);
+        write_be16(frame + 22u, 300u);
+        write_be16(frame + 24u, 0x0800u);
+        frame[26] = 0x45u;
+        write_be16(frame + 28u, 28u);
+        frame[35] = 17u;
+        CHECK(parse_l2_l3_l4(frame, 26u + 28u, &out) == -1);
+    }
+
+    /* Valid UDP with payload and valid ICMP */
+    {
+        uint8_t frame[128];
+        parsed_packet_t out;
+        memset(frame, 0, sizeof(frame));
+        write_be16(frame + 12u, 0x0800u);
+        frame[14] = 0x45u;
+        write_be16(frame + 16u, 32u); /* 20 IP + 8 UDP + 4 payload */
+        frame[23] = 17u;
+        write_be16(frame + 34u, 12345u);
+        write_be16(frame + 36u, 53u);
+        write_be16(frame + 38u, 12u);
+        frame[42] = 'D'; frame[43] = 'N'; frame[44] = 'S'; frame[45] = '!';
+        CHECK(parse_l2_l3_l4(frame, 46u, &out) == 0);
+        CHECK(out.l4_proto == 17u);
+        CHECK(out.payload_offset == 42u);
+        CHECK(out.payload_len == 4u);
+
+        memset(frame, 0, sizeof(frame));
+        write_be16(frame + 12u, 0x0800u);
+        frame[14] = 0x45u;
+        write_be16(frame + 16u, 28u); /* 20 IP + 4 ICMP + 4 payload */
+        frame[23] = 1u; /* ICMP */
+        frame[34] = 8u; /* Echo request */
+        CHECK(parse_l2_l3_l4(frame, 42u, &out) == 0);
+        CHECK(out.l4_proto == 1u);
+        CHECK(out.src_port == 0u);
+        CHECK(out.dst_port == 0u);
+        CHECK(out.payload_offset == 38u);
+        CHECK(out.payload_len == 4u);
+    }
+}
+
+static void test_shannon_entropy_lut(void) {
+    uint8_t zeros[256];
+    uint8_t ramp[256];
+
+    CHECK(fabsf(karamazov_shannon_entropy(NULL, 10u)) < 1e-5f);
+    CHECK(fabsf(karamazov_shannon_entropy(zeros, 0u)) < 1e-5f);
+
+    memset(zeros, 0, sizeof(zeros));
+    CHECK(fabsf(karamazov_shannon_entropy(zeros, sizeof(zeros))) < 1e-5f);
+
+    for (size_t i = 0u; i < sizeof(ramp); i++) {
+        ramp[i] = (uint8_t)i;
+    }
+    float h_ramp = karamazov_shannon_entropy(ramp, sizeof(ramp));
+    CHECK(fabsf(h_ramp - 8.0f) < 0.02f);
+
+    /* Large buffer (> 65535 bytes) entropy check */
+    enum { BIG_LEN = 70000 };
+    uint8_t *big = (uint8_t *)malloc((size_t)BIG_LEN);
+    CHECK(big != NULL);
+    if (big != NULL) {
+        memset(big, 0, (size_t)BIG_LEN);
+        CHECK(fabsf(karamazov_shannon_entropy(big, (size_t)BIG_LEN)) < 1e-5f);
+
+        for (size_t i = 0u; i < (size_t)BIG_LEN; i++) {
+            big[i] = (uint8_t)(i & 0xFFu);
+        }
+        CHECK(fabsf(karamazov_shannon_entropy(big, (size_t)BIG_LEN) - 8.0f) < 0.02f);
+        free(big);
+    }
+}
+
+static void test_dpi_engine_inspect(void) {
+    static const uint8_t tls_ch_sni[76] = {
+        /* TLS record header: Handshake(22), TLS 1.0(0x0301), len=71 */
+        0x16u, 0x03u, 0x01u, 0x00u, 0x47u,
+        /* Handshake header: ClientHello(1), len=67 */
+        0x01u, 0x00u, 0x00u, 0x43u,
+        /* ClientVersion TLS 1.2 (0x0303) */
+        0x03u, 0x03u,
+        /* Random (32 bytes) */
+        0x01u, 0x02u, 0x03u, 0x04u, 0x05u, 0x06u, 0x07u, 0x08u,
+        0x09u, 0x0Au, 0x0Bu, 0x0Cu, 0x0Du, 0x0Eu, 0x0Fu, 0x10u,
+        0x11u, 0x12u, 0x13u, 0x14u, 0x15u, 0x16u, 0x17u, 0x18u,
+        0x19u, 0x1Au, 0x1Bu, 0x1Cu, 0x1Du, 0x1Eu, 0x1Fu, 0x20u,
+        /* SessionID len=0 */
+        0x00u,
+        /* CipherSuites len=2: TLS_AES_128_GCM_SHA256 */
+        0x00u, 0x02u, 0x13u, 0x01u,
+        /* CompressionMethods len=1: null */
+        0x01u, 0x00u,
+        /* Extensions total len=24 */
+        0x00u, 0x18u,
+        /* Extension SNI (0x0000), len=20 */
+        0x00u, 0x00u, 0x00u, 0x14u,
+        /* ServerNameList len=18, type=host_name(0), name_len=15 */
+        0x00u, 0x12u, 0x00u, 0x00u, 0x0Fu,
+        'a', 'p', 'i', '.', 'b', 'a', 'd', '.', 'e', 'x', 'a', 'm', 'p', 'l', 'e'
+    };
+
+    uint8_t frame[512];
+    parsed_packet_t pkt;
+    flow_table_t *ft = flow_table_create(16u);
+    dpi_engine_t *eng = dpi_engine_create();
+    CHECK(ft != NULL && eng != NULL);
+    if (ft == NULL || eng == NULL) {
+        flow_table_destroy(ft);
+        dpi_engine_destroy(eng);
+        return;
+    }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+
+    /* 1. TLS ClientHello SNI extraction */
+    memset(frame, 0, sizeof(frame));
+    write_be16(frame + 12u, 0x8100u);
+    write_be16(frame + 14u, 20u);
+    write_be16(frame + 16u, 0x0800u);
+    uint8_t *ip = frame + 18u;
+    ip[0] = 0x45u;
+    write_be16(ip + 2u, (uint16_t)(40u + sizeof(tls_ch_sni)));
+    ip[8] = 64u;
+    ip[9] = 6u;
+    ip[12] = 192u; ip[13] = 0u; ip[14] = 2u; ip[15] = 10u;
+    ip[16] = 203u; ip[17] = 0u; ip[18] = 113u; ip[19] = 50u;
+    uint8_t *tcp = ip + 20u;
+    write_be16(tcp + 0u, 52000u);
+    write_be16(tcp + 2u, 443u);
+    tcp[12] = 0x50u;
+    tcp[13] = 0x18u;
+    memcpy(tcp + 20u, tls_ch_sni, sizeof(tls_ch_sni));
+
+    size_t frame_len = 18u + 40u + sizeof(tls_ch_sni);
+    CHECK(parse_l2_l3_l4(frame, (uint32_t)frame_len, &pkt) == 0);
+
+    int is_new = 0;
+    flow_entry_t *flow = flow_table_get_or_insert(ft, &pkt.key, 1000ULL, &is_new);
+    CHECK(flow != NULL && is_new == 1);
+
+    dpi_result_t res;
+    CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1000ULL, &res) == 0);
+    CHECK(res.vlan_id == 20u);
+    CHECK(strcmp(res.sni, "api.bad.example") == 0);
+    CHECK(strcmp(res.app_name, "TLS") == 0);
+    CHECK(res.payload_entropy > 3.0f);
+
+    /* 2. High-entropy unknown UDP payload */
+    memset(frame, 0, sizeof(frame));
+    write_be16(frame + 12u, 0x0800u);
+    frame[14] = 0x45u;
+    write_be16(frame + 16u, (uint16_t)(28u + 256u));
+    frame[23] = 17u;
+    frame[26] = 192u; frame[27] = 0u; frame[28] = 2u; frame[29] = 11u;
+    frame[30] = 198u; frame[31] = 51u; frame[32] = 100u; frame[33] = 99u;
+    write_be16(frame + 34u, 45000u);
+    write_be16(frame + 36u, 9999u);
+    write_be16(frame + 38u, (uint16_t)(8u + 256u));
+    for (size_t i = 0u; i < 256u; i++) {
+        frame[42u + i] = (uint8_t)i;
+    }
+
+    CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 28u + 256u), &pkt) == 0);
+    flow = flow_table_get_or_insert(ft, &pkt.key, 2000ULL, &is_new);
+    CHECK(flow != NULL);
+    CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 2000ULL, &res) == 0);
+    CHECK(res.payload_entropy > 7.9f);
+    CHECK(res.risk_score > 0u);
+
+    /* 3. Truncated / malformed TLS SNI extension must not OOB-read */
+    {
+        uint8_t bad_tls[sizeof(tls_ch_sni)];
+        memcpy(bad_tls, tls_ch_sni, sizeof(bad_tls));
+        bad_tls[60] = 0x32u; /* name_len = 50 > list_end (15 bytes left) */
+
+        memset(frame, 0, sizeof(frame));
+        write_be16(frame + 12u, 0x0800u);
+        ip = frame + 14u;
+        ip[0] = 0x45u;
+        write_be16(ip + 2u, (uint16_t)(40u + sizeof(bad_tls)));
+        ip[8] = 64u;
+        ip[9] = 6u;
+        ip[12] = 192u; ip[13] = 0u; ip[14] = 2u; ip[15] = 12u;
+        ip[16] = 203u; ip[17] = 0u; ip[18] = 113u; ip[19] = 51u;
+        tcp = ip + 20u;
+        write_be16(tcp + 0u, 52001u);
+        write_be16(tcp + 2u, 443u);
+        tcp[12] = 0x50u;
+        tcp[13] = 0x18u;
+        memcpy(tcp + 20u, bad_tls, sizeof(bad_tls));
+
+        CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 40u + sizeof(bad_tls)), &pkt) == 0);
+        flow = flow_table_get_or_insert(ft, &pkt.key, 3000ULL, &is_new);
+        CHECK(flow != NULL);
+        CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 3000ULL, &res) == 0);
+        CHECK(res.sni[0] == '\0');
+    }
+
+    /* 4. TLS SNI containing quotes and backslashes must be stripped */
+    {
+        uint8_t xss_tls[sizeof(tls_ch_sni)];
+        static const char dirty_sni[15] = {
+            'b', 'a', 'd', '"', 'h', 'o', 's', 't', '\\', 'e', 'v', 'i', 'l', '.', 'x'
+        };
+        memcpy(xss_tls, tls_ch_sni, sizeof(xss_tls));
+        memcpy(xss_tls + 61u, dirty_sni, sizeof(dirty_sni));
+
+        memset(frame, 0, sizeof(frame));
+        write_be16(frame + 12u, 0x0800u);
+        ip = frame + 14u;
+        ip[0] = 0x45u;
+        write_be16(ip + 2u, (uint16_t)(40u + sizeof(xss_tls)));
+        ip[8] = 64u;
+        ip[9] = 6u;
+        ip[12] = 192u; ip[13] = 0u; ip[14] = 2u; ip[15] = 13u;
+        ip[16] = 203u; ip[17] = 0u; ip[18] = 113u; ip[19] = 52u;
+        tcp = ip + 20u;
+        write_be16(tcp + 0u, 52002u);
+        write_be16(tcp + 2u, 443u);
+        tcp[12] = 0x50u;
+        tcp[13] = 0x18u;
+        memcpy(tcp + 20u, xss_tls, sizeof(xss_tls));
+
+        CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 40u + sizeof(xss_tls)), &pkt) == 0);
+        flow = flow_table_get_or_insert(ft, &pkt.key, 4000ULL, &is_new);
+        CHECK(flow != NULL);
+        CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 4000ULL, &res) == 0);
+        CHECK(strcmp(res.sni, "badhostevil.x") == 0);
+        CHECK(strchr(res.sni, '"') == NULL);
+        CHECK(strchr(res.sni, '\\') == NULL);
+    }
+
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+}
+
+static void test_policy_load_and_match(void) {
+    const char *tmp_path = "karamazov_test_dpi_policy.tmp";
+    FILE *fp = fopen(tmp_path, "w");
+    CHECK(fp != NULL);
+    if (fp == NULL) {
+        return;
+    }
+    fprintf(fp,
+            "# Comment line should be ignored\n"
+            "\n"
+            "ban|20|*|*|*.bad.example|*|0\n"
+            "drop_rst|0|*|*|*|t13d1516h2_8daaf6152771_b0da82dd1658|0\n"
+            "alert|0|SSH|RemoteAccess|*|*|0\n"
+            "drop_rst|0|*|*|*|*|70\n");
+    fclose(fp);
+
+    policy_set_t ps;
+    CHECK(policy_load(&ps, tmp_path) == 0);
+    CHECK(ps.count == 4u);
+    remove(tmp_path);
+
+    dpi_result_t res;
+    int rule_id = -1;
+
+    /* SNI suffix glob + VLAN 20 match -> BAN */
+    memset(&res, 0, sizeof(res));
+    res.vlan_id = 20u;
+    snprintf(res.app_name, sizeof(res.app_name), "TLS");
+    snprintf(res.category, sizeof(res.category), "Web");
+    snprintf(res.sni, sizeof(res.sni), "api.bad.example");
+    CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_BAN);
+    CHECK(rule_id == 3);
+
+    /* Wrong VLAN (10) -> does not match VLAN-20 rule -> ALLOW */
+    res.vlan_id = 10u;
+    CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_ALLOW);
+    CHECK(rule_id == -1);
+
+    /* Suffix glob must NOT match 'bad.example' or 'evilbad.example' */
+    res.vlan_id = 20u;
+    snprintf(res.sni, sizeof(res.sni), "evilbad.example");
+    CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_ALLOW);
+
+    /* JA4 exact match -> DROP_RST */
+    memset(&res, 0, sizeof(res));
+    res.vlan_id = 10u;
+    snprintf(res.ja4, sizeof(res.ja4), "t13d1516h2_8daaf6152771_b0da82dd1658");
+    CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_DROP_RST);
+    CHECK(rule_id == 4);
+
+    /* App + category case-insensitive match -> ALERT */
+    memset(&res, 0, sizeof(res));
+    snprintf(res.app_name, sizeof(res.app_name), "ssh");
+    snprintf(res.category, sizeof(res.category), "remoteaccess");
+    CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_ALERT);
+    CHECK(rule_id == 5);
+
+    /* min_risk threshold -> DROP_RST when >= 70, ALLOW when < 70 */
+    memset(&res, 0, sizeof(res));
+    res.risk_score = 69u;
+    CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_ALLOW);
+    res.risk_score = 70u;
+    CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_DROP_RST);
+    CHECK(rule_id == 6);
+
+    /* Malformed policy files rejected */
+    {
+        static const char *const bad_lines[] = {
+            "invalid_action|0|*|*|*|*|0\n",
+            "ban|0|*|*|*\n",
+            "ban|0|*|*|*|*|0|extra\n",
+            "ban|4096|*|*|*|*|0\n",
+            "ban|-1|*|*|*|*|0\n",
+            "ban|0|*|*|*|*|65536\n",
+            "ban|0|*|*|*|*|notanumber\n"
+        };
+        for (size_t i = 0u; i < sizeof(bad_lines) / sizeof(bad_lines[0]); i++) {
+            fp = fopen(tmp_path, "w");
+            CHECK(fp != NULL);
+            if (fp != NULL) {
+                fputs(bad_lines[i], fp);
+                fclose(fp);
+                CHECK(policy_load(&ps, tmp_path) == -1);
+                remove(tmp_path);
+            }
+        }
+
+        /* Overlong line (>= 512 chars) rejected */
+        fp = fopen(tmp_path, "w");
+        CHECK(fp != NULL);
+        if (fp != NULL) {
+            fprintf(fp, "ban|0|*|*|");
+            for (int k = 0; k < 520; k++) {
+                fputc('a', fp);
+            }
+            fprintf(fp, "|*|0\n");
+            fclose(fp);
+            CHECK(policy_load(&ps, tmp_path) == -1);
+            remove(tmp_path);
+        }
+    }
+
+    /* Pathological O(N*M) wildcard glob check (must complete cleanly without match) */
+    {
+        policy_set_t glob_ps;
+        policy_rule_t r;
+        policy_init(&glob_ps);
+        memset(&r, 0, sizeof(r));
+        r.rule_id = 99;
+        r.action = KARAMAZOV_ACT_BAN;
+        snprintf(r.sni_pattern, sizeof(r.sni_pattern),
+                 "*a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b");
+        CHECK(policy_add_rule(&glob_ps, &r) == 0);
+
+        memset(&res, 0, sizeof(res));
+        memset(res.sni, 'a', 60u);
+        res.sni[60] = 'c';
+        res.sni[61] = '\0';
+        CHECK(policy_match(&glob_ps, &res, &rule_id) == KARAMAZOV_ACT_ALLOW);
+        CHECK(rule_id == -1);
+    }
+}
+
+static uint16_t verify_checksum_sum(const uint8_t *buf, size_t len, uint32_t init) {
+    uint32_t sum = init;
+    for (size_t i = 0u; i + 1u < len; i += 2u) {
+        sum += ((uint32_t)buf[i] << 8) | (uint32_t)buf[i + 1u];
+    }
+    while ((sum >> 16) != 0u) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return (uint16_t)(~sum & 0xFFFFu);
+}
+
+static void test_rst_build_and_enforcer_json(void) {
+    uint8_t pkt[64];
+    size_t out_len = 0u;
+    const uint8_t src_bytes[4] = {192u, 0u, 2u, 10u};
+    const uint8_t dst_bytes[4] = {203u, 0u, 113u, 20u};
+    uint32_t src_be = 0u;
+    uint32_t dst_be = 0u;
+    memcpy(&src_be, src_bytes, 4u);
+    memcpy(&dst_be, dst_bytes, 4u);
+
+    CHECK(rst_build_ipv4_tcp(src_be, dst_be, 51500u, 443u,
+                             0x11223344u, 0x55667788u,
+                             pkt, sizeof(pkt), &out_len) == 0);
+    CHECK(out_len == 40u);
+    CHECK(pkt[0] == 0x45u);
+    CHECK((((uint16_t)pkt[2] << 8) | pkt[3]) == 40u);
+    CHECK(pkt[9] == 6u);
+    CHECK(pkt[20u + 12u] == 0x50u);
+    CHECK(pkt[20u + 13u] == 0x14u); /* RST | ACK */
+
+    /* IPv4 header checksum verifies to 0 */
+    CHECK(verify_checksum_sum(pkt, 20u, 0u) == 0u);
+
+    /* TCP pseudo-header + TCP header checksum verifies to 0 */
+    uint8_t pseudo[12];
+    memcpy(pseudo + 0u, pkt + 12u, 4u);
+    memcpy(pseudo + 4u, pkt + 16u, 4u);
+    pseudo[8] = 0u;
+    pseudo[9] = 6u;
+    write_be16(pseudo + 10u, 20u);
+    uint32_t psum = 0u;
+    for (size_t i = 0u; i < 12u; i += 2u) {
+        psum += ((uint32_t)pseudo[i] << 8) | (uint32_t)pseudo[i + 1u];
+    }
+    CHECK(verify_checksum_sum(pkt + 20u, 20u, psum) == 0u);
+
+    /* enforcer_format_ban_json sanitization & IP validation */
+    char json[256];
+    CHECK(enforcer_format_ban_json("203.0.113.44", 900u,
+                                   "bad\"host\\with\nctrl",
+                                   json, sizeof(json)) == 0);
+    CHECK(strstr(json, "\"ip\":\"203.0.113.44\"") != NULL);
+    CHECK(strstr(json, "\"ttl\":900") != NULL);
+    CHECK(strstr(json, "\"reason\":\"badhostwithctrl\"") != NULL);
+    CHECK(json[strlen(json) - 1u] == '\n');
+
+    CHECK(enforcer_format_ban_json("203.0.113.44;rm -rf /", 900u,
+                                   "evil", json, sizeof(json)) == -1);
+    CHECK(enforcer_format_ban_json("192.0.2.1\n", 900u,
+                                   "evil", json, sizeof(json)) == -1);
+}
+
+int main(void) {
+    test_flow_table_capacity_and_lru_eviction();
+    test_flow_table_lru_refresh();
+    test_flow_table_sweep_idle();
+    test_packet_parse_bounds_and_invalid();
+    test_packet_parse_valid_vlan_ipv4_tcp();
+    test_packet_parse_ipv6_ext_depth();
+    test_task1_reviewer_edge_cases();
+    test_shannon_entropy_lut();
+    test_dpi_engine_inspect();
+    test_policy_load_and_match();
+    test_rst_build_and_enforcer_json();
+    run_flow_table_benchmark();
+
+    printf("Summary: %d checks, %d failures\n", g_checks, g_failures);
+    return (g_failures == 0) ? 0 : 1;
+}

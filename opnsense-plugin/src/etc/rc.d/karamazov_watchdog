@@ -1,0 +1,31 @@
+#!/bin/sh
+#
+# PROVIDE: karamazov_watchdog
+# REQUIRE: NETWORKING karamazov_enforcer karamazov_dpid karamazov_heuristics karamazov_avd
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=karamazov_watchdog
+rcvar=karamazov_watchdog_enable
+
+load_rc_config $name
+
+: ${karamazov_watchdog_enable:="NO"}
+: ${karamazov_watchdog_python:="/usr/local/bin/python3"}
+: ${karamazov_watchdog_script:="/usr/local/opnsense/scripts/OPNsense/Karamazov/self_test.py"}
+
+pidfile="/var/run/karamazov/karamazov_watchdog.pid"
+procname="${karamazov_watchdog_python}"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_watchdog_python} ${karamazov_watchdog_script} --watch"
+
+extra_commands="status"
+start_precmd="karamazov_watchdog_prestart"
+
+karamazov_watchdog_prestart()
+{
+    install -d -m 0750 /var/run/karamazov /var/db/karamazov
+}
+
+run_rc_command "$1"

@@ -1,0 +1,112 @@
+<form>
+    <field>
+        <type>header</type>
+        <label>Zones</label>
+    </field>
+    <field>
+        <id>karamazov.zones.dpiInterface</id>
+        <label>DPI capture interface</label>
+        <type>dropdown</type>
+        <help>The interface application detection (DPI) captures on. Pick the one that carries the traffic you care about, such as a VLAN trunk or your LAN. Until you pick one, DPI stays off.</help>
+    </field>
+    <field>
+        <id>karamazov.zones.defaultMode</id>
+        <label>Traffic outside every zone</label>
+        <type>dropdown</type>
+        <help>How to handle traffic on interfaces that are in none of the zones below (shown as UNZONED). Monitor logs it without blocking. Define your zones in the table below this form.</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Never block</label>
+    </field>
+    <field>
+        <id>karamazov.zones.protectedCidrs</id>
+        <label>Protected networks</label>
+        <type>text</type>
+        <help>Comma-separated addresses and networks Karamazov must never block, such as your management network, gateways and your hypervisor host. This prevents locking yourself out. Example: 192.0.2.0/24, 198.51.100.1/32</help>
+    </field>
+    <field>
+        <id>karamazov.zones.internalIsolationOptIn</id>
+        <label>Allow blocking internal hosts</label>
+        <type>checkbox</type>
+        <help>By default only outside addresses are blocked. Turn on to also block an infected machine inside your network. Protected networks are still never blocked.</help>
+    </field>
+    <field>
+        <id>karamazov.zones.dnsResolverIp</id>
+        <label>Approved DNS server</label>
+        <type>text</type>
+        <help>The DNS resolver your devices should use. Encrypted DNS to any other resolver is flagged.</help>
+        <hint>198.51.100.53</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>HTTPS handling</label>
+    </field>
+    <field>
+        <id>karamazov.inspection.blockQuic</id>
+        <label>Block QUIC (UDP 443)</label>
+        <type>checkbox</type>
+        <help>Browsers then fall back to normal HTTPS over TCP, which Suricata and Karamazov can inspect. Pages still load.</help>
+    </field>
+    <field>
+        <id>karamazov.inspection.divertPort</id>
+        <label>Suricata divert port</label>
+        <type>text</type>
+        <help>Internal port used to pass packets to Suricata. Change only if another service uses 8000.</help>
+        <hint>8000</hint>
+    </field>
+    <field>
+        <id>karamazov.inspection.enableIcap</id>
+        <label>Scan downloads through the web proxy</label>
+        <type>checkbox</type>
+        <help>Sends web traffic from zones with "Web proxy scanning" on (Zones table) through the proxy so files can be scanned before delivery. Needs the OPNsense web proxy; decrypting HTTPS also needs those devices to trust the proxy certificate. Only zones with a static network are included.</help>
+    </field>
+    <field>
+        <id>karamazov.inspection.icapFailOpen</id>
+        <label>Let downloads through if the scanner is down</label>
+        <type>checkbox</type>
+        <help>Off: downloads in scanned zones fail while the file scanner is restarting (safer). On: they pass unscanned (more convenient).</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Virus scanner location</label>
+    </field>
+    <field>
+        <id>karamazov.inspection.clamdMode</id>
+        <label>ClamAV location</label>
+        <type>dropdown</type>
+        <help>Local runs ClamAV on this firewall. Remote sends files to ClamAV on another machine to save about 1.4 GiB of RAM here.</help>
+    </field>
+    <field>
+        <id>karamazov.inspection.clamdHost</id>
+        <label>Remote ClamAV address</label>
+        <type>text</type>
+        <help>Address of the remote ClamAV server. Used only when the location is Remote.</help>
+        <hint>203.0.113.50</hint>
+    </field>
+    <field>
+        <id>karamazov.inspection.clamdPort</id>
+        <label>Remote ClamAV port</label>
+        <type>text</type>
+        <help>TCP port of the remote ClamAV server. Usually 3310. Used only when the location is Remote.</help>
+        <hint>3310</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Logging</label>
+    </field>
+    <field>
+        <id>karamazov.zones.syslogServerIp</id>
+        <label>Syslog server</label>
+        <type>text</type>
+        <help>Findings are also sent here as syslog (RFC 5424, JSON). Leave empty to keep them local only.</help>
+        <hint>198.51.100.10</hint>
+    </field>
+    <field>
+        <id>karamazov.zones.syslogPort</id>
+        <label>Syslog port</label>
+        <type>text</type>
+        <help>UDP port of the syslog server. Usually 514.</help>
+        <hint>514</hint>
+    </field>
+</form>

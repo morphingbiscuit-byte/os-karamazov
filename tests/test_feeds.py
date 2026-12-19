@@ -1,0 +1,1327 @@
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "OPNsense" / "Karamazov"
+RULES_SURI_PATH = REPO_ROOT / "daemon" / "rules" / "suricata" / "karamazov-custom.rules"
+RULES_YARA_PATH = REPO_ROOT / "daemon" / "rules" / "yara" / "karamazov-malware.yar"
+MANIFEST_PATH = SCRIPTS_DIR / "feeds_manifest.json"
+UPDATE_FEEDS_PATH = SCRIPTS_DIR / "update_feeds.py"
+
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+
+class TestFeedManifestAndStaticRules(unittest.TestCase):
+    def test_manifest_has_23_https_feeds_16_default_6_optional(self) -> None:
+        self.assertTrue(MANIFEST_PATH.is_file(), f"Missing manifest: {MANIFEST_PATH}")
+        raw_text = MANIFEST_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", raw_text)
+
+        data = json.loads(raw_text)
+        self.assertIsInstance(data, dict)
+        feeds = data.get("feeds")
+        self.assertIsInstance(feeds, list)
+        self.assertEqual(len(feeds), 23)
+
+        default_enabled = [f for f in feeds if f.get("enabled") is True]
+        opt_in = [f for f in feeds if f.get("enabled") is False and f.get("opt_in") is True]
+        # 2026-12-18: ClamAV CVD superseded by freshclam; MalwareBazaar now needs an abuse.ch Auth-Key (opt-in).
+        self.assertEqual(len(default_enabled), 16)
+        self.assertEqual(len(opt_in), 6)
+
+        seen_ids: set[str] = set()
+        valid_categories = {
+            "ip_blocklist",
+            "suricata_rules",
+            "yara_rules",
+            "hash_feed",
+            "domain_blocklist",
+            "clamav_sig",
+            "ioc_feed",
+            "hash_enrichment",
+        }
+        valid_targets = {
+            "pf_blocklist",
+            "suricata_rules",
+            "yara_compiled",
+            "av_hashes",
+            "domain_list",
+            "clamav_db",
+            "ioc_feed",
+            "enrichment_api",
+        }
+
+        for feed in feeds:
+            fid = feed["id"]
+            self.assertRegex(fid, r"^[a-z0-9_]{3,48}\Z")
+            self.assertNotIn(fid, seen_ids)
+            seen_ids.add(fid)
+
+            self.assertTrue(feed["name"])
+            self.assertIn(feed["category"], valid_categories)
+            self.assertIn(feed["target"], valid_targets)
+            self.assertGreater(int(feed["max_bytes"]), 0)
+
+            url = feed["url"]
+            self.assertTrue(url.startswith("https://"), f"Non-HTTPS feed URL: {url}")
+            for extra_key in ("checksum_url", "signature_url"):
+                if feed.get(extra_key):
+                    self.assertTrue(
+                        str(feed[extra_key]).startswith("https://"),
+                        f"Non-HTTPS {extra_key}: {feed[extra_key]}",
+                    )
+
+        for feed in default_enabled:
+            self.assertFalse(feed.get("opt_in", False))
+            self.assertFalse(feed.get("requires_api_key", False))
+
+    def test_suricata_custom_rules_syntax_sids_and_coverage(self) -> None:
+        self.assertTrue(RULES_SURI_PATH.is_file(), f"Missing rules file: {RULES_SURI_PATH}")
+        text = RULES_SURI_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", text)
+
+        rule_lines = [
+            ln.strip()
+            for ln in text.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        self.assertGreaterEqual(len(rule_lines), 20)
+
+        sid_re = re.compile(r"\bsid\s*:\s*(\d+)\s*;")
+        rev_re = re.compile(r"\brev\s*:\s*(\d+)\s*;")
+        header_re = re.compile(
+            r"^(alert|drop|reject|pass)\s+(tcp|udp|icmp|ip|http|tls|dns|quic|smb|tcp-pkt)\s+"
+        )
+
+        sids: list[int] = []
+        for idx, rule in enumerate(rule_lines, start=1):
+            self.assertRegex(rule, header_re, f"Invalid Suricata rule header on rule {idx}: {rule}")
+            self.assertIn("(", rule, f"Missing '(' in rule {idx}")
+            self.assertTrue(rule.endswith(")"), f"Rule {idx} must end with ')': {rule}")
+
+            # Balanced parentheses outside quoted strings
+            in_quotes = False
+            escaped = False
+            depth = 0
+            for ch in rule:
+                if escaped:
+                    escaped = False
+                    continue
+                if ch == "\\" and in_quotes:
+                    escaped = True
+                    continue
+                if ch == '"':
+                    in_quotes = not in_quotes
+                    continue
+                if not in_quotes:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        self.assertGreaterEqual(depth, 0, f"Unbalanced ')' in rule {idx}")
+            self.assertFalse(in_quotes, f"Unclosed quote in rule {idx}")
+            self.assertEqual(depth, 0, f"Unbalanced parens in rule {idx}")
+
+            sid_m = sid_re.search(rule)
+            self.assertIsNotNone(sid_m, f"Missing sid in rule {idx}")
+            sid = int(sid_m.group(1))
+            self.assertGreaterEqual(sid, 9100001)
+            self.assertLessEqual(sid, 9199999)
+            sids.append(sid)
+
+            self.assertIsNotNone(rev_re.search(rule), f"Missing rev in rule {idx}")
+
+        self.assertEqual(len(sids), len(set(sids)), "Duplicate Suricata SIDs detected")
+
+        # Verify required protocol & exploit coverage
+        for expected_token in (
+            "ja4.hash",
+            "tls.sni",
+            "dns.query",
+            "smb.share",
+            "filestore",
+            "${jndi:",
+            "169.254.169.254",
+            "<!ENTITY",
+            "union",
+            "|90 90 90 90",
+            "/bin/sh",
+            "/dev/tcp/",
+        ):
+            self.assertIn(expected_token.lower(), text.lower(), f"Missing Suricata coverage: {expected_token}")
+        self.assertIn("sid:9100032;", text)
+
+    def test_yara_malware_rules_magic_anchors_atoms_and_no_greedy_regex(self) -> None:
+        self.assertTrue(RULES_YARA_PATH.is_file(), f"Missing YARA file: {RULES_YARA_PATH}")
+        text = RULES_YARA_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", text)
+
+        # Forbid unbounded greedy .* or .+ regexes anywhere in YARA rules
+        self.assertNotRegex(text, r"/[^/\n]*\.\*[^/\n]*/")
+        self.assertNotRegex(text, r"/[^/\n]*\.\+[^/\n]*/")
+
+        # Parse individual rule blocks
+        rule_header_re = re.compile(r"^rule\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", re.MULTILINE)
+        matches = list(rule_header_re.finditer(text))
+        self.assertGreaterEqual(len(matches), 10)
+
+        magic_markers = (
+            "uint16(0)",
+            "uint32(0)",
+            "at 0",
+            "in (0..",
+            "filesize <",
+        )
+        str_lit_re = re.compile(r'^\s*\$[A-Za-z0-9_]+\s*=\s*"((?:[^"\\]|\\.)*)"')
+        hex_lit_re = re.compile(r"^\s*\$[A-Za-z0-9_]+\s*=\s*\{([^}]+)\}")
+
+        for idx, m in enumerate(matches):
+            rule_name = m.group(1)
+            start = m.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+            block = text[start:end]
+
+            self.assertIn("meta:", block, f"{rule_name} missing meta:")
+            self.assertIn("strings:", block, f"{rule_name} missing strings:")
+            self.assertIn("condition:", block, f"{rule_name} missing condition:")
+
+            cond_part = block.split("condition:", 1)[1]
+            self.assertTrue(
+                any(marker in cond_part for marker in magic_markers),
+                f"{rule_name} lacks file-magic or structural anchor in condition",
+            )
+
+            # Check every literal/hex string atom is >= 4 bytes
+            strings_part = block.split("strings:", 1)[1].split("condition:", 1)[0]
+            for line in strings_part.splitlines():
+                sm = str_lit_re.match(line)
+                if sm:
+                    unescaped = bytes(sm.group(1), "utf-8").decode("unicode_escape")
+                    self.assertGreaterEqual(
+                        len(unescaped),
+                        4,
+                        f"String atom < 4 bytes in {rule_name}: {line.strip()}",
+                    )
+                hm = hex_lit_re.match(line)
+                if hm:
+                    tokens = [t for t in hm.group(1).strip().split() if t != "??"]
+                    self.assertGreaterEqual(
+                        len(tokens),
+                        4,
+                        f"Hex atom < 4 bytes in {rule_name}: {line.strip()}",
+                    )
+
+        # Ensure key malware categories are covered
+        for rule_substr in ("EICAR", "PE", "Office", "LNK", "ELF", "PDF", "Webshell"):
+            self.assertIn(rule_substr.lower(), text.lower(), f"Missing YARA rule category: {rule_substr}")
+
+
+class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.feeds_dir = self.root / "feeds"
+        self.staging_root = self.root / "staging"
+        self.rules_dir = self.root / "suricata_rules"
+        self.protected_conf = self.root / "protected-nets.conf"
+        self.protected_conf.write_text(
+            "192.0.2.0/30 # ADMIN_NET\n"
+            "198.51.100.53 # DNS_RESOLVER_IP\n"
+            "198.51.100.10 # SYSLOG_SERVER_IP\n",
+            encoding="utf-8",
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _mini_manifest(self) -> Path:
+        manifest = {
+            "version": 1,
+            "feeds": [
+                {
+                    "id": "test_ip_list",
+                    "name": "Test IP Blocklist",
+                    "category": "ip_blocklist",
+                    "target": "pf_blocklist",
+                    "format": "cidr_txt",
+                    "url": "https://feeds.example.org/blocklist.txt",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "test_suri_rules",
+                    "name": "Test Suricata Rules",
+                    "category": "suricata_rules",
+                    "target": "suricata_rules",
+                    "format": "suricata_rules",
+                    "url": "https://feeds.example.org/custom.rules",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "test_yara_rules",
+                    "name": "Test YARA Rules",
+                    "category": "yara_rules",
+                    "target": "yara_compiled",
+                    "format": "yara",
+                    "url": "https://feeds.example.org/malware.yar",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "test_hashes",
+                    "name": "Test SHA256 Hashes",
+                    "category": "hash_feed",
+                    "target": "av_hashes",
+                    "format": "sha256_txt",
+                    "url": "https://feeds.example.org/hashes.txt",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "test_opt_in",
+                    "name": "Optional Opt-In Feed",
+                    "category": "ioc_feed",
+                    "target": "enrichment_api",
+                    "format": "json",
+                    "url": "https://feeds.example.org/optin.json",
+                    "enabled": False,
+                    "opt_in": True,
+                    "requires_api_key": True,
+                    "max_bytes": 1048576,
+                },
+            ],
+        }
+        p = self.root / "manifest.json"
+        p.write_text(json.dumps(manifest), encoding="utf-8")
+        return p
+
+    def test_no_shell_true_in_update_feeds_ast(self) -> None:
+        self.assertTrue(UPDATE_FEEDS_PATH.is_file(), f"Missing {UPDATE_FEEDS_PATH}")
+        src = UPDATE_FEEDS_PATH.read_text(encoding="utf-8")
+        self.assertNotIn("\u2014", src)
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                for kw in node.keywords:
+                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        self.fail("shell=True is strictly forbidden in update_feeds.py")
+
+    def test_atomic_stage_verify_swap_and_reload(self) -> None:
+        import update_feeds  # noqa: E402
+
+        manifest_path = self._mini_manifest()
+        sample_hash = "a" * 64
+        payloads = {
+            "https://feeds.example.org/blocklist.txt": (
+                b"# comment\n203.0.113.44\n198.51.100.200/32\n"
+            ),
+            "https://feeds.example.org/custom.rules": (
+                b'alert http any any -> any any (msg:"Feed Test"; http.uri; content:"/evil"; sid:9200001; rev:1;)\n'
+            ),
+            "https://feeds.example.org/malware.yar": (
+                b'rule Test_Yara_Feed {\n'
+                b'  meta: author = "test"\n'
+                b'  strings: $a = "MALWARE_TEST_ATOM"\n'
+                b'  condition: uint16(0) == 0x5A4D and $a\n'
+                b'}\n'
+            ),
+            "https://feeds.example.org/hashes.txt": (
+                f"{sample_hash}\n".encode("utf-8")
+            ),
+        }
+        cmd_calls: list[list[str]] = []
+        stage_perms: list[int] = []
+        pf_preflight_contents: list[str] = []
+
+        def fake_fetcher(url: str, max_bytes: int, **_kwargs: object) -> bytes:
+            self.assertIn(url, payloads)
+            data = payloads[url]
+            self.assertLessEqual(len(data), max_bytes)
+            return data
+
+        def fake_runner(argv: list[str]) -> object:
+            cmd_calls.append(list(argv))
+            # Check staging dir permissions during validation
+            for item in self.staging_root.iterdir():
+                if item.is_dir() and os.name != "nt":
+                    stage_perms.append(stat.S_IMODE(item.stat().st_mode))
+            if argv[0] == "pfctl" and argv[1] == "-nf":
+                pf_conf_path = Path(argv[2])
+                self.assertTrue(pf_conf_path.is_relative_to(self.staging_root))
+                if not pf_preflight_contents:
+                    self.assertFalse((self.feeds_dir / "karamazov-blocklist.txt").exists())
+                pf_preflight_contents.append(pf_conf_path.read_text(encoding="utf-8"))
+            if argv[0] == "yarac":
+                Path(argv[-1]).write_bytes(b"YARC_COMPILED_MOCK")
+            return type("Proc", (), {"returncode": 0, "stdout": "OK", "stderr": ""})()
+
+        updater = update_feeds.FeedUpdater(
+            manifest_path=manifest_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            clamav_dir=self.root / "clamav",
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=fake_fetcher,
+            cmd_runner=fake_runner,
+            dns_resolver=lambda host: ["203.0.113.10"],
+        )
+
+        res = updater.run(reload_suricata=True)
+        self.assertTrue(res.ok, f"Expected update success, got errors: {res.errors}")
+        self.assertEqual(res.updated_feeds, 4)
+        self.assertEqual(len(pf_preflight_contents), 1)
+        self.assertIn(str(self.staging_root), pf_preflight_contents[0])
+        self.assertNotIn(str(self.feeds_dir), pf_preflight_contents[0])
+
+        # Verify validators ran before swap and reload ran after
+        cmd_heads = [c[0] for c in cmd_calls]
+        self.assertIn("pfctl", cmd_heads)
+        self.assertIn("suricata", cmd_heads)
+        self.assertIn("yarac", cmd_heads)
+        self.assertEqual(cmd_calls[-1][0], "configctl")
+
+        if os.name != "nt" and stage_perms:
+            self.assertTrue(all(m == 0o700 for m in stage_perms))
+
+        # Active outputs exist
+        self.assertIn("203.0.113.44/32", (self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8"))
+        self.assertTrue((self.feeds_dir / "karamazov-pf-blocklist.conf").is_file())
+        self.assertEqual((self.feeds_dir / "karamazov-compiled.yarc").read_bytes(), b"YARC_COMPILED_MOCK")
+        self.assertIn(sample_hash, (self.feeds_dir / "karamazov-sha256.txt").read_text(encoding="utf-8"))
+        self.assertIn("sid:9200001", (self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"))
+        meta = json.loads((self.feeds_dir / "feeds_metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["active_feed_count"], 4)
+
+        # Second update creates previous/ backup
+        res2 = updater.run(reload_suricata=False)
+        self.assertTrue(res2.ok)
+        self.assertTrue((self.feeds_dir / "previous" / "karamazov-blocklist.txt").is_file())
+        self.assertTrue((self.feeds_dir / "previous" / "karamazov-compiled.yarc").is_file())
+
+    def test_auth_key_in_url_path_is_substituted_and_never_reported(self) -> None:
+        import update_feeds  # noqa: E402
+
+        secret = "k3y" + "0123456789abcdef"
+        manifest_path = self.root / "keyed.json"
+        manifest_path.write_text(json.dumps({"feeds": [
+            {"id": "keyed_hashes", "target": "av_hashes", "format": "csv", "enabled": True,
+             "requires_api_key": True, "api_key_env": "KARAMAZOV_TEST_ABUSECH_KEY",
+             "url": "https://feeds.example.org/v2/files/exports/{auth_key}/recent.csv"},
+            {"id": "plain_ips", "target": "pf_blocklist", "format": "cidr_txt", "enabled": True,
+             "url": "https://feeds.example.org/blocklist.txt"},
+        ]}), encoding="utf-8")
+        seen: list[str] = []
+        csv_body = (
+            '# "first_seen_utc","sha256_hash","md5_hash"\n'
+            '"2026-12-18 10:00:00","' + "d" * 64 + '","' + "e" * 32 + '"\n'
+        ).encode("utf-8")
+
+        def fetcher(url: str, max_bytes: int, **_kw: object) -> bytes:
+            seen.append(url)
+            if "/exports/" in url:
+                if "fail" in os.environ.get("KARAMAZOV_TEST_MODE", ""):
+                    raise update_feeds.FeedDownloadError(f"HTTPS download failed for {url}: HTTP Error 401")
+                return csv_body
+            return b"203.0.113.88\n"
+
+        def updater() -> object:
+            return update_feeds.FeedUpdater(
+                manifest_path=manifest_path, feeds_dir=self.feeds_dir, staging_root=self.staging_root,
+                suricata_rules_dir=self.rules_dir, protected_nets_path=self.protected_conf, fetcher=fetcher,
+                cmd_runner=lambda argv: type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+                dns_resolver=lambda host: ["203.0.113.10"], enforcer_notifier=lambda: {"ok": True},
+            )
+
+        with patch.dict(os.environ, {"KARAMAZOV_TEST_ABUSECH_KEY": secret}):
+            res = updater().run(reload_suricata=False)
+            self.assertTrue(res.ok, res.errors)
+            self.assertIn(f"https://feeds.example.org/v2/files/exports/{secret}/recent.csv", seen)
+            self.assertIn("d" * 64, (self.feeds_dir / "karamazov-sha256.txt").read_text(encoding="utf-8"))
+            self.assertNotIn("e" * 32, (self.feeds_dir / "karamazov-sha256.txt").read_text(encoding="utf-8"))
+            with patch.dict(os.environ, {"KARAMAZOV_TEST_MODE": "fail"}):
+                res_fail = updater().run(reload_suricata=False)
+            self.assertIn("keyed_hashes", res_fail.failed_feeds)
+            self.assertFalse(any(secret in e for e in res_fail.errors), res_fail.errors)
+
+        # Without a key the keyed feed is skipped, the rest still syncs, and no request is sent.
+        seen.clear()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KARAMAZOV_TEST_ABUSECH_KEY", None)
+            res_nokey = updater().run(reload_suricata=False)
+        self.assertTrue(res_nokey.ok, res_nokey.errors)
+        self.assertIn("keyed_hashes", res_nokey.failed_feeds)
+        self.assertFalse(any("{auth_key}" in u or "/exports/" in u for u in seen))
+
+    def test_rule_feed_already_loaded_by_opnsense_ids_is_skipped(self) -> None:
+        import update_feeds  # noqa: E402
+
+        ids_dir = self.root / "opnsense.rules"
+        ids_dir.mkdir()
+        (ids_dir / "emerging-malware.rules").write_text('alert ip any any -> any any (msg:"x"; sid:2000001; rev:1;)\n', encoding="utf-8")
+        manifest_path = self.root / "ids.json"
+        manifest_path.write_text(json.dumps({"feeds": [
+            {"id": "et_dup", "target": "suricata_rules", "format": "suricata_rules", "enabled": True,
+             "opnsense_ruleset_glob": "emerging-*.rules", "url": "https://feeds.example.org/et.rules"},
+            {"id": "plain_ips", "target": "pf_blocklist", "format": "cidr_txt", "enabled": True,
+             "url": "https://feeds.example.org/blocklist.txt"},
+        ]}), encoding="utf-8")
+        seen: list[str] = []
+
+        def fetcher(url: str, max_bytes: int, **_kw: object) -> bytes:
+            seen.append(url)
+            return b"203.0.113.90\n"
+
+        res = update_feeds.FeedUpdater(
+            manifest_path=manifest_path, feeds_dir=self.feeds_dir, staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir, protected_nets_path=self.protected_conf, fetcher=fetcher,
+            cmd_runner=lambda argv: type("P", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+            dns_resolver=lambda host: ["203.0.113.10"], enforcer_notifier=lambda: {"ok": True},
+            opnsense_rules_dir=ids_dir,
+        ).run(reload_suricata=False)
+        self.assertTrue(res.ok, res.errors)
+        self.assertEqual(seen, ["https://feeds.example.org/blocklist.txt"])
+        self.assertEqual(res.failed_feeds, [])
+        self.assertEqual(res.metadata["feeds"]["et_dup"]["status"], "provided_by_opnsense_ids")
+
+    def test_shipped_manifest_has_no_known_dead_default_feeds(self) -> None:
+        manifest = json.loads((SCRIPTS_DIR / "feeds_manifest.json").read_text(encoding="utf-8"))
+        feeds = {f["id"]: f for f in manifest["feeds"]}
+        for fid, feed in feeds.items():
+            if not feed.get("enabled"):
+                continue
+            url = feed["url"]
+            # database.clamav.net refuses non-freshclam clients; abuse.ch exports need an Auth-Key since 2026-10-21.
+            self.assertNotIn("database.clamav.net", url, fid)
+            for legacy in ("urlhaus.abuse.ch/downloads/", "threatfox.abuse.ch/downloads/", "bazaar.abuse.ch/export/"):
+                self.assertNotIn(legacy, url, fid)
+            self.assertFalse(feed.get("requires_api_key"), f"{fid}: keyed feeds must be opt-in, not default")
+            self.assertNotIn("checksum_url", feed, fid) if "emergingthreats" in url else None
+        self.assertIn("/suricata-8.0/", feeds["et_open_suricata"]["url"])
+
+    def test_one_unreachable_feed_does_not_block_the_others(self) -> None:
+        import update_feeds  # noqa: E402
+
+        manifest_path = self._mini_manifest()
+        good = {
+            "https://feeds.example.org/blocklist.txt": b"203.0.113.77\n",
+            "https://feeds.example.org/custom.rules": (
+                b'alert http any any -> any any (msg:"New"; sid:9200003; rev:1;)\n'
+            ),
+            "https://feeds.example.org/hashes.txt": ("c" * 64 + "\n").encode("utf-8"),
+        }
+
+        notified: list[int] = []
+
+        def fetcher(url: str, max_bytes: int, **_kw: object) -> bytes:
+            if url not in good:
+                # e.g. database.clamav.net answers 403 to anything that is not freshclam
+                raise update_feeds.FeedDownloadError(f"HTTPS download failed for {url}: HTTP Error 403: Forbidden")
+            return good[url]
+
+        def runner(argv: list[str]) -> object:
+            if argv[0] == "yarac":
+                Path(argv[-1]).write_bytes(b"YARC")
+            return type("Proc", (), {"returncode": 0, "stdout": "OK", "stderr": ""})()
+
+        updater = update_feeds.FeedUpdater(
+            manifest_path=manifest_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=fetcher,
+            cmd_runner=runner,
+            enforcer_notifier=lambda: notified.append(1) or {"ok": True},
+            dns_resolver=lambda host: ["203.0.113.10"],
+        )
+        res = updater.run(reload_suricata=False)
+        self.assertTrue(res.ok, res.errors)
+        self.assertEqual(len(res.failed_feeds), 1, res.failed_feeds)
+        self.assertEqual(notified, [1], "enforcer must refresh <karamazov_feed_ban> after a blocklist swap")
+        self.assertTrue(res.metadata["feed_table_reload"]["ok"])
+        self.assertTrue(any("403" in e for e in res.errors), res.errors)
+        self.assertIn("203.0.113.77/32", (self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8"))
+
+        # When every feed fails, nothing is swapped and the run reports failure.
+        all_fail = update_feeds.FeedUpdater(
+            manifest_path=manifest_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=lambda url, max_bytes, **_kw: (_ for _ in ()).throw(update_feeds.FeedDownloadError("down")),
+            cmd_runner=runner,
+            dns_resolver=lambda host: ["203.0.113.10"],
+        )
+        res_all = all_fail.run(reload_suricata=False)
+        self.assertFalse(res_all.ok)
+        self.assertIn("203.0.113.77/32", (self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8"))
+
+    def test_validation_failures_abort_swap_and_preserve_existing_feeds(self) -> None:
+        import update_feeds  # noqa: E402
+
+        manifest_path = self._mini_manifest()
+        self.feeds_dir.mkdir(parents=True, exist_ok=True)
+        self.rules_dir.mkdir(parents=True, exist_ok=True)
+
+        good_blocklist = "203.0.113.99/32\n"
+        good_yarc = b"GOOD_ACTIVE_YARC"
+        good_rules = 'alert ip any any -> any any (msg:"GOOD"; sid:9200099; rev:1;)\n'
+
+        (self.feeds_dir / "karamazov-blocklist.txt").write_text(good_blocklist, encoding="utf-8")
+        (self.feeds_dir / "karamazov-compiled.yarc").write_bytes(good_yarc)
+        (self.rules_dir / "karamazov-feeds.rules").write_text(good_rules, encoding="utf-8")
+
+        payloads = {
+            "https://feeds.example.org/blocklist.txt": b"203.0.113.55\n",
+            "https://feeds.example.org/custom.rules": (
+                b'alert http any any -> any any (msg:"New"; sid:9200002; rev:1;)\n'
+            ),
+            "https://feeds.example.org/malware.yar": (
+                b'rule New_Rule {\n'
+                b'  meta: author = "t"\n'
+                b'  strings: $a = "TEST_ATOM"\n'
+                b'  condition: uint16(0) == 0x5A4D and $a\n'
+                b'}\n'
+            ),
+            "https://feeds.example.org/hashes.txt": ("b" * 64 + "\n").encode("utf-8"),
+        }
+
+        for fail_tool in ("suricata", "yarac", "pfctl"):
+            calls: list[list[str]] = []
+
+            def failing_runner(argv: list[str], target: str = fail_tool) -> object:
+                calls.append(list(argv))
+                if argv[0] == target:
+                    return type("Proc", (), {"returncode": 1, "stdout": "", "stderr": f"{target} syntax error"})()
+                if argv[0] == "yarac":
+                    Path(argv[-1]).write_bytes(b"NEW_YARC")
+                return type("Proc", (), {"returncode": 0, "stdout": "OK", "stderr": ""})()
+
+            updater = update_feeds.FeedUpdater(
+                manifest_path=manifest_path,
+                feeds_dir=self.feeds_dir,
+                staging_root=self.staging_root,
+                suricata_rules_dir=self.rules_dir,
+                protected_nets_path=self.protected_conf,
+                fetcher=lambda url, max_bytes, **_kw: payloads[url],
+                cmd_runner=failing_runner,
+                dns_resolver=lambda host: ["203.0.113.10"],
+            )
+            res = updater.run(reload_suricata=True)
+            self.assertFalse(res.ok, f"Expected failure when {fail_tool} fails")
+            self.assertFalse(any(c[0] == "configctl" for c in calls), "Suricata must NOT reload on failure")
+
+            # Existing known-good files preserved untouched
+            self.assertEqual((self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8"), good_blocklist)
+            self.assertEqual((self.feeds_dir / "karamazov-compiled.yarc").read_bytes(), good_yarc)
+            self.assertEqual((self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"), good_rules)
+
+        # Mid-swap OSError triggers automatic rollback to previous working files
+        def ok_runner(argv: list[str]) -> object:
+            if argv[0] == "yarac":
+                Path(argv[-1]).write_bytes(b"NEW_YARC_SHOULD_ROLLBACK")
+            return type("Proc", (), {"returncode": 0, "stdout": "OK", "stderr": ""})()
+
+        updater_ok = update_feeds.FeedUpdater(
+            manifest_path=manifest_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=lambda url, max_bytes, **_kw: payloads[url],
+            cmd_runner=ok_runner,
+            dns_resolver=lambda host: ["203.0.113.10"],
+        )
+        real_replace = os.replace
+        replace_count = 0
+
+        def flaky_replace(src: object, dst: object) -> None:
+            nonlocal replace_count
+            replace_count += 1
+            if Path(str(dst)).name == "karamazov-compiled.yarc" and replace_count <= 4:
+                raise OSError("Simulated disk full mid-swap")
+            real_replace(src, dst)
+
+        with patch("update_feeds.os.replace", side_effect=flaky_replace):
+            res_swap = updater_ok.run(reload_suricata=True)
+        self.assertFalse(res_swap.ok)
+        self.assertEqual((self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8"), good_blocklist)
+        self.assertEqual((self.feeds_dir / "karamazov-compiled.yarc").read_bytes(), good_yarc)
+        self.assertEqual((self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"), good_rules)
+
+    def test_ssrf_https_only_protected_cidr_stripping_and_integrity_checks(self) -> None:
+        import update_feeds  # noqa: E402
+
+        # 1. Non-HTTPS schemes and private/SSRF targets rejected
+        bad_urls = [
+            "http://feeds.example.org/list.txt",
+            "file:///etc/passwd",
+            "ftp://feeds.example.org/list.txt",
+            "https://127.0.0.1/list.txt",
+            "https://[::1]/list.txt",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://10.0.0.5/feed.txt",
+            "https://192.168.1.1/feed.txt",
+            "https://localhost/feed.txt",
+            "https://user:pass@feeds.example.org/feed.txt",
+        ]
+        for bad in bad_urls:
+            with self.assertRaises(update_feeds.FeedSecurityError, msg=f"Should reject {bad}"):
+                update_feeds.validate_feed_url(bad, dns_resolver=lambda _h: ["203.0.113.10"])
+
+        # DNS resolution pointing to loopback/metadata/RFC1918 rejected
+        for ssrf_ip in ("127.0.0.1", "169.254.169.254", "172.16.0.1", "::1", "::ffff:127.0.0.1"):
+            with self.assertRaises(update_feeds.FeedSecurityError):
+                update_feeds.validate_feed_url(
+                    "https://evil-rebind.example.org/feed.txt",
+                    dns_resolver=lambda _h, ip=ssrf_ip: [ip],
+                )
+
+        # Redirect validator rejects downgrade or SSRF target
+        with self.assertRaises(update_feeds.FeedSecurityError):
+            update_feeds.validate_redirect_target(
+                "http://feeds.example.org/downgraded.txt",
+                dns_resolver=lambda _h: ["203.0.113.10"],
+            )
+        with self.assertRaises(update_feeds.FeedSecurityError):
+            update_feeds.validate_redirect_target(
+                "https://internal.example.org/secret",
+                dns_resolver=lambda _h: ["169.254.169.254"],
+            )
+
+        # 2. Protected & RFC1918/loopback CIDRs stripped from IP feeds
+        protected = update_feeds.load_protected_nets(self.protected_conf)
+        raw_ip_feed = (
+            "# Header comment\n"
+            "203.0.113.44\n"
+            "127.0.0.1\n"
+            "169.254.169.254\n"
+            "10.0.0.0/24\n"
+            "172.16.20.5\n"
+            "192.168.1.0/24\n"
+            "192.0.2.1\n"          # overlaps protected 192.0.2.0/30
+            "192.0.2.0/24\n"       # supernet overlapping protected 192.0.2.0/30
+            "198.51.100.53\n"      # protected DNS_RESOLVER_IP
+            "2001:db8:bad::1\n"
+        )
+        cidrs, stripped = update_feeds.parse_and_filter_ip_blocklist(raw_ip_feed, protected)
+        self.assertEqual(cidrs, ["203.0.113.44/32", "2001:db8:bad::1/128"])
+        self.assertEqual(stripped, 8)
+
+        # Spamhaus '; SBL...' comments and DShield TSV format
+        spamhaus_raw = "203.0.113.0/24 ; SBL123456\n192.0.2.0/30 ; SBL999\n"
+        sh_cidrs, sh_stripped = update_feeds.parse_and_filter_ip_blocklist(spamhaus_raw, protected)
+        self.assertEqual(sh_cidrs, ["203.0.113.0/24"])
+        self.assertEqual(sh_stripped, 1)
+
+        dshield_raw = "203.0.113.0\t203.0.113.255\t24\t100\n"
+        ds_cidrs, ds_stripped = update_feeds.parse_and_filter_ip_blocklist(
+            dshield_raw, protected, fmt="dshield_tsv"
+        )
+        self.assertEqual(ds_cidrs, ["203.0.113.0/24"])
+        self.assertEqual(ds_stripped, 0)
+
+        # Rejects HTML error page & injection garbage
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.parse_and_filter_ip_blocklist("<!DOCTYPE html><html>502</html>", protected)
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.parse_and_filter_ip_blocklist("203.0.113.4; rm -rf /\n", protected)
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.parse_and_filter_ip_blocklist("203.0.113.4 | cat /etc/passwd\n", protected)
+
+        # 3. Oversized download, SHA-256 mismatch, and signature failure rejected
+        manifest = {
+            "version": 1,
+            "feeds": [
+                {
+                    "id": "oversize_feed",
+                    "name": "Oversize",
+                    "category": "ip_blocklist",
+                    "target": "pf_blocklist",
+                    "format": "cidr_txt",
+                    "url": "https://feeds.example.org/big.txt",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 32,
+                }
+            ],
+        }
+        m_path = self.root / "oversize_manifest.json"
+        m_path.write_text(json.dumps(manifest), encoding="utf-8")
+        updater_big = update_feeds.FeedUpdater(
+            manifest_path=m_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=lambda _u, max_bytes, **_kw: (_ for _ in ()).throw(
+                update_feeds.FeedDownloadError("exceeds max_bytes")
+            ),
+            dns_resolver=lambda _h: ["203.0.113.10"],
+        )
+        self.assertFalse(updater_big.run().ok)
+
+        # SHA-256 mismatch and signature verification rejection
+        payload = b"203.0.113.77\n"
+        bad_sha = "0" * 64
+        good_sha = hashlib.sha256(payload).hexdigest()
+        manifest_sig = {
+            "version": 1,
+            "feeds": [
+                {
+                    "id": "signed_feed",
+                    "name": "Signed",
+                    "category": "ip_blocklist",
+                    "target": "pf_blocklist",
+                    "format": "cidr_txt",
+                    "url": "https://feeds.example.org/signed.txt",
+                    "sha256": bad_sha,
+                    "signature_url": "https://feeds.example.org/signed.txt.minisig",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1024,
+                }
+            ],
+        }
+        sig_m_path = self.root / "sig_manifest.json"
+        sig_m_path.write_text(json.dumps(manifest_sig), encoding="utf-8")
+        updater_bad_sha = update_feeds.FeedUpdater(
+            manifest_path=sig_m_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=lambda u, _m, **_kw: payload if u.endswith(".txt") else b"SIGDATA",
+            dns_resolver=lambda _h: ["203.0.113.10"],
+        )
+        self.assertFalse(updater_bad_sha.run().ok)
+
+        manifest_sig["feeds"][0]["sha256"] = good_sha
+        sig_m_path.write_text(json.dumps(manifest_sig), encoding="utf-8")
+        updater_bad_sig = update_feeds.FeedUpdater(
+            manifest_path=sig_m_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=lambda u, _m, **_kw: payload if u.endswith(".txt") else b"BADSIG",
+            signature_verifier=lambda _p, _s, _f: False,
+            dns_resolver=lambda _h: ["203.0.113.10"],
+        )
+        self.assertFalse(updater_bad_sig.run().ok)
+
+    def test_archive_extraction_fetcher_bounds_and_explicit_rollback(self) -> None:
+        import io
+        import tarfile
+        import urllib.request
+        import zipfile
+        import update_feeds  # noqa: E402
+
+        # 1. Tar.gz Suricata rules + ZIP YARA bundle extraction
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:gz") as tf:
+            rule_bytes = b'alert ip any any -> any any (msg:"Tar Rule"; sid:9200101; rev:1;)\n'
+            info = tarfile.TarInfo("rules/karamazov.rules")
+            info.size = len(rule_bytes)
+            tf.addfile(info, io.BytesIO(rule_bytes))
+
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr(
+                "core/test.yar",
+                'rule Zip_Yara {\n  meta: author="t"\n  strings: $a="ZIP_YARA_ATOM"\n  condition: uint16(0)==0x5A4D and $a\n}\n',
+            )
+
+        manifest = {
+            "version": 1,
+            "feeds": [
+                {
+                    "id": "tar_rules",
+                    "name": "Tar Rules",
+                    "category": "suricata_rules",
+                    "target": "suricata_rules",
+                    "format": "suricata_tar_gz",
+                    "url": "https://feeds.example.org/rules.tar.gz",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "zip_yara",
+                    "name": "Zip YARA",
+                    "category": "yara_rules",
+                    "target": "yara_compiled",
+                    "format": "yara_bundle",
+                    "url": "https://feeds.example.org/yara.zip",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+            ],
+        }
+        m_path = self.root / "archive_manifest.json"
+        m_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        def ok_runner(argv: list[str]) -> object:
+            if argv[0] == "yarac":
+                Path(argv[-1]).write_bytes(b"COMPILED_ZIP_YARA")
+            return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        updater = update_feeds.FeedUpdater(
+            manifest_path=m_path,
+            feeds_dir=self.feeds_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=lambda u, _m, **_kw: tar_buf.getvalue() if u.endswith(".tar.gz") else zip_buf.getvalue(),
+            cmd_runner=ok_runner,
+            dns_resolver=lambda _h: ["203.0.113.10"],
+        )
+        res = updater.run()
+        self.assertTrue(res.ok, f"Archive run failed: {res.errors}")
+        self.assertIn("sid:9200101", (self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"))
+        self.assertEqual((self.feeds_dir / "karamazov-compiled.yarc").read_bytes(), b"COMPILED_ZIP_YARA")
+
+        # 2. Explicit rollback_feeds restores previous/ snapshot
+        prev_dir = self.feeds_dir / "previous"
+        prev_dir.mkdir(parents=True, exist_ok=True)
+        (prev_dir / "karamazov-compiled.yarc").write_bytes(b"PRIOR_YARC")
+        (prev_dir / "karamazov-feeds.rules").write_text(
+            'alert ip any any -> any any (msg:"Prior"; sid:9200000; rev:1;)\n',
+            encoding="utf-8",
+        )
+        restored = updater.rollback_feeds()
+        self.assertIn("karamazov-compiled.yarc", restored)
+        self.assertEqual((self.feeds_dir / "karamazov-compiled.yarc").read_bytes(), b"PRIOR_YARC")
+        self.assertIn("sid:9200000", (self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"))
+
+        # 3. _SSRFGuardedRedirectHandler blocks redirect depth > MAX_REDIRECTS & non-HTTPS
+        handler = update_feeds._SSRFGuardedRedirectHandler(
+            dns_resolver=lambda _h: ["203.0.113.10"],
+            max_redirects=2,
+        )
+        dummy_req = urllib.request.Request("https://feeds.example.org/a")
+        handler.redirect_request(dummy_req, None, 302, "Found", {}, "https://feeds.example.org/b")
+        handler.redirect_request(dummy_req, None, 302, "Found", {}, "https://feeds.example.org/c")
+        with self.assertRaises(update_feeds.FeedSecurityError):
+            handler.redirect_request(dummy_req, None, 302, "Found", {}, "https://feeds.example.org/d")
+
+        # 4. Broken Suricata syntax rejected before calling suricata -T
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.validate_suricata_rule_syntax('alert ip any any -> any any (msg:"Broken"; sid:1')
+
+        # 5. default_https_fetcher enforces streaming max_bytes limit
+        class _FakeResp:
+            headers = {"Content-Length": "10"}
+
+            def __init__(self) -> None:
+                self._chunks = [b"A" * 30, b"B" * 30, b""]
+
+            def read(self, _n: int) -> bytes:
+                return self._chunks.pop(0)
+
+            def __enter__(self) -> "_FakeResp":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        class _FakeOpener:
+            def open(self, _req: object, timeout: float = 0.0) -> _FakeResp:
+                return _FakeResp()
+
+        with patch("update_feeds.urllib.request.build_opener", return_value=_FakeOpener()):
+            with self.assertRaises(update_feeds.FeedDownloadError):
+                update_feeds.default_https_fetcher(
+                    "https://feeds.example.org/big.txt",
+                    max_bytes=20,
+                    dns_resolver=lambda _h: ["203.0.113.10"],
+                )
+
+        # 6. allow_local_test=True permits mocked local HTTPS URLs
+        parsed = update_feeds.validate_feed_url("https://127.0.0.1:8443/feed.txt", allow_local_test=True)
+        self.assertEqual(parsed.hostname, "127.0.0.1")
+
+    def test_review_fixes_ssrf_toctou_archives_clamav_optin_yara_and_reload_rollback(self) -> None:
+        import io
+        import ssl
+        import tarfile
+        import urllib.request
+        import zipfile
+        import update_feeds  # noqa: E402
+
+        # 1. IPv6 scope IDs (%25eth0, %eth0), 0.0.0.0/8, 64:ff9b::/96, 2002::/16 rejected
+        for bad_ssrf in (
+            "https://[fe80::1%25eth0]/feed.txt",
+            "https://[fe80::1%eth0]/feed.txt",
+            "https://0.1.2.3/feed.txt",
+            "https://[64:ff9b::127.0.0.1]/feed.txt",
+            "https://[2002:7f00:0001::]/feed.txt",
+        ):
+            with self.assertRaises(update_feeds.FeedSecurityError, msg=f"Should reject {bad_ssrf}"):
+                update_feeds.validate_feed_url(bad_ssrf, dns_resolver=lambda _h: ["203.0.113.10"])
+
+        # 2. Cross-host redirect strips Authorization / Key / X-Apikey / Cookie headers
+        pinned: dict[str, str] = {"feeds.example.org": "203.0.113.10"}
+        redir_handler = update_feeds._SSRFGuardedRedirectHandler(
+            dns_resolver=lambda _h: ["203.0.113.20"],
+            pinned_ips=pinned,
+        )
+        auth_req = urllib.request.Request(
+            "https://feeds.example.org/list",
+            headers={
+                "Authorization": "Bearer secret-tok",
+                "Key": "abuse-key",
+                "X-Apikey": "vt-key",
+                "Cookie": "sid=abc",
+                "User-Agent": "os-karamazov",
+            },
+        )
+        new_req = redir_handler.redirect_request(
+            auth_req, None, 302, "Found", {}, "https://cdn.other.example/list"
+        )
+        self.assertIsNotNone(new_req)
+        assert new_req is not None
+        lower_hdrs = {k.lower(): v for k, v in new_req.header_items()}
+        self.assertNotIn("authorization", lower_hdrs)
+        self.assertNotIn("key", lower_hdrs)
+        self.assertNotIn("x-apikey", lower_hdrs)
+        self.assertNotIn("cookie", lower_hdrs)
+        self.assertEqual(pinned.get("cdn.other.example"), "203.0.113.20")
+
+        # 3. _PinnedHTTPSConnection connects TCP to pinned IP while preserving SNI server_hostname
+        conn_targets: list[tuple[str, int]] = []
+        sni_hosts: list[str] = []
+
+        class _FakeRawSock:
+            def close(self) -> None:
+                pass
+
+        class _FakeCtx:
+            def wrap_socket(self, sock: object, server_hostname: str = "") -> object:
+                sni_hosts.append(server_hostname)
+                return sock
+
+        def fake_create_conn(addr: tuple[str, int], *_args: object, **_kwargs: object) -> _FakeRawSock:
+            conn_targets.append(addr)
+            return _FakeRawSock()
+
+        pinned_conn = update_feeds._PinnedHTTPSConnection(
+            "feeds.example.org",
+            port=443,
+            pinned_ips={"feeds.example.org": "203.0.113.55"},
+            context=ssl.create_default_context(),
+        )
+        pinned_conn._context = _FakeCtx()  # type: ignore[assignment]
+        with patch("update_feeds.socket.create_connection", side_effect=fake_create_conn):
+            pinned_conn.connect()
+        self.assertEqual(conn_targets, [("203.0.113.55", 443)])
+        self.assertEqual(sni_hosts, ["feeds.example.org"])
+
+        # 4. Archive traversal, symlinks, and decompression-bomb ratio rejection (no getmembers)
+        bad_tar_trav = io.BytesIO()
+        with tarfile.open(fileobj=bad_tar_trav, mode="w:gz") as tf:
+            b = b'alert ip any any -> any any (msg:"x"; sid:1; rev:1;)\n'
+            ti = tarfile.TarInfo("../evil.rules")
+            ti.size = len(b)
+            tf.addfile(ti, io.BytesIO(b))
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds._extract_from_tar_gz(bad_tar_trav.getvalue(), (".rules",))
+
+        bad_tar_sym = io.BytesIO()
+        with tarfile.open(fileobj=bad_tar_sym, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("rules/link.rules")
+            ti.type = tarfile.SYMTYPE
+            ti.linkname = "/etc/passwd"
+            tf.addfile(ti)
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds._extract_from_tar_gz(bad_tar_sym.getvalue(), (".rules",))
+
+        bomb_tar = io.BytesIO()
+        with tarfile.open(fileobj=bomb_tar, mode="w:gz") as tf:
+            big_rules = b"#" * (1500 * 1024)
+            ti = tarfile.TarInfo("rules/bomb.rules")
+            ti.size = len(big_rules)
+            tf.addfile(ti, io.BytesIO(big_rules))
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds._extract_from_tar_gz(bomb_tar.getvalue(), (".rules",))
+
+        bad_zip_trav = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_trav, "w") as zf:
+            zf.writestr("../evil.yar", "rule x { condition: false }")
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds._extract_from_zip(bad_zip_trav.getvalue(), (".yar",))
+
+        bad_zip_sym = io.BytesIO()
+        with zipfile.ZipFile(bad_zip_sym, "w") as zf:
+            zi = zipfile.ZipInfo("evil_link.yar")
+            zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+            zf.writestr(zi, "/etc/passwd")
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds._extract_from_zip(bad_zip_sym.getvalue(), (".yar",))
+
+        bomb_zip = io.BytesIO()
+        with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("bomb.yar", b"A" * (1500 * 1024))
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds._extract_from_zip(bomb_zip.getvalue(), (".yar",))
+
+        # 5. Suricata forbidden keywords (lua:, dataset:) rejected; quoted "lua:" allowed
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.validate_suricata_rule_syntax(
+                'alert http any any -> any any (msg:"Bad"; lua:evil.lua; sid:9200201; rev:1;)'
+            )
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.validate_suricata_rule_syntax(
+                'alert http any any -> any any (msg:"Bad"; dataset:set,foo; sid:9200202; rev:1;)'
+            )
+        ok_quoted = update_feeds.validate_suricata_rule_syntax(
+            'alert http any any -> any any (msg:"Quoted"; http.uri; content:"lua:test"; sid:9200203; rev:1;)'
+        )
+        self.assertEqual(len(ok_quoted), 1)
+
+        # 6. YARA import hoisting & comment/regex braces tolerance
+        yara_a = 'import "pe"\n// comment with { brace\nrule A {\n strings: $a = "ABCD" $r = /ab{1,3}cd/\n condition: pe.is_pe and $a and $r\n}'
+        yara_b = 'import "pe"\nimport "hash"\nrule B {\n strings: $b = "{EFGH}"\n condition: uint16(0)==0x5A4D and $b\n}'
+        update_feeds.validate_yara_source_syntax(yara_a)
+        update_feeds.validate_yara_source_syntax(yara_b)
+        hoisted = update_feeds.hoist_yara_imports([yara_a, yara_b])
+        self.assertTrue(hoisted.startswith('import "pe"\nimport "hash"\n'))
+        self.assertEqual(hoisted.count('import "pe"'), 1)
+
+        # 7. ClamAV, OTX, MISP, PhishTank, AbuseIPDB Key header, and VT enrichment_api skip
+        clam_dir = self.root / "clamav"
+        opt_manifest = {
+            "version": 1,
+            "feeds": [
+                {
+                    "id": "clamav_hdb",
+                    "name": "ClamAV HDB",
+                    "category": "clamav_sig",
+                    "target": "clamav_db",
+                    "format": "clamav_hdb",
+                    "url": "https://feeds.example.org/test.hdb",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "virustotal_hash_api",
+                    "name": "VT",
+                    "category": "hash_enrichment",
+                    "target": "enrichment_api",
+                    "format": "json_api",
+                    "url": "https://www.virustotal.com/api/v3/files/",
+                    "enabled": False,
+                    "opt_in": True,
+                    "requires_api_key": True,
+                    "api_key_env": "VT_API_KEY",
+                    "auth_header": "x-apikey",
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "abuseipdb_blacklist",
+                    "name": "AbuseIPDB",
+                    "category": "ip_blocklist",
+                    "target": "pf_blocklist",
+                    "format": "cidr_txt",
+                    "url": "https://api.abuseipdb.com/api/v2/blacklist",
+                    "enabled": False,
+                    "opt_in": True,
+                    "requires_api_key": True,
+                    "api_key_env": "ABUSEIPDB_API_KEY",
+                    "auth_header": "Key",
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "alienvault_otx",
+                    "name": "OTX",
+                    "category": "ioc_feed",
+                    "target": "ioc_feed",
+                    "format": "otx_json",
+                    "url": "https://otx.alienvault.com/api/v1/pulses/subscribed",
+                    "enabled": False,
+                    "opt_in": True,
+                    "requires_api_key": True,
+                    "api_key_env": "OTX_API_KEY",
+                    "auth_header": "X-OTX-API-KEY",
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "misp_circl_osint",
+                    "name": "MISP",
+                    "category": "ioc_feed",
+                    "target": "ioc_feed",
+                    "format": "misp_json",
+                    "url": "https://www.circl.lu/doc/misp/feed-osint/manifest.json",
+                    "enabled": False,
+                    "opt_in": True,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+                {
+                    "id": "phishtank_verified",
+                    "name": "PhishTank",
+                    "category": "domain_blocklist",
+                    "target": "domain_list",
+                    "format": "csv",
+                    "url": "https://data.phishtank.com/data/online-valid.csv",
+                    "enabled": False,
+                    "opt_in": True,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                },
+            ],
+        }
+        opt_m_path = self.root / "opt_manifest.json"
+        opt_m_path.write_text(json.dumps(opt_manifest), encoding="utf-8")
+
+        sha_sample_1 = "c" * 64
+        sha_sample_2 = "d" * 64
+        seen_headers: dict[str, dict[str, str]] = {}
+        opt_payloads = {
+            "https://feeds.example.org/test.hdb": f"{'e'*32}:1024:Karamazov.Test.Trojan\n".encode("utf-8"),
+            "https://api.abuseipdb.com/api/v2/blacklist": b"203.0.113.88\n",
+            "https://otx.alienvault.com/api/v1/pulses/subscribed": json.dumps({
+                "results": [{
+                    "indicators": [
+                        {"type": "IPv4", "indicator": "198.51.100.88"},
+                        {"type": "domain", "indicator": "otx-c2.example"},
+                        {"type": "FileHash-SHA256", "indicator": sha_sample_1},
+                    ]
+                }]
+            }).encode("utf-8"),
+            "https://www.circl.lu/doc/misp/feed-osint/manifest.json": json.dumps({
+                "Event": {
+                    "Attribute": [
+                        {"type": "ip-dst", "value": "203.0.113.89"},
+                        {"type": "hostname", "value": "misp-c2.example"},
+                        {"type": "sha256", "value": sha_sample_2},
+                    ]
+                }
+            }).encode("utf-8"),
+            "https://data.phishtank.com/data/online-valid.csv": (
+                "phish_id,url,phish_detail_url\n"
+                "101,https://login-phish.example/auth,https://phishtank.example/101\n"
+            ).encode("utf-8"),
+        }
+
+        def opt_fetcher(url: str, _m: int, headers: dict[str, str] | None = None) -> bytes:
+            seen_headers[url] = dict(headers or {})
+            return opt_payloads[url]
+
+        with patch.dict(os.environ, {"ABUSEIPDB_API_KEY": "k-abuse", "OTX_API_KEY": "k-otx"}):
+            opt_updater = update_feeds.FeedUpdater(
+                manifest_path=opt_m_path,
+                feeds_dir=self.feeds_dir,
+                clamav_dir=clam_dir,
+                staging_root=self.staging_root,
+                suricata_rules_dir=self.rules_dir,
+                protected_nets_path=self.protected_conf,
+                fetcher=opt_fetcher,
+                cmd_runner=lambda _a: type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})(),
+                dns_resolver=lambda _h: ["203.0.113.10"],
+            )
+            opt_res = opt_updater.run(include_opt_in=True)
+
+        self.assertTrue(opt_res.ok, f"Opt-in update failed: {opt_res.errors}")
+        self.assertEqual(opt_res.updated_feeds, 5)
+        self.assertNotIn("https://www.virustotal.com/api/v3/files/", seen_headers)
+        self.assertEqual(
+            opt_res.metadata["feeds"]["virustotal_hash_api"]["status"],
+            "skipped_enrichment_api",
+        )
+        self.assertEqual(
+            seen_headers["https://api.abuseipdb.com/api/v2/blacklist"],
+            {"Key": "k-abuse"},
+        )
+        self.assertEqual(
+            seen_headers["https://otx.alienvault.com/api/v1/pulses/subscribed"],
+            {"X-OTX-API-KEY": "k-otx"},
+        )
+        bl_text = (self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8")
+        self.assertIn("203.0.113.88/32", bl_text)
+        self.assertIn("198.51.100.88/32", bl_text)
+        self.assertIn("203.0.113.89/32", bl_text)
+        dom_text = (self.feeds_dir / "karamazov-domains.txt").read_text(encoding="utf-8")
+        self.assertIn("otx-c2.example", dom_text)
+        self.assertIn("misp-c2.example", dom_text)
+        self.assertIn("login-phish.example", dom_text)
+        hash_text = (self.feeds_dir / "karamazov-sha256.txt").read_text(encoding="utf-8")
+        self.assertIn(sha_sample_1, hash_text)
+        self.assertIn(sha_sample_2, hash_text)
+        self.assertTrue((clam_dir / "karamazov-clamav.hdb").is_file())
+
+        # 8. reload_suricata failure triggers automatic rollback
+        suri_manifest = {
+            "version": 1,
+            "feeds": [
+                {
+                    "id": "suri_reload_test",
+                    "name": "Suri",
+                    "category": "suricata_rules",
+                    "target": "suricata_rules",
+                    "format": "suricata_rules",
+                    "url": "https://feeds.example.org/reload.rules",
+                    "enabled": True,
+                    "opt_in": False,
+                    "requires_api_key": False,
+                    "max_bytes": 1048576,
+                }
+            ],
+        }
+        sm_path = self.root / "suri_reload_manifest.json"
+        sm_path.write_text(json.dumps(suri_manifest), encoding="utf-8")
+        prior_rule = 'alert ip any any -> any any (msg:"PRIOR_RULE"; sid:9200500; rev:1;)\n'
+        (self.rules_dir / "karamazov-feeds.rules").write_text(prior_rule, encoding="utf-8")
+
+        def reload_fail_runner(argv: list[str]) -> object:
+            if argv[0] == "configctl":
+                return type("Proc", (), {"returncode": 1, "stdout": "", "stderr": "reload error"})()
+            return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        rel_updater = update_feeds.FeedUpdater(
+            manifest_path=sm_path,
+            feeds_dir=self.feeds_dir,
+            clamav_dir=clam_dir,
+            staging_root=self.staging_root,
+            suricata_rules_dir=self.rules_dir,
+            protected_nets_path=self.protected_conf,
+            fetcher=lambda _u, _m, **_kw: b'alert ip any any -> any any (msg:"NEW_RULE"; sid:9200501; rev:1;)\n',
+            cmd_runner=reload_fail_runner,
+            dns_resolver=lambda _h: ["203.0.113.10"],
+        )
+        rel_res = rel_updater.run(reload_suricata=True)
+        self.assertFalse(rel_res.ok)
+        self.assertTrue(rel_res.rolled_back)
+        self.assertEqual((self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"), prior_rule)
+
+
+if __name__ == "__main__":
+    unittest.main()

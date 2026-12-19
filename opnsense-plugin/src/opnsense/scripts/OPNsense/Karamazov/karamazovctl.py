@@ -1,0 +1,1038 @@
+#!/usr/bin/env python3
+"""Karamazov NGFW control CLI invoked by OPNsense configd and operators."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+_HERE = Path(__file__).resolve()
+_REPO_CANDIDATE = _HERE.parents[6] if len(_HERE.parents) > 6 else _HERE.parent
+for _candidate in (
+    _HERE.parent,
+    Path("/usr/local/libexec/karamazov"),
+    Path("/usr/local/libexec/karamazov/karamazov-avd"),
+    Path("/usr/local/libexec/karamazov/karamazov-ml"),
+    Path("/usr/local/libexec/karamazov/karamazov-enforcer"),
+    _REPO_CANDIDATE / "daemon" / "karamazov-avd",
+    _REPO_CANDIDATE / "daemon" / "karamazov-ml",
+    _REPO_CANDIDATE / "daemon" / "karamazov-enforcer",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from karamazov_enforcer import (  # noqa: E402
+    DEFAULT_PROTECTED_NETS_PATH,
+    DEFAULT_SOCKET_PATH as DEFAULT_ENFORCER_SOCK,
+    clamp_ttl,
+    classify_target_block,
+    load_protected_nets,
+    sanitize_reason,
+    validate_target_network,
+)
+from model_manager import ModelManager  # noqa: E402
+from quarantine import (  # noqa: E402
+    DEFAULT_VAULT_DIR,
+    QuarantineVault,
+    validate_sha256_hex,
+)
+from update_feeds import (  # noqa: E402
+    FeedValidationError,
+    strip_yara_comments,
+    validate_yara_source_syntax,
+)
+
+DEFAULT_CONFIG_DIR = Path("/usr/local/etc/karamazov")
+DEFAULT_CONFIG_PATH = DEFAULT_CONFIG_DIR / "karamazov.json"
+DEFAULT_DPI_POLICY_PATH = DEFAULT_CONFIG_DIR / "dpi-policy.conf"
+DEFAULT_CUSTOM_YARA_PATH = DEFAULT_CONFIG_DIR / "custom.yar"
+DEFAULT_SNAPSHOTS_DIR = Path("/var/db/karamazov/snapshots")
+DEFAULT_MODEL_DIR = Path("/var/db/karamazov/models")
+DEFAULT_RUN_DIR = Path("/var/run/karamazov")
+DEFAULT_RC_CONF_DIR = Path("/etc/rc.conf.d")
+DEFAULT_DPID_CONF = DEFAULT_CONFIG_DIR / "dpid.conf"
+
+SNAPSHOT_FILES = (
+    "karamazov.json",
+    "dpi-policy.conf",
+    "custom.yar",
+    "protected-nets.conf",
+    "pf-karamazov.conf",
+)
+MAX_SNAPSHOTS = 20
+
+ALLOWED_SERVICES = (
+    "karamazov_enforcer",
+    "karamazov_dpid",
+    "karamazov_heuristics",
+    "karamazov_avd",
+    "karamazov_icapd",
+    "karamazov_watchdog",
+)
+SERVICE_NAME_RE = re.compile(r"^(?:all|karamazov_(?:dpid|enforcer|heuristics|avd|icapd|watchdog))\Z")
+SAFE_PATH_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,512}\Z")
+SNAPSHOT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
+SNAPSHOT_LABEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}\Z")
+SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}\Z")
+ZONE_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}\Z")
+
+
+def _print_json(payload: dict[str, Any]) -> None:
+    print(json.dumps(payload, sort_keys=True))
+
+
+def _atomic_write_bytes(dest: Path, raw: bytes, mode: int = 0o640) -> None:
+    if dest.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink destination: {dest}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.tmp.", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp_name, mode)
+        except OSError:
+            pass
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_json(dest: Path, data: dict[str, Any], mode: int = 0o640) -> None:
+    raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    _atomic_write_bytes(dest, raw, mode=mode)
+
+
+def _validate_custom_yara(yara_path: Path) -> list[str]:
+    if yara_path.is_symlink():
+        return [f"Refusing symlink custom YARA file: {yara_path}"]
+    if not yara_path.is_file():
+        return []
+    try:
+        raw_text = yara_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return [f"Unable to read custom YARA file {yara_path}: {exc}"]
+    try:
+        if not strip_yara_comments(raw_text).strip():
+            return []
+        validate_yara_source_syntax(raw_text)
+    except FeedValidationError as exc:
+        return [f"Invalid custom YARA rules in {yara_path}: {exc}"]
+    return []
+
+
+def _validate_snapshot_id(snapshot_id: str) -> str:
+    raw = (snapshot_id or "").strip()
+    if (
+        not raw
+        or not SNAPSHOT_ID_RE.match(raw)
+        or raw in (".", "..")
+        or ".." in raw
+        or "/" in raw
+        or "\\" in raw
+    ):
+        raise ValueError(f"Invalid snapshot ID: {snapshot_id!r}")
+    return raw
+
+
+def _read_snapshot_manifest(snap_dir: Path, expected_id: str) -> dict[str, Any] | None:
+    if snap_dir.is_symlink() or not snap_dir.is_dir():
+        return None
+    manifest_path = snap_dir / "manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("schema") != "karamazov-snapshot-v1":
+        return None
+    if data.get("snapshot_id") != expected_id:
+        return None
+    files = data.get("files")
+    if not isinstance(files, list) or not files:
+        return None
+    return data
+
+
+def _collect_valid_snapshots(snapshots_dir: Path) -> list[tuple[str, str, Path, dict[str, Any]]]:
+    if not snapshots_dir.is_dir() or snapshots_dir.is_symlink():
+        return []
+    found: list[tuple[str, str, Path, dict[str, Any]]] = []
+    for entry in snapshots_dir.iterdir():
+        name = entry.name
+        try:
+            _validate_snapshot_id(name)
+        except ValueError:
+            continue
+        manifest = _read_snapshot_manifest(entry, expected_id=name)
+        if manifest is None:
+            continue
+        created = str(manifest.get("created_at_utc") or "")
+        found.append((created, name, entry, manifest))
+    return found
+
+
+def create_snapshot(
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
+    name: str = "",
+    max_snapshots: int = MAX_SNAPSHOTS,
+) -> dict[str, Any]:
+    """Snapshot present Karamazov config files with SHA-256 manifest and bounded retention."""
+    label = (name or "").strip()
+    if label:
+        if not SNAPSHOT_LABEL_RE.match(label) or ".." in label:
+            return {"ok": False, "error": f"Invalid snapshot label: {name!r}"}
+
+    if config_dir.is_symlink() or not config_dir.is_dir():
+        return {"ok": False, "error": f"Config directory not found: {config_dir}"}
+
+    present_files: list[tuple[str, bytes]] = []
+    for fname in SNAPSHOT_FILES:
+        src = config_dir / fname
+        if src.is_symlink():
+            return {"ok": False, "error": f"Refusing to snapshot symlink config file: {src}"}
+        if src.is_file():
+            present_files.append((fname, src.read_bytes()))
+
+    if not present_files:
+        return {"ok": False, "error": f"No Karamazov config files found in {config_dir}"}
+
+    if snapshots_dir.is_symlink():
+        return {"ok": False, "error": f"Refusing symlink snapshots directory: {snapshots_dir}"}
+    snapshots_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(snapshots_dir, 0o700)
+    except OSError:
+        pass
+
+    now = datetime.now(timezone.utc)
+    created_utc = now.isoformat()
+    base_ts = now.strftime("%Y%m%dT%H%M%S") + f"-{now.microsecond:06d}Z"
+    suffix = f"-{label}" if label else ""
+
+    snap_id = ""
+    snap_dir: Path | None = None
+    for seq in range(100):
+        candidate = f"{base_ts}-{seq:02d}{suffix}"
+        if len(candidate) > 64:
+            candidate = candidate[:64].rstrip(".-_")
+        _validate_snapshot_id(candidate)
+        cand_dir = snapshots_dir / candidate
+        try:
+            cand_dir.mkdir(mode=0o700, exist_ok=False)
+            snap_id = candidate
+            snap_dir = cand_dir
+            break
+        except FileExistsError:
+            continue
+
+    if snap_dir is None or not snap_id:
+        return {"ok": False, "error": "Unable to allocate unique snapshot ID"}
+
+    try:
+        file_records: list[dict[str, Any]] = []
+        for fname, raw in present_files:
+            digest = hashlib.sha256(raw).hexdigest()
+            _atomic_write_bytes(snap_dir / fname, raw, mode=0o600)
+            file_records.append({"name": fname, "sha256": digest, "size": len(raw)})
+
+        manifest = {
+            "schema": "karamazov-snapshot-v1",
+            "snapshot_id": snap_id,
+            "created_at_utc": created_utc,
+            "label": label,
+            "files": file_records,
+        }
+        _atomic_write_json(snap_dir / "manifest.json", manifest, mode=0o600)
+    except Exception:
+        shutil.rmtree(snap_dir, ignore_errors=True)
+        raise
+
+    pruned: list[str] = []
+    cap = max(1, int(max_snapshots))
+    valid_snaps = _collect_valid_snapshots(snapshots_dir)
+    valid_snaps.sort(key=lambda item: (item[0], item[1]))
+    while len(valid_snaps) > cap:
+        _, old_id, old_dir, _ = valid_snaps.pop(0)
+        if old_id == snap_id:
+            continue
+        shutil.rmtree(old_dir, ignore_errors=True)
+        pruned.append(old_id)
+
+    return {
+        "ok": True,
+        "snapshot_id": snap_id,
+        "created_at_utc": created_utc,
+        "files": [rec["name"] for rec in file_records],
+        "pruned": pruned,
+    }
+
+
+def list_snapshots(snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR) -> dict[str, Any]:
+    """List valid config snapshots newest-first."""
+    valid_snaps = _collect_valid_snapshots(snapshots_dir)
+    valid_snaps.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    items = [
+        {
+            "snapshot_id": snap_id,
+            "created_at_utc": created,
+            "label": str(manifest.get("label") or ""),
+            "files": [
+                str(entry.get("name", ""))
+                for entry in manifest.get("files", [])
+                if isinstance(entry, dict)
+            ],
+        }
+        for created, snap_id, _, manifest in valid_snaps
+    ]
+    return {"ok": True, "count": len(items), "snapshots": items}
+
+
+def rollback_snapshot(
+    snapshot_id: str,
+    config_dir: Path = DEFAULT_CONFIG_DIR,
+    snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
+) -> dict[str, Any]:
+    """Verify every snapshot file SHA-256 before atomically restoring active config files."""
+    try:
+        clean_id = _validate_snapshot_id(snapshot_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    if snapshots_dir.is_symlink() or not snapshots_dir.is_dir():
+        return {"ok": False, "error": f"Snapshots directory not found: {snapshots_dir}"}
+
+    # Keep the lock inode in place. Closing its descriptor releases the lock
+    # even on process exit, so a crashed restore cannot strand a busy marker.
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        # One lock per config dir, beside it (not in it, so snapshots never capture it):
+        # restores from different snapshot stores into the same config must still serialize.
+        fd = os.open(config_dir.parent / f".{config_dir.name}.restore.lock", flags, 0o600)
+    except OSError:
+        return {"ok": False, "error": "Cannot open the snapshot restore lock."}
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return {"ok": False, "error": "Restore lock unavailable. Retry after the current restore."}
+        return _restore_locked(clean_id, config_dir, snapshots_dir)
+    finally:
+        os.close(fd)
+
+
+def _restore_locked(clean_id: str, config_dir: Path, snapshots_dir: Path) -> dict[str, Any]:
+    snap_dir = snapshots_dir / clean_id
+    if snap_dir.is_symlink() or not snap_dir.is_dir():
+        return {"ok": False, "error": f"Snapshot not found or unsafe: {clean_id}"}
+
+    resolved_root = snapshots_dir.resolve()
+    resolved_snap = snap_dir.resolve()
+    if resolved_snap.parent != resolved_root:
+        return {"ok": False, "error": f"Snapshot path escapes snapshots directory: {clean_id}"}
+
+    manifest = _read_snapshot_manifest(snap_dir, expected_id=clean_id)
+    if manifest is None:
+        return {"ok": False, "error": f"Invalid or missing manifest.json in snapshot {clean_id}"}
+
+    if config_dir.is_symlink():
+        return {"ok": False, "error": f"Refusing symlink config directory: {config_dir}"}
+    if config_dir.exists() and not config_dir.is_dir():
+        return {"ok": False, "error": f"Config path is not a directory: {config_dir}"}
+
+    # Phase 1: verify EVERY file and SHA-256 digest before touching active config_dir.
+    verified_payloads: list[tuple[str, bytes]] = []
+    seen_names: set[str] = set()
+    for entry in manifest["files"]:
+        if not isinstance(entry, dict):
+            return {"ok": False, "error": "Malformed file entry in snapshot manifest"}
+        fname = str(entry.get("name") or "")
+        expected_sha = str(entry.get("sha256") or "").lower()
+        if fname not in SNAPSHOT_FILES or fname in seen_names:
+            return {"ok": False, "error": f"Disallowed or duplicate file in manifest: {fname!r}"}
+        if not SHA256_HEX_RE.match(expected_sha):
+            return {"ok": False, "error": f"Invalid SHA-256 in manifest for {fname}"}
+        src_path = snap_dir / fname
+        if src_path.is_symlink() or not src_path.is_file():
+            return {"ok": False, "error": f"Missing or unsafe snapshot file: {fname}"}
+        raw = src_path.read_bytes()
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != expected_sha:
+            return {
+                "ok": False,
+                "error": f"SHA-256 mismatch for {fname}: expected {expected_sha}, got {actual_sha}",
+            }
+        dest_path = config_dir / fname
+        if dest_path.is_symlink():
+            return {"ok": False, "error": f"Refusing to overwrite symlink config file: {dest_path}"}
+        seen_names.add(fname)
+        if fname == "protected-nets.conf" and dest_path.exists():
+            # A restore must never undo site protections used by subsequent feed syncs.
+            if not dest_path.is_file() or dest_path.read_bytes() != raw:
+                return {"ok": False, "error": "Protected networks changed. Reconcile site protections before restoring."}
+            continue
+        verified_payloads.append((fname, raw))
+    if not verified_payloads:
+        return {"ok": False, "error": "No restorable files beyond current site protections."}
+
+    # Phase 2: all digests verified; restore every file atomically.
+    config_dir.mkdir(parents=True, exist_ok=True)
+    restored: list[str] = []
+    for fname, raw in verified_payloads:
+        _atomic_write_bytes(config_dir / fname, raw, mode=0o640)
+        restored.append(fname)
+
+    return {
+        "ok": True,
+        "snapshot_id": clean_id,
+        "restored_files": restored,
+    }
+
+
+def _validate_dpi_policy(policy_path: Path) -> list[str]:
+    errors: list[str] = []
+    if not policy_path.is_file():
+        return errors
+    valid_actions = {"allow", "alert", "drop_rst", "drop", "rst", "ban"}
+    for line_no, raw in enumerate(policy_path.read_text(encoding="utf-8").splitlines(), start=1):
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        parts = [p.strip() for p in stripped.split("|")]
+        if len(parts) != 7:
+            errors.append(f"{policy_path}:{line_no}: expected 7 pipe-separated fields")
+            continue
+        if parts[0].lower() not in valid_actions:
+            errors.append(f"{policy_path}:{line_no}: invalid action {parts[0]!r}")
+        if parts[1] not in ("", "*"):
+            if not parts[1].isdigit() or not (0 <= int(parts[1]) <= 4095):
+                errors.append(f"{policy_path}:{line_no}: invalid vlan_id {parts[1]!r}")
+        if parts[6] not in ("", "*"):
+            if not parts[6].isdigit() or not (0 <= int(parts[6]) <= 65535):
+                errors.append(f"{policy_path}:{line_no}: invalid min_risk {parts[6]!r}")
+    return errors
+
+
+def validate_config_bundle(
+    config_path: Path,
+    protected_nets_path: Path,
+    dpi_policy_path: Path | None = None,
+    custom_yara_path: Path | None = None,
+) -> dict[str, Any]:
+    errors: list[str] = []
+    if not config_path.is_file():
+        errors.append(f"Config file not found: {config_path}")
+        cfg: dict[str, Any] = {}
+    else:
+        try:
+            cfg = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(cfg, dict):
+                errors.append("karamazov.json root must be a JSON object")
+                cfg = {}
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"Invalid JSON in {config_path}: {exc}")
+            cfg = {}
+
+    if cfg:
+        general = cfg.get("general", {})
+        if not isinstance(general, dict):
+            errors.append("general section must be a JSON object")
+        else:
+            mode = general.get("mode", "monitor")
+            if mode not in ("monitor", "enforce"):
+                errors.append(f"Invalid general.mode: {mode!r}")
+            mem_cap = general.get("memoryCapMb", 4096)
+            if not isinstance(mem_cap, int) or not (1024 <= mem_cap <= 8192):
+                errors.append(f"Invalid general.memoryCapMb: {mem_cap!r}")
+
+        zone_modes = ("disabled", "monitor", "enforce")
+        default_zone_mode = cfg.get("default_zone_mode", "monitor")
+        if default_zone_mode not in zone_modes:
+            errors.append(f"Invalid default_zone_mode: {default_zone_mode!r}")
+        zones = cfg.get("zones", [])
+        if isinstance(zones, list):
+            seen: set[str] = set()
+            for entry in zones:
+                if not isinstance(entry, dict):
+                    errors.append(f"Invalid zone entry: {entry!r}")
+                    continue
+                zname = str(entry.get("name", ""))
+                if not ZONE_NAME_RE.match(zname) or zname == "UNZONED":
+                    errors.append(f"Invalid zone name: {zname!r}")
+                elif zname in seen:
+                    errors.append(f"Duplicate zone name: {zname!r}")
+                seen.add(zname)
+                if entry.get("mode") not in zone_modes:
+                    errors.append(f"Invalid zone mode for {zname}: {entry.get('mode')!r}")
+        elif isinstance(zones, dict):
+            for zname, zval in zones.items():
+                if zval not in zone_modes:
+                    errors.append(f"Invalid zone mode for {zname}: {zval!r}")
+        else:
+            errors.append("zones must be a list")
+
+        inspection = cfg.get("inspection", {})
+        if isinstance(inspection, dict):
+            port = inspection.get("divertPort", 8000)
+            if not isinstance(port, int) or not (1024 <= port <= 65535):
+                errors.append(f"Invalid inspection.divertPort: {port!r}")
+            if inspection.get("clamdMode", "local") not in ("local", "remote"):
+                errors.append("Invalid inspection.clamdMode")
+
+    try:
+        nets = load_protected_nets(protected_nets_path)
+        net_count = len(nets)
+    except ValueError as exc:
+        errors.append(str(exc))
+        net_count = 0
+
+    if dpi_policy_path is not None:
+        errors.extend(_validate_dpi_policy(dpi_policy_path))
+
+    yara_target = custom_yara_path if custom_yara_path is not None else (config_path.parent / "custom.yar")
+    errors.extend(_validate_custom_yara(yara_target))
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "protected_net_count": net_count,
+    }
+
+
+def _resolve_services(target: str) -> list[str]:
+    norm = (target or "all").strip()
+    if not SERVICE_NAME_RE.match(norm):
+        raise ValueError(f"Unsupported service name: {target!r}")
+    if norm == "all":
+        return list(ALLOWED_SERVICES)
+    return [norm]
+
+
+def dpid_iface_configured(dpid_conf: Path) -> bool:
+    """True when the rendered dpid.conf names a capture interface."""
+    try:
+        text = dpid_conf.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        if line.startswith("iface="):
+            return line[len("iface="):].strip() != ""
+    return False
+
+
+def wanted_services(cfg_data: dict[str, Any], dpid_conf: Path) -> dict[str, tuple[bool, str]]:
+    """Which daemons should run, and why not, from karamazov.json and the rendered dpid.conf."""
+    general = cfg_data.get("general", {}) if isinstance(cfg_data.get("general"), dict) else {}
+    modules = general.get("modules", {}) if isinstance(general.get("modules"), dict) else {}
+    inspection = cfg_data.get("inspection", {}) if isinstance(cfg_data.get("inspection"), dict) else {}
+
+    def module_on(key: str) -> bool:
+        return modules.get(key, True) is not False
+
+    if general.get("enabled", False) is not True:
+        return {svc: (False, "Karamazov is disabled") for svc in ALLOWED_SERVICES}
+    wanted: dict[str, tuple[bool, str]] = {
+        "karamazov_enforcer": (True, ""),
+        "karamazov_watchdog": (True, ""),
+        "karamazov_heuristics": (module_on("heuristics"), "behaviour checks are turned off"),
+        "karamazov_avd": (module_on("antivirus"), "file scanning is turned off"),
+    }
+    if not module_on("dpi"):
+        wanted["karamazov_dpid"] = (False, "application detection (DPI) is turned off")
+    elif not dpid_iface_configured(dpid_conf):
+        wanted["karamazov_dpid"] = (False, "no DPI interface configured (Services > Karamazov > Inspection)")
+    else:
+        wanted["karamazov_dpid"] = (True, "")
+    if not module_on("antivirus"):
+        wanted["karamazov_icapd"] = (False, "file scanning is turned off")
+    elif inspection.get("enableIcap", False) is not True:
+        wanted["karamazov_icapd"] = (False, "web proxy scanning is turned off")
+    else:
+        wanted["karamazov_icapd"] = (True, "")
+    return {svc: wanted[svc] for svc in ALLOWED_SERVICES}
+
+
+def _load_cfg_or_none(cfg_path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_rc_conf_enable(rc_conf_dir: Path, service_name: str, enabled: bool) -> None:
+    if not SERVICE_NAME_RE.match(service_name) or service_name == "all":
+        raise ValueError(f"Invalid service name: {service_name!r}")
+    rc_conf_dir.mkdir(parents=True, exist_ok=True)
+    target = rc_conf_dir / service_name
+    val = "YES" if enabled else "NO"
+    target.write_text(f'{service_name}_enable="{val}"\n', encoding="utf-8")
+
+
+CLAMAV_RC_MARKER = "# managed by karamazovctl"
+KARAMAZOV_CLAMD_CONF = "/usr/local/etc/karamazov/clamd.conf"
+
+
+def _manage_local_clamav(rc_conf_dir: Path, enabled: bool) -> list[dict[str, Any]]:
+    """Run local clamd (with the Karamazov clamd.conf) and freshclam when Karamazov owns them.
+
+    An rc.conf.d file without our marker belongs to someone else (os-clamav or the
+    operator), so it is never rewritten, started or stopped.
+    """
+    results: list[dict[str, Any]] = []
+    # freshclam first: clamd refuses to start without a signature database.
+    for svc in ("clamav_freshclam", "clamav_clamd"):
+        target = rc_conf_dir / svc
+        if target.exists() and CLAMAV_RC_MARKER not in target.read_text(encoding="utf-8", errors="replace"):
+            continue
+        if not enabled and not target.exists():
+            continue
+        lines = [CLAMAV_RC_MARKER, f'{svc}_enable="{"YES" if enabled else "NO"}"']
+        if svc == "clamav_clamd":
+            lines.append(f'clamav_clamd_flags="-c {KARAMAZOV_CLAMD_CONF}"')
+        rc_conf_dir.mkdir(parents=True, exist_ok=True)
+        target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        results.append(_service_cmd("restart" if enabled else "stop", svc))
+    return results
+
+
+def _service_cmd(action: str, service_name: str) -> dict[str, Any]:
+    if action not in ("start", "stop", "restart", "status"):
+        raise ValueError(f"Unsupported service action: {action}")
+    proc = subprocess.run(
+        ["/usr/sbin/service", service_name, action],
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    return {
+        "service": service_name,
+        "action": action,
+        "returncode": proc.returncode,
+        "stdout": proc.stdout.strip(),
+        "stderr": proc.stderr.strip(),
+    }
+
+
+def _send_enforcer_ipc(sock_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    if not sock_path.exists():
+        return {"ok": False, "status": "enforcer_socket_unavailable", "socket": str(sock_path)}
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5.0)
+    try:
+        sock.connect(str(sock_path))
+        sock.sendall((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if b"\n" in chunk:
+                break
+        line = b"".join(chunks).split(b"\n", 1)[0].decode("utf-8", errors="replace").strip()
+        if not line:
+            return {"ok": False, "status": "empty_response"}
+        parsed = json.loads(line)
+        return parsed if isinstance(parsed, dict) else {"ok": False, "status": "invalid_response"}
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "status": f"ipc_error: {exc}"}
+    finally:
+        sock.close()
+
+
+def _handle_ban_or_unban(
+    action: str,
+    raw_ip: str,
+    ttl: int,
+    reason: str,
+    allow_internal: bool,
+    protected_nets_path: Path,
+    enforcer_sock: Path,
+) -> tuple[int, dict[str, Any]]:
+    try:
+        net = validate_target_network(raw_ip)
+    except ValueError as exc:
+        return 1, {"ok": False, "status": "invalid_target", "error": str(exc)}
+
+    try:
+        site_protected = load_protected_nets(protected_nets_path)
+    except ValueError as exc:
+        return 1, {"ok": False, "status": "invalid_protected_nets", "error": str(exc)}
+
+    if action == "ban":
+        block_reason = classify_target_block(
+            net,
+            allow_internal=allow_internal,
+            site_protected_nets=site_protected,
+        )
+        if block_reason is not None:
+            return 1, {"ok": False, "status": block_reason, "target": str(net)}
+
+    try:
+        clamped_ttl = clamp_ttl(ttl)
+    except ValueError as exc:
+        return 1, {"ok": False, "status": "invalid_ttl", "error": str(exc)}
+    cmd = {
+        "action": action,
+        "ip": str(net),
+        "ttl": clamped_ttl,
+        "reason": sanitize_reason(reason),
+        "allow_internal": bool(allow_internal),
+    }
+    resp = _send_enforcer_ipc(enforcer_sock, cmd)
+    return (0 if resp.get("ok") else 1), resp
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Karamazov NGFW control utility")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    for svc_cmd in ("start", "stop", "restart", "status"):
+        p_svc = sub.add_parser(svc_cmd)
+        p_svc.add_argument("service", nargs="?", default="all")
+        p_svc.add_argument("--run-dir", default=str(DEFAULT_RUN_DIR))
+        p_svc.add_argument("--rc-conf-dir", default=str(DEFAULT_RC_CONF_DIR))
+        p_svc.add_argument("--dpid-conf", default=str(DEFAULT_DPID_CONF))
+        p_svc.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+
+    p_val = sub.add_parser("validate")
+    p_val.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    p_val.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
+    p_val.add_argument("--dpi-policy", default=str(DEFAULT_DPI_POLICY_PATH))
+    p_val.add_argument("--custom-yara", default=None)
+
+    p_rec = sub.add_parser("reconfigure")
+    p_rec.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    p_rec.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
+    p_rec.add_argument("--dpi-policy", default=str(DEFAULT_DPI_POLICY_PATH))
+    p_rec.add_argument("--custom-yara", default=None)
+    p_rec.add_argument("--snapshots-dir", default=str(DEFAULT_SNAPSHOTS_DIR))
+    p_rec.add_argument("--rc-conf-dir", default=str(DEFAULT_RC_CONF_DIR))
+    p_rec.add_argument("--dpid-conf", default=None, help="defaults to dpid.conf next to --config")
+
+    p_snap = sub.add_parser("snapshot")
+    p_snap.add_argument("--name", default="")
+    p_snap.add_argument("--snapshots-dir", default=str(DEFAULT_SNAPSHOTS_DIR))
+    p_snap.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR))
+
+    p_lsnap = sub.add_parser("list-snapshots")
+    p_lsnap.add_argument("--snapshots-dir", default=str(DEFAULT_SNAPSHOTS_DIR))
+
+    p_rb = sub.add_parser("rollback")
+    p_rb.add_argument("--to", dest="to_snapshot", required=True)
+    p_rb.add_argument("--snapshots-dir", default=str(DEFAULT_SNAPSHOTS_DIR))
+    p_rb.add_argument("--config-dir", default=str(DEFAULT_CONFIG_DIR))
+
+    for act_name in ("ban", "unban"):
+        p_ban = sub.add_parser(act_name)
+        p_ban.add_argument("--ip", required=True)
+        p_ban.add_argument("--ttl", type=int, default=900)
+        p_ban.add_argument("--reason", default="manual_cli")
+        p_ban.add_argument("--allow-internal", action="store_true")
+        p_ban.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
+        p_ban.add_argument("--enforcer-sock", default=str(DEFAULT_ENFORCER_SOCK))
+
+    p_ml = sub.add_parser("ml-rollback")
+    p_ml.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
+    p_ml.add_argument("--target", default="previous", choices=["previous", "factory-default"])
+
+    p_ql = sub.add_parser("quarantine-list")
+    p_ql.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
+
+    p_qd = sub.add_parser("quarantine-delete")
+    p_qd.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
+    p_qd.add_argument("--sha256", required=True)
+
+    p_qp = sub.add_parser("quarantine-purge")
+    p_qp.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
+
+    p_exp = sub.add_parser("export-profile")
+    p_exp.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    p_exp.add_argument("--out", required=True)
+
+    p_imp = sub.add_parser("import-profile")
+    p_imp.add_argument("--in", dest="in_path", required=True)
+    p_imp.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    p_imp.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
+
+    args = parser.parse_args(argv)
+
+    if args.command in ("start", "stop", "restart", "status"):
+        try:
+            targets = _resolve_services(args.service)
+        except ValueError as exc:
+            _print_json({"ok": False, "error": str(exc)})
+            return 1
+
+        if args.command == "status":
+            run_dir = Path(args.run_dir)
+            statuses: dict[str, Any] = {}
+            for svc in targets:
+                pid_file = run_dir / f"{svc}.pid"
+                running = False
+                pid_val = None
+                if pid_file.is_file():
+                    raw_pid = pid_file.read_text(encoding="utf-8").strip()
+                    if raw_pid.isdigit():
+                        pid_val = int(raw_pid)
+                        try:
+                            os.kill(pid_val, 0)
+                            running = True
+                        except OSError:
+                            running = False
+                rc_file = Path(args.rc_conf_dir) / svc
+                enabled = None
+                if rc_file.is_file():
+                    enabled = f'{svc}_enable="YES"' in rc_file.read_text(encoding="utf-8", errors="replace")
+                statuses[svc] = {"running": running, "pid": pid_val, "enabled": enabled}
+            _print_json({"ok": True, "services": statuses})
+            return 0
+
+        ordered = list(reversed(targets)) if args.command == "stop" else list(targets)
+        rc_conf_dir = Path(args.rc_conf_dir)
+        results: list[dict[str, Any]] = []
+        if args.command in ("start", "restart") and (args.service or "all").strip() == "all":
+            cfg_data = _load_cfg_or_none(Path(args.config))
+            if cfg_data is not None:
+                wanted = wanted_services(cfg_data, Path(args.dpid_conf))
+            else:
+                # No rendered config yet: start everything except DPI without an interface.
+                wanted = {svc: (True, "") for svc in ordered}
+                if not dpid_iface_configured(Path(args.dpid_conf)):
+                    wanted["karamazov_dpid"] = (False, "no DPI interface configured (Services > Karamazov > Inspection)")
+            for svc in list(ordered):
+                on, why = wanted.get(svc, (True, ""))
+                if not on:
+                    # Turned off or not set up: leave it stopped rather than fail the whole start.
+                    ordered.remove(svc)
+                    _write_rc_conf_enable(rc_conf_dir, svc, False)
+                    results.append({"service": svc, "action": args.command, "returncode": 0, "skipped": why})
+        if args.command in ("start", "restart"):
+            for svc in ordered:
+                _write_rc_conf_enable(rc_conf_dir, svc, True)
+        elif args.command == "stop":
+            for svc in ordered:
+                _write_rc_conf_enable(rc_conf_dir, svc, False)
+        results += [_service_cmd(args.command, svc) for svc in ordered]
+        ok = all(r["returncode"] == 0 for r in results)
+        _print_json({"ok": ok, "results": results})
+        return 0 if ok else 1
+
+    if args.command == "validate":
+        res = validate_config_bundle(
+            Path(args.config),
+            Path(args.protected_nets),
+            Path(args.dpi_policy),
+            custom_yara_path=Path(args.custom_yara) if args.custom_yara else None,
+        )
+        _print_json(res)
+        return 0 if res["ok"] else 1
+
+    if args.command == "snapshot":
+        res = create_snapshot(
+            config_dir=Path(args.config_dir),
+            snapshots_dir=Path(args.snapshots_dir),
+            name=args.name,
+        )
+        _print_json(res)
+        return 0 if res["ok"] else 1
+
+    if args.command == "list-snapshots":
+        res = list_snapshots(snapshots_dir=Path(args.snapshots_dir))
+        _print_json(res)
+        return 0 if res["ok"] else 1
+
+    if args.command == "rollback":
+        res = rollback_snapshot(
+            snapshot_id=args.to_snapshot,
+            config_dir=Path(args.config_dir),
+            snapshots_dir=Path(args.snapshots_dir),
+        )
+        _print_json(res)
+        return 0 if res["ok"] else 1
+
+    if args.command == "reconfigure":
+        cfg_path = Path(args.config)
+        res = validate_config_bundle(
+            cfg_path,
+            Path(args.protected_nets),
+            Path(args.dpi_policy),
+            custom_yara_path=Path(args.custom_yara) if args.custom_yara else None,
+        )
+        if not res["ok"]:
+            _print_json({"ok": False, "stage": "preflight_validate", "errors": res["errors"]})
+            return 1
+
+        snapshot_id: str | None = None
+        try:
+            snap_res = create_snapshot(
+                config_dir=cfg_path.parent,
+                snapshots_dir=Path(args.snapshots_dir),
+                name="pre-reconfigure",
+            )
+            if snap_res.get("ok"):
+                snapshot_id = str(snap_res["snapshot_id"])
+        except OSError:
+            snapshot_id = None
+
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        global_enabled = bool(cfg_data.get("general", {}).get("enabled", False))
+        dpid_conf = Path(args.dpid_conf) if args.dpid_conf else cfg_path.parent / "dpid.conf"
+        wanted = wanted_services(cfg_data, dpid_conf)
+        rc_conf_dir = Path(args.rc_conf_dir)
+        results: list[dict[str, Any]] = []
+        for svc in ALLOWED_SERVICES:
+            svc_enabled, why = wanted[svc]
+            _write_rc_conf_enable(rc_conf_dir, svc, svc_enabled)
+            action = "restart" if svc_enabled else "stop"
+            res = _service_cmd(action, svc)
+            if why:
+                res["reason"] = why
+            results.append(res)
+
+        ok = all(
+            r["returncode"] == 0 or (r["action"] == "stop" and r["returncode"] == 1)
+            for r in results
+        )
+        clamav_local = (
+            wanted["karamazov_avd"][0]
+            and str(cfg_data.get("inspection", {}).get("clamdMode", "local")) == "local"
+        )
+        # Reported, not gating: karamazov-avd keeps its own heuristics if clamd is down.
+        clamav_results = _manage_local_clamav(rc_conf_dir, clamav_local)
+        _print_json({"ok": ok, "stage": "reload", "snapshot_id": snapshot_id, "results": results, "clamav": clamav_results})
+        return 0 if ok else 1
+
+    if args.command in ("ban", "unban"):
+        rc, payload = _handle_ban_or_unban(
+            action=args.command,
+            raw_ip=args.ip,
+            ttl=args.ttl,
+            reason=args.reason,
+            allow_internal=bool(args.allow_internal),
+            protected_nets_path=Path(args.protected_nets),
+            enforcer_sock=Path(args.enforcer_sock),
+        )
+        _print_json(payload)
+        return rc
+
+    if args.command == "ml-rollback":
+        try:
+            mgr = ModelManager(model_dir=Path(args.model_dir))
+            ev = mgr.rollback(target=args.target)
+            _print_json({"ok": True, **ev})
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            _print_json({"ok": False, "error": str(exc)})
+            return 1
+
+    if args.command == "quarantine-list":
+        vault = QuarantineVault(vault_dir=Path(args.vault_dir))
+        items = vault.list_items()
+        _print_json({"ok": True, "count": len(items), "items": items})
+        return 0
+
+    if args.command == "quarantine-delete":
+        try:
+            digest = validate_sha256_hex(args.sha256)
+        except ValueError as exc:
+            _print_json({"ok": False, "error": str(exc)})
+            return 1
+        vault = QuarantineVault(vault_dir=Path(args.vault_dir))
+        deleted = vault.delete_item(digest)
+        _print_json({"ok": True, "sha256": digest, "deleted": deleted})
+        return 0
+
+    if args.command == "quarantine-purge":
+        vault = QuarantineVault(vault_dir=Path(args.vault_dir))
+        removed = vault.purge_all()
+        _print_json({"ok": True, "removed": removed})
+        return 0
+
+    if args.command == "export-profile":
+        cfg_path = Path(args.config)
+        if not cfg_path.is_file():
+            _print_json({"ok": False, "error": f"Config not found: {cfg_path}"})
+            return 1
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        # Strip any secret fields before export.
+        if isinstance(cfg.get("antivirus"), dict):
+            cfg["antivirus"].pop("vtApiKey", None)
+        canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        bundle = {
+            "schema": "karamazov-profile-v1",
+            "sha256": hashlib.sha256(canonical).hexdigest(),
+            "config": cfg,
+        }
+        out_path = Path(args.out)
+        if not SAFE_PATH_RE.match(str(out_path)):
+            _print_json({"ok": False, "error": "Invalid output path"})
+            return 1
+        _atomic_write_json(out_path, bundle, mode=0o640)
+        _print_json({"ok": True, "out": str(out_path), "sha256": bundle["sha256"]})
+        return 0
+
+    if args.command == "import-profile":
+        in_path = Path(args.in_path)
+        if not in_path.is_file():
+            _print_json({"ok": False, "error": f"Profile not found: {in_path}"})
+            return 1
+        try:
+            bundle = json.loads(in_path.read_text(encoding="utf-8"))
+            cfg = bundle["config"]
+            expected_sha = bundle["sha256"]
+            canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            actual_sha = hashlib.sha256(canonical).hexdigest()
+            if actual_sha != expected_sha:
+                _print_json({"ok": False, "error": "Profile SHA-256 mismatch"})
+                return 1
+        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+            _print_json({"ok": False, "error": f"Invalid profile bundle: {exc}"})
+            return 1
+
+        tmp_cfg = Path(args.config).with_suffix(".json.staging")
+        _atomic_write_json(tmp_cfg, cfg, mode=0o640)
+        val = validate_config_bundle(tmp_cfg, Path(args.protected_nets))
+        if not val["ok"]:
+            tmp_cfg.unlink(missing_ok=True)
+            _print_json({"ok": False, "errors": val["errors"]})
+            return 1
+        os.replace(tmp_cfg, Path(args.config))
+        _print_json({"ok": True, "sha256": actual_sha})
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

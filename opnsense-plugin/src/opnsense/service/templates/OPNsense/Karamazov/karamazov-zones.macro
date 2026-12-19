@@ -1,0 +1,35 @@
+{#
+ # Shared by karamazov.json, karamazov-heuristics.json and karamazov-squid-icap.conf.
+ # Each zone lists the device names of its interfaces (matched against Suricata's in_iface)
+ # and the static networks on them (matched against source and destination IPs).
+ # Interfaces on DHCP or PPPoE have no static network here; they are matched by device only.
+ #}
+{% macro zone_interface_list(zone) -%}
+{{ zone.interfaces|default('') }}
+{%- endmacro %}
+
+{% macro iface_networks(ifn) -%}
+{%- set ifc = interfaces[ifn] if (interfaces is defined and interfaces is mapping and ifn in interfaces) else {} -%}
+{%- if ifc.ipaddr is defined and '.' in ifc.ipaddr and ifc.subnet is defined and ifc.subnet|string != '' %}, "{{ ifc.ipaddr }}/{{ ifc.subnet }}"{% endif -%}
+{%- if ifc.ipaddrv6 is defined and ':' in ifc.ipaddrv6 and ifc.subnetv6 is defined and ifc.subnetv6|string != '' %}, "{{ ifc.ipaddrv6 }}/{{ ifc.subnetv6 }}"{% endif -%}
+{%- endmacro %}
+
+{% macro zones_json() -%}
+[
+{%- set ns = namespace(first=true) -%}
+{%- for zone in helpers.toList('OPNsense.Karamazov.zones.zone') if zone.enabled|default('1') == '1' and zone.name|default('') != '' %}
+{%- if not ns.first %},{% endif %}{% set ns.first = false %}
+    {"name": "{{ zone.name|upper }}", "mode": "{{ zone.mode|default('monitor') }}", "icap": {{ 'true' if zone.icap|default('0') == '1' else 'false' }},
+     "devices": [""{% for ifn in zone_interface_list(zone).split(',') if ifn %}, "{{ helpers.physical_interface(ifn) }}"{% endfor %}],
+     "networks": [""{% for ifn in zone_interface_list(zone).split(',') if ifn %}{{ iface_networks(ifn) }}{% endfor %}]}
+{%- endfor %}
+  ]
+{%- endmacro %}
+
+{% macro icap_networks() -%}
+{%- for zone in helpers.toList('OPNsense.Karamazov.zones.zone') if zone.enabled|default('1') == '1' and zone.icap|default('0') == '1' -%}
+{%- for ifn in zone_interface_list(zone).split(',') if ifn -%}
+{{ iface_networks(ifn)|replace(', "', ' ')|replace('"', '') }}
+{%- endfor -%}
+{%- endfor -%}
+{%- endmacro %}

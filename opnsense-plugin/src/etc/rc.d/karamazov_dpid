@@ -1,0 +1,53 @@
+#!/bin/sh
+#
+# PROVIDE: karamazov_dpid
+# REQUIRE: NETWORKING karamazov_enforcer
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=karamazov_dpid
+rcvar=karamazov_dpid_enable
+
+load_rc_config $name
+
+: ${karamazov_dpid_enable:="NO"}
+: ${karamazov_dpid_conf:="/usr/local/etc/karamazov/dpid.conf"}
+: ${karamazov_dpid_iface:=""}
+: ${karamazov_dpid_policy:="/usr/local/etc/karamazov/dpi-policy.conf"}
+# Never call this ${name}_user: rc.subr runs the whole command as ${name}_user, so bpf(4) would be
+# opened unprivileged and fail. karamazov-dpid opens bpf as root, then drops to this user.
+: ${karamazov_dpid_runas:="_karamazov"}
+
+if [ -r "${karamazov_dpid_conf}" ]; then
+    _cfg_iface=$(awk -F= '/^iface=/{print $2; exit}' "${karamazov_dpid_conf}" | tr -d '[:space:]')
+    if [ -n "${_cfg_iface}" ]; then
+        karamazov_dpid_iface="${_cfg_iface}"
+    fi
+    _cfg_policy=$(awk -F= '/^policy=/{print $2; exit}' "${karamazov_dpid_conf}" | tr -d '[:space:]')
+    if [ -n "${_cfg_policy}" ]; then
+        karamazov_dpid_policy="${_cfg_policy}"
+    fi
+fi
+
+pidfile="/var/run/karamazov/karamazov_dpid.pid"
+procname="/usr/local/sbin/karamazov-dpid"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -t ${name} -T ${name} ${procname} -i ${karamazov_dpid_iface} -p ${karamazov_dpid_policy} -r /var/run/karamazov -u ${karamazov_dpid_runas}"
+
+extra_commands="status"
+start_precmd="karamazov_dpid_prestart"
+
+karamazov_dpid_prestart()
+{
+    if [ -z "${karamazov_dpid_iface}" ]; then
+        echo "${name}: no capture interface configured; set the DPI interface in Services > Karamazov > Inspection" >&2
+        return 1
+    fi
+    install -d -m 0750 /var/run/karamazov /var/db/karamazov
+    if pw usershow _karamazov >/dev/null 2>&1; then
+        chown _karamazov:_karamazov /var/run/karamazov
+    fi
+}
+
+run_rc_command "$1"

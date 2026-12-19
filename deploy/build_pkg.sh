@@ -1,0 +1,324 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build C11 binaries, stage OPNsense plugin + daemons + factory ML model,
+# and assemble a checksum-verified os-karamazov package archive.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+PLUGIN_NAME="karamazov"
+PLUGIN_VERSION="${PLUGIN_VERSION:-1.0.0}"
+OPT_FLAGS="${OPT_FLAGS:--O3 -march=x86-64-v3 -flto}"
+HAVE_NDPI="${HAVE_NDPI:-0}"
+SKIP_C_BUILD="${SKIP_C_BUILD:-0}"
+USE_PREBUILT="${USE_PREBUILT:-0}"
+STAGE_ONLY="${STAGE_ONLY:-0}"
+
+BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
+STAGE_DIR="${STAGE_DIR:-${BUILD_DIR}/stage}"
+DIST_DIR="${DIST_DIR:-${REPO_ROOT}/dist}"
+META_DIR="${BUILD_DIR}/pkg-meta"
+
+for arg in "$@"; do
+  case "${arg}" in
+    --stage-only)
+      STAGE_ONLY=1
+      ;;
+    --skip-c-build)
+      SKIP_C_BUILD=1
+      ;;
+    --use-prebuilt)
+      USE_PREBUILT=1
+      ;;
+    *)
+      echo "Unknown option: ${arg}" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "${STAGE_DIR}" || "${STAGE_DIR}" == "/" ]]; then
+  echo "Refusing unsafe STAGE_DIR=${STAGE_DIR}" >&2
+  exit 1
+fi
+if [[ -z "${META_DIR}" || "${META_DIR}" == "/" ]]; then
+  echo "Refusing unsafe META_DIR=${META_DIR}" >&2
+  exit 1
+fi
+
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+if ! command -v "${PYTHON_BIN}" >/dev/null 2>&1; then
+  if command -v python >/dev/null 2>&1; then
+    PYTHON_BIN="python"
+  else
+    echo "python3 or python is required to build factory-default.karamazovml" >&2
+    exit 1
+  fi
+fi
+
+detect_cc() {
+  if [[ -n "${CC:-}" ]] && command -v "${CC}" >/dev/null 2>&1; then
+    echo "${CC}"
+    return 0
+  fi
+  for cand in cc clang gcc; do
+    if command -v "${cand}" >/dev/null 2>&1; then
+      echo "${cand}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+resolve_opt_flags() {
+  local cc_bin="$1"
+  local tmp_src
+  local tmp_out
+  tmp_src="$(mktemp "${TMPDIR:-/tmp}/karamazov-probe.XXXXXX.c")"
+  tmp_out="$(mktemp "${TMPDIR:-/tmp}/karamazov-probe.XXXXXX.bin")"
+  cat >"${tmp_src}" <<'EOF'
+int main(void) { return 0; }
+EOF
+  local chosen="-O2"
+  # shellcheck disable=SC2086
+  if "${cc_bin}" -std=c11 ${OPT_FLAGS} "${tmp_src}" -o "${tmp_out}" >/dev/null 2>&1; then
+    chosen="${OPT_FLAGS}"
+  else
+    echo "INFO: compiler ${cc_bin} rejected '${OPT_FLAGS}', falling back to -O2" >&2
+  fi
+  rm -f -- "${tmp_src}" "${tmp_out}"
+  echo "${chosen}"
+}
+
+echo "[1/5] Preparing staging tree at ${STAGE_DIR}..."
+rm -rf -- "${STAGE_DIR}" "${META_DIR}"
+mkdir -p "${STAGE_DIR}" "${DIST_DIR}" "${META_DIR}"
+
+install -d -m 0755 \
+  "${STAGE_DIR}/usr/local/sbin" \
+  "${STAGE_DIR}/usr/local/libexec/karamazov" \
+  "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics" \
+  "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd" \
+  "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml" \
+  "${STAGE_DIR}/usr/local/etc/inc/plugins.inc.d" \
+  "${STAGE_DIR}/usr/local/etc/rc.d" \
+  "${STAGE_DIR}/usr/local/etc/suricata/rules.d" \
+  "${STAGE_DIR}/usr/local/share/karamazov/yara" \
+  "${STAGE_DIR}/usr/local/opnsense"
+
+install -d -m 0750 \
+  "${STAGE_DIR}/usr/local/etc/karamazov" \
+  "${STAGE_DIR}/var/db/karamazov" \
+  "${STAGE_DIR}/var/db/karamazov/models" \
+  "${STAGE_DIR}/var/db/karamazov/feeds" \
+  "${STAGE_DIR}/var/db/karamazov/snapshots" \
+  "${STAGE_DIR}/var/run/karamazov" \
+  "${STAGE_DIR}/var/spool/karamazov/filestore"
+
+install -d -m 0700 "${STAGE_DIR}/var/db/karamazov/quarantine"
+
+echo "[2/5] Staging or building C11 daemons (karamazov-dpid, libkaramazov_ml.so)..."
+PREBUILT_DPID="${REPO_ROOT}/daemon/karamazov-dpid/karamazov-dpid"
+PREBUILT_ML="${BUILD_DIR}/libkaramazov_ml.so"
+if [[ "${SKIP_C_BUILD}" == "1" ]]; then
+  echo "INFO: SKIP_C_BUILD=1 set; skipping C compilation."
+elif [[ "${USE_PREBUILT}" == "1" && -f "${PREBUILT_DPID}" && -f "${PREBUILT_ML}" ]]; then
+  cp "${PREBUILT_DPID}" "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
+  chmod 0755 "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
+  cp "${PREBUILT_ML}" "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
+  chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
+else
+  if CC_BIN="$(detect_cc)"; then
+    EFFECTIVE_OPT="$(resolve_opt_flags "${CC_BIN}")"
+    DPID_DIR="${REPO_ROOT}/daemon/karamazov-dpid"
+    ML_DIR="${REPO_ROOT}/daemon/karamazov-ml"
+
+    EXTRA_DPID_CFLAGS=""
+    EXTRA_DPID_LIBS="-lm"
+    if [[ "${HAVE_NDPI}" == "1" ]]; then
+      NDPI_INC=""
+      if command -v pkg-config >/dev/null 2>&1; then
+        NDPI_INC="$(pkg-config --cflags libndpi 2>/dev/null || true)"
+      fi
+      if [[ -z "${NDPI_INC}" ]]; then
+        NDPI_INC="-I/usr/local/include/ndpi -I/usr/include/ndpi"
+      fi
+      EXTRA_DPID_CFLAGS="-DHAVE_NDPI -DHAVE_PCAP ${NDPI_INC}"
+      NDPI_LIBS=""
+      if command -v pkg-config >/dev/null 2>&1; then
+        NDPI_LIBS="$(pkg-config --libs libndpi 2>/dev/null || true)"
+      fi
+      # FreeBSD/OPNsense installs libndpi under /usr/local/lib, which ld does not search by default.
+      if [[ -z "${NDPI_LIBS}" ]]; then
+        NDPI_LIBS="-L/usr/local/lib -Wl,-rpath,/usr/local/lib -lndpi"
+      fi
+      EXTRA_DPID_LIBS="${NDPI_LIBS} -lpcap -lm"
+    fi
+
+    # shellcheck disable=SC2086
+    "${CC_BIN}" -std=c11 -Wall -Wextra -Werror \
+      -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE \
+      ${EFFECTIVE_OPT} ${EXTRA_DPID_CFLAGS} -I"${DPID_DIR}" \
+      "${DPID_DIR}/flow_table.c" \
+      "${DPID_DIR}/packet_parse.c" \
+      "${DPID_DIR}/dpi_engine.c" \
+      "${DPID_DIR}/policy.c" \
+      "${DPID_DIR}/rst_inject.c" \
+      "${DPID_DIR}/main.c" \
+      -pie -Wl,-z,relro,-z,now ${EXTRA_DPID_LIBS} \
+      -o "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
+    chmod 0755 "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
+
+    # shellcheck disable=SC2086
+    "${CC_BIN}" -std=c11 -Wall -Wextra -Werror \
+      -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIC -shared \
+      ${EFFECTIVE_OPT} -I"${ML_DIR}" \
+      "${ML_DIR}/karamazov_ml.c" \
+      -Wl,-z,relro,-z,now -lm \
+      -o "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
+    chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
+  else
+    echo "ERROR: No C compiler (cc/clang/gcc) found. Set SKIP_C_BUILD=1 for metadata-only staging." >&2
+    exit 1
+  fi
+fi
+
+echo "[3/5] Staging OPNsense plugin tree and Python daemons..."
+cp "${REPO_ROOT}/opnsense-plugin/src/etc/inc/plugins.inc.d/karamazov.inc" \
+  "${STAGE_DIR}/usr/local/etc/inc/plugins.inc.d/karamazov.inc"
+chmod 0644 "${STAGE_DIR}/usr/local/etc/inc/plugins.inc.d/karamazov.inc"
+
+for rc_file in "${REPO_ROOT}/opnsense-plugin/src/etc/rc.d"/karamazov_*; do
+  rc_base="$(basename "${rc_file}")"
+  cp "${rc_file}" "${STAGE_DIR}/usr/local/etc/rc.d/${rc_base}"
+  chmod 0755 "${STAGE_DIR}/usr/local/etc/rc.d/${rc_base}"
+done
+
+cp -R "${REPO_ROOT}/opnsense-plugin/src/opnsense/." "${STAGE_DIR}/usr/local/opnsense/"
+find "${STAGE_DIR}/usr/local/opnsense" -type d -name "__pycache__" -exec rm -rf {} +
+find "${STAGE_DIR}/usr/local/opnsense" -type f -name "*.pyc" -delete
+find "${STAGE_DIR}/usr/local/opnsense/scripts/OPNsense/Karamazov" -type f -name "*.py" -exec chmod 0755 {} \;
+
+cp "${REPO_ROOT}/daemon/karamazov-enforcer/karamazov_enforcer.py" \
+  "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov_enforcer.py"
+chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov_enforcer.py"
+
+for mod in detectors.py engine.py responder.py zones.py; do
+  cp "${REPO_ROOT}/daemon/karamazov-heuristics/${mod}" \
+    "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
+  chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
+done
+chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/engine.py"
+
+for mod in clamd_client.py file_heuristics.py icap_server.py quarantine.py scanner.py; do
+  cp "${REPO_ROOT}/daemon/karamazov-avd/${mod}" \
+    "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/${mod}"
+  chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/${mod}"
+done
+chmod 0755 \
+  "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/scanner.py" \
+  "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/icap_server.py"
+
+for mod in model_manager.py train_karamazov_ml.py; do
+  cp "${REPO_ROOT}/daemon/karamazov-ml/${mod}" \
+    "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/${mod}"
+  chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/${mod}"
+done
+chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/train_karamazov_ml.py"
+
+cp "${REPO_ROOT}/daemon/rules/suricata/karamazov-custom.rules" \
+  "${STAGE_DIR}/usr/local/etc/suricata/rules.d/karamazov-custom.rules"
+chmod 0644 "${STAGE_DIR}/usr/local/etc/suricata/rules.d/karamazov-custom.rules"
+
+cp "${REPO_ROOT}/daemon/rules/yara/karamazov-malware.yar" \
+  "${STAGE_DIR}/usr/local/share/karamazov/yara/karamazov-malware.yar"
+cp "${REPO_ROOT}/daemon/rules/yara/karamazov-malware.yar" \
+  "${STAGE_DIR}/var/db/karamazov/feeds/karamazov-malware.yar"
+chmod 0644 \
+  "${STAGE_DIR}/usr/local/share/karamazov/yara/karamazov-malware.yar" \
+  "${STAGE_DIR}/var/db/karamazov/feeds/karamazov-malware.yar"
+: > "${STAGE_DIR}/var/db/karamazov/feeds/karamazov-blocklist.txt"
+install -m 0755 "${REPO_ROOT}/deploy/uninstall.sh" "${STAGE_DIR}/usr/local/share/karamazov/uninstall.sh"
+chmod 0640 "${STAGE_DIR}/var/db/karamazov/feeds/karamazov-blocklist.txt"
+
+if command -v yarac >/dev/null 2>&1; then
+  yarac "${STAGE_DIR}/var/db/karamazov/feeds/karamazov-malware.yar" \
+    "${STAGE_DIR}/var/db/karamazov/feeds/karamazov-compiled.yarc"
+  chmod 0644 "${STAGE_DIR}/var/db/karamazov/feeds/karamazov-compiled.yarc"
+fi
+
+echo "[4/5] Exporting and verifying factory-default.karamazovml + active.karamazovml..."
+"${PYTHON_BIN}" "${REPO_ROOT}/daemon/karamazov-ml/train_karamazov_ml.py" \
+  --output "${STAGE_DIR}/var/db/karamazov/models/factory-default.karamazovml"
+"${PYTHON_BIN}" "${REPO_ROOT}/daemon/karamazov-ml/train_karamazov_ml.py" \
+  --verify "${STAGE_DIR}/var/db/karamazov/models/factory-default.karamazovml"
+cp "${STAGE_DIR}/var/db/karamazov/models/factory-default.karamazovml" \
+  "${STAGE_DIR}/var/db/karamazov/models/active.karamazovml"
+chmod 0644 \
+  "${STAGE_DIR}/var/db/karamazov/models/factory-default.karamazovml" \
+  "${STAGE_DIR}/var/db/karamazov/models/active.karamazovml"
+
+(cd "${STAGE_DIR}" && find . -type f | sed 's|^\./|/|' | LC_ALL=C sort) > "${META_DIR}/plist"
+
+# Keep in step with PLUGIN_DEPENDS in opnsense-plugin/Makefile. nDPI is only a
+# dependency when karamazov-dpid is built against it (HAVE_NDPI=1).
+PKG_DEPS='  suricata: { origin: "security/suricata" },
+  py313-sqlite3: { origin: "databases/py-sqlite3" },
+  py313-yara: { origin: "security/py-yara" },
+  clamav: { origin: "security/clamav" }'
+if [[ "${HAVE_NDPI}" == "1" ]]; then
+  PKG_DEPS="${PKG_DEPS},
+  ndpi: { origin: \"net/ndpi\" }"
+fi
+
+cat > "${META_DIR}/+MANIFEST" <<EOF
+name: os-${PLUGIN_NAME}
+version: "${PLUGIN_VERSION}"
+origin: security/os-${PLUGIN_NAME}
+comment: "Active DPI, Zero-Day ML, Behavioral Heuristics, and Active AV NGFW for OPNsense"
+desc: "Native OPNsense 26.7 plugin providing Suricata inline IPS coordination, out-of-band libndpi Active DPI with Capsicum, local zero-day ML, 10-detector heuristics, 5-stage Active AV/ICAP, and 23 threat intelligence feeds."
+maintainer: "karamazov-maintainers@example.invalid"
+www: "https://github.com/morphingbiscuit-byte/os-karamazov"
+prefix: "/usr/local"
+abi: "FreeBSD:15:amd64"
+deps: {
+${PKG_DEPS}
+}
+EOF
+
+if [[ "${STAGE_ONLY}" == "1" ]]; then
+  echo "Staging complete at ${STAGE_DIR} (STAGE_ONLY=1)."
+  exit 0
+fi
+
+echo "[5/5] Building normalized root:wheel package archive and SHA256SUMS in ${DIST_DIR}..."
+TAR_OUT="${DIST_DIR}/os-${PLUGIN_NAME}-${PLUGIN_VERSION}.tar.gz"
+if tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${TAR_OUT}" -C "${STAGE_DIR}" . 2>/dev/null; then
+  :
+elif tar --uid 0 --gid 0 --numeric-owner -czf "${TAR_OUT}" -C "${STAGE_DIR}" . 2>/dev/null; then
+  :
+else
+  echo "ERROR: tar does not support ownership normalization (--owner=0/--uid 0)." >&2
+  exit 1
+fi
+
+if command -v pkg >/dev/null 2>&1 && [[ "$(uname -s)" == "FreeBSD" ]]; then
+  pkg create -m "${META_DIR}" -r "${STAGE_DIR}" -p "${META_DIR}/plist" -o "${DIST_DIR}"
+fi
+
+(
+  cd "${DIST_DIR}"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum os-"${PLUGIN_NAME}"-"${PLUGIN_VERSION}"* > SHA256SUMS
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 os-"${PLUGIN_NAME}"-"${PLUGIN_VERSION}"* > SHA256SUMS
+  elif command -v sha256 >/dev/null 2>&1; then
+    sha256 -r os-"${PLUGIN_NAME}"-"${PLUGIN_VERSION}"* > SHA256SUMS
+  else
+    "${PYTHON_BIN}" -c 'import hashlib, pathlib; files = sorted(p for p in pathlib.Path(".").glob("os-*") if p.is_file()); pathlib.Path("SHA256SUMS").write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in files), encoding="utf-8")'
+  fi
+)
+
+echo "Package artifacts created in ${DIST_DIR}:"
+cat "${DIST_DIR}/SHA256SUMS"

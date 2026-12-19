@@ -1,0 +1,308 @@
+#include "policy.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *trim_whitespace(char *s) {
+    size_t len;
+    while (*s != '\0' && isspace((unsigned char)*s)) {
+        s++;
+    }
+    len = strlen(s);
+    while (len > 0u && isspace((unsigned char)s[len - 1u])) {
+        s[--len] = '\0';
+    }
+    return s;
+}
+
+static int ci_equals(const char *a, const char *b) {
+    if (a == NULL || b == NULL) {
+        return 0;
+    }
+    while (*a != '\0' && *b != '\0') {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return 0;
+        }
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+static int is_wildcard_field(const char *s) {
+    return (s == NULL || s[0] == '\0' || (s[0] == '*' && s[1] == '\0'));
+}
+
+/* Iterative case-insensitive glob matcher supporting '*' and '?'. */
+static int ci_glob_match(const char *pat, const char *str) {
+    const char *star_pat = NULL;
+    const char *star_str = NULL;
+
+    if (pat == NULL || str == NULL) {
+        return 0;
+    }
+
+    while (*str != '\0') {
+        if (*pat == '*') {
+            star_pat = pat++;
+            star_str = str;
+        } else if (*pat == '?' ||
+                   tolower((unsigned char)*pat) == tolower((unsigned char)*str)) {
+            pat++;
+            str++;
+        } else if (star_pat != NULL) {
+            pat = star_pat + 1;
+            str = ++star_str;
+        } else {
+            return 0;
+        }
+    }
+
+    while (*pat == '*') {
+        pat++;
+    }
+
+    return (*pat == '\0');
+}
+
+static int parse_action(const char *s, policy_action_t *out) {
+    if (ci_equals(s, "allow")) {
+        *out = KARAMAZOV_ACT_ALLOW;
+        return 0;
+    }
+    if (ci_equals(s, "alert")) {
+        *out = KARAMAZOV_ACT_ALERT;
+        return 0;
+    }
+    if (ci_equals(s, "drop_rst") || ci_equals(s, "drop") || ci_equals(s, "rst")) {
+        *out = KARAMAZOV_ACT_DROP_RST;
+        return 0;
+    }
+    if (ci_equals(s, "ban")) {
+        *out = KARAMAZOV_ACT_BAN;
+        return 0;
+    }
+    return -1;
+}
+
+static int parse_u16_or_wildcard(const char *s, uint32_t max_val, uint16_t *out) {
+    char *endptr = NULL;
+    unsigned long val;
+
+    if (is_wildcard_field(s)) {
+        *out = 0u;
+        return 0;
+    }
+    if (!isdigit((unsigned char)s[0])) {
+        return -1;
+    }
+
+    errno = 0;
+    val = strtoul(s, &endptr, 10);
+    if (errno != 0 || endptr == s || *endptr != '\0' || val > max_val) {
+        return -1;
+    }
+    *out = (uint16_t)val;
+    return 0;
+}
+
+static int copy_field_checked(char *dst, size_t dst_cap, const char *src) {
+    int n;
+    if (dst == NULL || dst_cap == 0u || src == NULL) {
+        return -1;
+    }
+    n = snprintf(dst, dst_cap, "%s", src);
+    if (n < 0 || (size_t)n >= dst_cap) {
+        return -1;
+    }
+    return 0;
+}
+
+void policy_init(policy_set_t *ps) {
+    if (ps != NULL) {
+        memset(ps, 0, sizeof(*ps));
+    }
+}
+
+int policy_add_rule(policy_set_t *ps, const policy_rule_t *rule) {
+    policy_rule_t *dst;
+
+    if (ps == NULL || rule == NULL) {
+        return -1;
+    }
+    if (ps->count >= KARAMAZOV_MAX_POLICY_RULES) {
+        return -1;
+    }
+    if ((unsigned int)rule->action > (unsigned int)KARAMAZOV_ACT_BAN) {
+        return -1;
+    }
+
+    dst = &ps->rules[ps->count];
+    memset(dst, 0, sizeof(*dst));
+    dst->rule_id = (rule->rule_id != 0) ? rule->rule_id : (int)(ps->count + 1u);
+    dst->action = rule->action;
+    dst->vlan_id = rule->vlan_id;
+    dst->min_risk = rule->min_risk;
+
+    if (copy_field_checked(dst->app, sizeof(dst->app), rule->app) != 0 ||
+        copy_field_checked(dst->category, sizeof(dst->category), rule->category) != 0 ||
+        copy_field_checked(dst->sni_pattern, sizeof(dst->sni_pattern),
+                           rule->sni_pattern) != 0 ||
+        copy_field_checked(dst->ja4, sizeof(dst->ja4), rule->ja4) != 0) {
+        memset(dst, 0, sizeof(*dst));
+        return -1;
+    }
+
+    ps->count++;
+    return 0;
+}
+
+int policy_load(policy_set_t *ps, const char *path) {
+    FILE *fp;
+    char line[512];
+    int line_no = 0;
+
+    if (ps == NULL || path == NULL || path[0] == '\0') {
+        return -1;
+    }
+
+    policy_init(ps);
+
+    fp = fopen(path, "r");
+    if (fp == NULL) {
+        return -1;
+    }
+
+    while (fgets(line, (int)sizeof(line), fp) != NULL) {
+        char *p;
+        char *fields[7];
+        size_t field_idx = 0u;
+        size_t len;
+        policy_rule_t rule;
+
+        line_no++;
+        len = strlen(line);
+        if (len == sizeof(line) - 1u && line[len - 1u] != '\n' && !feof(fp)) {
+            fclose(fp);
+            policy_init(ps);
+            return -1;
+        }
+
+        p = trim_whitespace(line);
+        if (*p == '\0' || *p == '#') {
+            continue;
+        }
+
+        fields[field_idx++] = p;
+        for (char *c = p; *c != '\0'; c++) {
+            if (*c == '|') {
+                if (field_idx >= 7u) {
+                    fclose(fp);
+                    policy_init(ps);
+                    return -1;
+                }
+                *c = '\0';
+                fields[field_idx++] = c + 1;
+            }
+        }
+
+        if (field_idx != 7u) {
+            fclose(fp);
+            policy_init(ps);
+            return -1;
+        }
+
+        for (size_t i = 0u; i < 7u; i++) {
+            fields[i] = trim_whitespace(fields[i]);
+        }
+
+        memset(&rule, 0, sizeof(rule));
+        rule.rule_id = line_no;
+
+        if (parse_action(fields[0], &rule.action) != 0 ||
+            parse_u16_or_wildcard(fields[1], 4095u, &rule.vlan_id) != 0 ||
+            copy_field_checked(rule.app, sizeof(rule.app), fields[2]) != 0 ||
+            copy_field_checked(rule.category, sizeof(rule.category), fields[3]) != 0 ||
+            copy_field_checked(rule.sni_pattern, sizeof(rule.sni_pattern),
+                               fields[4]) != 0 ||
+            copy_field_checked(rule.ja4, sizeof(rule.ja4), fields[5]) != 0 ||
+            parse_u16_or_wildcard(fields[6], 65535u, &rule.min_risk) != 0 ||
+            policy_add_rule(ps, &rule) != 0) {
+            fclose(fp);
+            policy_init(ps);
+            return -1;
+        }
+    }
+
+    if (ferror(fp)) {
+        fclose(fp);
+        policy_init(ps);
+        return -1;
+    }
+
+    fclose(fp);
+    return 0;
+}
+
+policy_action_t policy_match(const policy_set_t *ps,
+                             const dpi_result_t *res,
+                             int *matched_rule_id) {
+    if (matched_rule_id != NULL) {
+        *matched_rule_id = -1;
+    }
+    if (ps == NULL || res == NULL) {
+        return KARAMAZOV_ACT_ALLOW;
+    }
+
+    for (size_t i = 0u; i < ps->count; i++) {
+        const policy_rule_t *r = &ps->rules[i];
+
+        if (r->vlan_id != 0u && res->vlan_id != r->vlan_id) {
+            continue;
+        }
+        if (!is_wildcard_field(r->app) && !ci_equals(r->app, res->app_name)) {
+            continue;
+        }
+        if (!is_wildcard_field(r->category) && !ci_equals(r->category, res->category)) {
+            continue;
+        }
+        if (!is_wildcard_field(r->sni_pattern)) {
+            if (res->sni[0] == '\0' || !ci_glob_match(r->sni_pattern, res->sni)) {
+                continue;
+            }
+        }
+        if (!is_wildcard_field(r->ja4)) {
+            if (res->ja4[0] == '\0' || strcmp(r->ja4, res->ja4) != 0) {
+                continue;
+            }
+        }
+        if (r->min_risk > 0u && res->risk_score < r->min_risk) {
+            continue;
+        }
+
+        if (matched_rule_id != NULL) {
+            *matched_rule_id = r->rule_id;
+        }
+        return r->action;
+    }
+
+    return KARAMAZOV_ACT_ALLOW;
+}
+
+const char *policy_action_name(policy_action_t act) {
+    switch (act) {
+    case KARAMAZOV_ACT_ALLOW:
+        return "allow";
+    case KARAMAZOV_ACT_ALERT:
+        return "alert";
+    case KARAMAZOV_ACT_DROP_RST:
+        return "drop_rst";
+    case KARAMAZOV_ACT_BAN:
+        return "ban";
+    default:
+        return "unknown";
+    }
+}

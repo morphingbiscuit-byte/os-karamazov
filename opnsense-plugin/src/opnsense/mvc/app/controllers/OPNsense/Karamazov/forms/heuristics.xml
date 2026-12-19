@@ -1,0 +1,231 @@
+<form>
+    <field>
+        <type>header</type>
+        <label>How these settings work</label>
+    </field>
+    <field>
+        <id>karamazov.heuristics.alertThreshold</id>
+        <label>Alert at score</label>
+        <type>text</type>
+        <help>Findings scoring at least this are logged and shown. Below it they are ignored. Default 40.</help>
+        <hint>40</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.banShortThreshold</id>
+        <label>Short block at score</label>
+        <type>text</type>
+        <help>Findings scoring at least this block the remote address for the short block time, in zones set to enforce. Default 70.</help>
+        <hint>70</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.shortBanMinutes</id>
+        <label>Short block time (minutes)</label>
+        <type>text</type>
+        <help>How long a short block lasts. 1 to 1440. Default 15.</help>
+        <hint>15</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.banLongThreshold</id>
+        <label>Long block at score</label>
+        <type>text</type>
+        <help>Findings scoring at least this block the address for the long block time. Default 90.</help>
+        <hint>90</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.longBanHours</id>
+        <label>Long block time (hours)</label>
+        <type>text</type>
+        <help>How long a long block lasts. 1 to 720. Default 24.</help>
+        <hint>24</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Calling home (beaconing)</label>
+    </field>
+    <field>
+        <id>karamazov.heuristics.beaconEnabled</id>
+        <label>Detect beaconing</label>
+        <type>checkbox</type>
+        <help>Flags a host that contacts the same server at very regular intervals with similar-sized messages, which is how most malware checks in with its controller.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.beaconSensitivity</id>
+        <label>Beaconing sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Higher raises the score of each beaconing finding, so more of them reach the alert and block thresholds. Default 70.</help>
+        <hint>70</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.beaconMinCallbacks</id>
+        <label>Connections before judging</label>
+        <type>text</type>
+        <help>How many repeat connections Karamazov waits for before deciding the timing is too regular. Fewer reacts faster but mistakes more update checkers for malware. 5 to 60. Default 10.</help>
+        <hint>10</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>DNS</label>
+    </field>
+    <field>
+        <id>karamazov.heuristics.dgaEnabled</id>
+        <label>Detect random domains and DNS tunnels</label>
+        <type>checkbox</type>
+        <help>Flags machine-generated domain names, very long subdomains, bursts of failed lookups, and data hidden inside DNS queries.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.dgaSensitivity</id>
+        <label>DNS sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Higher raises the score of DNS findings. Default 75.</help>
+        <hint>75</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.dnsNxdomainBurst</id>
+        <label>Failed lookups per minute</label>
+        <type>text</type>
+        <help>More failed DNS lookups than this from one host in a minute counts as suspicious. Raise it if a busy server trips it. 5 to 120. Default 25.</help>
+        <hint>25</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.nrdEnabled</id>
+        <label>Detect newly registered domains</label>
+        <type>checkbox</type>
+        <help>Flags connections to domains registered in the last few days. New domains are common for phishing and malware.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.nrdSensitivity</id>
+        <label>New-domain sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Higher raises the score of new-domain findings. Default 65.</help>
+        <hint>65</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.newDomainWindowMinutes</id>
+        <label>Remember seen domains for (minutes)</label>
+        <type>text</type>
+        <help>A domain first seen within this window counts as new to your network. 1 to 10080 (7 days). Default 60.</help>
+        <hint>60</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.dnsAllowlist</id>
+        <label>Never flag these domains</label>
+        <type>text</type>
+        <help>Comma-separated domains that DNS checks should ignore, for example cdn.example.org. Subdomains are included.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.dohEnabled</id>
+        <label>Detect unapproved encrypted DNS</label>
+        <type>checkbox</type>
+        <help>Flags devices that bypass your DNS server by using DNS over HTTPS, TLS or QUIC to an outside resolver.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.dohSensitivity</id>
+        <label>Encrypted DNS sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Higher raises the score of these findings. Default 80.</help>
+        <hint>80</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Encrypted traffic</label>
+    </field>
+    <field>
+        <id>karamazov.heuristics.ja4Enabled</id>
+        <label>Check TLS fingerprints</label>
+        <type>checkbox</type>
+        <help>Compares each TLS client fingerprint (JA4) and server name with what is normal, and flags hidden server names, mismatched host headers and forced downgrades.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.ja4Sensitivity</id>
+        <label>TLS sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Higher raises the score of TLS findings. Default 70.</help>
+        <hint>70</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Data leaving the network</label>
+    </field>
+    <field>
+        <id>karamazov.heuristics.exfilEnabled</id>
+        <label>Detect bulk uploads</label>
+        <type>checkbox</type>
+        <help>Flags a host that sends far more data out than it receives, which can mean stolen data is being copied out.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.exfilSensitivity</id>
+        <label>Upload sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Higher raises the score of upload findings. Default 75.</help>
+        <hint>75</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.exfilThresholdMb</id>
+        <label>Minimum upload (MiB)</label>
+        <type>text</type>
+        <help>Uploads smaller than this are never flagged. Raise it if backups or cloud sync trigger alerts. 1 to 10240. Default 10.</help>
+        <hint>10</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.exfilRatio</id>
+        <label>Upload to download ratio</label>
+        <type>text</type>
+        <help>Flag only when a host sends this many times more than it receives. 2 to 100. Default 5.</help>
+        <hint>5</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Scanning and lateral movement</label>
+    </field>
+    <field>
+        <id>karamazov.heuristics.reconEnabled</id>
+        <label>Detect internal scanning</label>
+        <type>checkbox</type>
+        <help>Flags a host that probes many ports or many internal machines, which is how an attacker looks for the next target.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.reconSensitivity</id>
+        <label>Scanning sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Higher raises the score of scanning findings. Default 80.</help>
+        <hint>80</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.reconPortThreshold</id>
+        <label>Ports before flagging</label>
+        <type>text</type>
+        <help>Number of different ports one host may try in a short time before it counts as a scan. 5 to 500. Default 15.</help>
+        <hint>15</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.reconHostThreshold</id>
+        <label>Internal hosts before flagging</label>
+        <type>text</type>
+        <help>Number of different internal machines one host may contact in a short time before it counts as a scan. 3 to 500. Default 8.</help>
+        <hint>8</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Decoy ports</label>
+    </field>
+    <field>
+        <id>karamazov.heuristics.deceptionEnabled</id>
+        <label>Watch decoy ports</label>
+        <type>checkbox</type>
+        <help>Nothing legitimate uses the decoy ports below, so any connection to them is almost certainly an attacker exploring.</help>
+    </field>
+    <field>
+        <id>karamazov.heuristics.deceptionSensitivity</id>
+        <label>Decoy sensitivity</label>
+        <type>text</type>
+        <help>1 to 100. Default 95, which blocks on the first touch in zones set to enforce.</help>
+        <hint>95</hint>
+    </field>
+    <field>
+        <id>karamazov.heuristics.canaryPorts</id>
+        <label>Decoy ports</label>
+        <type>text</type>
+        <help>Comma-separated port numbers that should never receive traffic. Pick ports no service on your network uses.</help>
+        <hint>31337</hint>
+    </field>
+</form>

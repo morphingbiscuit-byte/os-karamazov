@@ -1,0 +1,110 @@
+#ifndef KARAMAZOV_DPID_FLOW_TABLE_H
+#define KARAMAZOV_DPID_FLOW_TABLE_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Canonical 5-tuple + VLAN + IP-version flow key.
+ *
+ * Key semantics:
+ *   flow_table_get_or_insert() keys deterministically on the exact flow_key_t
+ *   passed by the caller (exact src/dst direction, ports, vlan_id, ip_version,
+ *   and proto). For bidirectional flow aggregation, callers may normalize a key
+ *   in-place with flow_key_normalize_bidirectional() prior to lookup.
+ *
+ * For IPv4 (ip_version == 4), the 4-byte address occupies bytes [0..3] and
+ * bytes [4..15] must be zero.
+ */
+typedef struct flow_key {
+    uint8_t src_ip[16];
+    uint8_t dst_ip[16];
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint16_t vlan_id;
+    uint8_t ip_version;
+    uint8_t proto;
+} flow_key_t;
+
+/*
+ * Cache-line aligned flow entry stored inside the pre-allocated fixed pool.
+ * Total struct size is padded to a multiple of 64 bytes.
+ */
+typedef struct flow_entry {
+    _Alignas(64) flow_key_t key;
+    uint64_t first_seen_ms;
+    uint64_t last_seen_ms;
+    uint64_t packets;
+    uint64_t bytes;
+    void *ndpi_flow;
+    uint64_t risk_flags;
+    uint32_t hash_slot;
+    int32_t lru_prev;
+    int32_t lru_next;
+    uint16_t master_proto;
+    uint16_t app_proto;
+    uint8_t in_use;
+    uint8_t detection_done;
+    uint8_t action;
+} flow_entry_t;
+
+typedef struct flow_table flow_table_t;
+
+/*
+ * Normalize a flow_key_t in-place so either direction of a flow produces
+ * the same canonical key: (src_ip, src_port) <= (dst_ip, dst_port).
+ */
+void flow_key_normalize_bidirectional(flow_key_t *key);
+
+/*
+ * Allocate a fixed-capacity flow table with pre-allocated entry pool and
+ * open-addressed bucket index array (>= 2x capacity, power of two).
+ * Returns NULL on invalid capacity (0 or > INT32_MAX / 2) or OOM.
+ */
+flow_table_t *flow_table_create(size_t capacity);
+
+/*
+ * Register an optional callback invoked for non-NULL entry->ndpi_flow
+ * pointers whenever an entry is evicted, swept idle, or destroyed.
+ */
+void flow_table_set_free_cb(flow_table_t *ft, void (*free_flow_cb)(void *));
+
+/*
+ * Destroy the flow table and release all pre-allocated buffers.
+ * Invokes any registered free_flow_cb for active entries with non-NULL ndpi_flow.
+ */
+void flow_table_destroy(flow_table_t *ft);
+
+/*
+ * Destroy the flow table using an explicit flow-cleanup callback (overrides
+ * any previously registered callback for this teardown).
+ */
+void flow_table_destroy_with_cb(flow_table_t *ft, void (*free_flow_cb)(void *));
+
+/*
+ * Look up an existing flow or insert a new one at now_ms.
+ * Performs ZERO heap allocations. When full, evicts the least-recently-used
+ * entry in O(1) time and increments the eviction counter.
+ * Sets *is_new to 1 if inserted (or evicted-and-reused), 0 on hit.
+ */
+flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
+                                       const flow_key_t *key,
+                                       uint64_t now_ms,
+                                       int *is_new);
+
+/*
+ * Evict all active entries whose (now_ms - last_seen_ms) > idle_ms.
+ * Performs ZERO heap allocations. Walks from LRU tail in O(swept) time
+ * assuming monotonic timestamps. Returns the number of entries removed.
+ */
+size_t flow_table_sweep_idle(flow_table_t *ft,
+                             uint64_t now_ms,
+                             uint64_t idle_ms);
+
+/* Return current number of active flows in the table. */
+size_t flow_table_count(const flow_table_t *ft);
+
+/* Return cumulative number of capacity-driven LRU evictions. */
+uint64_t flow_table_evictions(const flow_table_t *ft);
+
+#endif /* KARAMAZOV_DPID_FLOW_TABLE_H */

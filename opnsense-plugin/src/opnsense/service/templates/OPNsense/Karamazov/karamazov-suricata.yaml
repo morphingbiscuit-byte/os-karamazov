@@ -1,0 +1,72 @@
+%YAML 1.1
+---
+# Karamazov NGFW Suricata override file (/usr/local/etc/suricata/conf.d/karamazov.yaml).
+# Never modifies /usr/local/etc/suricata/suricata.yaml and never replaces rule-files
+# or non-TLS app-layer protocols (rules are registered via metadata/rules/karamazov.xml).
+{% if helpers.exists('OPNsense.Karamazov.general.enabled') and OPNsense.Karamazov.general.enabled == '1' %}
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: /var/log/suricata/eve.json
+      types:
+        - alert:
+            metadata: yes
+            tagged-packets: yes
+        - http:
+            extended: yes
+        - dns:
+            version: 2
+        - tls:
+            extended: yes
+        - quic
+        - files:
+            force-magic: yes
+            force-hash: [sha256]
+        - flow
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
+  - eve-log:
+      enabled: yes
+      filetype: unix_stream
+      filename: /var/run/karamazov/eve.sock
+      types:
+        - alert:
+            metadata: yes
+            tagged-packets: yes
+        - http:
+            extended: yes
+        - dns:
+            version: 2
+        - tls:
+            extended: yes
+        - quic
+        - files:
+            force-magic: yes
+            force-hash: [sha256]
+        - flow
+        - anomaly:
+            enabled: yes
+            types:
+              decode: yes
+              stream: yes
+              applayer: yes
+  - file-store:
+      version: 2
+      enabled: yes
+      dir: /var/spool/karamazov/filestore
+      write-fileinfo: yes
+      force-filestore: no
+      stream-depth: 0
+      max-open-files: 256
+      max-size: 100mb
+
+app-layer:
+  protocols:
+    tls:
+      ja4-fingerprints: yes
+{% endif %}

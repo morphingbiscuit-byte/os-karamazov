@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+"""Dual EVE ingestion, bounded SQLite WAL telemetry store, and HeuristicEngine."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+import json
+import logging
+import os
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+import threading
+import time
+from typing import Any, Callable
+
+from detectors import (
+    DETECTOR_GROUPS,
+    Finding,
+    HeuristicDetectors,
+    sanitize_evidence,
+    sanitize_telemetry_text,
+)
+from responder import GraduatedResponder
+from zones import ZoneMap
+
+try:
+    import socket as _socket_mod
+except ImportError:  # pragma: no cover
+    _socket_mod = None
+
+LOGGER = logging.getLogger("karamazov-heuristics.engine")
+
+DEFAULT_EVE_SOCK = Path("/var/run/karamazov/eve.sock")
+DEFAULT_EVE_JSON = Path("/var/log/suricata/eve.json")
+DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
+DEFAULT_MAX_DB_BYTES = 250 * 1024 * 1024
+MAX_EVE_LINE_BYTES = 65536
+MAX_UNIX_CLIENTS = 16
+
+
+def _consume_buffer_lines(
+    buf: bytearray,
+    skipping_oversized: bool,
+    pending: deque[dict[str, Any]],
+    max_line_bytes: int = MAX_EVE_LINE_BYTES,
+) -> bool:
+    """Parse newline-delimited JSON objects from buf, cleanly skipping oversized lines."""
+    while buf:
+        if skipping_oversized:
+            if b"\n" in buf:
+                nl_idx = buf.index(b"\n")
+                del buf[: nl_idx + 1]
+                skipping_oversized = False
+                continue
+            buf.clear()
+            break
+
+        if b"\n" in buf:
+            nl_idx = buf.index(b"\n")
+            if nl_idx > max_line_bytes:
+                del buf[: nl_idx + 1]
+                continue
+            raw_line = bytes(buf[:nl_idx])
+            del buf[: nl_idx + 1]
+            if not raw_line:
+                continue
+            try:
+                parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    pending.append(parsed)
+            except json.JSONDecodeError:
+                continue
+        else:
+            if len(buf) > max_line_bytes:
+                buf.clear()
+                skipping_oversized = True
+            break
+    return skipping_oversized
+
+
+class UnixEveListener:
+    """Non-blocking Unix stream socket listener for Suricata EVE JSON lines."""
+
+    def __init__(
+        self,
+        sock_path: str | os.PathLike[str] = DEFAULT_EVE_SOCK,
+        bind_socket: bool = True,
+    ) -> None:
+        self.sock_path = Path(sock_path)
+        self.bind_socket = bind_socket
+        self._server: Any = None
+        self._clients: dict[Any, list[Any]] = {}
+        self._pending: deque[dict[str, Any]] = deque()
+        self._available = False
+        self._start()
+
+    def _start(self) -> None:
+        if _socket_mod is None or not hasattr(_socket_mod, "AF_UNIX"):
+            self._available = False
+            return
+        if not self.bind_socket:
+            self._available = self.sock_path.exists()
+            return
+        if not self.sock_path.parent.is_dir():
+            self._available = False
+            return
+        try:
+            if self.sock_path.exists():
+                self.sock_path.unlink()
+            srv = _socket_mod.socket(_socket_mod.AF_UNIX, _socket_mod.SOCK_STREAM)
+            srv.bind(str(self.sock_path))
+            try:
+                os.chmod(self.sock_path, 0o660)
+            except OSError:
+                pass
+            srv.listen(MAX_UNIX_CLIENTS)
+            srv.setblocking(False)
+            self._server = srv
+            self._available = True
+        except OSError as exc:
+            LOGGER.info("Unix EVE socket unavailable (%s); using file tailer", exc)
+            self._available = False
+
+    @property
+    def available(self) -> bool:
+        return self._available
+
+    @property
+    def has_active_stream(self) -> bool:
+        return self._available and (bool(self._clients) or bool(self._pending))
+
+    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+        if not self._available or self._server is None:
+            return []
+
+        while len(self._clients) < MAX_UNIX_CLIENTS:
+            try:
+                conn, _ = self._server.accept()
+                conn.setblocking(False)
+                self._clients[conn] = [bytearray(), False]
+            except BlockingIOError:
+                break
+            except OSError:
+                break
+
+        closed: list[Any] = []
+        for conn, state in list(self._clients.items()):
+            buf, skipping_oversized = state[0], bool(state[1])
+            while len(self._pending) < max_events:
+                try:
+                    chunk = conn.recv(8192)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    closed.append(conn)
+                    break
+                if not chunk:
+                    closed.append(conn)
+                    break
+                buf.extend(chunk)
+                skipping_oversized = _consume_buffer_lines(buf, skipping_oversized, self._pending)
+            state[1] = skipping_oversized
+
+        for conn in closed:
+            self._clients.pop(conn, None)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+        events: list[dict[str, Any]] = []
+        while self._pending and len(events) < max_events:
+            events.append(self._pending.popleft())
+        return events
+
+    def close(self) -> None:
+        for conn in list(self._clients):
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._clients.clear()
+        self._pending.clear()
+        if self._server is not None:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+            self._server = None
+        if self.bind_socket and self.sock_path.exists():
+            try:
+                self.sock_path.unlink()
+            except OSError:
+                pass
+        self._available = False
+
+
+class RotatingJsonFileTailer:
+    """Inode-tracked tailer for rotating/truncated Suricata eve.json files."""
+
+    def __init__(self, file_path: str | os.PathLike[str] = DEFAULT_EVE_JSON) -> None:
+        self.file_path = Path(file_path)
+        self._fh: Any = None
+        self._dev: int = -1
+        self._ino: int = -1
+        self._offset: int = 0
+        self._buf: bytearray = bytearray()
+        self._skipping_oversized: bool = False
+        self._pending: deque[dict[str, Any]] = deque()
+
+    def _close_handle(self) -> None:
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+            self._fh = None
+
+    def _drain_current_handle(self, max_lines: int = 256) -> None:
+        if self._fh is None:
+            return
+        while len(self._pending) < max_lines:
+            chunk = self._fh.read(65536)
+            if not chunk:
+                break
+            self._offset += len(chunk)
+            self._buf.extend(chunk)
+            self._skipping_oversized = _consume_buffer_lines(
+                self._buf, self._skipping_oversized, self._pending
+            )
+
+    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+        if len(self._pending) >= max_events:
+            return self._pop_pending(max_events)
+
+        try:
+            st = os.stat(self.file_path)
+        except FileNotFoundError:
+            self._close_handle()
+            self._dev = -1
+            self._ino = -1
+            self._offset = 0
+            self._buf.clear()
+            self._skipping_oversized = False
+            return self._pop_pending(max_events)
+        except OSError:
+            return self._pop_pending(max_events)
+
+        cur_dev = int(st.st_dev)
+        cur_ino = int(st.st_ino)
+
+        if self._fh is None:
+            try:
+                self._fh = self.file_path.open("rb")
+                if self._offset > 0 and (cur_dev, cur_ino) == (self._dev, self._ino):
+                    self._fh.seek(self._offset)
+                else:
+                    self._dev = cur_dev
+                    self._ino = cur_ino
+                    self._offset = 0
+                    self._buf.clear()
+                    self._skipping_oversized = False
+            except OSError:
+                return self._pop_pending(max_events)
+        elif (cur_dev, cur_ino) != (self._dev, self._ino):
+            # Drain remaining lines from the rotated old file descriptor before switching.
+            self._drain_current_handle(max_lines=max(max_events, 1024))
+            self._close_handle()
+            try:
+                self._fh = self.file_path.open("rb")
+            except OSError:
+                self._dev = -1
+                self._ino = -1
+                self._offset = 0
+                self._buf.clear()
+                self._skipping_oversized = False
+                return self._pop_pending(max_events)
+            self._dev = cur_dev
+            self._ino = cur_ino
+            self._offset = 0
+            self._buf.clear()
+            self._skipping_oversized = False
+
+        if st.st_size < self._offset:
+            # File truncated in-place.
+            self._fh.seek(0)
+            self._offset = 0
+            self._buf.clear()
+            self._skipping_oversized = False
+
+        self._drain_current_handle(max_lines=max_events)
+        if os.name == "nt":
+            # Avoid holding an exclusive delete lock on Windows between polls.
+            self._close_handle()
+        return self._pop_pending(max_events)
+
+    def _pop_pending(self, max_events: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        while self._pending and len(out) < max_events:
+            out.append(self._pending.popleft())
+        return out
+
+    def close(self) -> None:
+        self._close_handle()
+        self._pending.clear()
+        self._buf.clear()
+
+
+class DualEveReader:
+    """Prefers eve.sock stream and seamlessly falls back to inode-tracked eve.json."""
+
+    def __init__(
+        self,
+        sock_path: str | os.PathLike[str] = DEFAULT_EVE_SOCK,
+        eve_json_path: str | os.PathLike[str] = DEFAULT_EVE_JSON,
+        bind_socket: bool = True,
+    ) -> None:
+        self.listener = UnixEveListener(sock_path=sock_path, bind_socket=bind_socket)
+        self.tailer = RotatingJsonFileTailer(file_path=eve_json_path)
+
+    @property
+    def active_source(self) -> str:
+        if self.listener.has_active_stream:
+            return "unix_socket"
+        return "file_tail"
+
+    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+        sock_events = self.listener.poll_events(max_events=max_events)
+        if sock_events or self.listener.has_active_stream:
+            return sock_events
+        return self.tailer.poll_events(max_events=max_events)
+
+    def close(self) -> None:
+        self.listener.close()
+        self.tailer.close()
+
+
+class TelemetryDB:
+    """Bounded SQLite WAL findings database with strict telemetry sanitization."""
+
+    def __init__(self, db_path: str | os.PathLike[str] = DEFAULT_DB_PATH) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            check_same_thread=False,
+        )
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS findings (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts REAL NOT NULL,
+                detector TEXT NOT NULL,
+                mitre_id TEXT NOT NULL,
+                score INTEGER NOT NULL,
+                src_ip TEXT NOT NULL,
+                dst_ip TEXT NOT NULL,
+                dst_port INTEGER NOT NULL,
+                proto TEXT NOT NULL,
+                vlan_zone TEXT NOT NULL,
+                sni TEXT NOT NULL,
+                ja4 TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                action TEXT NOT NULL,
+                evidence_json TEXT NOT NULL,
+                evidence_snippet TEXT NOT NULL DEFAULT '',
+                evidence_hash TEXT NOT NULL DEFAULT ''
+            );
+            """
+        )
+        existing_cols = {
+            row[1] for row in self._conn.execute("PRAGMA table_info(findings);").fetchall()
+        }
+        if "evidence_snippet" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE findings ADD COLUMN evidence_snippet TEXT NOT NULL DEFAULT '';"
+            )
+        if "evidence_hash" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE findings ADD COLUMN evidence_hash TEXT NOT NULL DEFAULT '';"
+            )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_ts ON findings(ts);")
+        # Threat-page filters and dashboard group-bys read these; without them each is a full scan.
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_zone ON findings(vlan_zone, id);")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_detector ON findings(detector, id);")
+        self._conn.commit()
+
+    def _total_db_bytes(self) -> int:
+        total = 0
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.exists():
+                try:
+                    total += p.stat().st_size
+                except OSError:
+                    pass
+        return total
+
+    def insert_finding(self, finding: Finding, action: str = "alert") -> int:
+        """Insert a sanitized Finding using parameterized SQL."""
+        clean_evidence = sanitize_evidence(finding.evidence)
+        evidence_json = json.dumps(clean_evidence, separators=(",", ":"), ensure_ascii=True)
+        row = (
+            float(finding.ts),
+            sanitize_telemetry_text(finding.detector, max_len=64),
+            sanitize_telemetry_text(finding.mitre_id, max_len=32),
+            int(max(0, min(100, finding.score))),
+            sanitize_telemetry_text(finding.src_ip, max_len=64),
+            sanitize_telemetry_text(finding.dst_ip, max_len=64),
+            int(max(0, min(65535, finding.dst_port))),
+            sanitize_telemetry_text(finding.proto, max_len=16),
+            sanitize_telemetry_text(finding.vlan_zone, max_len=32),
+            sanitize_telemetry_text(finding.sni, max_len=256),
+            sanitize_telemetry_text(finding.ja4, max_len=128),
+            sanitize_telemetry_text(finding.summary, max_len=256),
+            sanitize_telemetry_text(action, max_len=32),
+            evidence_json,
+            sanitize_telemetry_text(finding.evidence_snippet, max_len=256),
+            sanitize_telemetry_text(finding.evidence_hash, max_len=64),
+        )
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO findings (
+                    ts, detector, mitre_id, score, src_ip, dst_ip, dst_port,
+                    proto, vlan_zone, sni, ja4, summary, action, evidence_json,
+                    evidence_snippet, evidence_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                row,
+            )
+            self._conn.commit()
+            return int(cur.lastrowid or 0)
+
+    def count_findings(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("SELECT COUNT(*) FROM findings;")
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+
+    def query_recent(self, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(10000, int(limit)))
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                SELECT id, ts, detector, mitre_id, score, src_ip, dst_ip, dst_port,
+                       proto, vlan_zone, sni, ja4, summary, action, evidence_json,
+                       evidence_snippet, evidence_hash
+                FROM findings
+                ORDER BY id DESC
+                LIMIT ?;
+                """,
+                (safe_limit,),
+            )
+            rows = cur.fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            results.append(
+                {
+                    "id": r[0],
+                    "ts": r[1],
+                    "detector": r[2],
+                    "mitre_id": r[3],
+                    "score": r[4],
+                    "src_ip": r[5],
+                    "dst_ip": r[6],
+                    "dst_port": r[7],
+                    "proto": r[8],
+                    "vlan_zone": r[9],
+                    "sni": r[10],
+                    "ja4": r[11],
+                    "summary": r[12],
+                    "action": r[13],
+                    "evidence_json": r[14],
+                    "evidence_snippet": r[15],
+                    "evidence_hash": r[16],
+                }
+            )
+        return results
+
+    def enforce_size_cap(
+        self,
+        max_bytes: int = DEFAULT_MAX_DB_BYTES,
+        max_rows: int | None = None,
+    ) -> int:
+        """Prune oldest rows to satisfy max_rows and max_bytes, then checkpoint WAL."""
+        pruned = 0
+        with self._lock:
+            if max_rows is not None and max_rows >= 0:
+                total_rows = int(self._conn.execute("SELECT COUNT(*) FROM findings;").fetchone()[0])
+                excess = total_rows - int(max_rows)
+                if excess > 0:
+                    self._conn.execute(
+                        "DELETE FROM findings WHERE id IN (SELECT id FROM findings ORDER BY id ASC LIMIT ?);",
+                        (excess,),
+                    )
+                    self._conn.commit()
+                    pruned += excess
+
+            # Checkpoint WAL before evaluating byte cap so uncheckpointed WAL frames
+            # do not trigger premature row deletion.
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+            if max_bytes > 0 and self._total_db_bytes() > max_bytes:
+                try:
+                    self._conn.execute("VACUUM;")
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                except sqlite3.OperationalError as exc:
+                    LOGGER.warning("SQLite VACUUM skipped: %s", exc)
+                while self._total_db_bytes() > max_bytes:
+                    total_rows = int(
+                        self._conn.execute("SELECT COUNT(*) FROM findings;").fetchone()[0]
+                    )
+                    if total_rows == 0:
+                        break
+                    batch = max(1, min(total_rows, max(100, total_rows // 4)))
+                    self._conn.execute(
+                        "DELETE FROM findings WHERE id IN (SELECT id FROM findings ORDER BY id ASC LIMIT ?);",
+                        (batch,),
+                    )
+                    self._conn.commit()
+                    pruned += batch
+                    try:
+                        self._conn.execute("VACUUM;")
+                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    except sqlite3.OperationalError as exc:
+                        LOGGER.warning("SQLite VACUUM skipped during pruning: %s", exc)
+                        break
+        return pruned
+
+    def close(self) -> None:
+        with self._lock:
+            try:
+                self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except sqlite3.Error:
+                pass
+            self._conn.close()
+
+
+class HeuristicEngine:
+    """Orchestrates DualEveReader, HeuristicDetectors, TelemetryDB, and GraduatedResponder."""
+
+    def __init__(
+        self,
+        detectors: HeuristicDetectors | None = None,
+        responder: GraduatedResponder | None = None,
+        db: TelemetryDB | None = None,
+        reader: DualEveReader | None = None,
+        max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
+        prune_interval: int = 500,
+        maintenance_interval: float = 3600.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.detectors = detectors or HeuristicDetectors()
+        self.responder = responder or GraduatedResponder()
+        self.db = db
+        self.reader = reader
+        self.max_db_bytes = int(max_db_bytes)
+        self.prune_interval = max(1, int(prune_interval))
+        self._inserts_since_prune = 0
+        # Hourly size check even when no findings arrive (hourly pruning).
+        self.maintenance_interval = max(1.0, float(maintenance_interval))
+        self._clock = clock
+        self._last_batch_size = 0
+
+    def process_event(self, event: dict[str, Any]) -> list[Finding]:
+        """Score one telemetry event, dispatch graduated responses, and persist findings."""
+        findings = self.detectors.process_event(event)
+        for finding in findings:
+            decision = self.responder.handle_finding(finding)
+            if self.db is not None:
+                self.db.insert_finding(finding, action=decision["action"])
+                self._inserts_since_prune += 1
+                if self._inserts_since_prune >= self.prune_interval:
+                    self._inserts_since_prune = 0
+                    self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+        return findings
+
+    def poll_once(self, max_events: int = 256) -> list[Finding]:
+        """Ingest one batch from DualEveReader and process all events."""
+        if self.reader is None:
+            return []
+        all_findings: list[Finding] = []
+        events = self.reader.poll_events(max_events=max_events)
+        self._last_batch_size = len(events)
+        for event in events:
+            all_findings.extend(self.process_event(event))
+        return all_findings
+
+    def run_loop(
+        self,
+        poll_interval: float = 0.05,
+        stop_event: threading.Event | None = None,
+    ) -> None:
+        """Continuously poll EVE reader until stop_event is set."""
+        next_maintenance = self._clock() + self.maintenance_interval
+        while stop_event is None or not stop_event.is_set():
+            self._last_batch_size = 0
+            self.poll_once()
+            now = self._clock()
+            if self.db is not None and now >= next_maintenance:
+                next_maintenance = now + self.maintenance_interval
+                self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+            # Sleep only when the reader had nothing; a busy batch with no findings is not idle.
+            if self._last_batch_size == 0:
+                time.sleep(poll_interval)
+
+
+DEFAULT_HEURISTICS_CONFIG = Path("/usr/local/etc/karamazov/heuristics.json")
+
+
+def _load_heuristics_config(config_path: Path) -> dict[str, Any]:
+    if not config_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        LOGGER.warning("Failed to parse %s (%s); using defaults", config_path, exc)
+        return {}
+
+
+def _cfg_int(section: Any, key: str, default: int, lo: int, hi: int) -> int:
+    """Read an int from a config dict, falling back to default and clamping to [lo, hi]."""
+    raw = section.get(key, default) if isinstance(section, dict) else default
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        value = default
+    return max(lo, min(hi, value))
+
+
+def _split_tokens(raw: Any) -> list[str]:
+    if not isinstance(raw, str):
+        return []
+    return [tok for tok in raw.replace(",", " ").split() if tok]
+
+
+def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
+    """Build HeuristicDetectors from heuristics.json (Web UI detector toggles and tuning)."""
+    detectors_cfg = cfg.get("detectors", {}) if isinstance(cfg.get("detectors"), dict) else {}
+    disabled: set[str] = set()
+    sensitivity: dict[str, int] = {}
+    for group in DETECTOR_GROUPS:
+        entry = detectors_cfg.get(group)
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("enabled", True) is False:
+            disabled.add(group)
+        if "sensitivity" in entry:
+            sensitivity[group] = _cfg_int(entry, "sensitivity", 50, 1, 100)
+
+    tuning = cfg.get("tuning", {}) if isinstance(cfg.get("tuning"), dict) else {}
+    kwargs: dict[str, Any] = {
+        "disabled_groups": disabled,
+        "group_sensitivity": sensitivity,
+        "beacon_min_callbacks": _cfg_int(tuning, "beacon_min_callbacks", 10, 5, 60),
+        "recon_port_threshold": _cfg_int(tuning, "recon_port_threshold", 15, 5, 500),
+        "recon_host_threshold": _cfg_int(tuning, "recon_host_threshold", 8, 3, 500),
+        "nxdomain_burst": _cfg_int(tuning, "nxdomain_burst", 25, 5, 120),
+        "exfil_ratio": _cfg_int(tuning, "exfil_ratio", 5, 2, 100),
+        "exfil_threshold_bytes": _cfg_int(
+            tuning, "exfil_threshold_bytes", 10 * 1024 * 1024, 1024 * 1024, 10240 * 1024 * 1024
+        ),
+        "nod_novelty_window_sec": _cfg_int(tuning, "nod_window_sec", 3600, 60, 7 * 86400),
+    }
+
+    dns_ip = str(cfg.get("dns_resolver_ip", "") or "").strip()
+    if dns_ip:
+        kwargs["configured_dns_ips"] = {dns_ip}
+    if "canary_ports" in cfg:
+        ports: set[int] = set()
+        for tok in _split_tokens(cfg.get("canary_ports")):
+            if tok.isdigit() and 1 <= int(tok) <= 65535:
+                ports.add(int(tok))
+        kwargs["canary_ports"] = ports
+    allow = _split_tokens(cfg.get("dns_allowlist"))
+    if allow:
+        kwargs["dns_allowlist"] = allow[:256]
+    kwargs["zone_map"] = ZoneMap.from_config(cfg)
+    return HeuristicDetectors(**kwargs)
+
+
+def build_responder_from_config(cfg: dict[str, Any]) -> GraduatedResponder:
+    """Build GraduatedResponder from heuristics.json (zones, thresholds, ban lengths, syslog)."""
+    thresholds = cfg.get("thresholds", {}) if isinstance(cfg.get("thresholds"), dict) else {}
+    # Same ranges as the model; keep alert <= short block <= long block even if the file is hand-edited.
+    alert = _cfg_int(thresholds, "alert", 40, 1, 100)
+    ban_short = max(alert, _cfg_int(thresholds, "ban_short", 70, 1, 100))
+    ban_long = max(ban_short, _cfg_int(thresholds, "ban_long", 90, 1, 100))
+    zone_map = ZoneMap.from_config(cfg)
+    return GraduatedResponder(
+        zone_modes=zone_map.modes,
+        default_mode=zone_map.default_mode,
+        alert_threshold=alert,
+        short_ban_threshold=ban_short,
+        long_ban_threshold=ban_long,
+        short_ban_ttl=_cfg_int(cfg, "short_ban_ttl", 900, 60, 86400),
+        long_ban_ttl=_cfg_int(cfg, "long_ban_ttl", 86400, 3600, 30 * 86400),
+        allow_internal_ban=cfg.get("allow_internal_ban", False) is True,
+        crowdsec_push=cfg.get("crowdsec_push", True) is not False,
+        enforcer_sock=str(cfg.get("enforcer_sock", "/var/run/karamazov/enforcer.sock")),
+        syslog_host=str(cfg.get("syslog_server_ip", "") or ""),
+        syslog_port=_cfg_int(cfg, "syslog_port", 514, 1, 65535),
+        # Missing or unknown global mode is treated as monitor: blocking needs an explicit "enforce".
+        global_mode=str(cfg.get("mode", "monitor") or "monitor"),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for karamazov-heuristics daemon."""
+    parser = argparse.ArgumentParser(description="Karamazov NGFW behavioral heuristic engine")
+    parser.add_argument("--config", default=str(DEFAULT_HEURISTICS_CONFIG))
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    )
+    cfg = _load_heuristics_config(Path(args.config))
+    responder = build_responder_from_config(cfg)
+    db = TelemetryDB(db_path=str(cfg.get("db_path", DEFAULT_DB_PATH)))
+    reader = DualEveReader(
+        sock_path=str(cfg.get("eve_sock", DEFAULT_EVE_SOCK)),
+        eve_json_path=str(cfg.get("eve_json", DEFAULT_EVE_JSON)),
+        bind_socket=True,
+    )
+    engine = HeuristicEngine(
+        detectors=build_detectors_from_config(cfg),
+        responder=responder,
+        db=db,
+        reader=reader,
+        max_db_bytes=_cfg_int(cfg, "max_db_bytes", DEFAULT_MAX_DB_BYTES, 1024 * 1024, DEFAULT_MAX_DB_BYTES),
+    )
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+
+    try:
+        if args.once:
+            engine.poll_once()
+        else:
+            engine.run_loop(stop_event=stop_event)
+    finally:
+        reader.close()
+        db.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

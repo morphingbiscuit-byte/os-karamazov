@@ -1,0 +1,136 @@
+"""Render the zone-related templates with Jinja2 the way OPNsense does, and check the output.
+
+OPNsense renders each template with the config as context plus a `helpers` object. The stand-in
+below implements the three helpers these templates use: exists, toList, physical_interface.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import unittest
+
+try:
+    import jinja2
+except ImportError:  # pragma: no cover - CI installs jinja2
+    jinja2 = None
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE_ROOT = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "service" / "templates"
+HEURISTICS_DIR = REPO_ROOT / "daemon" / "karamazov-heuristics"
+if str(HEURISTICS_DIR) not in sys.path:
+    sys.path.insert(0, str(HEURISTICS_DIR))
+
+from zones import UNZONED, ZoneMap  # noqa: E402
+
+
+class FakeHelpers:
+    def __init__(self, cfg: dict) -> None:
+        self.cfg = cfg
+
+    def _get(self, path: str):
+        node = self.cfg
+        for part in path.split("."):
+            if not isinstance(node, dict) or part not in node:
+                return None
+            node = node[part]
+        return node
+
+    def exists(self, path: str) -> bool:
+        return self._get(path) is not None
+
+    def toList(self, path: str) -> list:  # noqa: N802 - OPNsense name
+        node = self._get(path)
+        if node is None:
+            return []
+        return node if isinstance(node, list) else [node]
+
+    def physical_interface(self, name: str) -> str:
+        return self.cfg.get("interfaces", {}).get(name, {}).get("if", name)
+
+
+def _config(zones: list[dict], **general) -> dict:
+    gen = {"enabled": "1", "mode": "enforce"}
+    gen.update(general)
+    return {
+        "interfaces": {
+            "lan": {"if": "igb1", "ipaddr": "192.168.1.1", "subnet": "24",
+                    "ipaddrv6": "fd00:1::1", "subnetv6": "64"},
+            "opt1": {"if": "vlan0.20", "ipaddr": "10.20.0.1", "subnet": "24"},
+            "opt2": {"if": "igb2", "ipaddr": "dhcp", "subnet": ""},
+            "wan": {"if": "igb0", "ipaddr": "dhcp", "gateway": "WAN_DHCP"},
+        },
+        "OPNsense": {"Karamazov": {
+            "general": gen,
+            "zones": {"defaultMode": "monitor", "zone": zones},
+            "inspection": {"enableIcap": "1", "icapFailOpen": "0"},
+            "heuristics": {},
+            "antivirus": {},
+            "feeds": {},
+        }},
+    }
+
+
+ZONES = [
+    {"enabled": "1", "name": "home", "interfaces": "lan", "mode": "monitor", "icap": "0"},
+    {"enabled": "1", "name": "IOT", "interfaces": "opt1,opt2", "mode": "enforce", "icap": "1"},
+    {"enabled": "0", "name": "OFF", "interfaces": "wan", "mode": "enforce", "icap": "1"},
+]
+
+
+@unittest.skipIf(jinja2 is None, "jinja2 not installed")
+class TestZoneTemplates(unittest.TestCase):
+    def render(self, name: str, cfg: dict) -> str:
+        env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATE_ROOT)), trim_blocks=True,
+                                 extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
+        tpl = env.get_template(f"OPNsense/Karamazov/{name}")
+        ctx = dict(cfg)
+        ctx["helpers"] = FakeHelpers(cfg)
+        return tpl.render(ctx)
+
+    def test_heuristics_json_carries_user_zones(self) -> None:
+        data = json.loads(self.render("karamazov-heuristics.json", _config(ZONES)))
+        self.assertEqual(data["default_zone_mode"], "monitor")
+        names = [z["name"] for z in data["zones"]]
+        self.assertEqual(names, ["HOME", "IOT"])  # disabled zone left out
+        iot = data["zones"][1]
+        self.assertIn("vlan0.20", iot["devices"])
+        self.assertIn("igb2", iot["devices"])
+        self.assertIn("10.20.0.1/24", iot["networks"])
+        self.assertTrue(iot["icap"])
+        home = data["zones"][0]
+        self.assertIn("fd00:1::1/64", home["networks"])
+
+        zm = ZoneMap.from_config(data)
+        self.assertEqual(zm.resolve({"in_iface": "igb2", "src_ip": "100.64.1.1"}), "IOT")
+        self.assertEqual(zm.resolve({"src_ip": "192.168.1.50"}), "HOME")
+        self.assertEqual(zm.resolve({"in_iface": "igb0", "src_ip": "203.0.113.1"}), UNZONED)
+
+    def test_karamazov_json_parses_with_modules_and_no_zones(self) -> None:
+        data = json.loads(self.render("karamazov.json", _config([], dpiEnabled="0")))
+        self.assertEqual(data["zones"], [])
+        self.assertEqual(data["general"]["modules"], {"dpi": False, "heuristics": True, "antivirus": True})
+        self.assertTrue(data["inspection"]["enableIcap"])
+
+    def test_squid_icap_limited_to_opted_in_zone_networks(self) -> None:
+        out = self.render("karamazov-squid-icap.conf", _config(ZONES))
+        self.assertIn("icap_enable on", out)
+        acl = next(line for line in out.splitlines() if line.startswith("acl karamazov_icap_clients src"))
+        self.assertEqual(acl.split()[3:], ["10.20.0.1/24"])
+        self.assertIn("adaptation_access karamazov_resp deny all", out)
+        self.assertNotIn("allow all", out)
+
+    def test_squid_icap_off_without_opted_in_networks(self) -> None:
+        zones = [dict(ZONES[0], icap="1", interfaces="opt2")]  # DHCP only: no static network
+        out = self.render("karamazov-squid-icap.conf", _config(zones))
+        self.assertIn("icap_enable off", out)
+        self.assertNotIn("icap_enable on", out)
+
+    def test_squid_icap_off_when_antivirus_module_off(self) -> None:
+        out = self.render("karamazov-squid-icap.conf", _config(ZONES, antivirusEnabled="0"))
+        self.assertIn("icap_enable off", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

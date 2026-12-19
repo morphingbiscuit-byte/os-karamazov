@@ -1,0 +1,13 @@
+<menu>
+    <Services>
+        <Karamazov VisibleName="Karamazov NGFW" cssClass="fa fa-shield fa-fw" order="55">
+            <Dashboard order="10" url="/ui/karamazov/index/dashboard"/>
+            <Threats order="20" url="/ui/karamazov/index/threats"/>
+            <Inspection order="30" url="/ui/karamazov/index/inspection"/>
+            <DPI order="40" VisibleName="Active DPI" url="/ui/karamazov/index/dpi"/>
+            <Heuristics order="50" url="/ui/karamazov/index/heuristics"/>
+            <Antivirus order="60" VisibleName="Active AV" url="/ui/karamazov/index/antivirus"/>
+            <Policy order="70" VisibleName="Policy &amp; Rollback" url="/ui/karamazov/index/policy"/>
+        </Karamazov>
+    </Services>
+</menu>

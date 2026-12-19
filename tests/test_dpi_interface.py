@@ -1,0 +1,125 @@
+"""The DPI daemon captures only on an interface the admin chose.
+
+There is no built-in default NIC: a default that exists on one machine is wrong on the next.
+Offline tests: no sockets, no services, no capture.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import re
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PLUGIN = REPO_ROOT / "opnsense-plugin" / "src"
+TEMPLATE = PLUGIN / "opnsense" / "service" / "templates" / "OPNsense" / "Karamazov" / "karamazov-dpid.conf"
+RC_SCRIPT = PLUGIN / "etc" / "rc.d" / "karamazov_dpid"
+CTL = PLUGIN / "opnsense" / "scripts" / "OPNsense" / "Karamazov" / "karamazovctl.py"
+DPID_MAIN = REPO_ROOT / "daemon" / "karamazov-dpid" / "main.c"
+
+
+def _load_ctl():
+    spec = importlib.util.spec_from_file_location("karamazovctl_dpi_iface", CTL)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["karamazovctl_dpi_iface"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestNoDefaultInterface(unittest.TestCase):
+    def test_template_maps_logical_name_to_device(self) -> None:
+        text = TEMPLATE.read_text(encoding="utf-8")
+        iface_line = next(line for line in text.splitlines() if line.startswith("iface="))
+        self.assertIn("helpers.physical_interface(OPNsense.Karamazov.zones.dpiInterface)", iface_line)
+        self.assertNotRegex(iface_line, r"default\('[a-z]+[0-9]+'\)")
+
+    def test_rc_script_has_no_default_and_refuses_empty(self) -> None:
+        text = RC_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn(': ${karamazov_dpid_iface:=""}', text)
+        prestart = text.split("karamazov_dpid_prestart()", 1)[1]
+        self.assertRegex(prestart, r'if \[ -z "\$\{karamazov_dpid_iface\}" \]; then')
+        self.assertIn("return 1", prestart.split("\n    fi\n", 1)[0])
+
+    def test_daemon_requires_dash_i(self) -> None:
+        src = DPID_MAIN.read_text(encoding="utf-8")
+        self.assertNotIn("KARAMAZOV_DEFAULT_IFACE", src)
+        self.assertIn("const char *iface = NULL;", src)
+        self.assertRegex(src, r"if \(iface == NULL \|\| iface\[0\] == '\\0'\)")
+
+    def test_no_hypervisor_nic_names_left(self) -> None:
+        for path in (TEMPLATE, RC_SCRIPT, DPID_MAIN):
+            self.assertIsNone(re.search(r"\bvtnet[0-9]\b", path.read_text(encoding="utf-8")), path)
+
+
+class TestStartAllSkipsUnconfiguredDpid(unittest.TestCase):
+    def setUp(self) -> None:
+        self.ctl = _load_ctl()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.rc_dir = self.root / "rc.conf.d"
+        self.dpid_conf = self.root / "dpid.conf"
+        self.calls: list[tuple[str, str]] = []
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _fake_service(self, action: str, service_name: str) -> dict:
+        self.calls.append((action, service_name))
+        return {"service": service_name, "action": action, "returncode": 0, "stdout": "", "stderr": ""}
+
+    def _run(self, *argv: str) -> tuple[int, dict]:
+        out = io.StringIO()
+        with mock.patch.object(self.ctl, "_service_cmd", side_effect=self._fake_service), \
+                contextlib.redirect_stdout(out):
+            rc = self.ctl.main(list(argv) + ["--rc-conf-dir", str(self.rc_dir), "--dpid-conf", str(self.dpid_conf)])
+        return rc, json.loads(out.getvalue())
+
+    def test_iface_configured_reader(self) -> None:
+        self.assertFalse(self.ctl.dpid_iface_configured(self.dpid_conf))
+        self.dpid_conf.write_text("iface=\npolicy=/x\n", encoding="utf-8")
+        self.assertFalse(self.ctl.dpid_iface_configured(self.dpid_conf))
+        self.dpid_conf.write_text("iface=  \n", encoding="utf-8")
+        self.assertFalse(self.ctl.dpid_iface_configured(self.dpid_conf))
+        self.dpid_conf.write_text("# c\niface=igb1\n", encoding="utf-8")
+        self.assertTrue(self.ctl.dpid_iface_configured(self.dpid_conf))
+
+    def test_start_all_skips_dpid_without_interface(self) -> None:
+        self.dpid_conf.write_text("iface=\n", encoding="utf-8")
+        rc, out = self._run("start", "all")
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["ok"])
+        self.assertNotIn(("start", "karamazov_dpid"), self.calls)
+        skipped = [r for r in out["results"] if r["service"] == "karamazov_dpid"]
+        self.assertEqual(len(skipped), 1)
+        self.assertIn("skipped", skipped[0])
+        self.assertEqual((self.rc_dir / "karamazov_dpid").read_text(), 'karamazov_dpid_enable="NO"\n')
+        self.assertIn(("start", "karamazov_enforcer"), self.calls)
+
+    def test_start_all_starts_dpid_with_interface(self) -> None:
+        self.dpid_conf.write_text("iface=igb1\n", encoding="utf-8")
+        rc, _ = self._run("start", "all")
+        self.assertEqual(rc, 0)
+        self.assertIn(("start", "karamazov_dpid"), self.calls)
+
+    def test_explicit_start_dpid_still_reports_failure(self) -> None:
+        # Asking for dpid by name is not skipped: rc.d refuses and the error reaches the admin.
+        self.dpid_conf.write_text("iface=\n", encoding="utf-8")
+        self._run("start", "karamazov_dpid")
+        self.assertIn(("start", "karamazov_dpid"), self.calls)
+
+    def test_stop_all_still_stops_dpid(self) -> None:
+        self.dpid_conf.write_text("iface=\n", encoding="utf-8")
+        self._run("stop", "all")
+        self.assertIn(("stop", "karamazov_dpid"), self.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

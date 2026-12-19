@@ -1,0 +1,34 @@
+#!/bin/sh
+#
+# PROVIDE: karamazov_heuristics
+# REQUIRE: NETWORKING karamazov_enforcer
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=karamazov_heuristics
+rcvar=karamazov_heuristics_enable
+
+load_rc_config $name
+
+: ${karamazov_heuristics_enable:="NO"}
+: ${karamazov_heuristics_python:="/usr/local/bin/python3"}
+: ${karamazov_heuristics_script:="/usr/local/libexec/karamazov/karamazov-heuristics/engine.py"}
+
+pidfile="/var/run/karamazov/karamazov_heuristics.pid"
+procname="${karamazov_heuristics_python}"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_heuristics_python} ${karamazov_heuristics_script}"
+
+extra_commands="status"
+start_precmd="karamazov_heuristics_prestart"
+
+karamazov_heuristics_prestart()
+{
+    install -d -m 0750 /var/run/karamazov /var/db/karamazov
+    if pw usershow _karamazov >/dev/null 2>&1; then
+        chown _karamazov:_karamazov /var/run/karamazov /var/db/karamazov
+    fi
+}
+
+run_rc_command "$1"

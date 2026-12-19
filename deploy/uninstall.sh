@@ -1,0 +1,63 @@
+#!/bin/sh
+# Remove os-karamazov from an OPNsense firewall.
+#   sh /usr/local/share/karamazov/uninstall.sh          # keep data in /var/db/karamazov
+#   sh /usr/local/share/karamazov/uninstall.sh --purge  # also delete data, quarantine and the _karamazov account
+# The Karamazov settings in config.xml are left in place; they are ignored once the plugin is gone.
+set -eu
+
+PURGE=0
+LIST=/usr/local/share/karamazov/installed-files.txt
+
+case "${1:-}" in
+  "") ;;
+  --purge) PURGE=1 ;;
+  -h|--help) sed -n '2,5p' "$0"; exit 0 ;;
+  *) echo "Unknown option: $1" >&2; exit 2 ;;
+esac
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+note() { echo "==> $*"; }
+
+[ "$(uname -s)" = "FreeBSD" ] || die "run this on the OPNsense firewall (FreeBSD), not on $(uname -s)."
+[ "$(id -u)" -eq 0 ] || die "run as root."
+[ -f "${LIST}" ] || die "${LIST} not found; was os-karamazov installed with install.sh?"
+
+note "Stopping Karamazov services"
+if [ -x /usr/local/opnsense/scripts/OPNsense/Karamazov/karamazovctl.py ]; then
+  /usr/local/opnsense/scripts/OPNsense/Karamazov/karamazovctl.py stop all || true
+fi
+pfctl -a karamazov -F all >/dev/null 2>&1 || true
+
+note "Removing installed files"
+while IFS= read -r path; do
+  case "${path}" in
+    /usr/local/*|/var/db/karamazov/*) ;;
+    *) echo "skipping unexpected path ${path}" >&2; continue ;;
+  esac
+  case "${path}" in *..*) continue ;; esac
+  if [ -f "${path}" ] || [ -L "${path}" ]; then
+    rm -f -- "${path}"
+  fi
+done < "${LIST}"
+rm -f -- "${LIST}" /usr/local/share/karamazov/VERSION
+rm -rf -- /usr/local/libexec/karamazov /usr/local/etc/karamazov
+rm -f -- /usr/local/etc/suricata/conf.d/karamazov.yaml
+rmdir /usr/local/share/karamazov/yara /usr/local/share/karamazov 2>/dev/null || true
+if service suricata status >/dev/null 2>&1; then
+  note "Restarting Suricata without the Karamazov overrides"
+  configctl ids restart >/dev/null 2>&1 || true
+fi
+
+note "Reloading OPNsense"
+rm -f /var/lib/php/tmp/opnsense_menu_cache.xml /var/lib/php/tmp/opnsense_acl_cache.json
+service configd restart
+configctl filter reload >/dev/null 2>&1 || true
+
+if [ "${PURGE}" -eq 1 ]; then
+  note "Purging data and the _karamazov account"
+  rm -rf -- /var/db/karamazov /var/spool/karamazov /var/run/karamazov
+  pw user show _karamazov >/dev/null 2>&1 && pw userdel _karamazov
+  pw group show _karamazov >/dev/null 2>&1 && pw groupdel _karamazov
+fi
+
+echo "os-karamazov removed."

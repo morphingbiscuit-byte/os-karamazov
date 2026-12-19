@@ -1,0 +1,841 @@
+#!/usr/bin/env python3
+"""5-stage Active Antivirus pipeline scanner and Suricata filestore watcher."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import hashlib
+import ipaddress
+import json
+import logging
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import threading
+import time
+from typing import Any, Callable, Iterable
+
+from clamd_client import ClamAVClient
+from file_heuristics import analyze_bytes
+from quarantine import QuarantineVault
+
+try:
+    import tlsh as _tlsh_ext  # type: ignore[import-not-found]
+except ImportError:
+    _tlsh_ext = None
+
+try:
+    import yara as _yara_ext  # type: ignore[import-not-found]
+except ImportError:
+    _yara_ext = None
+
+LOGGER = logging.getLogger("karamazov-avd.scanner")
+
+DEFAULT_FILESTORE_DIR = "/var/spool/karamazov/filestore"
+DEFAULT_ENFORCER_SOCK = Path("/var/run/karamazov/enforcer.sock")
+DEFAULT_MAX_SCAN_BYTES = 25 * 1024 * 1024
+DEFAULT_TLSH_THRESHOLD = 35
+DEFAULT_YARA_TIMEOUT_SEC = 5
+MAX_YARA_TIMEOUT_SEC = 5  # Security invariant: the YARA stage never runs longer than 5 s
+MAX_CLAMD_TIMEOUT_SEC = 10  # Security invariant: the ClamAV stage never runs longer than 10 s
+DEFAULT_BLOCK_SCORE = 75
+MIN_BLOCK_SCORE = 60
+MAX_BLOCK_SCORE = 85  # keeps executable masquerade (score >= 85) always blocked
+DEFAULT_BAN_TTL_SEC = 900
+
+_EICAR_BYTES = (
+    b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR"
+    b"-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+)
+
+_SHA256_RE = re.compile(r"^[a-f0-9]{64}\Z")
+_REASON_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_.:-]")
+
+_DOC_TEST_NETS = (
+    ipaddress.ip_network("192.0.2.0/24"),
+    ipaddress.ip_network("198.51.100.0/24"),
+    ipaddress.ip_network("203.0.113.0/24"),
+    ipaddress.ip_network("2001:db8::/32"),
+)
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")  # NOSONAR (S1313) RFC special-use range, deliberately protected or blocked
+
+# Deterministic 256-byte Pearson permutation table for pure-Python TLSH fallback.
+_V_TABLE = tuple(((i * 167 + 13) ^ (i >> 2)) & 0xFF for i in range(256))
+
+
+def _pearson_triplet(b0: int, b1: int, b2: int, salt: int) -> int:
+    h = _V_TABLE[(b0 ^ salt) & 0xFF]
+    h = _V_TABLE[(h ^ b1) & 0xFF]
+    h = _V_TABLE[(h ^ b2) & 0xFF]
+    return h
+
+
+def _pure_python_tlsh(data: bytes) -> str:
+    """Compute a deterministic 72-char structural quartile digest (P1 + 70 hex)."""
+    n = len(data)
+    if n < 50:
+        return ""
+
+    buckets = [0] * 128
+    # Bound window work on large payloads while preserving deterministic sampling.
+    stride = 1 if n <= 262144 else max(1, (n - 4) // 262144)
+    view = memoryview(data)
+    checksum = 0
+    for i in range(0, n - 4, stride):
+        b0, b1, b2, b3, b4 = view[i], view[i + 1], view[i + 2], view[i + 3], view[i + 4]
+        checksum = _V_TABLE[(checksum ^ b0 ^ b4) & 0xFF]
+        buckets[_pearson_triplet(b0, b1, b2, 11) & 0x7F] += 1
+        buckets[_pearson_triplet(b0, b1, b3, 37) & 0x7F] += 1
+        buckets[_pearson_triplet(b0, b2, b3, 73) & 0x7F] += 1
+        buckets[_pearson_triplet(b0, b1, b4, 109) & 0x7F] += 1
+        buckets[_pearson_triplet(b0, b2, b4, 151) & 0x7F] += 1
+        buckets[_pearson_triplet(b0, b3, b4, 197) & 0x7F] += 1
+
+    sorted_counts = sorted(buckets)
+    q1 = sorted_counts[31]
+    q2 = sorted_counts[63]
+    q3 = sorted_counts[95]
+    if q3 == 0:
+        q3 = 1
+
+    lvalue = min(255, int(round(math.log2(max(n, 2)) * 12.0)))
+    q1_ratio = min(15, int((q1 * 15) / q3))
+    q2_ratio = min(15, int((q2 * 15) / q3))
+    q_byte = (q1_ratio << 4) | q2_ratio
+
+    body = bytearray(32)
+    for idx in range(32):
+        packed = 0
+        base = idx * 4
+        for j in range(4):
+            val = buckets[base + j]
+            if val <= q1:
+                code = 0
+            elif val <= q2:
+                code = 1
+            elif val <= q3:
+                code = 2
+            else:
+                code = 3
+            packed |= code << (j * 2)
+        body[idx] = packed
+
+    header = bytes((checksum, lvalue, q_byte))
+    return "P1" + header.hex().upper() + bytes(body).hex().upper()
+
+
+def _pure_python_tlsh_distance(h1: str, h2: str) -> int:
+    if len(h1) != 72 or len(h2) != 72 or h1[:2] != h2[:2]:
+        return 1000
+    try:
+        b1 = bytes.fromhex(h1[2:])
+        b2 = bytes.fromhex(h2[2:])
+    except ValueError:
+        return 1000
+
+    dist = 0
+    if b1[0] != b2[0]:
+        dist += 1
+    ldiff = abs(b1[1] - b2[1])
+    dist += ldiff if ldiff <= 1 else ldiff * 6
+
+    q1a, q2a = b1[2] >> 4, b1[2] & 0x0F
+    q1b, q2b = b2[2] >> 4, b2[2] & 0x0F
+    dist += abs(q1a - q1b) + abs(q2a - q2b)
+
+    for i in range(3, 35):
+        v1 = b1[i]
+        v2 = b2[i]
+        for shift in (0, 2, 4, 6):
+            c1 = (v1 >> shift) & 0x03
+            c2 = (v2 >> shift) & 0x03
+            d = abs(c1 - c2)
+            if d == 3:
+                dist += 6
+            else:
+                dist += d
+    return dist
+
+
+def compute_structural_tlsh(data: bytes) -> str:
+    """Compute structural TLSH hash via C extension when available or pure-Python fallback."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("data must be bytes-like")
+    buf = bytes(data)
+    if len(buf) < 50:
+        return ""
+    if _tlsh_ext is not None:
+        try:
+            digest = _tlsh_ext.hash(buf)
+            if isinstance(digest, str) and digest and digest != "TNULL":
+                return digest
+        except Exception:  # noqa: BLE001
+            pass
+    return _pure_python_tlsh(buf)
+
+
+def tlsh_distance(h1: str, h2: str) -> int:
+    """Compute structural distance between two TLSH-compatible digests."""
+    if not h1 or not h2:
+        return 1000
+    if h1.startswith("T1") and h2.startswith("T1") and _tlsh_ext is not None:
+        try:
+            return int(_tlsh_ext.diff(h1, h2))
+        except Exception:  # noqa: BLE001
+            pass
+    return _pure_python_tlsh_distance(h1, h2)
+
+
+@dataclass(frozen=True)
+class ScanVerdict:
+    malicious: bool
+    stage: str
+    signature: str
+    score: int
+    sha256: str
+    tlsh: str
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+def _normalize_tlsh_cache(
+    tlsh_cache: dict[str, str] | Iterable[str | tuple[str, str]] | None,
+) -> dict[str, str]:
+    if not tlsh_cache:
+        return {}
+    if isinstance(tlsh_cache, dict):
+        return {str(k).strip().upper(): str(v) for k, v in tlsh_cache.items() if k}
+    out: dict[str, str] = {}
+    for item in tlsh_cache:
+        if isinstance(item, tuple) and len(item) == 2:
+            h, sig = item
+            if h:
+                out[str(h).strip().upper()] = str(sig)
+        elif isinstance(item, str) and item:
+            out[item.strip().upper()] = "tlsh_variant_match"
+    return out
+
+
+class PipelineScanner:
+    """5-stage Active Antivirus scanner (SHA-256 -> TLSH -> Heuristics+ML -> YARA -> ClamAV)."""
+
+    def __init__(
+        self,
+        sha256_cache: Iterable[str] | None = None,
+        tlsh_cache: dict[str, str] | Iterable[str | tuple[str, str]] | None = None,
+        tlsh_threshold: int = DEFAULT_TLSH_THRESHOLD,
+        ml_gbdt_scorer: Callable[[list[float]], float] | None = None,
+        yara_rules_path: str | Path | None = None,
+        yara_scanner: Callable[[bytes], list[str]] | None = None,
+        clamd_client: ClamAVClient | None = None,
+        vt_hash_lookup: Callable[[str], dict[str, Any] | None] | None = None,
+        max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
+        yara_timeout_sec: int = DEFAULT_YARA_TIMEOUT_SEC,
+        block_score: int = DEFAULT_BLOCK_SCORE,
+    ) -> None:
+        self.sha256_cache: set[str] = {
+            h.strip().lower()
+            for h in (sha256_cache or ())
+            if isinstance(h, str) and _SHA256_RE.match(h.strip().lower())
+        }
+        self.tlsh_cache: dict[str, str] = _normalize_tlsh_cache(tlsh_cache)
+        self.tlsh_threshold = int(tlsh_threshold)
+        self.ml_gbdt_scorer = ml_gbdt_scorer
+        self.yara_scanner = yara_scanner
+        self.clamd_client = clamd_client
+        self.vt_hash_lookup = vt_hash_lookup
+        # AV invariant: 25 MiB scan cap holds even if a caller passes more.
+        self.max_scan_bytes = max(1, min(DEFAULT_MAX_SCAN_BYTES, int(max_scan_bytes)))
+        self.yara_timeout_sec = max(1, min(MAX_YARA_TIMEOUT_SEC, int(yara_timeout_sec)))
+        self.block_score = max(MIN_BLOCK_SCORE, min(MAX_BLOCK_SCORE, int(block_score)))
+        self._compiled_yara = self._load_yara_rules(yara_rules_path)
+
+    def _load_yara_rules(self, rules_path: str | Path | None) -> Any:
+        if rules_path is None or _yara_ext is None:
+            return None
+        path = Path(rules_path)
+        if not path.is_file():
+            LOGGER.warning("YARA rules file not found: %s", path)
+            return None
+        try:
+            _yara_ext.set_config(
+                max_strings_per_rule=20000,
+                max_match_data=51200,
+                stack_size=16384,
+            )
+            if path.suffix.lower() == ".yarc":
+                return _yara_ext.load(str(path))
+            return _yara_ext.compile(filepath=str(path))
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.error("Failed to load YARA rules %s: %s", path, exc)
+            return None
+
+    def _run_yara(self, data: bytes) -> list[str]:
+        matches: list[str] = []
+        if _EICAR_BYTES in data:
+            matches.append("Karamazov_EICAR_Test_File")
+        if self.yara_scanner is not None:
+            custom = self.yara_scanner(data)
+            for name in custom:
+                if name and name not in matches:
+                    matches.append(str(name))
+        if self._compiled_yara is not None:
+            try:
+                yara_hits = self._compiled_yara.match(data=data, timeout=self.yara_timeout_sec)
+                for hit in yara_hits:
+                    rule_name = getattr(hit, "rule", str(hit))
+                    if rule_name not in matches:
+                        matches.append(rule_name)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("YARA scan error: %s", exc)
+        return matches
+
+    def scan_bytes(
+        self,
+        data: bytes,
+        filename: str = "",
+        declared_mime: str = "",
+    ) -> ScanVerdict:
+        """Execute the 5-stage AV pipeline on an in-memory payload."""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("data must be bytes-like")
+        buf = bytes(data)
+        sha256_hex = hashlib.sha256(buf).hexdigest()
+
+        if len(buf) > self.max_scan_bytes:
+            return ScanVerdict(
+                malicious=False,
+                stage="skipped_oversize",
+                signature="",
+                score=0,
+                sha256=sha256_hex,
+                tlsh="",
+                details={"size_bytes": len(buf), "max_scan_bytes": self.max_scan_bytes},
+            )
+
+        # Stage 1: SHA-256 threat hash cache (<1 ms).
+        if sha256_hex in self.sha256_cache:
+            return ScanVerdict(
+                malicious=True,
+                stage="sha256",
+                signature=f"SHA256.{sha256_hex[:12]}",
+                score=100,
+                sha256=sha256_hex,
+                tlsh="",
+                details={"size_bytes": len(buf)},
+            )
+
+        # Stage 2: Structural TLSH fuzzy similarity hash.
+        tlsh_hash = compute_structural_tlsh(buf)
+        tlsh_suspicious_prox = 0.0
+        if tlsh_hash and self.tlsh_cache:
+            best_dist = 1000
+            best_sig = ""
+            best_hash = ""
+            for known_hash, sig in self.tlsh_cache.items():
+                dist = tlsh_distance(tlsh_hash, known_hash)
+                if dist < best_dist:
+                    best_dist = dist
+                    best_sig = sig
+                    best_hash = known_hash
+            if best_dist < 1000:
+                tlsh_suspicious_prox = max(0.0, min(1.0, (100.0 - best_dist) / 100.0))
+            if best_dist <= self.tlsh_threshold:
+                return ScanVerdict(
+                    malicious=True,
+                    stage="tlsh",
+                    signature=best_sig or f"TLSH.{best_hash[:12]}",
+                    score=95,
+                    sha256=sha256_hex,
+                    tlsh=tlsh_hash,
+                    details={"distance": best_dist, "matched_tlsh": best_hash},
+                )
+
+        # Stage 3: Deep static heuristics + optional karamazov-ml GBDT fusion.
+        report = analyze_bytes(buf, filename=filename, declared_mime=declared_mime)
+        features = list(report.features_16)
+        features[15] = tlsh_suspicious_prox
+        score = report.score
+        details: dict[str, Any] = {
+            "detected_type": report.detected_type,
+            "heuristic_score": report.score,
+            "heuristic_reasons": list(report.reasons),
+            "mime_mismatch": report.mime_mismatch,
+            "zip_bomb": report.zip_bomb,
+            "archive_depth": report.archive_depth,
+            "max_section_entropy": report.max_section_entropy,
+            "tlsh_suspicious_prox": round(tlsh_suspicious_prox, 4),
+        }
+
+        if self.ml_gbdt_scorer is not None:
+            ml_prob = max(0.0, min(1.0, float(self.ml_gbdt_scorer(features))))
+            details["ml_gbdt_prob"] = round(ml_prob, 4)
+            ml_score = int(round(ml_prob * 100.0))
+            if ml_prob >= 0.85:
+                score = min(100, max(score, ml_score))
+            elif ml_prob >= 0.70:
+                score = min(100, max(score, int(round(0.45 * score + 0.55 * ml_score))))
+
+        # Gray-zone (50..block_score-1) hash-only VT enrichment: passes ONLY sha256_hex, never raw bytes.
+        if 50 <= score < self.block_score and self.vt_hash_lookup is not None:
+            try:
+                vt_res = self.vt_hash_lookup(sha256_hex)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("VT hash lookup failed: %s", exc)
+                details["vt_error"] = str(exc)
+                vt_res = None
+            if isinstance(vt_res, dict):
+                details["vt"] = vt_res
+                positives = int(vt_res.get("positives") or 0)
+                if vt_res.get("malicious") is True or positives >= 3:
+                    score = max(score, 85)
+
+        if report.zip_bomb or score >= self.block_score:
+            sig_reason = report.reasons[0] if report.reasons else "static_heuristic"
+            return ScanVerdict(
+                malicious=True,
+                stage="heuristics",
+                signature=f"Heuristic.{sig_reason}",
+                score=score,
+                sha256=sha256_hex,
+                tlsh=tlsh_hash,
+                details=details,
+            )
+
+        # Stage 4: YARA behavioral and family scanner.
+        yara_matches = self._run_yara(buf)
+        if yara_matches:
+            details["yara_matches"] = yara_matches
+            return ScanVerdict(
+                malicious=True,
+                stage="yara",
+                signature=yara_matches[0],
+                score=max(score, 95),
+                sha256=sha256_hex,
+                tlsh=tlsh_hash,
+                details=details,
+            )
+
+        # Stage 5: ClamAV clamd zINSTREAM scan.
+        if self.clamd_client is not None:
+            clam_res = self.clamd_client.scan_bytes(buf)
+            if not clam_res.clean and clam_res.signature:
+                details["clamd_signature"] = clam_res.signature
+                return ScanVerdict(
+                    malicious=True,
+                    stage="clamav",
+                    signature=clam_res.signature,
+                    score=100,
+                    sha256=sha256_hex,
+                    tlsh=tlsh_hash,
+                    details=details,
+                )
+            if clam_res.error:
+                details["clamd_error"] = clam_res.error
+
+        return ScanVerdict(
+            malicious=False,
+            stage="clean",
+            signature="",
+            score=score,
+            sha256=sha256_hex,
+            tlsh=tlsh_hash,
+            details=details,
+        )
+
+
+def _is_external_ip(raw_ip: str) -> bool:
+    if not raw_ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if any(addr in doc for doc in _DOC_TEST_NETS):
+        return True
+    if addr.version == 4 and addr in _CGNAT_NET:
+        return False
+    return bool(
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
+
+
+def _sanitize_enforcer_reason(reason: str) -> str:
+    cleaned = _REASON_UNSAFE_RE.sub("_", reason).lstrip("-")[:64]
+    return cleaned or "karamazov_avd_match"
+
+
+def default_enforcer_sender(
+    payload: dict[str, Any],
+    sock_path: str | os.PathLike[str] = DEFAULT_ENFORCER_SOCK,
+    timeout_sec: float = 2.0,
+) -> dict[str, Any] | None:
+    """Send a newline-delimited JSON IPC command to karamazov-enforcer."""
+    if not hasattr(socket, "AF_UNIX"):
+        return None
+    path = Path(sock_path)
+    if not path.exists():
+        return None
+    raw_line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout_sec)
+            conn.connect(str(path))
+            conn.sendall(raw_line)
+            resp = conn.recv(4096)
+        if resp:
+            return json.loads(resp.decode("utf-8", errors="replace").splitlines()[0])
+    except (OSError, json.JSONDecodeError) as exc:
+        LOGGER.warning("Enforcer IPC error: %s", exc)
+    return None
+
+
+class FilestoreWatcher:
+    """Watch Suricata file-store v2 tmpfs directory, scan, quarantine, and notify enforcer."""
+
+    def __init__(
+        self,
+        filestore_dir: str | os.PathLike[str] = DEFAULT_FILESTORE_DIR,
+        scanner: PipelineScanner | None = None,
+        quarantine: QuarantineVault | None = None,
+        enforcer_sender: Callable[[dict[str, Any]], Any] | None = None,
+        max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
+        ban_ttl: int = DEFAULT_BAN_TTL_SEC,
+        allow_internal_ban: bool = False,
+    ) -> None:
+        self.filestore_dir = Path(filestore_dir)
+        self.scanner = scanner or PipelineScanner(max_scan_bytes=max_scan_bytes)
+        self.quarantine = quarantine
+        self.enforcer_sender = enforcer_sender
+        self.max_scan_bytes = max(1, min(DEFAULT_MAX_SCAN_BYTES, int(max_scan_bytes)))
+        self.ban_ttl = int(ban_ttl)
+        self.allow_internal_ban = bool(allow_internal_ban)
+
+    def _safe_read_regular(
+        self,
+        target_path: Path,
+        root_resolved: Path,
+        max_bytes: int,
+    ) -> tuple[bytes | None, str, int]:
+        """Safely read a bounded regular file inside root_resolved without following symlinks."""
+        if target_path.is_symlink():
+            return None, "symlink_rejected", 0
+        try:
+            parent_resolved = target_path.parent.resolve()
+        except OSError:
+            return None, "resolve_error", 0
+        if not parent_resolved.is_relative_to(root_resolved):
+            return None, "outside_filestore", 0
+
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(target_path, flags)
+        except OSError:
+            return None, "open_failed", 0
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
+                return None, "not_regular_file", 0
+            if st.st_size > max_bytes:
+                os.close(fd)
+                return None, "oversize", st.st_size
+            with os.fdopen(fd, "rb") as fh:
+                data = fh.read(max_bytes + 1)
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None, "read_failed", 0
+
+        if len(data) > max_bytes:
+            return None, "oversize", len(data)
+        return data, "", len(data)
+
+    def _load_sidecar_meta(self, file_path: Path, root_resolved: Path) -> dict[str, str]:
+        meta_path = Path(f"{file_path}.meta")
+        raw_bytes, err, _ = self._safe_read_regular(meta_path, root_resolved, 65536)
+        if err or raw_bytes is None:
+            return {}
+        try:
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            if raw.lstrip().startswith("{"):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return {str(k): str(v) for k, v in parsed.items() if v is not None}
+            out: dict[str, str] = {}
+            for line in raw.splitlines():
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    out[k.strip().lower().replace(" ", "_")] = v.strip()
+            return out
+        except json.JSONDecodeError:
+            return {}
+
+    def process_file(self, file_path: Path) -> ScanVerdict | None:
+        """Scan a single spooled file, quarantine/enforce if malicious, and clean spool."""
+        try:
+            root_resolved = self.filestore_dir.resolve()
+            in_root = file_path.parent.resolve().is_relative_to(root_resolved)
+        except OSError:
+            return None
+
+        if not in_root:
+            return None
+
+        meta_path = Path(f"{file_path}.meta")
+        if file_path.is_symlink():
+            try:
+                file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if meta_path.is_symlink() or meta_path.exists():
+                try:
+                    meta_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return None
+
+        if not file_path.is_file():
+            return None
+
+        meta = self._load_sidecar_meta(file_path, root_resolved)
+        try:
+            data, err, size_bytes = self._safe_read_regular(
+                file_path,
+                root_resolved,
+                self.max_scan_bytes,
+            )
+            if err == "oversize":
+                return ScanVerdict(
+                    malicious=False,
+                    stage="skipped_oversize",
+                    signature="",
+                    score=0,
+                    sha256="",
+                    tlsh="",
+                    details={"size_bytes": size_bytes, "max_scan_bytes": self.max_scan_bytes},
+                )
+            if err or data is None:
+                return None
+
+            filename = meta.get("filename", file_path.name)
+            declared_mime = meta.get("mimetype", meta.get("content_type", ""))
+            src_ip = meta.get("src_ip", "")
+            dst_ip = meta.get("dst_ip", "")
+
+            verdict = self.scanner.scan_bytes(
+                data,
+                filename=filename,
+                declared_mime=declared_mime,
+            )
+
+            if verdict.malicious:
+                if self.quarantine is not None:
+                    self.quarantine.quarantine_bytes(
+                        data,
+                        filename=filename,
+                        reason=verdict.signature,
+                        stage=verdict.stage,
+                        score=verdict.score,
+                        src_ip=src_ip,
+                        dst_ip=dst_ip,
+                    )
+                if self.enforcer_sender is not None:
+                    kill_ip = src_ip or dst_ip
+                    if kill_ip:
+                        self.enforcer_sender({"action": "kill_state", "ip": kill_ip})
+                    ban_ip: str | None = None
+                    allow_int = False
+                    if _is_external_ip(dst_ip):
+                        ban_ip = dst_ip
+                    elif _is_external_ip(src_ip):
+                        ban_ip = src_ip
+                    elif self.allow_internal_ban and (src_ip or dst_ip):
+                        ban_ip = src_ip or dst_ip
+                        allow_int = True
+                    if ban_ip:
+                        self.enforcer_sender({
+                            "action": "ban",
+                            "ip": ban_ip,
+                            "ttl": self.ban_ttl,
+                            "reason": _sanitize_enforcer_reason(f"av_{verdict.stage}_{verdict.signature}"),
+                            "allow_internal": allow_int,
+                        })
+            return verdict
+        finally:
+            try:
+                file_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                meta_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def scan_once(self) -> list[ScanVerdict]:
+        """Scan all currently spooled files in filestore_dir (including 2-char fanout subdirs)."""
+        if not self.filestore_dir.exists() or self.filestore_dir.is_symlink():
+            return []
+        root_resolved = self.filestore_dir.resolve()
+        verdicts: list[ScanVerdict] = []
+        candidates: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(self.filestore_dir, followlinks=False):
+            dp = Path(dirpath)
+            dirnames[:] = sorted(d for d in dirnames if not (dp / d).is_symlink())
+            for fname in sorted(filenames):
+                if fname.endswith((".meta", ".tmp")):
+                    continue
+                entry = dp / fname
+                if entry.is_symlink():
+                    try:
+                        entry.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    continue
+                try:
+                    if not entry.parent.resolve().is_relative_to(root_resolved):
+                        continue
+                except OSError:
+                    continue
+                candidates.append(entry)
+
+        for file_path in candidates:
+            verdict = self.process_file(file_path)
+            if verdict is not None:
+                verdicts.append(verdict)
+        return verdicts
+
+    def watch(
+        self,
+        stop_event: threading.Event | None = None,
+        poll_interval: float = 0.2,
+    ) -> None:
+        """Continuously poll filestore_dir until stop_event is set."""
+        while stop_event is None or not stop_event.is_set():
+            self.scan_once()
+            if stop_event is not None:
+                stop_event.wait(poll_interval)
+            else:
+                time.sleep(poll_interval)
+
+
+DEFAULT_AVD_CONFIG = Path("/usr/local/etc/karamazov/avd.json")
+
+
+def load_avd_config(config_path: Path) -> dict[str, Any]:
+    """Load AV daemon JSON configuration safely."""
+    if not config_path.is_file():
+        return {}
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, json.JSONDecodeError) as exc:
+        LOGGER.warning("Failed to parse %s (%s); using defaults", config_path, exc)
+        return {}
+
+
+def _cfg_int(cfg: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    """Read an int from avd.json, falling back to default and clamping to [lo, hi]."""
+    try:
+        value = int(cfg.get(key, default))
+    except (TypeError, ValueError):
+        value = default
+    return max(lo, min(hi, value))
+
+
+def build_scanner_from_config(cfg: dict[str, Any]) -> PipelineScanner:
+    """Build a PipelineScanner configured from avd.json fields."""
+    max_scan_bytes = int(cfg.get("max_scan_bytes", DEFAULT_MAX_SCAN_BYTES))
+    clamd_timeout = float(_cfg_int(cfg, "clamd_timeout_sec", MAX_CLAMD_TIMEOUT_SEC, 1, MAX_CLAMD_TIMEOUT_SEC))
+    yara_path: str | None = None
+    if cfg.get("yara_enabled", True):
+        candidate_yarc = Path(str(cfg.get("yara_compiled_path", "/var/db/karamazov/feeds/karamazov-compiled.yarc")))
+        if candidate_yarc.is_file():
+            yara_path = str(candidate_yarc)
+
+    clamd_client: ClamAVClient | None = None
+    if cfg.get("clamav_enabled", True):
+        if str(cfg.get("clamd_mode", "local")) == "remote" and str(cfg.get("clamd_host", "")).strip():
+            clamd_client = ClamAVClient(
+                tcp_host=str(cfg["clamd_host"]).strip(),
+                tcp_port=int(cfg.get("clamd_port", 3310)),
+                max_bytes=max_scan_bytes,
+                timeout=clamd_timeout,
+            )
+        else:
+            clamd_client = ClamAVClient(
+                unix_socket=str(cfg.get("clamd_socket", "/var/run/clamav/clamd.sock")),
+                max_bytes=max_scan_bytes,
+                timeout=clamd_timeout,
+            )
+
+    return PipelineScanner(
+        yara_rules_path=yara_path,
+        clamd_client=clamd_client,
+        max_scan_bytes=max_scan_bytes,
+        yara_timeout_sec=_cfg_int(cfg, "yara_timeout_sec", DEFAULT_YARA_TIMEOUT_SEC, 1, MAX_YARA_TIMEOUT_SEC),
+        block_score=_cfg_int(cfg, "block_score", DEFAULT_BLOCK_SCORE, MIN_BLOCK_SCORE, MAX_BLOCK_SCORE),
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for karamazov-avd filestore watcher daemon."""
+    parser = argparse.ArgumentParser(description="Karamazov NGFW 5-stage Active AV daemon")
+    parser.add_argument("--config", default=str(DEFAULT_AVD_CONFIG))
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    )
+    cfg = load_avd_config(Path(args.config))
+    max_scan_bytes = cfg.get("max_scan_bytes", DEFAULT_MAX_SCAN_BYTES)
+    if type(max_scan_bytes) is not int or not 1 <= max_scan_bytes <= DEFAULT_MAX_SCAN_BYTES:
+        LOGGER.error("max_scan_bytes must be a positive integer at most %d", DEFAULT_MAX_SCAN_BYTES)
+        return 1
+    scanner = build_scanner_from_config(cfg)
+    quarantine = QuarantineVault(
+        vault_dir=str(cfg.get("quarantine_dir", "/var/db/karamazov/quarantine")),
+        max_vault_bytes=int(cfg.get("quarantine_max_bytes", 500 * 1024 * 1024)),
+    )
+    watcher = FilestoreWatcher(
+        filestore_dir=str(cfg.get("filestore_dir", DEFAULT_FILESTORE_DIR)),
+        scanner=scanner,
+        quarantine=quarantine,
+        enforcer_sender=default_enforcer_sender,
+        max_scan_bytes=max_scan_bytes,
+        ban_ttl=_cfg_int(cfg, "ban_ttl", DEFAULT_BAN_TTL_SEC, 60, 86400),
+        allow_internal_ban=cfg.get("allow_internal_ban", False) is True,
+    )
+
+    if args.once:
+        watcher.scan_once()
+        return 0
+
+    stop_event = threading.Event()
+
+    def _handle_sig(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    signal.signal(signal.SIGINT, _handle_sig)
+    signal.signal(signal.SIGTERM, _handle_sig)
+    watcher.watch(stop_event=stop_event)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

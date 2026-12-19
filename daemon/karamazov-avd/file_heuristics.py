@@ -1,0 +1,807 @@
+#!/usr/bin/env python3
+"""Pure-Python static file heuristics and zero-extraction archive bomb guard."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+import io
+import math
+import re
+import struct
+import zipfile
+import zlib
+
+MAX_HEURISTIC_BYTES = 25 * 1024 * 1024
+MAX_PE_SECTIONS = 96
+MAX_ELF_SECTIONS = 128
+MAX_ARCHIVE_DEPTH = 3
+MAX_ARCHIVE_RATIO = 100.0
+MAX_SINGLE_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024
+MAX_GZIP_PROBE_CHUNK = 64 * 1024
+MAX_GZIP_PROBE_TOTAL = 64 * 1024 * 1024
+MAX_NESTED_ZIP_PROBE_BYTES = 2 * 1024 * 1024
+MAX_NESTED_ZIP_PROBES = 64
+MAX_NESTED_ZIP_CUMULATIVE_BYTES = 16 * 1024 * 1024
+
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00"
+_ONENOTE_MAGIC = b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d\xae\xb1\x53\x78\xd0\x29\x96\xd3"
+
+_SUSPICIOUS_PE_IMPORTS = (
+    b"VirtualAllocEx",
+    b"WriteProcessMemory",
+    b"CreateRemoteThread",
+    b"NtUnmapViewOfSection",
+    b"IsDebuggerPresent",
+    b"CryptEncrypt",
+    b"WinHttpOpen",
+    b"URLDownloadToFile",
+)
+
+_SYSCALL_PE_IMPORTS = (
+    b"NtAllocateVirtualMemory",
+    b"NtWriteVirtualMemory",
+    b"NtCreateThreadEx",
+    b"NtProtectVirtualMemory",
+)
+
+_PACKED_SECTION_NAMES = frozenset({
+    "UPX0",
+    "UPX1",
+    "UPX2",
+    ".aspack",
+    ".adata",
+    ".nsp0",
+    ".nsp1",
+    ".vmp0",
+    ".vmp1",
+    ".themida",
+    ".packed",
+    "petite",
+    ".enigma",
+})
+
+_MACRO_MARKERS = (
+    b"vbaProject.bin",
+    b"Macros/",
+    b"_VBA_PROJECT",
+    b"AutoOpen",
+    b"Document_Open",
+    b"Workbook_Open",
+    b"Auto_Open",
+)
+
+_PDF_ACTION_RE = re.compile(
+    rb"/(?:JavaScript|JS|Launch|OpenAction|AA|EmbeddedFile|RichMedia)(?![A-Za-z0-9_])"
+)
+
+_SCRIPT_OBFUSCATION_PATTERNS = (
+    re.compile(rb"(?i)-e(?:ncodedcommand|nc)?\s+[A-Za-z0-9+/=]{16,}"),
+    re.compile(rb"(?i)\b(?:IEX|Invoke-Expression)\b"),
+    re.compile(rb"(?i)\bDownloadString\s*\("),
+    re.compile(rb"(?i)\bFromBase64String\s*\("),
+    re.compile(rb"(?i)-WindowStyle\s+Hidden\b"),
+    re.compile(rb"(?i)\beval\s*\(\s*base64_decode\s*\("),
+    re.compile(rb"(?i)/dev/tcp/[0-9a-zA-Z.-]+/\d+"),
+    re.compile(rb"(?i)\b(?:WScript\.Shell|ActiveXObject)\b"),
+    re.compile(rb"(?i)\beval\s*\(\s*atob\s*\("),
+)
+
+_PS_ENCODED_CMD_RE = re.compile(rb"(?i)-e(?:ncodedcommand|nc)\s+[A-Za-z0-9+/=]{16,}")
+_PS_DOWNLOAD_STR_RE = re.compile(rb"(?i)\bDownloadString\s*\(")
+_PS_IEX_RE = re.compile(rb"(?i)\b(?:IEX|Invoke-Expression)\b")
+_VBS_WSH_RE = re.compile(rb"(?i)\bWScript\.Shell\b")
+_VBS_EXEC_CTX_RE = re.compile(rb"(?i)(?:\.(?:Run|Exec)\b|powershell|cmd\.exe|mshta|XMLHTTP|ADODB\.Stream|-enc\b)")
+
+_WEBSHELL_PATTERNS = (
+    re.compile(rb"(?i)<\?(?:php|=)?(?:[^<\x00]|<(?![?%])){0,512}\b(?:system|shell_exec|passthru|proc_open|exec|eval|assert)\s*\(\s*\$(?:_GET|_POST|_REQUEST|_COOKIE|GLOBALS)"),
+    re.compile(rb"(?i)<\?(?:php|=)?(?:[^<\x00]|<(?![?%])){0,512}(?:eval|assert)\s*\(\s*(?:base64_decode|gzinflate|str_rot13)\s*\("),
+    re.compile(rb"(?i)<%(?:[^<\x00]|<(?![?%])){0,512}\b(?:eval|execute)(?:\s*\(|\s+)request\s*\("),
+    re.compile(rb"(?i)(?:Runtime\.getRuntime\(\)\.exec|new\s+ProcessBuilder)\s*\([^\x00;]{0,256}request\.getParameter\s*\("),
+)
+
+_HTA_SMUGGLE_RE = re.compile(rb"(?i)<hta:application\b")
+_ISO_SMUGGLE_RE = re.compile(rb"(?i)\.(?:exe|dll|lnk|hta|ps1|vbs|bat|scr)\b")
+
+_CLAIMED_BENIGN_EXTENSIONS = frozenset({
+    ".pdf",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".bmp",
+    ".webp",
+    ".docx",
+    ".xlsx",
+    ".pptx",
+    ".txt",
+    ".csv",
+})
+
+_EXECUTABLE_MASQUERADE_EXTENSIONS = frozenset({
+    ".pdf",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".gif",
+    ".bmp",
+    ".webp",
+    ".doc",
+    ".docx",
+    ".xls",
+    ".xlsx",
+    ".ppt",
+    ".pptx",
+    ".rtf",
+    ".txt",
+    ".csv",
+})
+
+_ACTIVE_TYPES = frozenset({"pe", "elf", "lnk", "script", "php", "hta", "iso"})
+_DANGEROUS_ARCHIVE_EXTS = (".exe", ".dll", ".scr", ".lnk", ".hta", ".ps1", ".vbs", ".bat")
+
+
+@dataclass
+class FileHeuristicReport:
+    score: int
+    reasons: list[str] = field(default_factory=list)
+    detected_type: str = "unknown"
+    mime_mismatch: bool = False
+    zip_bomb: bool = False
+    archive_depth: int = 0
+    max_section_entropy: float = 0.0
+    features_16: list[float] = field(default_factory=lambda: [0.0] * 16)
+
+
+def shannon_entropy(data: bytes) -> float:
+    """Compute Shannon entropy in bits/byte over [0.0, 8.0]."""
+    total = len(data)
+    if total == 0:
+        return 0.0
+    entropy = 0.0
+    inv_total = 1.0 / float(total)
+    counts = Counter(data).values() if total > 8192 else (data.count(b) for b in range(256))
+    for cnt in counts:
+        if cnt:
+            p = cnt * inv_total
+            entropy -= p * math.log2(p)
+    return entropy
+
+
+def _chunk_max_entropy(data: bytes, chunk_size: int = 4096) -> float:
+    if not data:
+        return 0.0
+    if len(data) <= chunk_size:
+        return shannon_entropy(data)
+    max_ent = 0.0
+    for off in range(0, len(data), chunk_size):
+        ent = shannon_entropy(data[off : off + chunk_size])
+        if ent > max_ent:
+            max_ent = ent
+    return max_ent
+
+
+def _detect_magic_type(data: bytes, filename: str = "") -> str:
+    if not data:
+        return "empty"
+    if data.startswith(b"MZ"):
+        if len(data) >= 64:
+            e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+            has_pe_hdr = e_lfanew + 4 <= len(data) and data[e_lfanew : e_lfanew + 4] == b"PE\x00\x00"
+            if has_pe_hdr or not _looks_textual(data[:64]):
+                return "pe"
+    if data.startswith(b"\x7fELF"):
+        return "elf"
+    if data.startswith(_LNK_MAGIC):
+        return "lnk"
+    if data.startswith(_OLE2_MAGIC):
+        return "ole2"
+    if data.startswith(_ONENOTE_MAGIC):
+        return "onenote"
+    if data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "zip"
+    if data.startswith(b"\x1f\x8b"):
+        return "gzip"
+    if len(data) > 0x8006 and data[0x8001:0x8006] == b"CD001":
+        return "iso"
+    head = data[:1024]
+    head_lstrip = head.lstrip()
+    if head_lstrip.startswith(b"%PDF-") or b"%PDF-" in head:
+        return "pdf"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    head_lower = head_lstrip.lower()
+    if _HTA_SMUGGLE_RE.search(head):
+        return "hta"
+    if head_lower.startswith(b"<?php") or b"<?php" in head_lower:
+        return "php"
+    if b"<%" in head and (
+        b"request(" in head_lower
+        or b"getruntime()" in head_lower
+        or b"wscript.shell" in head_lower
+        or b"processbuilder" in head_lower
+    ):
+        return "script"
+    if head_lstrip.startswith(b"#!") or b"<script" in head_lower:
+        return "script"
+    ext = _extract_extension(filename)
+    if ext in (".php", ".phtml") and _looks_textual(head):
+        return "php"
+    if ext in (".ps1", ".vbs", ".bat", ".cmd", ".sh", ".asp", ".aspx", ".jsp") and _looks_textual(head):
+        return "script"
+    if _looks_textual(head):
+        return "text"
+    return "binary"
+
+
+def _extract_extension(filename: str) -> str:
+    if not filename:
+        return ""
+    base = filename.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    dot = base.rfind(".")
+    if dot <= 0:
+        return ""
+    return base[dot:]
+
+
+def _looks_textual(sample: bytes) -> bool:
+    if not sample:
+        return True
+    bad = sum(1 for b in sample if b < 9 or (13 < b < 32) or b == 127)
+    return (bad / len(sample)) < 0.05
+
+
+def _check_mime_mismatch(detected_type: str, filename: str, declared_mime: str) -> bool:
+    if detected_type not in _ACTIVE_TYPES:
+        return False
+    mime_base = declared_mime.split(";", 1)[0].strip().lower()
+    if mime_base.startswith("image/") or mime_base.startswith("text/") or mime_base == "application/pdf":
+        return True
+    ext = _extract_extension(filename)
+    if ext in _CLAIMED_BENIGN_EXTENSIONS:
+        return True
+    return False
+
+
+def _is_executable_masquerade(detected_type: str, filename: str, declared_mime: str) -> bool:
+    """Return True when a PE/ELF binary masquerades as a document, image, or text payload."""
+    if detected_type not in ("pe", "elf"):
+        return False
+    ext = _extract_extension(filename)
+    if ext in _EXECUTABLE_MASQUERADE_EXTENSIONS:
+        return True
+    mime_base = declared_mime.split(";", 1)[0].strip().lower()
+    if (
+        mime_base == "application/pdf"
+        or mime_base in ("application/msword", "application/vnd.ms-excel", "application/vnd.ms-powerpoint", "application/rtf")
+        or mime_base.startswith("application/vnd.openxmlformats-officedocument.")
+        or mime_base.startswith("image/")
+        or mime_base.startswith("text/")
+    ):
+        return True
+    return False
+
+
+def _parse_pe_metrics(data: bytes) -> dict[str, float | int | bool]:
+    res: dict[str, float | int | bool] = {
+        "max_section_entropy": 0.0,
+        "overlay_ratio": 0.0,
+        "resource_entropy": 0.0,
+        "writable_exec_sections": 0,
+        "packed_name": False,
+        "timestamp_anomaly": False,
+        "parsed_sections": 0,
+    }
+    if len(data) < 64 or not data.startswith(b"MZ"):
+        return res
+
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew > len(data) - 24 or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        res["max_section_entropy"] = _chunk_max_entropy(data)
+        return res
+
+    (
+        _machine,
+        num_sections,
+        timestamp,
+        _sym_ptr,
+        _num_syms,
+        opt_size,
+        _chars,
+    ) = struct.unpack_from("<HHIIIHH", data, e_lfanew + 4)
+
+    if timestamp == 0 or timestamp < 0x28000000 or timestamp > 0x7A000000:
+        res["timestamp_anomaly"] = True
+
+    sec_table_off = e_lfanew + 24 + opt_size
+    if num_sections == 0 or sec_table_off + 40 > len(data):
+        res["max_section_entropy"] = _chunk_max_entropy(data)
+        return res
+
+    bounded_sections = min(num_sections, MAX_PE_SECTIONS)
+    max_raw_end = 0
+    max_ent = 0.0
+    rsrc_ent = 0.0
+    w_exec = 0
+    packed = False
+    parsed = 0
+    seen_ranges: set[tuple[int, int]] = set()
+    hashed_bytes = 0
+
+    for i in range(bounded_sections):
+        off = sec_table_off + i * 40
+        if off + 40 > len(data):
+            break
+        raw_name, _vsize, _vaddr, raw_size, raw_ptr, _rp, _rl, _nr, _nl, chars = (
+            struct.unpack_from("<8sIIIIIIHHI", data, off)
+        )
+        parsed += 1
+        sec_name = raw_name.split(b"\x00", 1)[0].decode("ascii", errors="ignore")
+        if sec_name in _PACKED_SECTION_NAMES or sec_name.upper().startswith("UPX"):
+            packed = True
+        if (chars & 0x80000000) and (chars & 0x20000000):
+            w_exec += 1
+        if raw_size > 0 and raw_ptr < len(data):
+            end = min(len(data), raw_ptr + raw_size)
+            if end > max_raw_end:
+                max_raw_end = end
+            if (raw_ptr, end) in seen_ranges:
+                continue
+            budget_rem = MAX_HEURISTIC_BYTES - hashed_bytes
+            if budget_rem <= 0:
+                break
+            slice_end = min(end, raw_ptr + budget_rem)
+            seen_ranges.add((raw_ptr, slice_end))
+            hashed_bytes += slice_end - raw_ptr
+            ent = shannon_entropy(data[raw_ptr:slice_end])
+            if ent > max_ent:
+                max_ent = ent
+            if sec_name == ".rsrc" and ent > rsrc_ent:
+                rsrc_ent = ent
+
+    if parsed == 0:
+        max_ent = _chunk_max_entropy(data)
+    if max_raw_end > 0 and max_raw_end < len(data):
+        res["overlay_ratio"] = (len(data) - max_raw_end) / float(len(data))
+
+    res["max_section_entropy"] = max_ent
+    res["resource_entropy"] = rsrc_ent
+    res["writable_exec_sections"] = w_exec
+    res["packed_name"] = packed
+    res["parsed_sections"] = parsed
+    return res
+
+
+def _parse_elf_metrics(data: bytes) -> dict[str, float | int | bool]:
+    res: dict[str, float | int | bool] = {
+        "max_section_entropy": 0.0,
+        "overlay_ratio": 0.0,
+        "writable_exec_sections": 0,
+        "parsed_sections": 0,
+    }
+    if len(data) < 52 or not data.startswith(b"\x7fELF"):
+        return res
+
+    ei_class = data[4]
+    ei_data = data[5]
+    endian = "<" if ei_data == 1 else ">" if ei_data == 2 else ""
+    if not endian or ei_class not in (1, 2):
+        res["max_section_entropy"] = _chunk_max_entropy(data)
+        return res
+
+    if ei_class == 1:
+        if len(data) < 52:
+            res["max_section_entropy"] = _chunk_max_entropy(data)
+            return res
+        shoff = struct.unpack_from(f"{endian}I", data, 32)[0]
+        shentsize, shnum = struct.unpack_from(f"{endian}HH", data, 46)
+        hdr_fmt = f"{endian}IIIIIIIIII"
+        min_ent = 40
+    else:
+        if len(data) < 64:
+            res["max_section_entropy"] = _chunk_max_entropy(data)
+            return res
+        shoff = struct.unpack_from(f"{endian}Q", data, 40)[0]
+        shentsize, shnum = struct.unpack_from(f"{endian}HH", data, 58)
+        hdr_fmt = f"{endian}IIQQQQIIQQ"
+        min_ent = 64
+
+    if shoff == 0 or shnum == 0 or shentsize < min_ent or shoff + shentsize > len(data):
+        res["max_section_entropy"] = _chunk_max_entropy(data)
+        return res
+
+    max_ent = 0.0
+    max_end = 0
+    w_exec = 0
+    parsed = 0
+    seen_ranges: set[tuple[int, int]] = set()
+    hashed_bytes = 0
+    for i in range(min(shnum, MAX_ELF_SECTIONS)):
+        off = shoff + i * shentsize
+        if off + min_ent > len(data):
+            break
+        fields = struct.unpack_from(hdr_fmt, data, off)
+        sh_type = fields[1]
+        sh_flags = fields[2]
+        sh_offset = fields[4]
+        sh_size = fields[5]
+        parsed += 1
+        if (sh_flags & 0x1) and (sh_flags & 0x4):
+            w_exec += 1
+        if sh_type != 8 and sh_size > 0 and sh_offset < len(data):
+            end = min(len(data), sh_offset + sh_size)
+            if end > max_end:
+                max_end = end
+            if (sh_offset, end) in seen_ranges:
+                continue
+            budget_rem = MAX_HEURISTIC_BYTES - hashed_bytes
+            if budget_rem <= 0:
+                break
+            slice_end = min(end, sh_offset + budget_rem)
+            seen_ranges.add((sh_offset, slice_end))
+            hashed_bytes += slice_end - sh_offset
+            ent = shannon_entropy(data[sh_offset:slice_end])
+            if ent > max_ent:
+                max_ent = ent
+
+    if parsed == 0:
+        max_ent = _chunk_max_entropy(data)
+    if max_end > 0 and max_end < len(data):
+        res["overlay_ratio"] = (len(data) - max_end) / float(len(data))
+    res["max_section_entropy"] = max_ent
+    res["writable_exec_sections"] = w_exec
+    res["parsed_sections"] = parsed
+    return res
+
+
+def _probe_zip_stream_for_nested(
+    raw_zip: bytes,
+    info: zipfile.ZipInfo,
+    depth: int,
+    state: dict[str, object],
+) -> None:
+    """Bounded in-memory probe of a ZIP entry for nested ZIPs without disk I/O or full unpack."""
+    visited = state["visited_offsets"]
+    assert isinstance(visited, set)
+    visit_key = (depth, int(info.header_offset))
+    if visit_key in visited:
+        return
+    visited.add(visit_key)
+
+    probe_count = int(state["probe_count"])
+    probe_bytes = int(state["probe_bytes"])
+    if probe_count >= MAX_NESTED_ZIP_PROBES or probe_bytes >= MAX_NESTED_ZIP_CUMULATIVE_BYTES:
+        return
+
+    if info.compress_size <= 0 or info.compress_size > MAX_NESTED_ZIP_PROBE_BYTES:
+        return
+    if info.header_offset < 0 or info.header_offset + 30 > len(raw_zip):
+        return
+    if raw_zip[info.header_offset : info.header_offset + 4] != b"PK\x03\x04":
+        return
+
+    fname_len, extra_len = struct.unpack_from("<HH", raw_zip, info.header_offset + 26)
+    data_start = info.header_offset + 30 + fname_len + extra_len
+    data_end = min(len(raw_zip), data_start + info.compress_size)
+    if data_start >= data_end:
+        return
+    comp_slice = raw_zip[data_start:data_end]
+
+    remaining_budget = min(
+        MAX_NESTED_ZIP_PROBE_BYTES,
+        MAX_NESTED_ZIP_CUMULATIVE_BYTES - probe_bytes,
+    )
+    if remaining_budget <= 0:
+        return
+
+    state["probe_count"] = probe_count + 1
+    nested_bytes = b""
+    if info.compress_type == zipfile.ZIP_STORED:
+        nested_bytes = comp_slice[:remaining_budget]
+    elif info.compress_type == zipfile.ZIP_DEFLATED:
+        try:
+            decomp = zlib.decompressobj(-zlib.MAX_WBITS)
+            nested_bytes = decomp.decompress(comp_slice, max_length=remaining_budget)
+            if decomp.unconsumed_tail and info.file_size > max(len(comp_slice), 1) * MAX_ARCHIVE_RATIO:
+                state["zip_bomb"] = True
+        except zlib.error:
+            return
+    else:
+        return
+
+    state["probe_bytes"] = probe_bytes + len(nested_bytes)
+    if nested_bytes.startswith((b"PK\x03\x04", b"PK\x05\x06")):
+        _inspect_zip_bytes(nested_bytes, depth + 1, state)
+
+
+def _inspect_zip_bytes(data: bytes, depth: int, state: dict[str, object]) -> None:
+    if depth > int(state["max_depth"]):
+        state["max_depth"] = depth
+    if depth > MAX_ARCHIVE_DEPTH:
+        state["nested_bomb"] = True
+        return
+    if depth >= 6:
+        return
+
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data), "r")
+    except (zipfile.BadZipFile, OSError, struct.error, ValueError, EOFError):
+        return
+
+    with zf:
+        infos = zf.infolist()
+        total_uncomp = 0
+        total_comp = 0
+        for info in infos:
+            fname = info.filename
+            fname_lower = fname.lower()
+            if "vbaproject.bin" in fname_lower or "macros/" in fname_lower or "_vba_project" in fname_lower:
+                state["has_macro"] = True
+            if fname_lower.endswith(_DANGEROUS_ARCHIVE_EXTS):
+                state["dangerous_member"] = True
+
+            if info.file_size < 0 or info.compress_size < 0:
+                state["zip_bomb"] = True
+                continue
+            if info.file_size > MAX_SINGLE_ARCHIVE_ENTRY_BYTES:
+                state["zip_bomb"] = True
+            total_uncomp += info.file_size
+            total_comp += max(info.compress_size, 1)
+
+            if fname_lower.endswith((".zip", ".jar", ".docx", ".xlsx", ".xlsm")) or info.compress_type == zipfile.ZIP_STORED:
+                _probe_zip_stream_for_nested(data, info, depth, state)
+
+        container_len = max(len(data), 1)
+        ratio_container = total_uncomp / float(container_len)
+        ratio_entries = total_uncomp / float(max(total_comp, 1))
+        ratio = max(ratio_container, ratio_entries)
+        if ratio > float(state["max_ratio"]):
+            state["max_ratio"] = ratio
+        if ratio > MAX_ARCHIVE_RATIO:
+            state["zip_bomb"] = True
+
+
+def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
+    """Safely probe GZIP ratio > 100:1 without allocating large output buffers."""
+    comp_len = max(len(data), 1)
+    isize_ratio = 0.0
+    if len(data) >= 18:
+        isize = struct.unpack_from("<I", data, len(data) - 4)[0]
+        isize_ratio = isize / float(comp_len)
+        if isize_ratio > MAX_ARCHIVE_RATIO:
+            return True, isize_ratio
+
+    probe_cap = min(comp_len * 101 + 1024, MAX_GZIP_PROBE_TOTAL)
+    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    total_out = 0
+    pending = data
+    try:
+        while pending and total_out < probe_cap:
+            chunk = decomp.decompress(pending, max_length=MAX_GZIP_PROBE_CHUNK)
+            total_out += len(chunk)
+            if total_out / float(comp_len) > MAX_ARCHIVE_RATIO:
+                return True, total_out / float(comp_len)
+            pending = decomp.unconsumed_tail
+            if not chunk and pending:
+                break
+        if total_out == 0:
+            tail = decomp.flush(MAX_GZIP_PROBE_CHUNK)
+            total_out += len(tail)
+    except zlib.error:
+        return (isize_ratio > MAX_ARCHIVE_RATIO), isize_ratio
+
+    ratio = max(isize_ratio, total_out / float(comp_len))
+    return (ratio > MAX_ARCHIVE_RATIO), ratio
+
+
+def analyze_bytes(
+    data: bytes,
+    filename: str = "",
+    declared_mime: str = "",
+) -> FileHeuristicReport:
+    """Run zero-extraction static heuristics and produce a 16-float feature vector."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError("data must be bytes-like")
+    buf = bytes(data)
+    if len(buf) > MAX_HEURISTIC_BYTES:
+        return FileHeuristicReport(
+            score=0,
+            reasons=["exceeds_max_heuristic_bytes"],
+            detected_type="oversized",
+            features_16=[0.0] * 16,
+        )
+    if not buf:
+        return FileHeuristicReport(
+            score=0,
+            reasons=[],
+            detected_type="empty",
+            features_16=[0.0] * 16,
+        )
+
+    reasons: list[str] = []
+    score = 0
+
+    detected_type = _detect_magic_type(buf, filename=filename)
+    overall_ent = shannon_entropy(buf)
+    exec_masquerade = _is_executable_masquerade(detected_type, filename, declared_mime)
+    mime_mismatch = exec_masquerade or _check_mime_mismatch(detected_type, filename, declared_mime)
+    if exec_masquerade:
+        reasons.append("mime_extension_masquerade")
+        reasons.append("executable_masquerade")
+        score = max(score, 85)
+    elif mime_mismatch:
+        reasons.append("mime_extension_masquerade")
+        score += 38
+
+    max_sec_ent = overall_ent
+    overlay_ratio = 0.0
+    resource_ent = 0.0
+    w_exec_sections = 0
+    packed_name = False
+    ts_anomaly = False
+    susp_import_hits = 0
+
+    if detected_type == "pe":
+        pe = _parse_pe_metrics(buf)
+        max_sec_ent = float(pe["max_section_entropy"])
+        overlay_ratio = float(pe["overlay_ratio"])
+        resource_ent = float(pe["resource_entropy"])
+        w_exec_sections = int(pe["writable_exec_sections"])
+        packed_name = bool(pe["packed_name"])
+        ts_anomaly = bool(pe["timestamp_anomaly"])
+        for sym in _SUSPICIOUS_PE_IMPORTS:
+            if sym in buf:
+                susp_import_hits += 1
+        syscall_hits = sum(1 for sym in _SYSCALL_PE_IMPORTS if sym in buf)
+        susp_import_hits += syscall_hits
+        if susp_import_hits >= 2:
+            reasons.append(f"suspicious_pe_imports:{susp_import_hits}")
+            score += min(45, 15 + susp_import_hits * 10)
+        elif susp_import_hits == 1:
+            reasons.append("suspicious_pe_imports:1")
+            score += 12
+        if syscall_hits >= 3:
+            reasons.append(f"pe_syscall_loader:{syscall_hits}")
+            score += 35
+        elif syscall_hits == 2:
+            reasons.append("pe_syscall_loader:2")
+            score += 20
+        if w_exec_sections > 0:
+            reasons.append("pe_writable_executable_section")
+            score += 20
+        if packed_name:
+            reasons.append("packed_section_name")
+            score += 20
+    elif detected_type == "elf":
+        elf = _parse_elf_metrics(buf)
+        max_sec_ent = float(elf["max_section_entropy"])
+        overlay_ratio = float(elf["overlay_ratio"])
+        w_exec_sections = int(elf["writable_exec_sections"])
+        if w_exec_sections > 0:
+            reasons.append("elf_writable_executable_section")
+            score += 20
+
+    if detected_type in ("pe", "elf") and max_sec_ent > 7.2:
+        reasons.append("high_section_entropy")
+        score += 30
+
+    macro_hits = sum(1 for m in _MACRO_MARKERS if m in buf)
+    pdf_action_hits = len(_PDF_ACTION_RE.findall(buf)) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
+    script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if pat.search(buf))
+    webshell_hits = sum(1 for pat in _WEBSHELL_PATTERNS if pat.search(buf)) if b"(" in buf else 0
+
+    if macro_hits > 0:
+        reasons.append("ole2_ooxml_macro")
+        score += min(85, 55 + (macro_hits - 1) * 10)
+    if pdf_action_hits > 0:
+        reasons.append(f"pdf_active_actions:{pdf_action_hits}")
+        score += 30 + min(25, (pdf_action_hits - 1) * 15)
+    if script_hits > 0:
+        reasons.append(f"obfuscated_script:{script_hits}")
+        score += min(65, 30 + (script_hits - 1) * 15)
+    if (
+        _PS_ENCODED_CMD_RE.search(buf)
+        or (_PS_DOWNLOAD_STR_RE.search(buf) and _PS_IEX_RE.search(buf))
+        or (_VBS_WSH_RE.search(buf) and _VBS_EXEC_CTX_RE.search(buf))
+        or script_hits >= 3
+    ):
+        reasons.append("script_cradle_payload")
+        score = max(score, 78)
+    if webshell_hits > 0:
+        reasons.append(f"webshell_payload:{webshell_hits}")
+        score = max(score, 80)
+
+    if detected_type == "lnk":
+        reasons.append("lnk_shortcut_payload")
+        score += 25
+        if any(tok in buf.lower() for tok in (b"powershell", b"cmd.exe", b"mshta", b"wscript")):
+            reasons.append("lnk_command_execution")
+            score += 35
+    elif detected_type == "iso" and _ISO_SMUGGLE_RE.search(buf[:131072]):
+        reasons.append("iso_executable_smuggling")
+        score += 40
+    elif detected_type in ("hta", "onenote"):
+        reasons.append(f"{detected_type}_smuggling")
+        score += 40
+
+    zip_bomb = False
+    archive_depth = 0
+    archive_ratio = 1.0
+
+    if detected_type == "zip":
+        zip_state: dict[str, object] = {
+            "max_depth": 1,
+            "max_ratio": 1.0,
+            "zip_bomb": False,
+            "nested_bomb": False,
+            "has_macro": False,
+            "dangerous_member": False,
+            "visited_offsets": set(),
+            "probe_count": 0,
+            "probe_bytes": 0,
+        }
+        _inspect_zip_bytes(buf, 1, zip_state)
+        archive_depth = int(zip_state["max_depth"])
+        archive_ratio = float(zip_state["max_ratio"])
+        if bool(zip_state["zip_bomb"]) or bool(zip_state["nested_bomb"]):
+            zip_bomb = True
+            reasons.append("zip_bomb_detected")
+            score = max(score, 95)
+        if bool(zip_state["has_macro"]) and "ole2_ooxml_macro" not in reasons:
+            macro_hits += 1
+            reasons.append("ole2_ooxml_macro")
+            score += 55
+        if bool(zip_state["dangerous_member"]):
+            reasons.append("archive_executable_member")
+            score += 25
+    elif detected_type == "gzip":
+        gz_bomb, gz_ratio = _inspect_gzip_bytes(buf)
+        archive_depth = 1
+        archive_ratio = gz_ratio
+        if gz_bomb:
+            zip_bomb = True
+            reasons.append("gzip_bomb_detected")
+            score = max(score, 95)
+
+    final_score = max(0, min(100, int(score)))
+    packed_indicator = 1.0 if packed_name else (0.75 if (detected_type in ("pe", "elf") and max_sec_ent > 7.2) else 0.0)
+    import_sparsity = 0.8 if (detected_type == "pe" and max_sec_ent > 7.0 and susp_import_hits >= 1) else 0.1
+    if zip_bomb:
+        ratio_norm = 0.96
+    else:
+        ratio_norm = min(1.0, math.log10(max(1.0, archive_ratio)) / 3.0)
+
+    features_16 = [
+        min(1.0, max_sec_ent / 8.0),
+        min(1.0, overall_ent / 8.0),
+        min(1.0, susp_import_hits / 4.0),
+        min(1.0, w_exec_sections / 2.0),
+        packed_indicator,
+        min(1.0, max(0.0, overlay_ratio)),
+        min(1.0, (resource_ent if resource_ent > 0.0 else max_sec_ent * 0.9) / 8.0),
+        1.0 if macro_hits > 0 else 0.0,
+        min(1.0, pdf_action_hits / 2.0),
+        1.0 if mime_mismatch else 0.0,
+        min(1.0, script_hits / 2.0),
+        min(1.0, archive_depth / 4.0),
+        ratio_norm,
+        1.0 if ts_anomaly else 0.0,
+        import_sparsity,
+        0.0,
+    ]
+
+    return FileHeuristicReport(
+        score=final_score,
+        reasons=reasons,
+        detected_type=detected_type,
+        mime_mismatch=mime_mismatch,
+        zip_bomb=zip_bomb,
+        archive_depth=archive_depth,
+        max_section_entropy=round(max_sec_ent, 4),
+        features_16=features_16,
+    )

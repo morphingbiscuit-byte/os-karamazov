@@ -1,0 +1,1409 @@
+/*
+ * Copyright (C) 2026 Karamazov NGFW Contributors
+ * All rights reserved.
+ */
+(function (root) {
+    "use strict";
+
+    var MAX_STREAM_ROWS = 200;
+    var MAX_SEEN_IDS = 1000;
+    var DASHBOARD_PREVIEW_ROWS = 20;
+    var BASE_BACKOFF_MS = 1000;
+    var MAX_BACKOFF_MS = 30000;
+    var POLL_INTERVAL_MS = 10000;
+
+    var DAEMON_ORDER = [
+        "karamazov_dpid",
+        "karamazov_enforcer",
+        "karamazov_heuristics",
+        "karamazov_avd",
+        "karamazov_icapd",
+        "karamazov_watchdog"
+    ];
+
+    var DAEMON_ROLES = {
+        karamazov_dpid: "Application detection (DPI)",
+        karamazov_enforcer: "Applies firewall bans",
+        karamazov_heuristics: "Behaviour checks",
+        karamazov_avd: "File scanning (ClamAV, YARA)",
+        karamazov_icapd: "Web proxy scanning (opt-in per zone)",
+        karamazov_watchdog: "Self-test and recovery"
+    };
+
+    var SERVICE_ENDPOINTS = {
+        start: "/api/karamazov/service/start",
+        stop: "/api/karamazov/service/stop",
+        restart: "/api/karamazov/service/restart",
+        reconfigure: "/api/karamazov/service/reconfigure"
+    };
+
+    var ENTITY_MAP = {
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        "\"": "&quot;",
+        "'": "&#39;"
+    };
+
+    /**
+     * Escape plain text for non-HTML Bootgrid/Tabulator formatter cells.
+     */
+    function escapeText(value) {
+        if (value === null || value === undefined) {
+            return "";
+        }
+        return String(value).replace(/[&<>"']/g, function (ch) {
+            return ENTITY_MAP[ch] || ch;
+        });
+    }
+
+    /**
+     * Safe Bootgrid formatter that outputs only escaped text.
+     */
+    function karamazovSafeTextFormatter(column, row) {
+        var val = row && column && column.id ? row[column.id] : "";
+        return escapeText(val);
+    }
+
+    /**
+     * Validate an IPv4/IPv6 address or bounded CIDR matching ThreatsController.
+     */
+    function isValidIpOrCidr(raw) {
+        if (typeof raw !== "string") {
+            return false;
+        }
+        var candidate = raw.trim();
+        if (candidate.length === 0 || candidate.length > 49) {
+            return false;
+        }
+        var parts = candidate.split("/");
+        if (parts.length > 2) {
+            return false;
+        }
+        var ip = parts[0];
+        var isV4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(ip);
+        if (isV4) {
+            var octets = ip.split(".");
+            for (var i = 0; i < 4; i += 1) {
+                var num = Number(octets[i]);
+                if (!Number.isInteger(num) || num < 0 || num > 255) {
+                    return false;
+                }
+            }
+            if (parts.length === 2) {
+                if (!/^\d{1,2}$/.test(parts[1])) {
+                    return false;
+                }
+                var p4 = Number(parts[1]);
+                return p4 >= 24 && p4 <= 32;
+            }
+            return true;
+        }
+        var isV6 = ip.indexOf(":") !== -1 && /^[0-9a-fA-F:]+$/.test(ip);
+        if (!isV6) {
+            return false;
+        }
+        if (parts.length === 2) {
+            if (!/^\d{1,3}$/.test(parts[1])) {
+                return false;
+            }
+            var p6 = Number(parts[1]);
+            return p6 >= 64 && p6 <= 128;
+        }
+        return true;
+    }
+
+    /**
+     * Validate strict 64-character SHA-256 hex digest.
+     */
+    function isValidSha256(raw) {
+        return typeof raw === "string" && /^[a-fA-F0-9]{64}$/.test(raw.trim());
+    }
+
+    /**
+     * Compute bounded exponential backoff delay for SSE reconnects.
+     */
+    function nextBackoffMs(attempt) {
+        var safeAttempt = Math.max(0, Math.min(10, Number(attempt) || 0));
+        return Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * Math.pow(2, safeAttempt));
+    }
+
+    /**
+     * Create an element with safe textContent and optional CSS class.
+     */
+    function el(tag, className, textValue) {
+        var node = document.createElement(tag);
+        if (className) {
+            node.className = className;
+        }
+        if (textValue !== undefined && textValue !== null) {
+            node.textContent = String(textValue);
+        }
+        return node;
+    }
+
+    /**
+     * Format UNIX seconds timestamp in UTC without locale HTML side effects.
+     */
+    function formatUtcTimestamp(tsSeconds) {
+        var num = Number(tsSeconds);
+        if (!Number.isFinite(num) || num <= 0) {
+            return "-";
+        }
+        return new Date(num * 1000).toISOString().replace("T", " ").slice(0, 19);
+    }
+
+    /**
+     * Display a status banner using textContent only.
+     */
+    function showBanner(kind, message) {
+        var banner = document.getElementById("karamazov-status-banner");
+        if (!banner) {
+            return;
+        }
+        var cls = "alert alert-info";
+        if (kind === "success") {
+            cls = "alert alert-success";
+        } else if (kind === "warning") {
+            cls = "alert alert-warning";
+        } else if (kind === "danger" || kind === "error") {
+            cls = "alert alert-danger";
+        }
+        banner.className = cls;
+        banner.textContent = String(message || "");
+    }
+
+    /**
+     * Issue a GET request using OPNsense ajaxGet or fetch fallback.
+     */
+    function apiGet(url, params) {
+        return new Promise(function (resolve, reject) {
+            if (typeof root.ajaxGet === "function") {
+                root.ajaxGet(url, params || {}, function (data, status) {
+                    if (status === "error") {
+                        reject(new Error("GET failed for " + url));
+                        return;
+                    }
+                    resolve(data || {});
+                });
+                return;
+            }
+            if (root.jQuery && typeof root.jQuery.ajax === "function") {
+                root.jQuery.ajax({
+                    url: url,
+                    type: "GET",
+                    data: params || {},
+                    dataType: "json"
+                }).done(resolve).fail(function (xhr, status, err) {
+                    reject(new Error(err || status || "GET failed"));
+                });
+                return;
+            }
+            var qs = params ? new URLSearchParams(params).toString() : "";
+            var fullUrl = qs ? (url + "?" + qs) : url;
+            root.fetch(fullUrl, { method: "GET", credentials: "same-origin" })
+                .then(function (resp) { return resp.json(); })
+                .then(resolve)
+                .catch(reject);
+        });
+    }
+
+    /**
+     * Format error details from API responses safely for plain-text banner display.
+     */
+    function formatApiError(res, fallbackMsg) {
+        if (res && Array.isArray(res.errors) && res.errors.length > 0) {
+            return res.errors.map(function (item) { return String(item); }).join("; ");
+        }
+        if (res && (res.message || res.error || res.status)) {
+            return String(res.message || res.error || res.status);
+        }
+        return fallbackMsg || "Request failed.";
+    }
+
+    /**
+     * Track seen threat IDs in a bounded Set (FIFO eviction at MAX_SEEN_IDS).
+     */
+    function trackSeenId(seenSet, rawId, maxSize) {
+        if (rawId === undefined || rawId === null) {
+            return false;
+        }
+        var key = String(rawId);
+        if (seenSet.has(key)) {
+            return true;
+        }
+        var cap = Math.max(1, Number(maxSize) || MAX_SEEN_IDS);
+        while (seenSet.size >= cap) {
+            var oldest = seenSet.values().next().value;
+            seenSet.delete(oldest);
+        }
+        seenSet.add(key);
+        return false;
+    }
+
+    /**
+     * Read CSRF token from OPNsense meta or hidden input if available.
+     */
+    function readCsrfToken() {
+        if (typeof document === "undefined" || typeof document.querySelector !== "function") {
+            return "";
+        }
+        var meta = document.querySelector('meta[name="csrf-token"], meta[name="X-CSRFToken"]');
+        if (meta && meta.getAttribute("content")) {
+            return meta.getAttribute("content");
+        }
+        var inp = document.querySelector('input[name="X-CSRFToken"]');
+        if (inp && inp.value) {
+            return inp.value;
+        }
+        return "";
+    }
+
+    /**
+     * Issue a CSRF-compatible POST request via OPNsense ajaxCall, jQuery, or JSON fetch.
+     */
+    function apiPost(url, payload) {
+        return new Promise(function (resolve, reject) {
+            if (typeof root.ajaxCall === "function") {
+                root.ajaxCall(url, payload || {}, function (data, status) {
+                    if (status === "error") {
+                        reject(new Error("POST failed for " + url));
+                        return;
+                    }
+                    resolve(data || {});
+                });
+                return;
+            }
+            if (root.jQuery && typeof root.jQuery.ajax === "function") {
+                root.jQuery.ajax({
+                    url: url,
+                    type: "POST",
+                    data: payload || {},
+                    dataType: "json"
+                }).done(resolve).fail(function (xhr, status, err) {
+                    reject(new Error(err || status || "POST failed"));
+                });
+                return;
+            }
+            var headers = { "Content-Type": "application/json; charset=UTF-8" };
+            var csrf = readCsrfToken();
+            if (csrf) {
+                headers["X-CSRFToken"] = csrf;
+            }
+            root.fetch(url, {
+                method: "POST",
+                credentials: "same-origin",
+                headers: headers,
+                body: JSON.stringify(payload || {})
+            }).then(function (resp) {
+                if (!resp || resp.ok === false) {
+                    throw new Error("HTTP " + String(resp ? resp.status : "error") + " for " + url);
+                }
+                return resp.json();
+            }).then(resolve).catch(reject);
+        });
+    }
+
+    /**
+     * Load a standard OPNsense Volt form via mapDataToFormUI.
+     */
+    function loadForm(formId) {
+        if (typeof root.mapDataToFormUI === "function") {
+            var map = {};
+            map[formId] = "/api/karamazov/settings/get";
+            return root.mapDataToFormUI(map).done(function () {
+                if (typeof root.formatTokenizersUI === "function") {
+                    root.formatTokenizersUI();
+                }
+                if (root.jQuery && root.jQuery.fn && typeof root.jQuery.fn.selectpicker === "function") {
+                    root.jQuery(".selectpicker").selectpicker("refresh");
+                }
+            });
+        }
+        return apiGet("/api/karamazov/settings/get");
+    }
+
+    /**
+     * Save a standard OPNsense Volt form via saveFormToEndpoint.
+     */
+    function saveForm(formId, onSaved) {
+        if (typeof root.saveFormToEndpoint === "function") {
+            root.saveFormToEndpoint("/api/karamazov/settings/set", formId, function (data) {
+                showBanner("success", "Settings saved. Click Apply to validate and reload Karamazov.");
+                if (typeof onSaved === "function") {
+                    onSaved(data);
+                }
+            }, false, function () {
+                showBanner("danger", "Failed to save settings; inspect highlighted validation fields.");
+            });
+            return;
+        }
+        showBanner("warning", "OPNsense form helper unavailable in this environment.");
+    }
+
+    /**
+     * Trigger preflight-validated reconfigure and display errors cleanly.
+     */
+    function triggerReconfigure() {
+        showBanner("info", "Validating templates and reconfiguring Karamazov NGFW...");
+        return apiPost("/api/karamazov/service/reconfigure", {}).then(function (res) {
+            if (res && (res.result === "ok" || res.status === "ok")) {
+                showBanner("success", "Karamazov preflight validation passed and services reloaded.");
+            } else {
+                var detail = (res && Array.isArray(res.errors) && res.errors.length > 0)
+                    ? res.errors.join("; ")
+                    : ((res && (res.message || res.error)) || "Preflight validation failed.");
+                showBanner("danger", detail);
+            }
+            return res;
+        }).catch(function (err) {
+            showBanner("danger", err.message || "Reconfigure request failed.");
+        });
+    }
+
+    /**
+     * Maintain a bounded EventSource SSE stream with exponential backoff reconnect.
+     */
+    function createThreatStream(options) {
+        var opts = options || {};
+        var sinceId = Number(opts.sinceId) || 0;
+        var attempt = 0;
+        var paused = false;
+        var closed = false;
+        var source = null;
+        var timer = null;
+
+        function setBadge(stateText, cls) {
+            var badge = document.getElementById("karamazov-sse-badge");
+            if (!badge) {
+                return;
+            }
+            badge.className = "label " + cls;
+            badge.textContent = stateText;
+        }
+
+        function closeSource() {
+            if (timer !== null) {
+                root.clearTimeout(timer);
+                timer = null;
+            }
+            if (source) {
+                source.close();
+                source = null;
+            }
+        }
+
+        function connect() {
+            if (closed || paused || typeof root.EventSource !== "function") {
+                return;
+            }
+            closeSource();
+            setBadge("Connecting", "label-default");
+            var streamUrl = "/api/karamazov/threats/stream?since_id=" + encodeURIComponent(String(sinceId));
+            source = new root.EventSource(streamUrl);
+            source.onopen = function () {
+                attempt = 0;
+                setBadge("Live", "label-success");
+            };
+            source.onmessage = function (ev) {
+                if (!ev || !ev.data) {
+                    return;
+                }
+                try {
+                    var item = JSON.parse(ev.data);
+                    if (item && typeof item === "object") {
+                        var idVal = Number(item.id);
+                        if (Number.isFinite(idVal) && idVal > sinceId) {
+                            sinceId = idVal;
+                        }
+                        if (typeof opts.onItem === "function") {
+                            opts.onItem(item);
+                        }
+                    }
+                } catch (e) {
+                    // Ignore malformed keepalive/event payloads safely.
+                }
+            };
+            source.onerror = function () {
+                closeSource();
+                if (closed || paused) {
+                    return;
+                }
+                var delay = nextBackoffMs(attempt);
+                attempt += 1;
+                setBadge("Reconnecting (" + Math.round(delay / 1000) + "s)", "label-warning");
+                timer = root.setTimeout(connect, delay);
+            };
+        }
+
+        connect();
+
+        return {
+            pause: function () {
+                paused = true;
+                closeSource();
+                setBadge("Paused", "label-default");
+            },
+            resume: function () {
+                paused = false;
+                attempt = 0;
+                connect();
+            },
+            isPaused: function () {
+                return paused;
+            },
+            close: function () {
+                closed = true;
+                closeSource();
+            }
+        };
+    }
+
+    /**
+     * Prepend a finding row into a table body while enforcing a strict DOM row cap.
+     */
+    function prependCappedRow(tbody, rowNode, maxRows) {
+        if (!tbody || !rowNode) {
+            return;
+        }
+        var cap = Math.max(1, Math.min(MAX_STREAM_ROWS, Number(maxRows) || MAX_STREAM_ROWS));
+        var placeholder = typeof tbody.querySelector === "function" ? tbody.querySelector("tr.karamazov-empty-row") : null;
+        if (placeholder) {
+            tbody.removeChild(placeholder);
+        }
+        tbody.insertBefore(rowNode, tbody.firstChild);
+        while (tbody.children.length > cap) {
+            tbody.removeChild(tbody.lastElementChild);
+        }
+    }
+
+    function scoreBadgeClass(score) {
+        var n = Number(score) || 0;
+        if (n >= 90) {
+            return "label label-danger";
+        }
+        if (n >= 70) {
+            return "label label-warning";
+        }
+        if (n >= 40) {
+            return "label label-info";
+        }
+        return "label label-default";
+    }
+
+    function buildThreatRow(item, withControls) {
+        var tr = document.createElement("tr");
+        if (item.id !== undefined) {
+            tr.setAttribute("data-finding-id", String(item.id));
+        }
+        tr.appendChild(el("td", "karamazov-num", item.id !== undefined ? item.id : "-"));
+        if (withControls) {
+            tr.appendChild(el("td", "karamazov-mono", formatUtcTimestamp(item.ts)));
+        }
+        tr.appendChild(el("td", "", item.vlan_zone || "-"));
+        tr.appendChild(el("td", "", item.detector || "-"));
+        if (withControls) {
+            tr.appendChild(el("td", "", item.mitre_id || "-"));
+        }
+
+        var scoreTd = document.createElement("td");
+        scoreTd.appendChild(el("span", scoreBadgeClass(item.score), item.score !== undefined ? item.score : 0));
+        tr.appendChild(scoreTd);
+
+        tr.appendChild(el("td", "karamazov-mono", item.src_ip || "-"));
+        var dstText = (item.dst_ip || "-") + (item.dst_port ? (":" + String(item.dst_port)) : "");
+        tr.appendChild(el("td", "karamazov-mono", dstText));
+        if (withControls) {
+            tr.appendChild(el("td", "karamazov-summary", item.sni || "-"));
+        }
+        tr.appendChild(el("td", "karamazov-summary", item.summary || "-"));
+        tr.appendChild(el("td", "", item.action || "-"));
+
+        if (withControls) {
+            var ctrlTd = document.createElement("td");
+            ctrlTd.className = "karamazov-actions";
+            var candidateIp = item.dst_ip && item.dst_ip !== "-" ? item.dst_ip : item.src_ip;
+            if (candidateIp && isValidIpOrCidr(String(candidateIp))) {
+                var banBtn = el("button", "btn btn-default btn-xs karamazov-stop", "Block 15 min");
+                banBtn.type = "button";
+                banBtn.addEventListener("click", function () {
+                    executeBanAction(String(candidateIp), 900, "ui_finding_" + String(item.detector || "threat"));
+                });
+                var unbanBtn = el("button", "btn btn-default btn-xs", "Unblock");
+                unbanBtn.type = "button";
+                unbanBtn.addEventListener("click", function () {
+                    executeUnbanAction(String(candidateIp));
+                });
+                ctrlTd.appendChild(banBtn);
+                ctrlTd.appendChild(unbanBtn);
+            } else {
+                ctrlTd.textContent = "-";
+            }
+            tr.appendChild(ctrlTd);
+        }
+        return tr;
+    }
+
+    function executeBanAction(ip, ttl, reason) {
+        if (!isValidIpOrCidr(ip)) {
+            showBanner("danger", "Invalid IPv4/IPv6 address or bounded CIDR (/24-/32 v4, /64-/128 v6).");
+            return Promise.resolve(null);
+        }
+        var ttlNum = Number(ttl) || 900;
+        if (ttlNum < 60 || ttlNum > 2592000) {
+            showBanner("danger", "Ban TTL must be between 60 and 2592000 seconds.");
+            return Promise.resolve(null);
+        }
+        var cleanReason = String(reason || "manual_ui").trim() || "manual_ui";
+        if (cleanReason.charAt(0) === "-") {
+            cleanReason = "manual_ui";
+        }
+        return apiPost("/api/karamazov/threats/ban", {
+            ip: ip.trim(),
+            ttl: String(ttlNum),
+            reason: cleanReason
+        }).then(function (res) {
+            if (res && res.ok) {
+                showBanner("success", "Banned " + ip.trim() + " for " + String(ttlNum) + "s.");
+            } else {
+                showBanner("danger", (res && (res.error || res.status)) || "Ban action failed.");
+            }
+            return res;
+        }).catch(function (err) {
+            showBanner("danger", err.message || "Ban request failed.");
+        });
+    }
+
+    function executeUnbanAction(ip) {
+        if (!isValidIpOrCidr(ip)) {
+            showBanner("danger", "Invalid IPv4/IPv6 address or bounded CIDR.");
+            return Promise.resolve(null);
+        }
+        return apiPost("/api/karamazov/threats/unban", { ip: ip.trim() }).then(function (res) {
+            if (res && res.ok) {
+                showBanner("success", "Removed ban for " + ip.trim() + ".");
+            } else {
+                showBanner("danger", (res && (res.error || res.status)) || "Unban action failed.");
+            }
+            return res;
+        }).catch(function (err) {
+            showBanner("danger", err.message || "Unban request failed.");
+        });
+    }
+
+    function initDashboardPage() {
+        loadForm("frm_general");
+
+        function renderServices(data) {
+            var tbody = document.getElementById("karamazov-service-cards");
+            if (!tbody) {
+                return;
+            }
+            var services = (data && data.services) || {};
+            var rows = [];
+            for (var i = 0; i < DAEMON_ORDER.length; i += 1) {
+                var name = DAEMON_ORDER[i];
+                var info = services[name] || {};
+                var running = Boolean(info.running);
+                // enabled === false: switched off in settings, so "not running" is expected, not a fault.
+                var disabled = info.enabled === false;
+                var tr = document.createElement("tr");
+                tr.appendChild(el("td", "", name));
+                tr.appendChild(el("td", "text-muted", DAEMON_ROLES[name] || ""));
+
+                var stateTd = document.createElement("td");
+                stateTd.appendChild(el(
+                    "span",
+                    running ? "label label-success" : (disabled ? "label label-default" : "label label-danger"),
+                    running ? "Running" : (disabled ? "Off (disabled)" : "Stopped")
+                ));
+                tr.appendChild(stateTd);
+                tr.appendChild(el("td", "", info.pid ? String(info.pid) : "-"));
+
+                var actTd = document.createElement("td");
+                actTd.className = "karamazov-actions";
+                var actions = running
+                    ? [["restart", "Restart", "btn-default"], ["stop", "Stop", "btn-default karamazov-stop"]]
+                    : (disabled ? [] : [["start", "Start", "btn-primary"]]);
+                if (!actions.length) {
+                    actTd.appendChild(el("span", "text-muted small", "Enable it in settings"));
+                }
+                actions.forEach(function (pair) {
+                    var btn = el("button", "btn btn-sm " + pair[2], pair[1]);
+                    btn.type = "button";
+                    (function (svcName, act) {
+                        btn.addEventListener("click", function () {
+                            var ep = SERVICE_ENDPOINTS[act];
+                            if (!ep) {
+                                return;
+                            }
+                            if (act === "stop" && !root.confirm("Stop " + svcName + "? It stays stopped until you start it or click Apply.")) {
+                                return;
+                            }
+                            apiPost(ep, { service: svcName }).then(function (res) {
+                                showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? (svcName + " " + act + ": ok") : formatApiError(res, svcName + " " + act + " failed."));
+                                refreshDashboard();
+                            }).catch(function (err) {
+                                showBanner("danger", err && err.message ? err.message : (svcName + " " + act + " failed."));
+                            });
+                        });
+                    }(name, pair[0]));
+                    actTd.appendChild(btn);
+                });
+                tr.appendChild(actTd);
+                rows.push(tr);
+            }
+            tbody.replaceChildren.apply(tbody, rows);
+            markUpdated();
+        }
+
+        function markUpdated() {
+            var node = document.getElementById("karamazov-last-updated");
+            if (node) {
+                node.textContent = "Updated " + new Date().toLocaleTimeString();
+            }
+        }
+
+        function markUnavailable(ids) {
+            ids.forEach(function (id) {
+                var node = document.getElementById(id);
+                if (node) {
+                    node.textContent = "n/a";
+                }
+            });
+            var stamp = document.getElementById("karamazov-last-updated");
+            if (stamp) {
+                stamp.textContent = "Could not reach the firewall API. Retrying.";
+            }
+        }
+
+        function renderZones(data) {
+            var tbody = document.getElementById("karamazov-zone-cards");
+            if (!tbody) {
+                return;
+            }
+            var rows = [];
+            var zones = (data && Array.isArray(data.rows)) ? data.rows : [];
+            zones.forEach(function (zone) {
+                var on = String(zone.enabled) === "1";
+                var tr = document.createElement("tr");
+                tr.appendChild(el("td", "", String(zone.name || "")));
+                tr.appendChild(el("td", on ? "" : "text-muted", on ? String(zone.mode || "") : "off"));
+                tr.appendChild(el("td", "text-muted", String(zone.interfaces || "")));
+                rows.push(tr);
+            });
+            var fallback = document.createElement("tr");
+            fallback.appendChild(el("td", "", "UNZONED"));
+            fallback.appendChild(el("td", "text-muted", "see Inspection"));
+            fallback.appendChild(el("td", "text-muted", zones.length ? "every other interface" : "all traffic (no zones defined yet)"));
+            rows.push(fallback);
+            tbody.replaceChildren.apply(tbody, rows);
+        }
+
+        function renderSummary(data) {
+            var mapping = {
+                "stat-total-findings": data && data.total_findings,
+                "stat-high-severity": data && data.high_severity,
+                "stat-blocked-actions": data && data.blocked_actions,
+                "stat-active-feeds": data && data.feeds && data.feeds.active_feed_count
+            };
+            Object.keys(mapping).forEach(function (id) {
+                var node = document.getElementById(id);
+                if (node) {
+                    node.textContent = String(Number(mapping[id]) || 0);
+                }
+            });
+        }
+
+        function refreshDashboard() {
+            if (document.visibilityState === "hidden") {
+                return;
+            }
+            apiGet("/api/karamazov/service/status").then(renderServices).catch(function () {
+                markUnavailable([]);
+            });
+            apiGet("/api/karamazov/threats/summary").then(renderSummary).catch(function () {
+                markUnavailable(["stat-total-findings", "stat-high-severity", "stat-blocked-actions", "stat-active-feeds"]);
+            });
+        }
+
+        refreshDashboard();
+        apiGet("/api/karamazov/settings/searchZones", { rowCount: "-1", current: "1" }).then(renderZones).catch(function () {});
+
+        var pollTimer = root.setInterval(refreshDashboard, POLL_INTERVAL_MS);
+        document.addEventListener("visibilitychange", function () {
+            if (document.visibilityState === "visible") {
+                refreshDashboard();
+            }
+        });
+
+        var svcButtons = document.querySelectorAll("[data-karamazov-svc-action]");
+        for (var i = 0; i < svcButtons.length; i += 1) {
+            svcButtons[i].addEventListener("click", function (ev) {
+                var action = ev.currentTarget.getAttribute("data-karamazov-svc-action");
+                if (action === "reconfigure") {
+                    triggerReconfigure().then(refreshDashboard);
+                    return;
+                }
+                if (action === "stop" && !root.confirm("Stop all Karamazov daemons? Inspection pauses until you start them again.")) {
+                    return;
+                }
+                if (action === "start" || action === "stop" || action === "restart") {
+                    apiPost(SERVICE_ENDPOINTS[action], { service: "all" }).then(function (res) {
+                        showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? ("Service " + action + ": ok") : formatApiError(res, "Service " + action + " failed."));
+                        refreshDashboard();
+                    }).catch(function (err) {
+                        showBanner("danger", err && err.message ? err.message : ("Service " + action + " failed."));
+                    });
+                }
+            });
+        }
+
+        var saveGenBtn = document.getElementById("btn-save-general");
+        if (saveGenBtn) {
+            saveGenBtn.addEventListener("click", function () {
+                saveForm("frm_general");
+            });
+        }
+        var applyGenBtn = document.getElementById("btn-apply-general");
+        if (applyGenBtn) {
+            applyGenBtn.addEventListener("click", function () {
+                triggerReconfigure().then(refreshDashboard);
+            });
+        }
+
+        var streamBody = document.getElementById("karamazov-dashboard-stream-body");
+        var stream = createThreatStream({
+            sinceId: 0,
+            onItem: function (item) {
+                prependCappedRow(streamBody, buildThreatRow(item, false), DASHBOARD_PREVIEW_ROWS);
+            }
+        });
+        root.addEventListener("beforeunload", function () {
+            root.clearInterval(pollTimer);
+            stream.close();
+        });
+    }
+
+    function fillZoneFilter() {
+        var sel = document.getElementById("filter-zone");
+        if (!sel) {
+            return;
+        }
+        apiGet("/api/karamazov/settings/searchZones", { rowCount: "-1", current: "1" }).then(function (data) {
+            var zones = (data && Array.isArray(data.rows)) ? data.rows : [];
+            zones.forEach(function (zone) {
+                var name = String(zone.name || "").toUpperCase();
+                if (!/^[A-Z][A-Z0-9_]{0,15}$/.test(name)) {
+                    return;
+                }
+                var opt = document.createElement("option");
+                opt.value = name;
+                opt.textContent = name;
+                sel.appendChild(opt);
+            });
+        }).catch(function () {});
+    }
+
+    function initThreatsPage() {
+        fillZoneFilter();
+        var currentOffset = 0;
+        var tbody = document.getElementById("karamazov-threats-tbody");
+        var pageInfo = document.getElementById("threat-page-info");
+        var seenIds = new Set();
+
+        function readFilters() {
+            var zone = (document.getElementById("filter-zone") || {}).value || "";
+            var detector = ((document.getElementById("filter-detector") || {}).value || "").trim();
+            var search = ((document.getElementById("filter-search") || {}).value || "").trim();
+            var limit = Number((document.getElementById("filter-limit") || {}).value) || 100;
+            return {
+                zone: zone,
+                detector: detector.charAt(0) === "-" ? "" : detector,
+                search: search.charAt(0) === "-" ? "" : search,
+                limit: String(Math.max(1, Math.min(200, limit))),
+                offset: String(Math.max(0, currentOffset))
+            };
+        }
+
+        function runQuery() {
+            var params = readFilters();
+            apiGet("/api/karamazov/threats/query", params).then(function (res) {
+                if (!res || res.ok === false) {
+                    showBanner("danger", formatApiError(res, "Threat query failed."));
+                    return;
+                }
+                var items = Array.isArray(res.items) ? res.items : [];
+                seenIds.clear();
+                var rows = [];
+                for (var i = 0; i < items.length && i < MAX_STREAM_ROWS; i += 1) {
+                    if (items[i].id !== undefined) {
+                        trackSeenId(seenIds, items[i].id, MAX_SEEN_IDS);
+                    }
+                    rows.push(buildThreatRow(items[i], true));
+                }
+                if (!rows.length) {
+                    var emptyRow = document.createElement("tr");
+                    emptyRow.className = "karamazov-empty-row";
+                    var emptyCell = el("td", "text-muted", "No findings match. Clear the filters or wait for new detections.");
+                    emptyCell.colSpan = 12;
+                    emptyRow.appendChild(emptyCell);
+                    rows.push(emptyRow);
+                }
+                if (tbody) {
+                    tbody.replaceChildren.apply(tbody, rows);
+                }
+                if (pageInfo) {
+                    var total = Number(res.total) || 0;
+                    var shown = Math.min(items.length, MAX_STREAM_ROWS);
+                    pageInfo.textContent = shown ? ("Showing " + String(currentOffset + 1) + " to " + String(currentOffset + shown) + " of " + String(total)) : "No results";
+                }
+            }).catch(function (err) {
+                showBanner("danger", err.message || "Threat query error.");
+            });
+        }
+
+        runQuery();
+
+        var searchBtn = document.getElementById("btn-threat-search");
+        if (searchBtn) {
+            searchBtn.addEventListener("click", function () {
+                currentOffset = 0;
+                runQuery();
+            });
+        }
+        var prevBtn = document.getElementById("btn-threat-prev");
+        if (prevBtn) {
+            prevBtn.addEventListener("click", function () {
+                var lim = Number((document.getElementById("filter-limit") || {}).value) || 100;
+                currentOffset = Math.max(0, currentOffset - lim);
+                runQuery();
+            });
+        }
+        var nextBtn = document.getElementById("btn-threat-next");
+        if (nextBtn) {
+            nextBtn.addEventListener("click", function () {
+                var lim = Number((document.getElementById("filter-limit") || {}).value) || 100;
+                currentOffset += lim;
+                runQuery();
+            });
+        }
+
+        var banBtn = document.getElementById("btn-manual-ban");
+        if (banBtn) {
+            banBtn.addEventListener("click", function () {
+                var ip = ((document.getElementById("ban-ip") || {}).value || "").trim();
+                var ttl = ((document.getElementById("ban-ttl") || {}).value || "900");
+                var reason = ((document.getElementById("ban-reason") || {}).value || "manual_ui");
+                executeBanAction(ip, ttl, reason);
+            });
+        }
+        var unbanBtn = document.getElementById("btn-manual-unban");
+        if (unbanBtn) {
+            unbanBtn.addEventListener("click", function () {
+                var ip = ((document.getElementById("ban-ip") || {}).value || "").trim();
+                executeUnbanAction(ip);
+            });
+        }
+
+        var stream = createThreatStream({
+            sinceId: 0,
+            onItem: function (item) {
+                if (item.id !== undefined && trackSeenId(seenIds, item.id, MAX_SEEN_IDS)) {
+                    return;
+                }
+                prependCappedRow(tbody, buildThreatRow(item, true), MAX_STREAM_ROWS);
+            }
+        });
+
+        var toggleBtn = document.getElementById("btn-sse-toggle");
+        if (toggleBtn) {
+            toggleBtn.addEventListener("click", function () {
+                if (stream.isPaused()) {
+                    stream.resume();
+                    toggleBtn.textContent = "Pause Stream";
+                } else {
+                    stream.pause();
+                    toggleBtn.textContent = "Resume Stream";
+                }
+            });
+        }
+
+        root.addEventListener("beforeunload", function () {
+            stream.close();
+        });
+    }
+
+    function initSimpleFormPage(formId, saveBtnId, applyBtnId) {
+        loadForm(formId);
+        var saveBtn = document.getElementById(saveBtnId);
+        if (saveBtn) {
+            saveBtn.addEventListener("click", function () {
+                saveForm(formId);
+            });
+        }
+        var applyBtn = document.getElementById(applyBtnId);
+        if (applyBtn) {
+            applyBtn.addEventListener("click", function () {
+                triggerReconfigure();
+            });
+        }
+    }
+
+    function initInspectionPage() {
+        var $ = root.jQuery;
+        if ($ && $.fn && typeof $.fn.UIBootgrid === "function") {
+            $("#grid-zones").UIBootgrid({
+                search: "/api/karamazov/settings/searchZones",
+                get: "/api/karamazov/settings/getZone/",
+                set: "/api/karamazov/settings/setZone/",
+                add: "/api/karamazov/settings/addZone",
+                del: "/api/karamazov/settings/delZone/",
+                toggle: "/api/karamazov/settings/toggleZone/",
+                options: {
+                    formatters: {
+                        karamazovSafeText: karamazovSafeTextFormatter
+                    }
+                }
+            });
+        }
+        initSimpleFormPage("frm_inspection", "btn-save-inspection", "btn-apply-inspection");
+    }
+
+    function initDpiPage() {
+        var $ = root.jQuery;
+        if ($ && $.fn && typeof $.fn.UIBootgrid === "function") {
+            $("#grid-dpi-rules").UIBootgrid({
+                search: "/api/karamazov/settings/searchDpiRules",
+                get: "/api/karamazov/settings/getDpiRule/",
+                set: "/api/karamazov/settings/setDpiRule/",
+                add: "/api/karamazov/settings/addDpiRule",
+                del: "/api/karamazov/settings/delDpiRule/",
+                toggle: "/api/karamazov/settings/toggleDpiRule/",
+                options: {
+                    formatters: {
+                        karamazovSafeText: karamazovSafeTextFormatter
+                    }
+                }
+            });
+        }
+        var reconfBtn = document.getElementById("reconfigureAct");
+        if ($ && $.fn && typeof $.fn.SimpleActionButton === "function") {
+            $("#reconfigureAct").SimpleActionButton();
+        } else if (reconfBtn) {
+            reconfBtn.addEventListener("click", function () {
+                triggerReconfigure();
+            });
+        }
+    }
+
+    function renderYaraValidationResult(containerId, res) {
+        var box = document.getElementById(containerId);
+        if (!box) {
+            return;
+        }
+        var ok = Boolean(res && res.ok);
+        box.className = ok ? "alert alert-success __mt" : "alert alert-danger __mt";
+        var parts = [];
+        if (ok) {
+            var rules = Array.isArray(res.rules) ? res.rules.join(", ") : "";
+            parts.push(el("strong", "", "YARA validation passed: "));
+            parts.push(document.createTextNode(String(res.rule_count || 0) + " rule(s) verified (" + rules + ")."));
+        } else {
+            var errs = Array.isArray(res && res.errors) ? res.errors : ["Validation failed."];
+            parts.push(el("strong", "", "YARA validation errors: "));
+            parts.push(document.createTextNode(errs.join(" | ")));
+        }
+        box.replaceChildren.apply(box, parts);
+    }
+
+    function initAntivirusPage() {
+        initSimpleFormPage("frm_antivirus", "btn-save-antivirus", "btn-apply-antivirus");
+
+        var validateYaraBtn = document.getElementById("btn-validate-yara");
+        if (validateYaraBtn) {
+            validateYaraBtn.addEventListener("click", function () {
+                var field = document.getElementById("karamazov.antivirus.customYaraRules");
+                var rules = field ? field.value : "";
+                apiPost("/api/karamazov/policy/validateYara", { rules: rules }).then(function (res) {
+                    renderYaraValidationResult("karamazov-yara-result", res);
+                }).catch(function (err) {
+                    renderYaraValidationResult("karamazov-yara-result", { ok: false, errors: [err.message] });
+                });
+            });
+        }
+
+        function loadQuarantine() {
+            var tbody = document.getElementById("karamazov-quarantine-tbody");
+            if (!tbody) {
+                return;
+            }
+            apiGet("/api/karamazov/threats/quarantineList").then(function (res) {
+                var items = (res && Array.isArray(res.items)) ? res.items : [];
+                if (items.length === 0) {
+                    var emptyTr = document.createElement("tr");
+                    var emptyTd = el("td", "text-muted", "Quarantine vault is empty.");
+                    emptyTd.colSpan = 8;
+                    emptyTr.appendChild(emptyTd);
+                    tbody.replaceChildren(emptyTr);
+                    return;
+                }
+                var rows = [];
+                for (var i = 0; i < items.length; i += 1) {
+                    var item = items[i];
+                    var tr = document.createElement("tr");
+                    tr.appendChild(el("td", "", item.quarantined_at || "-"));
+                    tr.appendChild(el("td", "", item.display_filename || "unnamed"));
+                    tr.appendChild(el("td", "", item.stage || "-"));
+                    tr.appendChild(el("td", "", item.score !== undefined ? item.score : 0));
+                    tr.appendChild(el("td", "", item.size_bytes !== undefined ? item.size_bytes : 0));
+                    tr.appendChild(el("td", "", item.reason || "-"));
+                    var sha = String(item.sha256 || "");
+                    tr.appendChild(el("td", "", sha.slice(0, 16) + "..."));
+
+                    var delTd = document.createElement("td");
+                    if (isValidSha256(sha)) {
+                        var delBtn = el("button", "btn btn-danger btn-xs", "Delete");
+                        delBtn.type = "button";
+                        (function (digest) {
+                            delBtn.addEventListener("click", function () {
+                                apiPost("/api/karamazov/threats/quarantineDelete", { sha256: digest }).then(function (dres) {
+                                    showBanner(dres && dres.ok ? "success" : "danger", dres && dres.ok ? "Deleted quarantine entry." : formatApiError(dres, "Delete failed."));
+                                    loadQuarantine();
+                                }).catch(function (err) {
+                                    showBanner("danger", err && err.message ? err.message : "Delete request failed.");
+                                });
+                            });
+                        }(sha));
+                        delTd.appendChild(delBtn);
+                    } else {
+                        delTd.textContent = "-";
+                    }
+                    tr.appendChild(delTd);
+                    rows.push(tr);
+                }
+                tbody.replaceChildren.apply(tbody, rows);
+            }).catch(function () {
+                showBanner("danger", "Failed to load quarantine vault metadata.");
+            });
+        }
+
+        loadQuarantine();
+
+        var refreshBtn = document.getElementById("btn-quarantine-refresh");
+        if (refreshBtn) {
+            refreshBtn.addEventListener("click", loadQuarantine);
+        }
+
+        var purgeArmed = false;
+        var purgeBtn = document.getElementById("btn-quarantine-purge");
+        if (purgeBtn) {
+            purgeBtn.addEventListener("click", function () {
+                if (!purgeArmed) {
+                    purgeArmed = true;
+                    purgeBtn.textContent = "Confirm Purge All";
+                    showBanner("warning", "Click 'Confirm Purge All' again to permanently clear all quarantined entries.");
+                    return;
+                }
+                purgeArmed = false;
+                purgeBtn.textContent = "Purge Vault";
+                apiPost("/api/karamazov/threats/quarantinePurge", {}).then(function (res) {
+                    showBanner(res && res.ok ? "success" : "danger", res && res.ok ? ("Purged " + String(res.removed || 0) + " item(s).") : formatApiError(res, "Purge failed."));
+                    loadQuarantine();
+                }).catch(function (err) {
+                    showBanner("danger", err && err.message ? err.message : "Purge request failed.");
+                });
+            });
+        }
+    }
+
+    function initSnapshots() {
+        var select = document.getElementById("snapshot-select");
+        var create = document.getElementById("btn-snapshot-create");
+        var refresh = document.getElementById("btn-snapshot-refresh");
+        var restore = document.getElementById("btn-snapshot-restore");
+        var status = document.getElementById("snapshot-status");
+        var files = document.getElementById("snapshot-files");
+        var entries = new Map();
+
+        function validId(id) {
+            return typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)
+                && !id.includes("..");
+        }
+
+        function updateControls(busy) {
+            var selected = entries.get(select.value);
+            create.disabled = refresh.disabled = busy;
+            select.disabled = busy || !entries.size;
+            restore.disabled = busy || !selected;
+            files.textContent = selected ? selected.join(", ") : "";
+        }
+
+        function notice(message, error) {
+            status.className = error ? "text-danger" : "text-muted";
+            status.textContent = message;
+        }
+
+        async function loadSnapshots(created) {
+            entries.clear();
+            select.replaceChildren();
+            updateControls(true);
+            notice("Loading snapshots...");
+            var prefix = created ? "Created " + created + ". " : "";
+            try {
+                var res = await apiPost("/api/karamazov/policy/listSnapshots", {});
+                if (res.ok !== true || !Array.isArray(res.snapshots)) {
+                    throw new Error(formatApiError(res, "Cannot load snapshots."));
+                }
+                res.snapshots.slice(0, 20).forEach(function (item) {
+                    if (!item || !validId(item.snapshot_id) || !Array.isArray(item.files)
+                        || !item.files.length || !item.files.every(function (f) { return typeof f === "string"; })
+                        || entries.has(item.snapshot_id)) {
+                        return;
+                    }
+                    var option = document.createElement("option");
+                    option.value = item.snapshot_id;
+                    option.textContent = String(item.created_at_utc || "") + "  |  " + item.snapshot_id;
+                    entries.set(item.snapshot_id, item.files);
+                    select.appendChild(option);
+                });
+                if (entries.size) {
+                    select.value = entries.has(created) ? created : entries.keys().next().value;
+                }
+                notice(prefix + (entries.size ? entries.size + " of 20 snapshots saved." : "No usable snapshots."));
+            } catch (err) {
+                notice(prefix + err.message, true);
+            } finally {
+                updateControls(false);
+            }
+        }
+
+        select.addEventListener("change", function () { updateControls(false); });
+        refresh.addEventListener("click", function () { loadSnapshots(); });
+        create.addEventListener("click", async function () {
+            updateControls(true);
+            notice("Saving files...");
+            try {
+                var res = await apiPost("/api/karamazov/policy/snapshot", {});
+                if (res.ok !== true || !validId(res.snapshot_id)) {
+                    throw new Error(formatApiError(res, "Could not confirm snapshot creation."));
+                }
+                await loadSnapshots(res.snapshot_id);
+            } catch (err) {
+                notice(err.message, true);
+                updateControls(false);
+            }
+        });
+        restore.addEventListener("click", async function () {
+            var id = select.value;
+            if (!entries.has(id) || !root.confirm("Restore " + id + "?\n\nReplace " +
+                entries.get(id).join(", ") + ". Running services and config.xml will stay unchanged.")) {
+                return;
+            }
+            updateControls(true);
+            notice("Verifying and restoring files...");
+            try {
+                var res = await apiPost("/api/karamazov/policy/rollback", { snapshot_id: id });
+                if (res.ok !== true || res.snapshot_id !== id || !Array.isArray(res.restored_files)
+                    || !res.restored_files.length) {
+                    throw new Error(formatApiError(res, "Could not confirm restore. Check files before retrying."));
+                }
+                notice("Restored " + res.restored_files.length + " files from " + id +
+                    ". Run Self-Test before reloading services.");
+            } catch (err) {
+                notice(err.message, true);
+            } finally {
+                updateControls(false);
+            }
+        });
+        loadSnapshots();
+    }
+
+    function initPolicyPage() {
+        initSnapshots();
+        apiGet("/api/karamazov/threats/summary").then(function (res) {
+            var feeds = (res && res.feeds) || {};
+            var fCount = document.getElementById("policy-feed-count");
+            var rCount = document.getElementById("policy-rule-count");
+            if (fCount) {
+                fCount.textContent = String(Number(feeds.active_feed_count) || 0);
+            }
+            if (rCount) {
+                rCount.textContent = String(Number(feeds.suricata_rule_count) || 0);
+            }
+        }).catch(function () {});
+
+        function runMlRollback(target) {
+            apiPost("/api/karamazov/policy/mlRollback", { target: target }).then(function (res) {
+                if (!res || res.ok !== true || !["previous", "factory-default"].includes(res.target_used)
+                    || !isValidSha256(res.active_sha256)) {
+                    showBanner("danger", formatApiError(res, "Could not verify the restored model."));
+                    return;
+                }
+                var fallback = res.target_used !== target;
+                showBanner(fallback ? "warning" : "success",
+                    (fallback ? "Requested model unavailable. " : "") +
+                    "Restored " + res.target_used + ". SHA-256 " + res.active_sha256);
+            }).catch(function (err) {
+                showBanner("danger", err && err.message ? err.message : "ML rollback request failed.");
+            });
+        }
+
+        var mlPrevBtn = document.getElementById("btn-ml-rollback-prev");
+        if (mlPrevBtn) {
+            mlPrevBtn.addEventListener("click", function () { runMlRollback("previous"); });
+        }
+        var mlDefBtn = document.getElementById("btn-ml-rollback-default");
+        if (mlDefBtn) {
+            mlDefBtn.addEventListener("click", function () { runMlRollback("factory-default"); });
+        }
+
+        var updFeedsBtn = document.getElementById("btn-feeds-update");
+        if (updFeedsBtn) {
+            updFeedsBtn.addEventListener("click", function () {
+                showBanner("info", "Updating threat feeds. This can take a minute...");
+                apiPost("/api/karamazov/policy/updateFeeds", {}).then(function (res) {
+                    showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "Threat intelligence feeds updated and validated." : formatApiError(res, "Feed update failed."));
+                }).catch(function (err) {
+                    showBanner("danger", err && err.message ? err.message : "Feed update request failed.");
+                });
+            });
+        }
+
+        var rbFeedsBtn = document.getElementById("btn-feeds-rollback");
+        if (rbFeedsBtn) {
+            rbFeedsBtn.addEventListener("click", function () {
+                apiPost("/api/karamazov/policy/rollbackFeeds", {}).then(function (res) {
+                    showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "Threat feeds rolled back to previous verified snapshot." : formatApiError(res, "Feed rollback failed."));
+                }).catch(function (err) {
+                    showBanner("danger", err && err.message ? err.message : "Feed rollback request failed.");
+                });
+            });
+        }
+
+        var selfTestBtn = document.getElementById("btn-policy-selftest");
+        if (selfTestBtn) {
+            selfTestBtn.addEventListener("click", function () {
+                apiPost("/api/karamazov/policy/selfTest", {}).then(function (res) {
+                    showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "All Karamazov integrity self-tests passed." : formatApiError(res, "Self-test reported errors."));
+                    var tbody = document.getElementById("karamazov-selftest-tbody");
+                    if (!tbody) {
+                        return;
+                    }
+                    var checks = (res && res.checks) || {};
+                    var rows = [];
+                    Object.keys(checks).forEach(function (name) {
+                        var item = checks[name] || {};
+                        var tr = document.createElement("tr");
+                        tr.appendChild(el("td", "", name));
+                        var stTd = document.createElement("td");
+                        stTd.appendChild(el("span", item.ok ? "label label-success" : "label label-danger", item.ok ? "PASS" : "FAIL"));
+                        tr.appendChild(stTd);
+                        var detail = (Array.isArray(item.errors) && item.errors.length > 0)
+                            ? item.errors.join("; ")
+                            : JSON.stringify(item.details || item.verified_sha256 || item.hashes || "OK");
+                        tr.appendChild(el("td", "", detail));
+                        rows.push(tr);
+                    });
+                    tbody.replaceChildren.apply(tbody, rows);
+                }).catch(function (err) {
+                    showBanner("danger", err && err.message ? err.message : "Self-test request failed.");
+                });
+            });
+        }
+
+        var yaraBtn = document.getElementById("btn-policy-validate-yara");
+        if (yaraBtn) {
+            yaraBtn.addEventListener("click", function () {
+                var src = (document.getElementById("txt-policy-yara") || {}).value || "";
+                apiPost("/api/karamazov/policy/validateYara", { rules: src }).then(function (res) {
+                    renderYaraValidationResult("karamazov-policy-yara-result", res);
+                }).catch(function (err) {
+                    renderYaraValidationResult("karamazov-policy-yara-result", { ok: false, errors: [err.message] });
+                });
+            });
+        }
+
+        var polBanBtn = document.getElementById("btn-policy-ban");
+        if (polBanBtn) {
+            polBanBtn.addEventListener("click", function () {
+                var ip = ((document.getElementById("policy-ban-ip") || {}).value || "").trim();
+                var ttl = ((document.getElementById("policy-ban-ttl") || {}).value || "900");
+                var reason = ((document.getElementById("policy-ban-reason") || {}).value || "manual_policy");
+                executeBanAction(ip, ttl, reason);
+            });
+        }
+        var polUnbanBtn = document.getElementById("btn-policy-unban");
+        if (polUnbanBtn) {
+            polUnbanBtn.addEventListener("click", function () {
+                var ip = ((document.getElementById("policy-ban-ip") || {}).value || "").trim();
+                executeUnbanAction(ip);
+            });
+        }
+    }
+
+    function bootPage() {
+        if (typeof document === "undefined") {
+            return;
+        }
+        var pageRoot = document.querySelector("[data-karamazov-page]");
+        if (!pageRoot) {
+            return;
+        }
+        var page = pageRoot.getAttribute("data-karamazov-page");
+        // Show every field's explanation by default; OPNsense hides them behind a "full help" toggle.
+        if (typeof document.querySelectorAll === "function") {
+            var helps = document.querySelectorAll('.karamazov-page form [data-for^="help_for_"]');
+            for (var h = 0; h < helps.length; h += 1) {
+                helps[h].classList.remove("hidden");
+            }
+        }
+        if (page === "dashboard") {
+            initDashboardPage();
+        } else if (page === "threats") {
+            initThreatsPage();
+        } else if (page === "inspection") {
+            initInspectionPage();
+        } else if (page === "dpi") {
+            initDpiPage();
+        } else if (page === "heuristics") {
+            initSimpleFormPage("frm_heuristics", "btn-save-heuristics", "btn-apply-heuristics");
+        } else if (page === "antivirus") {
+            initAntivirusPage();
+        } else if (page === "policy") {
+            initPolicyPage();
+        }
+    }
+
+    if (typeof document !== "undefined") {
+        if (root.jQuery && typeof root.jQuery === "function") {
+            // OPNsense adds the CSRF header in its own jQuery ready handler, which runs after ours.
+            // Defer one tick so our first POST carries the token instead of failing with 403.
+            root.jQuery(function () {
+                root.setTimeout(bootPage, 0);
+            });
+        } else if (document.readyState === "loading") {
+            document.addEventListener("DOMContentLoaded", bootPage);
+        } else {
+            bootPage();
+        }
+    }
+
+    root.KaramazovUI = {
+        isValidIpOrCidr: isValidIpOrCidr,
+        isValidSha256: isValidSha256,
+        escapeText: escapeText,
+        karamazovSafeTextFormatter: karamazovSafeTextFormatter,
+        nextBackoffMs: nextBackoffMs,
+        prependCappedRow: prependCappedRow,
+        trackSeenId: trackSeenId,
+        formatApiError: formatApiError,
+        apiPost: apiPost,
+        MAX_STREAM_ROWS: MAX_STREAM_ROWS,
+        MAX_SEEN_IDS: MAX_SEEN_IDS
+    };
+
+    if (typeof module !== "undefined" && module.exports) {
+        module.exports = root.KaramazovUI;
+    }
+}(typeof window !== "undefined" ? window : globalThis));

@@ -1,0 +1,32 @@
+#!/bin/sh
+#
+# PROVIDE: karamazov_icapd
+# REQUIRE: NETWORKING karamazov_enforcer karamazov_avd
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=karamazov_icapd
+rcvar=karamazov_icapd_enable
+
+load_rc_config $name
+
+: ${karamazov_icapd_enable:="NO"}
+: ${karamazov_icapd_python:="/usr/local/bin/python3"}
+: ${karamazov_icapd_script:="/usr/local/libexec/karamazov/karamazov-avd/icap_server.py"}
+
+pidfile="/var/run/karamazov/karamazov_icapd.pid"
+procname="${karamazov_icapd_python}"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_icapd_python} ${karamazov_icapd_script}"
+
+extra_commands="status"
+start_precmd="karamazov_icapd_prestart"
+
+karamazov_icapd_prestart()
+{
+    install -d -m 0750 /var/run/karamazov /var/db/karamazov
+    install -d -m 0700 /var/db/karamazov/quarantine
+}
+
+run_rc_command "$1"

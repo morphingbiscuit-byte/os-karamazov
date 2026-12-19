@@ -1,0 +1,106 @@
+<form>
+    <field>
+        <type>header</type>
+        <label>Scanning stages</label>
+    </field>
+    <field>
+        <id>karamazov.antivirus.yaraEnabled</id>
+        <label>YARA rules</label>
+        <type>checkbox</type>
+        <help>Matches files against pattern rules for known malware families and suspicious traits. Fast and runs first.</help>
+    </field>
+    <field>
+        <id>karamazov.antivirus.clamavEnabled</id>
+        <label>ClamAV</label>
+        <type>checkbox</type>
+        <help>Scans files with the ClamAV signature database (updated hourly by freshclam). Uses about 1.4 GiB of RAM.</help>
+    </field>
+    <field>
+        <id>karamazov.antivirus.cdrLiteEnabled</id>
+        <label>Strip active content (web proxy)</label>
+        <type>checkbox</type>
+        <help>For downloads through the web proxy (zones with proxy scanning on), blocks Office files with macros and other risky active content.</help>
+    </field>
+    <field>
+        <id>karamazov.antivirus.vtEnabled</id>
+        <label>Ask VirusTotal about unclear files</label>
+        <type>checkbox</type>
+        <help>For files with a borderline score, looks up the file's hash on VirusTotal. Only the hash is sent, never the file. Needs an API key.</help>
+    </field>
+    <field>
+        <id>karamazov.antivirus.vtApiKey</id>
+        <label>VirusTotal API key</label>
+        <type>password</type>
+        <help>Your personal VirusTotal key. The free tier allows 4 lookups a minute.</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Limits and actions</label>
+    </field>
+    <field>
+        <id>karamazov.antivirus.blockScore</id>
+        <label>Block files scoring at least</label>
+        <type>text</type>
+        <help>Files at or above this score are quarantined and their source can be blocked. 60 to 85; lower blocks more but quarantines more harmless files. Default 75.</help>
+        <hint>75</hint>
+    </field>
+    <field>
+        <id>karamazov.antivirus.malwareBanMinutes</id>
+        <label>Block the source for (minutes)</label>
+        <type>text</type>
+        <help>How long the address that served a malicious file is blocked, in zones set to enforce. 1 to 1440. Default 15.</help>
+        <hint>15</hint>
+    </field>
+    <field>
+        <id>karamazov.antivirus.maxFileSizeMb</id>
+        <label>Largest file to scan (MiB)</label>
+        <type>text</type>
+        <help>Bigger files pass unscanned. The maximum is 25 MiB to keep scanning fast and memory safe.</help>
+        <hint>25</hint>
+    </field>
+    <field>
+        <id>karamazov.antivirus.yaraTimeoutSec</id>
+        <label>YARA time limit (seconds)</label>
+        <type>text</type>
+        <help>A file that takes longer is passed on to the next stage. 1 to 5. Default 5.</help>
+        <hint>5</hint>
+    </field>
+    <field>
+        <id>karamazov.antivirus.clamavTimeoutSec</id>
+        <label>ClamAV time limit (seconds)</label>
+        <type>text</type>
+        <help>A scan that takes longer is abandoned. 1 to 10. Default 10.</help>
+        <hint>10</hint>
+    </field>
+    <field>
+        <id>karamazov.antivirus.clamavMaxRecursion</id>
+        <label>Archive depth</label>
+        <type>text</type>
+        <help>How many archives inside archives ClamAV opens. 1 to 16. Default 8.</help>
+        <hint>8</hint>
+    </field>
+    <field>
+        <id>karamazov.antivirus.clamavMaxFiles</id>
+        <label>Files per archive</label>
+        <type>text</type>
+        <help>Maximum files ClamAV checks inside one archive. 100 to 10000. Default 2000.</help>
+        <hint>2000</hint>
+    </field>
+    <field>
+        <id>karamazov.antivirus.quarantineMaxMb</id>
+        <label>Quarantine size (MiB)</label>
+        <type>text</type>
+        <help>When quarantine reaches this size the oldest files are deleted. 64 to 4096. Default 500.</help>
+        <hint>500</hint>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Your own rules</label>
+    </field>
+    <field>
+        <id>karamazov.antivirus.customYaraRules</id>
+        <label>Custom YARA rules</label>
+        <type>textbox</type>
+        <help>Paste extra YARA rules here. Use Check YARA rules before saving. Each rule must check the file type or contain a literal of at least 4 bytes.</help>
+    </field>
+</form>

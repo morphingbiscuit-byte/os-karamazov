@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Offline and live-compatible self-test and watchdog verifier for Karamazov NGFW."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import ipaddress
+import json
+import logging
+from pathlib import Path
+import signal
+import sqlite3
+import sys
+import time
+from typing import Any
+
+_HERE = Path(__file__).resolve()
+_REPO_CANDIDATE = _HERE.parents[6] if len(_HERE.parents) > 6 else _HERE.parent
+for _candidate in (
+    Path("/usr/local/libexec/karamazov"),
+    Path("/usr/local/libexec/karamazov/karamazov-ml"),
+    Path("/usr/local/libexec/karamazov/karamazov-enforcer"),
+    _REPO_CANDIDATE / "daemon" / "karamazov-ml",
+    _REPO_CANDIDATE / "daemon" / "karamazov-enforcer",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+
+from model_manager import ModelManager  # noqa: E402
+from train_karamazov_ml import load_and_verify_karamazovml  # noqa: E402
+
+LOGGER = logging.getLogger("karamazov-watchdog")
+
+DEFAULT_CONFIG_PATH = Path("/usr/local/etc/karamazov/karamazov.json")
+DEFAULT_PROTECTED_NETS_PATH = Path("/usr/local/etc/karamazov/protected-nets.conf")
+DEFAULT_CLAMD_CONF_PATH = Path("/usr/local/etc/karamazov/clamd.conf")
+DEFAULT_SURICATA_CONF_PATH = Path("/usr/local/etc/suricata/conf.d/karamazov.yaml")
+DEFAULT_MODEL_DIR = Path("/var/db/karamazov/models")
+DEFAULT_FEEDS_DIR = Path("/var/db/karamazov/feeds")
+DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _check_config_files(
+    config_path: Path,
+    protected_nets_path: Path,
+    clamd_conf_path: Path,
+    suricata_conf_path: Path,
+) -> dict[str, Any]:
+    errors: list[str] = []
+    details: dict[str, Any] = {}
+
+    if not config_path.is_file():
+        errors.append(f"Missing config: {config_path}")
+    else:
+        try:
+            parsed = json.loads(config_path.read_text(encoding="utf-8"))
+            if not isinstance(parsed, dict):
+                errors.append("karamazov.json root must be object")
+            else:
+                details["mode"] = parsed.get("general", {}).get("mode", "unknown")
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"Invalid karamazov.json: {exc}")
+
+    if not protected_nets_path.is_file():
+        errors.append(f"Missing protected-nets.conf: {protected_nets_path}")
+    else:
+        nets: list[str] = []
+        for idx, raw in enumerate(protected_nets_path.read_text(encoding="utf-8").splitlines(), start=1):
+            tok = raw.split("#", 1)[0].strip()
+            if not tok:
+                continue
+            try:
+                nets.append(str(ipaddress.ip_network(tok, strict=False)))
+            except ValueError as exc:
+                errors.append(f"Invalid CIDR in protected-nets.conf line {idx}: {exc}")
+        if "127.0.0.0/8" not in nets:
+            errors.append("protected-nets.conf missing immutable 127.0.0.0/8")
+        details["protected_nets_count"] = len(nets)
+
+    if not clamd_conf_path.is_file():
+        errors.append(f"Missing clamd.conf: {clamd_conf_path}")
+    else:
+        clam_txt = clamd_conf_path.read_text(encoding="utf-8")
+        if "OLE2BlockMacros yes" not in clam_txt:
+            errors.append("clamd.conf missing 'OLE2BlockMacros yes'")
+        if "AlertMacros" in clam_txt:
+            errors.append("clamd.conf contains forbidden 'AlertMacros'")
+
+    if not suricata_conf_path.is_file():
+        errors.append(f"Missing Suricata override: {suricata_conf_path}")
+    else:
+        suri_txt = suricata_conf_path.read_text(encoding="utf-8")
+        if "eve-log" not in suri_txt:
+            errors.append("karamazov.yaml missing eve-log section")
+
+    return {"ok": len(errors) == 0, "errors": errors, "details": details}
+
+
+def _check_models(model_dir: Path) -> dict[str, Any]:
+    errors: list[str] = []
+    verified: dict[str, str] = {}
+    for fname in ("active.karamazovml", "factory-default.karamazovml"):
+        mpath = model_dir / fname
+        if not mpath.is_file():
+            errors.append(f"Missing ML model: {mpath}")
+            continue
+        try:
+            info = load_and_verify_karamazovml(mpath)
+            verified[fname] = str(info["sha256_hex"])
+        except Exception as exc:  # noqa: BLE001
+            errors.append(f"ML model verification failed for {mpath}: {exc}")
+    return {"ok": len(errors) == 0, "errors": errors, "verified_sha256": verified}
+
+
+def _check_feeds_and_yarc(feeds_dir: Path) -> dict[str, Any]:
+    errors: list[str] = []
+    yarc_path = feeds_dir / "karamazov-compiled.yarc"
+    hashes: dict[str, str] = {}
+    if not yarc_path.is_file():
+        errors.append(f"Missing compiled YARA bundle: {yarc_path}")
+    elif yarc_path.stat().st_size == 0:
+        errors.append(f"Empty compiled YARA bundle: {yarc_path}")
+    else:
+        hashes["karamazov-compiled.yarc"] = _sha256_file(yarc_path)
+
+    meta_path = feeds_dir / "feeds_metadata.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(meta, dict):
+                hashes["feeds_metadata.json"] = _sha256_file(meta_path)
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"Corrupt feeds_metadata.json: {exc}")
+
+    return {"ok": len(errors) == 0, "errors": errors, "hashes": hashes}
+
+
+def _check_sqlite_db(db_path: Path) -> dict[str, Any]:
+    errors: list[str] = []
+    if not db_path.is_file():
+        errors.append(f"Missing SQLite DB: {db_path}")
+        return {"ok": False, "errors": errors}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        try:
+            row = conn.execute("PRAGMA integrity_check;").fetchone()
+            status = row[0] if row else "unknown"
+            if status != "ok":
+                errors.append(f"SQLite integrity_check failed: {status}")
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        errors.append(f"SQLite error: {exc}")
+    return {"ok": len(errors) == 0, "errors": errors}
+
+
+def run_self_test(
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    protected_nets_path: Path = DEFAULT_PROTECTED_NETS_PATH,
+    clamd_conf_path: Path = DEFAULT_CLAMD_CONF_PATH,
+    suricata_conf_path: Path = DEFAULT_SURICATA_CONF_PATH,
+    model_dir: Path = DEFAULT_MODEL_DIR,
+    feeds_dir: Path = DEFAULT_FEEDS_DIR,
+    db_path: Path = DEFAULT_DB_PATH,
+    offline: bool = False,
+) -> dict[str, Any]:
+    """Run integrity verification checks across configs, .karamazovml, .yarc, and SQLite."""
+    cfg_res = _check_config_files(
+        config_path=config_path,
+        protected_nets_path=protected_nets_path,
+        clamd_conf_path=clamd_conf_path,
+        suricata_conf_path=suricata_conf_path,
+    )
+    ml_res = _check_models(model_dir=model_dir)
+    feeds_res = _check_feeds_and_yarc(feeds_dir=feeds_dir)
+    db_res = _check_sqlite_db(db_path=db_path)
+
+    checks = {
+        "config": cfg_res,
+        "ml_models": ml_res,
+        "yarc_feeds": feeds_res,
+        "sqlite": db_res,
+    }
+    overall_ok = all(bool(section["ok"]) for section in checks.values())
+    return {
+        "ok": overall_ok,
+        "offline": bool(offline),
+        "timestamp": time.time(),
+        "checks": checks,
+    }
+
+
+def run_watchdog_once(
+    *,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    protected_nets_path: Path = DEFAULT_PROTECTED_NETS_PATH,
+    clamd_conf_path: Path = DEFAULT_CLAMD_CONF_PATH,
+    suricata_conf_path: Path = DEFAULT_SURICATA_CONF_PATH,
+    model_dir: Path = DEFAULT_MODEL_DIR,
+    feeds_dir: Path = DEFAULT_FEEDS_DIR,
+    db_path: Path = DEFAULT_DB_PATH,
+    consecutive_failures: int = 0,
+    rollback_threshold: int = 3,
+) -> dict[str, Any]:
+    """Run one watchdog cycle: verify integrity, log failures, and roll back ML on breach."""
+    report = run_self_test(
+        config_path=config_path,
+        protected_nets_path=protected_nets_path,
+        clamd_conf_path=clamd_conf_path,
+        suricata_conf_path=suricata_conf_path,
+        model_dir=model_dir,
+        feeds_dir=feeds_dir,
+        db_path=db_path,
+        offline=False,
+    )
+    if report["ok"]:
+        return {
+            "ok": True,
+            "consecutive_failures": 0,
+            "alert_triggered": False,
+            "ml_rollback_triggered": False,
+            "report": report,
+        }
+
+    failures = int(consecutive_failures) + 1
+    failing_sections = [k for k, v in report["checks"].items() if not v.get("ok")]
+    LOGGER.critical(
+        "Karamazov watchdog self-test failed (%d consecutive): sections=%s",
+        failures,
+        ",".join(failing_sections),
+    )
+
+    ml_rollback_triggered = False
+    if not report["checks"]["ml_models"]["ok"]:
+        try:
+            mgr = ModelManager(model_dir=model_dir)
+            mgr.rollback(target="previous")
+            ml_rollback_triggered = True
+            LOGGER.warning("Watchdog triggered automatic ML model rollback")
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.error("Watchdog ML rollback failed: %s", exc)
+
+    alert_triggered = failures >= max(1, int(rollback_threshold))
+    if alert_triggered:
+        LOGGER.critical("Karamazov watchdog reached failure threshold (%d); operator intervention required", failures)
+
+    return {
+        "ok": False,
+        "consecutive_failures": failures,
+        "alert_triggered": alert_triggered,
+        "ml_rollback_triggered": ml_rollback_triggered,
+        "report": report,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Karamazov NGFW self-test verifier")
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+    parser.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
+    parser.add_argument("--clamd-conf", default=str(DEFAULT_CLAMD_CONF_PATH))
+    parser.add_argument("--suricata-conf", default=str(DEFAULT_SURICATA_CONF_PATH))
+    parser.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
+    parser.add_argument("--feeds-dir", default=str(DEFAULT_FEEDS_DIR))
+    parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--watch", action="store_true")
+    parser.add_argument("--interval", type=int, default=60)
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(name)s %(levelname)s %(message)s",
+    )
+
+    if args.watch:
+        interval = max(10, min(3600, int(args.interval)))
+        stop = False
+
+        def _stop(_sig: int, _frame: Any) -> None:
+            nonlocal stop
+            stop = True
+
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+        consecutive = 0
+        while not stop:
+            res = run_watchdog_once(
+                config_path=Path(args.config),
+                protected_nets_path=Path(args.protected_nets),
+                clamd_conf_path=Path(args.clamd_conf),
+                suricata_conf_path=Path(args.suricata_conf),
+                model_dir=Path(args.model_dir),
+                feeds_dir=Path(args.feeds_dir),
+                db_path=Path(args.db),
+                consecutive_failures=consecutive,
+            )
+            consecutive = int(res["consecutive_failures"])
+            time.sleep(interval)
+        return 0
+
+    report = run_self_test(
+        config_path=Path(args.config),
+        protected_nets_path=Path(args.protected_nets),
+        clamd_conf_path=Path(args.clamd_conf),
+        suricata_conf_path=Path(args.suricata_conf),
+        model_dir=Path(args.model_dir),
+        feeds_dir=Path(args.feeds_dir),
+        db_path=Path(args.db),
+        offline=bool(args.offline),
+    )
+    print(json.dumps(report, sort_keys=True))
+    return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

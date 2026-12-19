@@ -1,0 +1,9 @@
+<acl>
+    <page-services-karamazov>
+        <name>Services: Karamazov NGFW</name>
+        <patterns>
+            <pattern>ui/karamazov/*</pattern>
+            <pattern>api/karamazov/*</pattern>
+        </patterns>
+    </page-services-karamazov>
+</acl>

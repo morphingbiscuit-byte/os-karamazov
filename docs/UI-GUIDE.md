@@ -1,0 +1,69 @@
+# Web UI Guide: `Services -> Karamazov NGFW`
+
+The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controllers, Volt templates, Tabulator `UIBootgrid`, `configdStream` SSE, and a Lobby `BaseTableWidget` (`KaramazovStatus.js`). All untrusted network telemetry is rendered via DOM text nodes (`textContent`) with zero `innerHTML` sinks.
+
+## 1. Lobby Dashboard Widget (`Karamazov NGFW Status`)
+
+- Defined in `opnsense-plugin/src/opnsense/www/js/widgets/Metadata/Karamazov.xml` and `KaramazovStatus.js` (extending `BaseTableWidget`).
+- Displays live **Service Status** (`Running` / `Stopped` from `/api/karamazov/service/status`), **Total Findings**, **High Severity**, **Blocked Actions**, and **Active Feeds** (from `/api/karamazov/threats/summary`), with a direct link to `/ui/karamazov/dashboard`.
+
+## 2. Dashboard (`Services -> Karamazov NGFW -> Dashboard`)
+
+- **Service Controls:** `Start All`, `Restart All`, `Stop All`, and `Apply` buttons. Clicking **Apply** runs `karamazovctl.py validate` preflight before regenerating templates and reloading daemons.
+- **Summary KPI Cards:** Total Findings, High Severity (`Score >= 70`), Blocked Actions, and Active Feeds.
+- **Daemon Status Table:** Per-daemon status (`Running`/`Stopped`), PID, and single-service `Start` / `Restart` / `Stop` actions for `karamazov_dpid`, `karamazov_enforcer`, `karamazov_heuristics`, `karamazov_avd`, `karamazov_watchdog`, and `karamazov_icapd`.
+- **Modules (`generalForm`):** switch off application detection (`dpiEnabled`), behaviour checks (`heuristicsEnabled`) or file scanning (`antivirusEnabled`, which also covers web proxy scanning). Switched-off daemons are stopped on Apply, skipped by Start All and hidden from the services list. DPI also stays stopped until a DPI interface is chosen.
+- **Zones card:** read-only list of your zones with their mode and interfaces, plus `UNZONED`; **Edit zones** opens the Inspection page.
+- **General Settings (`generalForm`):** Global Enable toggle, Global mode (`monitor` by default; zones set to enforce only block when this is `enforce`), Fail-Safe Bypass, ML Anomaly Threshold (`0-100`), ML Auto-Rollback toggle, and Memory Cap (MiB, default `4096`).
+
+## 3. Unified Threat Monitor (`Services -> Karamazov NGFW -> Threats`)
+
+- **Live SSE Threat Stream:** Connects to `/api/karamazov/threats/stream` (`configdStream`) via browser `EventSource` with exponential reconnect backoff (`1s` to `30s`), pause/resume toggle, and a strict 200-row DOM FIFO cap (`MAX_STREAM_ROWS = 200`) plus bounded 1,000-entry deduplication (`MAX_SEEN_IDS = 1000`).
+- **Historical Findings Grid (`Tabulator`):** Filterable by zone (the zones you defined, plus `UNZONED`), detector name, minimum score, and free-text search (backed by parameterized SQLite queries in `query_db.py`).
+- **One-Click Actions:** Ban source/destination IP (validated IP/CIDR + TTL + reason) or Unban directly from row actions via `/api/karamazov/threats/ban` and `/api/karamazov/threats/unban`.
+
+## 4. Packet Inspection & Zones (`Services -> Karamazov NGFW -> Inspection`)
+
+- **Zones table:** add, edit, toggle and delete your own zones. Each has a name (1 to 16 letters, digits or underscores; `UNZONED` is reserved), one or more interfaces (an interface belongs to one zone at most), a mode (`disabled`, `monitor` default, `enforce`, which only blocks once the global mode is Enforce), a web proxy scanning opt-in and a description. There are no built-in zones.
+- **Traffic outside every zone** (`defaultMode`, default `monitor`): the mode for traffic that matches no zone, shown as `UNZONED`.
+- `internalIsolationOptIn` (default off, so internal RFC 1918 hosts are never auto-banned).
+- **Protected & Infrastructure Settings (`inspectionForm`):**
+  - `dpiInterface` (the interface `karamazov-dpid` captures on; no default), `divertPort` (default `8000`).
+  - `blockQuic`: Force-TCP Web toggle blocking outbound `UDP/443` on the interfaces of your active zones (internet-facing interfaces are skipped).
+  - `enableIcap`: send web traffic from zones with web proxy scanning on through Squid to `karamazov-icapd`. Squid's ICAP rules are limited to the static networks of those zones; with none, ICAP stays off.
+  - `clamdMode` (`local` Unix socket or `remote` TCP offload with `clamdHost` and `clamdPort`).
+  - `dnsResolverIp`, `syslogServerIp`, and `protectedCidrs` (written to `/usr/local/etc/karamazov/protected-nets.conf`).
+
+## 5. Active DPI & App Control (`Services -> Karamazov NGFW -> Active DPI`)
+
+- **DPI Policy Rules Grid (`UIBootgrid`):** Add, edit, toggle, or delete Layer-7 `libndpi` policy rules (`dpiRule.xml` dialog):
+  - `enabled` (`Enabled` checkbox)
+  - `sid` (`Rule SID`, `9000000` to `9999999`)
+  - `protocol` (`Application / Protocol`, `libndpi` protocol/category such as `TLS`, `QUIC`, `BitTorrent`, `SSH`, or `*`)
+  - `pattern` (`SNI / JA4 Match Pattern`, glob for TLS SNI / HTTP host, exact JA4 fingerprint, or `*`)
+  - `action` (`Action`: `allow`, `alert`, `drop_rst`, `ban`)
+  - `priority` (`Priority`, `1` highest to `1000` lowest)
+  - `vlanId` (`VLAN Tag Filter`, `1` to `4095`, or `0` for all VLANs)
+  - `minRisk` (`Minimum nDPI Risk`, `0` to `65535`)
+  - `description` (`Description`)
+- Saving regenerates `/usr/local/etc/karamazov/dpi-policy.conf` via `karamazov-policy.rules` and validates rule syntax before reload.
+
+## 6. Heuristic Engine (`Services -> Karamazov NGFW -> Heuristics`)
+
+- **Threshold Controls (`heuristicsForm`):** Alert Threshold (`40`), Short Ban Threshold (`70`, 15m TTL), and Long Ban Threshold (`90`, 24h TTL).
+- **Per-Detector Enable & Sensitivity:** Independently tune Beaconing, DGA/DNS Tunneling, JA4+ Correlation, Newly Registered Domains (NRD), Data Exfiltration Asymmetry, Rogue DoH/DoT/DoQ Bypass, and optional Internal Deception Canary sensors.
+
+## 7. Active AV, ICAP & Quarantine (`Services -> Karamazov NGFW -> Active AV`)
+
+- **5-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`), CDR-Lite active content blocking, and optional hash-only VirusTotal enrichment (`vtEnabled` + masked `vtApiKey`, never transmitting raw file bytes). Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
+- **Quarantine Vault Table:** Displays SHA-256, filename, detection stage, heuristic score, timestamp, and file size. Supports **Delete** (single SHA-256 verified entry) and **Purge Vault**. Raw payload downloads are intentionally disabled in both UI and API.
+
+## 8. Policy, Feed Sync & 4-Level Rollback (`Services -> Karamazov NGFW -> Policy & Rollback`)
+
+- **Level 1 (Local Zero-Day ML):** One-click rollback of `active.karamazovml` to `previous` or `factory-default`.
+- **Level 2 (threat feeds, 17 on by default and 6 opt-in):** View active feed and Suricata rule counts, trigger HTTPS-only atomic **Sync feeds** (`/api/karamazov/policy/updateFeeds`), or **Rollback Feeds** (`/api/karamazov/policy/rollbackFeeds`).
+- **Level 3 configuration snapshots**. Choose **Create snapshot** to save the following files when present: `karamazov.json`, `dpi-policy.conf`, `custom.yar`, `protected-nets.conf`, `pf-karamazov.conf`. Other rendered files are excluded. Only one restore can run at a time. The list keeps up to 20 entries, newest first. Select a UTC timestamp and inspect the file names before choosing **Restore files**. Cancel leaves the files unchanged. A restore checks every SHA-256 digest before replacing files individually. Files absent from the snapshot stay in place. Existing protected networks are never replaced. If their file differs, the restore stops before writing any files. Reconcile these protections before retrying.
+- **After restoring**, run **Self-Test** and check the protected networks. Restore leaves running services and OPNsense `config.xml` unchanged. Applying settings regenerates files and can overwrite the restore. Reconcile the saved settings before applying them.
+- **Level 4** is a whole-firewall restore from your hypervisor snapshot or an OPNsense configuration backup. See the [operations runbook](OPERATIONS-RUNBOOK.md).
+- **Pre-Save Custom YARA Rule Validator:** Validates custom YARA source (`/api/karamazov/policy/validateYara`) against the 64 KiB cap, allowed imports (`pe`, `elf`, `hash`, `math`), balanced braces, no greedy `.*`/`.+` regexes, and required file-magic/`filesize`/offset or `>= 4`-byte literal guards.
+- **Manual IP/CIDR Ban & Unban Form:** Client-side and server-side validated IPv4/IPv6 CIDR ban/unban controls with TTL and sanitized reason strings.

@@ -1,0 +1,158 @@
+#!/bin/sh
+# Install os-karamazov on an OPNsense 26.7 firewall (FreeBSD 15, amd64).
+#
+# Run as root on the firewall:
+#   fetch -o /tmp/karamazov-install.sh https://raw.githubusercontent.com/morphingbiscuit-byte/os-karamazov/main/deploy/install.sh
+#   sh /tmp/karamazov-install.sh                 # latest release
+#   sh /tmp/karamazov-install.sh --version 1.0.0 # a specific release
+#   sh /tmp/karamazov-install.sh --file /tmp/os-karamazov-1.0.0.tar.gz   # a local build (SHA256SUMS beside it)
+#
+# The plugin is installed DISABLED. Enable it under Services > Karamazov NGFW once interfaces
+# are mapped. Global mode starts as Monitor: nothing is blocked until you choose Enforce.
+set -eu
+
+REPO="${KARAMAZOV_REPO:-morphingbiscuit-byte/os-karamazov}"
+VERSION=""
+TARBALL=""
+INSTALL_DEPS=1
+WORKDIR=""
+
+usage() {
+  cat <<USAGE
+Usage: sh install.sh [--version X.Y.Z] [--file PATH] [--no-deps] [--help]
+  --version X.Y.Z  Install this release instead of the latest one.
+  --file PATH      Install a local os-karamazov tarball; SHA256SUMS must sit next to it.
+  --no-deps        Do not run pkg install for dependencies.
+USAGE
+}
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+note() { echo "==> $*"; }
+warn() { echo "WARNING: $*" >&2; }
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version) [ $# -ge 2 ] || { usage >&2; exit 2; }; VERSION="$2"; shift 2 ;;
+    --file) [ $# -ge 2 ] || { usage >&2; exit 2; }; TARBALL="$2"; shift 2 ;;
+    --no-deps) INSTALL_DEPS=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+[ "$(uname -s)" = "FreeBSD" ] || die "run this on the OPNsense firewall (FreeBSD), not on $(uname -s)."
+[ "$(id -u)" -eq 0 ] || die "run as root."
+[ -d /usr/local/opnsense/mvc ] || die "OPNsense not found (/usr/local/opnsense/mvc is missing)."
+case "${VERSION}" in
+  ""|[0-9]*.[0-9]*) ;;
+  *) die "invalid --version '${VERSION}'." ;;
+esac
+case "${VERSION}" in *[!0-9.]*) die "invalid --version '${VERSION}'." ;; esac
+
+cleanup() { [ -n "${WORKDIR}" ] && rm -rf "${WORKDIR}"; }
+trap cleanup EXIT INT TERM
+WORKDIR="$(mktemp -d /tmp/os-karamazov.XXXXXX)"
+
+if [ -z "${TARBALL}" ]; then
+  case "${REPO}" in *@*) die "this copy of install.sh has no repository set; use --file or set KARAMAZOV_REPO=owner/name." ;; esac
+  if [ -z "${VERSION}" ]; then
+    note "Looking up the latest release of ${REPO}"
+    fetch -q -o "${WORKDIR}/latest.json" "https://api.github.com/repos/${REPO}/releases/latest" \
+      || die "could not reach the GitHub API; use --version or --file."
+    VERSION="$(sed -n 's/.*"tag_name": *"v\{0,1\}\([0-9][0-9.]*\)".*/\1/p' "${WORKDIR}/latest.json" | head -n 1)"
+    [ -n "${VERSION}" ] || die "no release found for ${REPO}."
+  fi
+  BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
+  note "Downloading os-karamazov ${VERSION}"
+  fetch -q -o "${WORKDIR}/os-karamazov-${VERSION}.tar.gz" "${BASE}/os-karamazov-${VERSION}.tar.gz"
+  fetch -q -o "${WORKDIR}/SHA256SUMS" "${BASE}/SHA256SUMS"
+  TARBALL="${WORKDIR}/os-karamazov-${VERSION}.tar.gz"
+  SUMS="${WORKDIR}/SHA256SUMS"
+else
+  [ -f "${TARBALL}" ] || die "file not found: ${TARBALL}"
+  SUMS="$(dirname "${TARBALL}")/SHA256SUMS"
+  [ -f "${SUMS}" ] || die "SHA256SUMS not found next to ${TARBALL}"
+fi
+
+note "Verifying SHA-256"
+NAME="$(basename "${TARBALL}")"
+EXPECTED="$(awk -v n="${NAME}" '{f=$2; sub(/^\*/, "", f); if (f == n) print $1}' "${SUMS}" | head -n 1)"
+[ -n "${EXPECTED}" ] || die "${NAME} is not listed in SHA256SUMS."
+ACTUAL="$(sha256 -q "${TARBALL}")"
+[ "${ACTUAL}" = "${EXPECTED}" ] || die "checksum mismatch for ${NAME}."
+
+if tar -tzf "${TARBALL}" | grep -E '(^|/)\.\.(/|$)|^/' >/dev/null; then
+  die "archive contains unsafe paths; refusing to install."
+fi
+
+if [ "${INSTALL_DEPS}" -eq 1 ]; then
+  note "Installing dependencies"
+  pkg install -y suricata py313-sqlite3 || die "required packages suricata and py313-sqlite3 could not be installed."
+  for opt in ndpi clamav py313-yara; do
+    pkg install -y "${opt}" >/dev/null 2>&1 || warn "optional package ${opt} is not available; the matching feature stays off."
+  done
+fi
+
+note "Creating the _karamazov service account"
+pw group show _karamazov >/dev/null 2>&1 || pw groupadd _karamazov
+pw user show _karamazov >/dev/null 2>&1 || pw useradd _karamazov -g _karamazov -d /nonexistent -s /usr/sbin/nologin -c "Karamazov NGFW"
+
+note "Installing files"
+ROOT="${WORKDIR}/root"
+mkdir -p "${ROOT}"
+tar -xzf "${TARBALL}" --no-same-owner -C "${ROOT}"
+# Program files are replaced; runtime data (feeds, models, blocklist) is only seeded when absent,
+# so an upgrade keeps the live ban list and the active ML model.
+cp -R "${ROOT}/usr/local/" /usr/local/
+if [ -d "${ROOT}/var/db/karamazov" ]; then
+  install -d -m 0750 /var/db/karamazov
+  cp -Rn "${ROOT}/var/db/karamazov/" /var/db/karamazov/
+fi
+install -d -m 0755 /usr/local/share/karamazov
+tar -tzf "${TARBALL}" | sed -n 's|^\./|/|p' | grep -v '/$' > /usr/local/share/karamazov/installed-files.txt
+echo "${VERSION:-local}" > /usr/local/share/karamazov/VERSION
+install -d -m 0750 -o _karamazov -g _karamazov \
+  /var/run/karamazov /var/db/karamazov /var/db/karamazov/models \
+  /var/db/karamazov/feeds /var/db/karamazov/snapshots /var/spool/karamazov/filestore
+install -d -m 0700 -o _karamazov -g _karamazov /var/db/karamazov/quarantine
+[ -e /var/db/karamazov/feeds/karamazov-blocklist.txt ] || touch /var/db/karamazov/feeds/karamazov-blocklist.txt
+chown _karamazov:_karamazov /var/db/karamazov/feeds/karamazov-blocklist.txt
+chmod 0640 /var/db/karamazov/feeds/karamazov-blocklist.txt
+
+note "Registering with OPNsense"
+rm -f /var/lib/php/tmp/opnsense_menu_cache.xml /var/lib/php/tmp/opnsense_acl_cache.json
+service configd restart
+configctl template reload OPNsense/Karamazov
+
+if [ ! -s /var/db/karamazov/karamazov.db ]; then
+  note "Creating the telemetry database"
+  /usr/local/bin/python3 -c '
+import sys
+sys.path.insert(0, "/usr/local/libexec/karamazov/karamazov-heuristics")
+from engine import TelemetryDB
+TelemetryDB("/var/db/karamazov/karamazov.db").close()
+'
+  chown _karamazov:_karamazov /var/db/karamazov/karamazov.db*
+fi
+
+if [ ! -s /var/db/karamazov/feeds/karamazov-compiled.yarc ] && command -v yarac >/dev/null 2>&1; then
+  yarac /usr/local/share/karamazov/yara/karamazov-malware.yar /var/db/karamazov/feeds/karamazov-compiled.yarc
+  chmod 0644 /var/db/karamazov/feeds/karamazov-compiled.yarc
+fi
+
+note "Validating the configuration"
+/usr/local/opnsense/scripts/OPNsense/Karamazov/karamazovctl.py validate || warn "validation reported problems; check them under Services > Karamazov NGFW."
+
+if [ -x /usr/local/sbin/karamazov-dpid ] && ldd /usr/local/sbin/karamazov-dpid 2>/dev/null | grep -q 'not found'; then
+  warn "karamazov-dpid is missing a shared library (usually nDPI). Install ndpi or leave Active DPI off."
+fi
+
+cat <<DONE
+
+os-karamazov ${VERSION:-local} is installed and DISABLED.
+Next steps:
+  1. Open Services > Karamazov NGFW in the OPNsense web UI (reload the page if the menu is missing).
+  2. Map your interfaces to zones, keep the global mode on Monitor, then enable the plugin.
+  3. Watch the findings for a few days before switching the global mode to Enforce.
+To remove it later: sh /usr/local/share/karamazov/uninstall.sh
+DONE

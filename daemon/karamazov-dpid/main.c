@@ -1,0 +1,615 @@
+#if !defined(__FreeBSD__)
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
+#include "dpi_engine.h"
+#include "flow_table.h"
+#include "packet_parse.h"
+#include "policy.h"
+#include "rst_inject.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <netinet/in.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <time.h>
+#include <unistd.h>
+
+#ifdef HAVE_PCAP
+#if defined(__has_include)
+#if __has_include(<pcap/pcap.h>)
+#include <pcap/pcap.h>
+#else
+#include <pcap.h>
+#endif
+#else
+#include <pcap/pcap.h>
+#endif
+#endif
+
+#ifdef __FreeBSD__
+#include <net/bpf.h>
+#include <sys/capsicum.h>
+#include <sys/ioctl.h>
+#endif
+
+#define KARAMAZOV_DEFAULT_POLICY "/usr/local/etc/karamazov/dpi-policy.conf"
+#define KARAMAZOV_DEFAULT_RUN_DIR "/var/run/karamazov"
+#define KARAMAZOV_DEFAULT_DPI_SOCK "/var/run/karamazov/dpi.sock"
+#define KARAMAZOV_DEFAULT_ENFORCER_SOCK "/var/run/karamazov/enforcer.sock"
+#define KARAMAZOV_DEFAULT_USER "_karamazov"
+
+#define KARAMAZOV_FLOW_TABLE_CAPACITY 65536u
+#define KARAMAZOV_FLOW_IDLE_MS 120000ULL
+#define KARAMAZOV_STATS_INTERVAL_MS 5000ULL
+
+static volatile sig_atomic_t g_running = 1;
+
+typedef struct dpid_stats {
+    uint64_t packets_total;
+    uint64_t packets_parsed;
+    uint64_t packets_dropped;
+    uint64_t alerts_total;
+    uint64_t rst_sent_total;
+    uint64_t bans_sent_total;
+} dpid_stats_t;
+
+static void handle_signal(int sig) {
+    (void)sig;
+    g_running = 0;
+}
+
+static uint64_t now_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return ((uint64_t)ts.tv_sec * 1000ULL) + ((uint64_t)ts.tv_nsec / 1000000ULL);
+}
+
+#ifdef HAVE_PCAP
+static void format_ip_addr(uint8_t ip_version,
+                           const uint8_t ip[16],
+                           char *out,
+                           size_t out_cap) {
+    if (out == NULL || out_cap == 0u) {
+        return;
+    }
+    if (ip_version == 4u) {
+        if (inet_ntop(AF_INET, ip, out, (socklen_t)out_cap) == NULL) {
+            snprintf(out, out_cap, "0.0.0.0");
+        }
+    } else if (ip_version == 6u) {
+        if (inet_ntop(AF_INET6, ip, out, (socklen_t)out_cap) == NULL) {
+            snprintf(out, out_cap, "::");
+        }
+    } else {
+        snprintf(out, out_cap, "0.0.0.0");
+    }
+}
+#endif
+
+static void write_stats_json(int run_dir_fd,
+                             const flow_table_t *ft,
+                             const dpid_stats_t *st) {
+    char buf[512];
+    int n;
+    int fd;
+
+    if (run_dir_fd < 0 || ft == NULL || st == NULL) {
+        return;
+    }
+
+    n = snprintf(buf, sizeof(buf),
+                 "{\"active_flows\":%zu,\"evictions\":%llu,"
+                 "\"packets_total\":%llu,\"packets_parsed\":%llu,"
+                 "\"packets_dropped\":%llu,\"alerts_total\":%llu,"
+                 "\"rst_sent_total\":%llu,\"bans_sent_total\":%llu}\n",
+                 flow_table_count(ft),
+                 (unsigned long long)flow_table_evictions(ft),
+                 (unsigned long long)st->packets_total,
+                 (unsigned long long)st->packets_parsed,
+                 (unsigned long long)st->packets_dropped,
+                 (unsigned long long)st->alerts_total,
+                 (unsigned long long)st->rst_sent_total,
+                 (unsigned long long)st->bans_sent_total);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        return;
+    }
+
+    fd = openat(run_dir_fd, "dpi-stats.json.tmp",
+                O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0640);
+    if (fd < 0) {
+        return;
+    }
+
+    {
+        size_t off = 0u;
+        size_t total = (size_t)n;
+        while (off < total) {
+            ssize_t w = write(fd, buf + off, total - off);
+            if (w <= 0) {
+                break;
+            }
+            off += (size_t)w;
+        }
+    }
+    close(fd);
+    (void)renameat(run_dir_fd, "dpi-stats.json.tmp", run_dir_fd, "dpi-stats.json");
+}
+
+#ifdef HAVE_PCAP
+static void sanitize_json_field(const char *src, char *dst, size_t dst_cap) {
+    size_t out_i = 0u;
+
+    if (dst == NULL || dst_cap == 0u) {
+        return;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    for (size_t i = 0u; src[i] != '\0' && out_i + 1u < dst_cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (c >= 0x20u && c < 0x7Fu && c != '"' && c != '\\') {
+            dst[out_i++] = (char)c;
+        }
+    }
+    dst[out_i] = '\0';
+}
+
+static void emit_telemetry_json(int telemetry_fd,
+                                const parsed_packet_t *pkt,
+                                const dpi_result_t *res,
+                                policy_action_t act,
+                                int rule_id) {
+    char src_ip[INET6_ADDRSTRLEN];
+    char dst_ip[INET6_ADDRSTRLEN];
+    char safe_app[48];
+    char safe_cat[32];
+    char safe_sni[256];
+    char safe_ja4[64];
+    char line[1024];
+    int n;
+
+    if (telemetry_fd < 0 || pkt == NULL || res == NULL) {
+        return;
+    }
+
+    format_ip_addr(pkt->ip_version, pkt->src_ip, src_ip, sizeof(src_ip));
+    format_ip_addr(pkt->ip_version, pkt->dst_ip, dst_ip, sizeof(dst_ip));
+    sanitize_json_field(res->app_name, safe_app, sizeof(safe_app));
+    sanitize_json_field(res->category, safe_cat, sizeof(safe_cat));
+    sanitize_json_field(res->sni, safe_sni, sizeof(safe_sni));
+    sanitize_json_field(res->ja4, safe_ja4, sizeof(safe_ja4));
+
+    n = snprintf(line, sizeof(line),
+                 "{\"vlan\":%u,\"proto\":%u,\"src_ip\":\"%s\",\"src_port\":%u,"
+                 "\"dst_ip\":\"%s\",\"dst_port\":%u,\"app\":\"%s\","
+                 "\"category\":\"%s\",\"sni\":\"%s\",\"ja4\":\"%s\","
+                 "\"risk_score\":%u,\"entropy\":%.3f,\"action\":\"%s\","
+                 "\"rule_id\":%d}\n",
+                 res->vlan_id, pkt->l4_proto, src_ip, pkt->src_port,
+                 dst_ip, pkt->dst_port, safe_app, safe_cat,
+                 safe_sni, safe_ja4, res->risk_score, res->payload_entropy,
+                 policy_action_name(act), rule_id);
+    if (n > 0 && (size_t)n < sizeof(line)) {
+        (void)enforcer_send_line(telemetry_fd, line);
+    }
+}
+
+static int open_raw_ipv4_socket(void) {
+    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
+    int on = 1;
+    if (fd < 0) {
+        return -1;
+    }
+    if (setsockopt(fd, IPPROTO_IP, IP_HDRINCL, &on, sizeof(on)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static void send_dual_tcp_rst(int raw_fd,
+                              const parsed_packet_t *pkt,
+                              const uint8_t *frame,
+                              dpid_stats_t *st) {
+    uint8_t rst_pkt[KARAMAZOV_RST_IPV4_TCP_LEN];
+    size_t rst_len = 0u;
+    uint32_t src_ip_be = 0u;
+    uint32_t dst_ip_be = 0u;
+    uint32_t seq = 0u;
+    uint32_t ack = 0u;
+    struct sockaddr_in sin;
+
+    if (raw_fd < 0 || pkt == NULL || frame == NULL ||
+        pkt->ip_version != 4u || pkt->l4_proto != 6u) {
+        return;
+    }
+
+    memcpy(&src_ip_be, pkt->src_ip, 4u);
+    memcpy(&dst_ip_be, pkt->dst_ip, 4u);
+    seq = read_be32(frame + pkt->l4_offset + 4u);
+    ack = read_be32(frame + pkt->l4_offset + 8u);
+
+    /* Direction 1: spoofed server -> client RST/ACK */
+    if (rst_build_ipv4_tcp(dst_ip_be, src_ip_be, pkt->dst_port, pkt->src_port,
+                           ack, seq + (uint32_t)pkt->payload_len + 1u,
+                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0) {
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = src_ip_be;
+        if (sendto(raw_fd, rst_pkt, rst_len, 0,
+                   (struct sockaddr *)&sin, sizeof(sin)) >= 0) {
+            st->rst_sent_total++;
+        }
+    }
+
+    /* Direction 2: spoofed client -> server RST/ACK */
+    if (rst_build_ipv4_tcp(src_ip_be, dst_ip_be, pkt->src_port, pkt->dst_port,
+                           seq + (uint32_t)pkt->payload_len, ack,
+                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0) {
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = dst_ip_be;
+        if (sendto(raw_fd, rst_pkt, rst_len, 0,
+                   (struct sockaddr *)&sin, sizeof(sin)) >= 0) {
+            st->rst_sent_total++;
+        }
+    }
+}
+#endif /* HAVE_PCAP */
+
+static int drop_privileges_to_user(const char *username) {
+    struct passwd *pw;
+
+    if (geteuid() != 0) {
+        return 0;
+    }
+
+    pw = getpwnam(username);
+    if (pw == NULL) {
+        fprintf(stderr, "karamazov-dpid: user '%s' not found\n", username);
+        return -1;
+    }
+    if (setgroups(1, &pw->pw_gid) != 0) {
+        perror("karamazov-dpid: setgroups");
+        return -1;
+    }
+    if (setgid(pw->pw_gid) != 0) {
+        perror("karamazov-dpid: setgid");
+        return -1;
+    }
+    if (setuid(pw->pw_uid) != 0) {
+        perror("karamazov-dpid: setuid");
+        return -1;
+    }
+    return 0;
+}
+
+static int enter_capsicum_sandbox(int pcap_fd,
+                                  int raw_fd,
+                                  int enforcer_fd,
+                                  int telemetry_fd,
+                                  int run_dir_fd) {
+#ifdef __FreeBSD__
+    cap_rights_t rights;
+
+    if (pcap_fd >= 0) {
+        unsigned long bpf_ioctls[] = { BIOCGSTATS, BIOCROTZBUF };
+        cap_rights_init(&rights, CAP_READ, CAP_IOCTL, CAP_EVENT);
+        if (cap_rights_limit(pcap_fd, &rights) < 0) {
+            perror("karamazov-dpid: cap_rights_limit(pcap)");
+            return -1;
+        }
+        if (cap_ioctls_limit(pcap_fd, bpf_ioctls, 2u) < 0) {
+            perror("karamazov-dpid: cap_ioctls_limit(pcap)");
+            return -1;
+        }
+    }
+
+    if (raw_fd >= 0) {
+        cap_rights_init(&rights, CAP_WRITE, CAP_CONNECT, CAP_EVENT);
+        if (cap_rights_limit(raw_fd, &rights) < 0) {
+            perror("karamazov-dpid: cap_rights_limit(raw)");
+            return -1;
+        }
+    }
+
+    if (enforcer_fd >= 0) {
+        cap_rights_init(&rights, CAP_WRITE, CAP_EVENT);
+        if (cap_rights_limit(enforcer_fd, &rights) < 0) {
+            perror("karamazov-dpid: cap_rights_limit(enforcer)");
+            return -1;
+        }
+    }
+
+    if (telemetry_fd >= 0) {
+        cap_rights_init(&rights, CAP_WRITE, CAP_EVENT);
+        if (cap_rights_limit(telemetry_fd, &rights) < 0) {
+            perror("karamazov-dpid: cap_rights_limit(telemetry)");
+            return -1;
+        }
+    }
+
+    if (run_dir_fd >= 0) {
+        cap_rights_init(&rights,
+                        CAP_LOOKUP,
+                        CAP_CREATE,
+                        CAP_WRITE,
+                        CAP_FTRUNCATE,
+                        CAP_UNLINKAT,
+                        CAP_RENAMEAT_SOURCE,
+                        CAP_RENAMEAT_TARGET);
+        if (cap_rights_limit(run_dir_fd, &rights) < 0) {
+            perror("karamazov-dpid: cap_rights_limit(run_dir)");
+            return -1;
+        }
+    }
+
+    if (cap_enter() < 0) {
+        perror("karamazov-dpid: cap_enter");
+        return -1;
+    }
+#else
+    (void)pcap_fd;
+    (void)raw_fd;
+    (void)enforcer_fd;
+    (void)telemetry_fd;
+    (void)run_dir_fd;
+#endif
+    return 0;
+}
+
+static void print_usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s -i iface [-p policy.conf] [-r run_dir] "
+            "[-e enforcer.sock] [-t dpi.sock] [-u user]\n",
+            prog);
+}
+
+int main(int argc, char **argv) {
+    const char *iface = NULL;
+    const char *policy_path = KARAMAZOV_DEFAULT_POLICY;
+    const char *run_dir = KARAMAZOV_DEFAULT_RUN_DIR;
+    const char *enforcer_sock = KARAMAZOV_DEFAULT_ENFORCER_SOCK;
+    const char *dpi_sock = KARAMAZOV_DEFAULT_DPI_SOCK;
+    const char *drop_user = KARAMAZOV_DEFAULT_USER;
+
+    flow_table_t *ft = NULL;
+    dpi_engine_t *eng = NULL;
+    policy_set_t policy;
+    dpid_stats_t stats;
+
+    int pcap_fd = -1;
+    int raw_fd = -1;
+    int enforcer_fd = -1;
+    int telemetry_fd = -1;
+    int run_dir_fd = -1;
+    int exit_code = 1;
+    uint64_t last_stats_ms = 0ULL;
+    uint64_t last_sweep_ms = 0ULL;
+    struct sigaction sa;
+
+#ifdef HAVE_PCAP
+    char pcap_err[PCAP_ERRBUF_SIZE];
+    pcap_t *pcap = NULL;
+#endif
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+            iface = argv[++i];
+        } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            policy_path = argv[++i];
+        } else if (strcmp(argv[i], "-r") == 0 && i + 1 < argc) {
+            run_dir = argv[++i];
+        } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
+            enforcer_sock = argv[++i];
+        } else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc) {
+            dpi_sock = argv[++i];
+        } else if (strcmp(argv[i], "-u") == 0 && i + 1 < argc) {
+            drop_user = argv[++i];
+        } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else {
+            print_usage(argv[0]);
+            return 1;
+        }
+    }
+
+    if (iface == NULL || iface[0] == '\0') {
+        fprintf(stderr, "karamazov-dpid: no capture interface given; pass -i <iface> "
+                        "(set the DPI interface in the plugin settings)\n");
+        print_usage(argv[0]);
+        return 1;
+    }
+
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
+    memset(&stats, 0, sizeof(stats));
+    policy_init(&policy);
+    if (policy_load(&policy, policy_path) != 0) {
+        fprintf(stderr, "karamazov-dpid: policy '%s' not loaded; defaulting to allow\n",
+                policy_path);
+        policy_init(&policy);
+    }
+
+    ft = flow_table_create(KARAMAZOV_FLOW_TABLE_CAPACITY);
+    eng = dpi_engine_create();
+    if (ft == NULL || eng == NULL) {
+        fprintf(stderr, "karamazov-dpid: failed to allocate flow table or DPI engine\n");
+        goto cleanup;
+    }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+
+    /*
+     * Privilege-separated startup order (FreeBSD 14 Capsicum):
+     * 1. Open pcap_open_live(iface) + raw socket + run_dir_fd + Unix IPC sockets.
+     * 2. Drop privileges to _karamazov via setgid/setuid.
+     * 3. Limit descriptor rights (cap_rights_limit + cap_ioctls_limit) and cap_enter().
+     */
+#ifdef HAVE_PCAP
+    memset(pcap_err, 0, sizeof(pcap_err));
+    pcap = pcap_open_live(iface, 65535, 1, 10, pcap_err);
+    if (pcap == NULL) {
+        fprintf(stderr, "karamazov-dpid: pcap_open_live(%s) failed: %s\n",
+                iface, pcap_err);
+        goto cleanup;
+    }
+    pcap_fd = pcap_fileno(pcap);
+    raw_fd = open_raw_ipv4_socket();
+#else
+    (void)iface;
+#endif
+
+    enforcer_fd = enforcer_connect_unix(enforcer_sock);
+    telemetry_fd = enforcer_connect_unix(dpi_sock);
+    run_dir_fd = open(run_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+
+    if (drop_privileges_to_user(drop_user) != 0) {
+        goto cleanup;
+    }
+
+    if (enter_capsicum_sandbox(pcap_fd, raw_fd, enforcer_fd,
+                               telemetry_fd, run_dir_fd) != 0) {
+        goto cleanup;
+    }
+
+    last_stats_ms = now_monotonic_ms();
+    last_sweep_ms = last_stats_ms;
+
+#ifdef HAVE_PCAP
+    while (g_running) {
+        struct pcap_pkthdr *hdr = NULL;
+        const u_char *frame = NULL;
+        int rc = pcap_next_ex(pcap, &hdr, &frame);
+        uint64_t now_ms = now_monotonic_ms();
+
+        if (rc == 1 && hdr != NULL && frame != NULL) {
+            parsed_packet_t pkt;
+            stats.packets_total++;
+
+            if (parse_l2_l3_l4(frame, hdr->caplen, &pkt) == 0) {
+                int is_new = 0;
+                flow_entry_t *flow;
+
+                stats.packets_parsed++;
+                flow = flow_table_get_or_insert(ft, &pkt.key, now_ms, &is_new);
+                if (flow != NULL) {
+                    dpi_result_t res;
+                    int rule_id = -1;
+                    policy_action_t act;
+
+                    (void)is_new;
+                    flow->packets++;
+                    flow->bytes += hdr->len;
+
+                    if (dpi_engine_inspect(eng, flow, &pkt, frame, now_ms, &res) == 0) {
+                        act = policy_match(&policy, &res, &rule_id);
+                        flow->action = (uint8_t)act;
+
+                        if (act != KARAMAZOV_ACT_ALLOW) {
+                            stats.alerts_total++;
+                            emit_telemetry_json(telemetry_fd, &pkt, &res, act, rule_id);
+                        }
+                        if (act == KARAMAZOV_ACT_DROP_RST || act == KARAMAZOV_ACT_BAN) {
+                            send_dual_tcp_rst(raw_fd, &pkt, frame, &stats);
+                        }
+                        if (act == KARAMAZOV_ACT_BAN && enforcer_fd >= 0) {
+                            char ip_buf[INET6_ADDRSTRLEN];
+                            char json_buf[256];
+                            format_ip_addr(pkt.ip_version, pkt.dst_ip,
+                                           ip_buf, sizeof(ip_buf));
+                            if (enforcer_format_ban_json(
+                                    ip_buf, 900u,
+                                    res.sni[0] != '\0' ? res.sni : res.app_name,
+                                    json_buf, sizeof(json_buf)) == 0) {
+                                if (enforcer_send_line(enforcer_fd, json_buf) == 0) {
+                                    stats.bans_sent_total++;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                stats.packets_dropped++;
+            }
+        } else if (rc == -1) {
+            break;
+        }
+
+        if (now_ms >= last_sweep_ms + 10000ULL) {
+            (void)flow_table_sweep_idle(ft, now_ms, KARAMAZOV_FLOW_IDLE_MS);
+            last_sweep_ms = now_ms;
+        }
+        if (now_ms >= last_stats_ms + KARAMAZOV_STATS_INTERVAL_MS) {
+            write_stats_json(run_dir_fd, ft, &stats);
+            last_stats_ms = now_ms;
+        }
+    }
+#else
+    while (g_running) {
+        struct timespec req = { 0, 100000000L };
+        uint64_t now_ms = now_monotonic_ms();
+        if (now_ms >= last_sweep_ms + 10000ULL) {
+            (void)flow_table_sweep_idle(ft, now_ms, KARAMAZOV_FLOW_IDLE_MS);
+            last_sweep_ms = now_ms;
+        }
+        if (now_ms >= last_stats_ms + KARAMAZOV_STATS_INTERVAL_MS) {
+            write_stats_json(run_dir_fd, ft, &stats);
+            last_stats_ms = now_ms;
+        }
+        nanosleep(&req, NULL);
+    }
+#endif
+
+    write_stats_json(run_dir_fd, ft, &stats);
+    exit_code = 0;
+
+cleanup:
+#ifdef HAVE_PCAP
+    if (pcap != NULL) {
+        pcap_close(pcap);
+    }
+#endif
+    if (raw_fd >= 0) {
+        close(raw_fd);
+    }
+    if (enforcer_fd >= 0) {
+        close(enforcer_fd);
+    }
+    if (telemetry_fd >= 0) {
+        close(telemetry_fd);
+    }
+    if (run_dir_fd >= 0) {
+        close(run_dir_fd);
+    }
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+    return exit_code;
+}

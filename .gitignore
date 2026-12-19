@@ -1,0 +1,30 @@
+# Local-only settings (never commit)
+*.local.env
+.hygiene-patterns.local
+
+# Build artifacts and native binaries
+build/
+*.o
+*.so
+*.a
+*.exe
+*.out
+*.pkg
+*.txz
+
+# Python caches and test artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Compiled ML/YARA artifacts and runtime databases
+*.yarc
+*.karamazovml
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,11 @@
+karamazov-suricata.yaml:/usr/local/etc/suricata/conf.d/karamazov.yaml
+karamazov-clamd.conf:/usr/local/etc/karamazov/clamd.conf
+karamazov-squid-icap.conf:/usr/local/etc/karamazov/squid-icap.conf
+protected-nets.conf:/usr/local/etc/karamazov/protected-nets.conf
+karamazov-pf.conf:/usr/local/etc/karamazov/pf-karamazov.conf
+karamazov.json:/usr/local/etc/karamazov/karamazov.json
+karamazov-dpid.conf:/usr/local/etc/karamazov/dpid.conf
+karamazov-heuristics.json:/usr/local/etc/karamazov/heuristics.json
+karamazov-avd.json:/usr/local/etc/karamazov/avd.json
+karamazov-policy.rules:/usr/local/etc/karamazov/dpi-policy.conf
+karamazov-custom.yar:/usr/local/etc/karamazov/custom.yar

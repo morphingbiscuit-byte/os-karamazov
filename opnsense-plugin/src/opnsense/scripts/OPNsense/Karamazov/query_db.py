@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Read-only parameterized SQLite WAL query helper for OPNsense Karamazov UI & SSE."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import time
+from typing import Any
+
+DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
+DEFAULT_FEEDS_DIR = Path("/var/db/karamazov/feeds")
+
+MAX_LIMIT = 1000
+MAX_OFFSET = 100000
+MAX_SQLITE_INT64 = 9223372036854775807
+MIN_SQLITE_INT64 = -9223372036854775808
+
+
+def _strip_surrogates(value: Any) -> str:
+    """Strip lone UTF-16 surrogates (0xD800..0xDFFF) before SQLite binding or JSON output."""
+    if value is None:
+        return ""
+    s = value if isinstance(value, str) else str(value)
+    return s.encode("utf-8", "ignore").decode("utf-8")
+
+
+def _open_readonly_db(db_path: Path) -> sqlite3.Connection | None:
+    if not db_path.is_file():
+        return None
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
+    """Return high-level threat and feed summary counts using parameterized queries."""
+    summary: dict[str, Any] = {
+        "ok": True,
+        "total_findings": 0,
+        "high_severity": 0,
+        "medium_severity": 0,
+        "blocked_actions": 0,
+        "by_zone": {},
+        "top_detectors": [],
+        "feeds": query_feeds(feeds_dir),
+    }
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return summary
+    try:
+        # One read transaction so totals and breakdowns come from the same snapshot.
+        conn.execute("BEGIN")
+        row = conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_cnt,
+                COALESCE(SUM(CASE WHEN score >= ? THEN 1 ELSE 0 END), 0) AS high_cnt,
+                COALESCE(SUM(CASE WHEN score >= ? AND score < ? THEN 1 ELSE 0 END), 0) AS med_cnt,
+                COALESCE(SUM(CASE WHEN action IN (?, ?) THEN 1 ELSE 0 END), 0) AS blk_cnt
+            FROM findings;
+            """,
+            (70, 40, 70, "ban", "drop_rst"),
+        ).fetchone()
+        if row is not None:
+            summary["total_findings"] = int(row["total_cnt"])
+            summary["high_severity"] = int(row["high_cnt"])
+            summary["medium_severity"] = int(row["med_cnt"])
+            summary["blocked_actions"] = int(row["blk_cnt"])
+
+        zone_rows = conn.execute(
+            "SELECT vlan_zone, COUNT(*) AS cnt FROM findings GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",
+            (20,),
+        ).fetchall()
+        summary["by_zone"] = {str(r["vlan_zone"]): int(r["cnt"]) for r in zone_rows}
+
+        det_rows = conn.execute(
+            "SELECT detector, COUNT(*) AS cnt FROM findings GROUP BY detector ORDER BY cnt DESC LIMIT ?;",
+            (10,),
+        ).fetchall()
+        summary["top_detectors"] = [
+            {"detector": str(r["detector"]), "count": int(r["cnt"])} for r in det_rows
+        ]
+        return summary
+    finally:
+        conn.close()
+
+
+def _findings_select_columns(conn: sqlite3.Connection) -> str:
+    """Build column list safely supporting both migrated and legacy findings schemas."""
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(findings);").fetchall()}
+    snippet_expr = "evidence_snippet" if "evidence_snippet" in cols else "'' AS evidence_snippet"
+    hash_expr = "evidence_hash" if "evidence_hash" in cols else "'' AS evidence_hash"
+    return (
+        "id, ts, detector, mitre_id, score, src_ip, dst_ip, dst_port, "
+        "proto, vlan_zone, sni, ja4, summary, action, evidence_json, "
+        f"{snippet_expr}, {hash_expr}"
+    )
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    row = dict(row)
+    return {
+        "id": int(row["id"]),
+        "ts": float(row["ts"]),
+        "detector": _strip_surrogates(row["detector"]),
+        "mitre_id": _strip_surrogates(row["mitre_id"]),
+        "score": int(row["score"]),
+        "src_ip": _strip_surrogates(row["src_ip"]),
+        "dst_ip": _strip_surrogates(row["dst_ip"]),
+        "dst_port": int(row["dst_port"]),
+        "proto": _strip_surrogates(row["proto"]),
+        "vlan_zone": _strip_surrogates(row["vlan_zone"]),
+        "sni": _strip_surrogates(row["sni"]),
+        "ja4": _strip_surrogates(row["ja4"]),
+        "summary": _strip_surrogates(row["summary"]),
+        "action": _strip_surrogates(row["action"]),
+        "evidence_json": _strip_surrogates(row["evidence_json"]),
+        "evidence_snippet": _strip_surrogates(row.get("evidence_snippet", "")),
+        "evidence_hash": _strip_surrogates(row.get("evidence_hash", "")),
+    }
+
+
+def _parse_int_arg(raw: Any, default: int) -> int:
+    if raw is None or isinstance(raw, bool):
+        return default
+    if isinstance(raw, int):
+        return max(MIN_SQLITE_INT64, min(MAX_SQLITE_INT64, raw))
+    s = _strip_surrogates(raw).strip()
+    if not s:
+        return default
+    if len(s) > 32:
+        if s[0] in "+-" and s[1:].isdigit():
+            return MIN_SQLITE_INT64 if s[0] == "-" else MAX_SQLITE_INT64
+        if s.isdigit():
+            return MAX_SQLITE_INT64
+        return default
+    try:
+        val = int(s)
+    except ValueError:
+        return default
+    return max(MIN_SQLITE_INT64, min(MAX_SQLITE_INT64, val))
+
+
+def query_events(
+    db_path: Path,
+    limit: int | str = 100,
+    offset: int | str = 0,
+    zone: str = "",
+    detector: str = "",
+    min_score: int | str = 0,
+    search: str = "",
+) -> dict[str, Any]:
+    """Query findings with strictly parameterized SQL filters."""
+    safe_limit = max(1, min(MAX_LIMIT, _parse_int_arg(limit, 100)))
+    safe_offset = max(0, min(MAX_OFFSET, _parse_int_arg(offset, 0)))
+    safe_min_score = max(0, min(100, _parse_int_arg(min_score, 0)))
+    zone_clean = _strip_surrogates(zone).strip()
+    detector_clean = _strip_surrogates(detector).strip()
+    search_clean = _strip_surrogates(search).strip()
+
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return {"ok": True, "total": 0, "limit": safe_limit, "offset": safe_offset, "items": []}
+
+    clauses: list[str] = ["score >= ?"]
+    params: list[Any] = [safe_min_score]
+
+    if zone_clean:
+        clauses.append("vlan_zone = ?")
+        params.append(zone_clean[:32])
+    if detector_clean:
+        clauses.append("detector = ?")
+        params.append(detector_clean[:64])
+    if search_clean:
+        like_pat = f"%{_escape_like(search_clean[:128])}%"
+        clauses.append("(src_ip LIKE ? ESCAPE '\\' OR dst_ip LIKE ? ESCAPE '\\' OR sni LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')")
+        params.extend([like_pat, like_pat, like_pat, like_pat])
+
+    where_sql = " AND ".join(clauses)
+    count_sql = "SELECT COUNT(*) AS cnt FROM findings WHERE " + where_sql + ";"
+
+    try:
+        # One read transaction so the total and the returned page agree.
+        conn.execute("BEGIN")
+        select_cols = _findings_select_columns(conn)
+        data_sql = (
+            "SELECT " + select_cols + " "
+            "FROM findings WHERE " + where_sql + " ORDER BY id DESC LIMIT ? OFFSET ?;"
+        )
+        total = int(conn.execute(count_sql, tuple(params)).fetchone()["cnt"])
+        rows = conn.execute(data_sql, tuple(params + [safe_limit, safe_offset])).fetchall()
+        return {
+            "ok": True,
+            "total": total,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "items": [_row_to_dict(r) for r in rows],
+        }
+    finally:
+        conn.close()
+
+
+def query_stream_once(db_path: Path, since_id: int = 0, limit: int = 100) -> dict[str, Any]:
+    """Return findings newer than since_id ordered ascending."""
+    safe_since = min(MAX_SQLITE_INT64, max(0, _parse_int_arg(since_id, 0)))
+    safe_limit = max(1, min(MAX_LIMIT, _parse_int_arg(limit, 100)))
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return {"ok": True, "last_id": safe_since, "items": []}
+    try:
+        select_cols = _findings_select_columns(conn)
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM findings WHERE id > ? ORDER BY id ASC LIMIT ?;",
+            (safe_since, safe_limit),
+        ).fetchall()
+        items = [_row_to_dict(r) for r in rows]
+        last_id = items[-1]["id"] if items else safe_since
+        return {"ok": True, "last_id": last_id, "items": items}
+    finally:
+        conn.close()
+
+
+def query_feeds(feeds_dir: Path) -> dict[str, Any]:
+    """Read feeds_metadata.json safely."""
+    meta_path = feeds_dir / "feeds_metadata.json"
+    if not meta_path.is_file():
+        return {"ok": True, "active_feed_count": 0, "suricata_rule_count": 0, "feeds": {}}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {"ok": True, **data}
+    except (OSError, json.JSONDecodeError) as exc:
+        return {"ok": False, "error": str(exc)}
+    return {"ok": True, "active_feed_count": 0, "feeds": {}}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Karamazov NGFW read-only SQLite query helper")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_sum = sub.add_parser("summary")
+    p_sum.add_argument("--db", default=str(DEFAULT_DB_PATH))
+    p_sum.add_argument("--feeds-dir", default=str(DEFAULT_FEEDS_DIR))
+
+    p_ev = sub.add_parser("events")
+    p_ev.add_argument("--db", default=str(DEFAULT_DB_PATH))
+    p_ev.add_argument("--limit", default="100")
+    p_ev.add_argument("--offset", default="0")
+    p_ev.add_argument("--zone", default="")
+    p_ev.add_argument("--detector", default="")
+    p_ev.add_argument("--min-score", default="0")
+    p_ev.add_argument("--search", default="")
+
+    p_so = sub.add_parser("stream-once")
+    p_so.add_argument("--db", default=str(DEFAULT_DB_PATH))
+    p_so.add_argument("--since-id", default="0")
+    p_so.add_argument("--limit", default="100")
+
+    p_st = sub.add_parser("stream")
+    p_st.add_argument("--db", default=str(DEFAULT_DB_PATH))
+    p_st.add_argument("--since-id", default="0")
+    p_st.add_argument("--duration", type=int, default=55)
+
+    p_fd = sub.add_parser("feeds")
+    p_fd.add_argument("--feeds-dir", default=str(DEFAULT_FEEDS_DIR))
+
+    args = parser.parse_args(argv)
+
+    if args.command == "summary":
+        print(json.dumps(query_summary(Path(args.db), Path(args.feeds_dir)), sort_keys=True))
+        return 0
+
+    if args.command == "events":
+        res = query_events(
+            db_path=Path(args.db),
+            limit=args.limit,
+            offset=args.offset,
+            zone=args.zone,
+            detector=args.detector,
+            min_score=args.min_score,
+            search=args.search,
+        )
+        print(json.dumps(res, sort_keys=True))
+        return 0
+
+    if args.command == "stream-once":
+        res = query_stream_once(
+            Path(args.db),
+            since_id=_parse_int_arg(args.since_id, 0),
+            limit=_parse_int_arg(args.limit, 100),
+        )
+        print(json.dumps(res, sort_keys=True))
+        return 0
+
+    if args.command == "stream":
+        cursor = max(0, _parse_int_arg(args.since_id, 0))
+        deadline = time.monotonic() + max(1, min(60, int(args.duration)))
+        # An SSE comment first: EventSource only reports "open" once a byte arrives,
+        # so an idle stream would otherwise look stuck on "connecting".
+        print(": stream open\n", flush=True)
+        next_keepalive = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            batch = query_stream_once(Path(args.db), since_id=cursor, limit=100)
+            for item in batch["items"]:
+                cursor = max(cursor, int(item["id"]))
+                print(f"data: {json.dumps(item, separators=(',', ':'))}\n", flush=True)
+            if time.monotonic() >= next_keepalive:
+                print(": keepalive\n", flush=True)
+                next_keepalive = time.monotonic() + 15.0
+            time.sleep(1.0)
+        return 0
+
+    if args.command == "feeds":
+        print(json.dumps(query_feeds(Path(args.feeds_dir)), sort_keys=True))
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

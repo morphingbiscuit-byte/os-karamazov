@@ -1,0 +1,62 @@
+<form>
+    <field>
+        <id>dpiRule.enabled</id>
+        <label>Enabled</label>
+        <type>checkbox</type>
+        <help>Turn the rule off to keep it without applying it.</help>
+    </field>
+    <field>
+        <id>dpiRule.description</id>
+        <label>Description</label>
+        <type>text</type>
+        <help>A short note so you remember why the rule exists.</help>
+    </field>
+    <field>
+        <id>dpiRule.protocol</id>
+        <label>Application</label>
+        <type>text</type>
+        <help>nDPI application name such as Tor, BitTorrent, AnyDesk or TLS. Use * for any application.</help>
+        <hint>*</hint>
+    </field>
+    <field>
+        <id>dpiRule.pattern</id>
+        <label>Server name or fingerprint</label>
+        <type>text</type>
+        <help>Server name with optional wildcard (*.example.org) or a JA4 TLS fingerprint. Use * to match everything.</help>
+        <hint>*</hint>
+    </field>
+    <field>
+        <id>dpiRule.action</id>
+        <label>Action</label>
+        <type>dropdown</type>
+        <help>Allow lets matching traffic through without an alert. Alert only logs it. Drop resets the connection in both directions. Drop and ban also blocks the remote address.</help>
+    </field>
+    <field>
+        <id>dpiRule.priority</id>
+        <label>Priority</label>
+        <type>text</type>
+        <help>Lower numbers are checked first. Default 100.</help>
+        <hint>100</hint>
+    </field>
+    <field>
+        <id>dpiRule.vlanId</id>
+        <label>Only on VLAN</label>
+        <type>text</type>
+        <help>Apply the rule only to this VLAN number. 0 means all VLANs.</help>
+        <hint>0</hint>
+    </field>
+    <field>
+        <id>dpiRule.minRisk</id>
+        <label>Minimum nDPI risk</label>
+        <type>text</type>
+        <help>Match only when nDPI rates the flow at least this risky. 0 matches regardless of risk.</help>
+        <hint>0</hint>
+    </field>
+    <field>
+        <id>dpiRule.sid</id>
+        <label>Rule ID</label>
+        <type>text</type>
+        <help>Unique number shown in logs. Keep the suggested value unless you need a specific one.</help>
+        <hint>9100100</hint>
+    </field>
+</form>

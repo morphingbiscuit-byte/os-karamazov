@@ -1,0 +1,490 @@
+<model>
+    <mount>//OPNsense/Karamazov</mount>
+    <description>Karamazov NGFW configuration model</description>
+    <version>1.0.0</version>
+    <items>
+        <general>
+            <enabled type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </enabled>
+            <mode type="OptionField">
+                <Required>Y</Required>
+                <Default>monitor</Default>
+                <OptionValues>
+                    <monitor>Monitor Only (Alert and Log)</monitor>
+                    <enforce>Enforce (Block and Ban)</enforce>
+                </OptionValues>
+            </mode>
+            <!-- Application detection (karamazov-dpid, needs nDPI and a DPI interface) -->
+            <dpiEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </dpiEnabled>
+            <!-- Behaviour checks on Suricata events (karamazov-heuristics) -->
+            <heuristicsEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </heuristicsEnabled>
+            <!-- File scanning and web proxy scanning (karamazov-avd, karamazov-icapd) -->
+            <antivirusEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </antivirusEnabled>
+            <failSafeBypass type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </failSafeBypass>
+            <mlThreshold type="IntegerField">
+                <Default>75</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>99</MaximumValue>
+                <Required>Y</Required>
+            </mlThreshold>
+            <mlAutoRollback type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </mlAutoRollback>
+            <memoryCapMb type="IntegerField">
+                <Default>4096</Default>
+                <MinimumValue>1024</MinimumValue>
+                <MaximumValue>8192</MaximumValue>
+                <Required>Y</Required>
+            </memoryCapMb>
+            <telemetryDbMaxMb type="IntegerField">
+                <Default>250</Default>
+                <MinimumValue>16</MinimumValue>
+                <MaximumValue>250</MaximumValue>
+                <Required>Y</Required>
+            </telemetryDbMaxMb>
+        </general>
+        <zones>
+            <dpiInterface type="InterfaceField">
+                <Required>N</Required>
+                <Multiple>N</Multiple>
+                <Default></Default>
+            </dpiInterface>
+            <!-- Mode for traffic on interfaces that are in no zone (shown as UNZONED). -->
+            <defaultMode type="OptionField">
+                <Required>Y</Required>
+                <Default>monitor</Default>
+                <OptionValues>
+                    <disabled>Disabled</disabled>
+                    <monitor>Monitor</monitor>
+                    <enforce>Enforce</enforce>
+                </OptionValues>
+            </defaultMode>
+            <!-- Zones are defined by the admin: any number, any names, one or more interfaces each. -->
+            <zone type="ArrayField">
+                <enabled type="BooleanField">
+                    <Default>1</Default>
+                    <Required>Y</Required>
+                </enabled>
+                <name type="TextField">
+                    <Required>Y</Required>
+                    <Mask>/^[A-Za-z][A-Za-z0-9_]{0,15}$/D</Mask>
+                    <ValidationMessage>Use 1 to 16 letters, digits or underscores, starting with a letter.</ValidationMessage>
+                </name>
+                <interfaces type="InterfaceField">
+                    <Required>Y</Required>
+                    <Multiple>Y</Multiple>
+                </interfaces>
+                <mode type="OptionField">
+                    <Required>Y</Required>
+                    <Default>monitor</Default>
+                    <OptionValues>
+                        <disabled>Disabled</disabled>
+                        <monitor>Monitor</monitor>
+                        <enforce>Enforce</enforce>
+                    </OptionValues>
+                </mode>
+                <icap type="BooleanField">
+                    <Default>0</Default>
+                    <Required>Y</Required>
+                </icap>
+                <description type="TextField">
+                    <Required>N</Required>
+                    <Mask>/^[^\x00-\x1f\x7f&lt;&gt;"]{0,64}$/D</Mask>
+                </description>
+            </zone>
+            <internalIsolationOptIn type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </internalIsolationOptIn>
+            <!-- Comma-separated protected CIDRs (e.g., RFC 5737 192.0.2.0/30) that Karamazov must never block -->
+            <protectedCidrs type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[0-9a-fA-F.:\/,\s]{0,1024}$/D</Mask>
+            </protectedCidrs>
+            <dnsResolverIp type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[0-9a-fA-F.:]{0,45}$/D</Mask>
+            </dnsResolverIp>
+            <syslogServerIp type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[0-9a-fA-F.:]{0,45}$/D</Mask>
+            </syslogServerIp>
+            <syslogPort type="IntegerField">
+                <Default>514</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>65535</MaximumValue>
+                <Required>Y</Required>
+            </syslogPort>
+        </zones>
+        <inspection>
+            <blockQuic type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </blockQuic>
+            <divertPort type="IntegerField">
+                <Default>8000</Default>
+                <MinimumValue>1024</MinimumValue>
+                <MaximumValue>65535</MaximumValue>
+                <Required>Y</Required>
+            </divertPort>
+            <enableIcap type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </enableIcap>
+            <clamdMode type="OptionField">
+                <Required>Y</Required>
+                <Default>local</Default>
+                <OptionValues>
+                    <local>Local Unix Socket (/var/run/clamav/clamd.sock)</local>
+                    <remote>Remote TCP Clamd Offload</remote>
+                </OptionValues>
+            </clamdMode>
+            <!-- Remote clamd host (use RFC 5737 / placeholder in examples) -->
+            <clamdHost type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[a-zA-Z0-9._:-]{0,128}$/D</Mask>
+            </clamdHost>
+            <clamdPort type="IntegerField">
+                <Default>3310</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>65535</MaximumValue>
+                <Required>Y</Required>
+            </clamdPort>
+            <icapFailOpen type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </icapFailOpen>
+        </inspection>
+        <dpiRules>
+            <rule type="ArrayField">
+                <enabled type="BooleanField">
+                    <Default>1</Default>
+                    <Required>Y</Required>
+                </enabled>
+                <sid type="IntegerField">
+                    <Default>9100100</Default>
+                    <MinimumValue>9000000</MinimumValue>
+                    <MaximumValue>9999999</MaximumValue>
+                    <Required>Y</Required>
+                </sid>
+                <protocol type="TextField">
+                    <Default>*</Default>
+                    <Required>Y</Required>
+                    <Mask>/^[a-zA-Z0-9_.*-]{1,32}$/D</Mask>
+                </protocol>
+                <pattern type="TextField">
+                    <Default>*</Default>
+                    <Required>Y</Required>
+                    <Mask>/^[a-zA-Z0-9_.*:\/?-]{1,128}$/D</Mask>
+                </pattern>
+                <action type="OptionField">
+                    <Required>Y</Required>
+                    <Default>alert</Default>
+                    <OptionValues>
+                        <allow>Allow</allow>
+                        <alert>Alert</alert>
+                        <drop_rst>Drop (Dual TCP RST)</drop_rst>
+                        <ban>Drop + Ban</ban>
+                    </OptionValues>
+                </action>
+                <priority type="IntegerField">
+                    <Default>100</Default>
+                    <MinimumValue>1</MinimumValue>
+                    <MaximumValue>1000</MaximumValue>
+                    <Required>Y</Required>
+                </priority>
+                <vlanId type="IntegerField">
+                    <Default>0</Default>
+                    <MinimumValue>0</MinimumValue>
+                    <MaximumValue>4095</MaximumValue>
+                    <Required>Y</Required>
+                </vlanId>
+                <minRisk type="IntegerField">
+                    <Default>0</Default>
+                    <MinimumValue>0</MinimumValue>
+                    <MaximumValue>65535</MaximumValue>
+                    <Required>Y</Required>
+                </minRisk>
+                <description type="DescriptionField"/>
+            </rule>
+        </dpiRules>
+        <heuristics>
+            <beaconEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </beaconEnabled>
+            <beaconSensitivity type="IntegerField">
+                <Default>70</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </beaconSensitivity>
+            <dgaEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </dgaEnabled>
+            <dgaSensitivity type="IntegerField">
+                <Default>75</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </dgaSensitivity>
+            <ja4Enabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </ja4Enabled>
+            <ja4Sensitivity type="IntegerField">
+                <Default>70</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </ja4Sensitivity>
+            <nrdEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </nrdEnabled>
+            <nrdSensitivity type="IntegerField">
+                <Default>65</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </nrdSensitivity>
+            <exfilEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </exfilEnabled>
+            <exfilSensitivity type="IntegerField">
+                <Default>75</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </exfilSensitivity>
+            <dohEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </dohEnabled>
+            <dohSensitivity type="IntegerField">
+                <Default>80</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </dohSensitivity>
+            <deceptionEnabled type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </deceptionEnabled>
+            <deceptionSensitivity type="IntegerField">
+                <Default>95</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </deceptionSensitivity>
+            <alertThreshold type="IntegerField">
+                <Default>40</Default>
+                <MinimumValue>10</MinimumValue>
+                <MaximumValue>69</MaximumValue>
+                <Required>Y</Required>
+            </alertThreshold>
+            <banShortThreshold type="IntegerField">
+                <Default>70</Default>
+                <MinimumValue>70</MinimumValue>
+                <MaximumValue>89</MaximumValue>
+                <Required>Y</Required>
+            </banShortThreshold>
+            <banLongThreshold type="IntegerField">
+                <Default>90</Default>
+                <MinimumValue>90</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </banLongThreshold>
+            <reconEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </reconEnabled>
+            <reconSensitivity type="IntegerField">
+                <Default>80</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </reconSensitivity>
+            <beaconMinCallbacks type="IntegerField">
+                <Default>10</Default>
+                <MinimumValue>5</MinimumValue>
+                <MaximumValue>60</MaximumValue>
+                <Required>Y</Required>
+            </beaconMinCallbacks>
+            <dnsNxdomainBurst type="IntegerField">
+                <Default>25</Default>
+                <MinimumValue>5</MinimumValue>
+                <MaximumValue>120</MaximumValue>
+                <Required>Y</Required>
+            </dnsNxdomainBurst>
+            <newDomainWindowMinutes type="IntegerField">
+                <Default>60</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>10080</MaximumValue>
+                <Required>Y</Required>
+            </newDomainWindowMinutes>
+            <exfilThresholdMb type="IntegerField">
+                <Default>10</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>10240</MaximumValue>
+                <Required>Y</Required>
+            </exfilThresholdMb>
+            <exfilRatio type="IntegerField">
+                <Default>5</Default>
+                <MinimumValue>2</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </exfilRatio>
+            <reconPortThreshold type="IntegerField">
+                <Default>15</Default>
+                <MinimumValue>5</MinimumValue>
+                <MaximumValue>500</MaximumValue>
+                <Required>Y</Required>
+            </reconPortThreshold>
+            <reconHostThreshold type="IntegerField">
+                <Default>8</Default>
+                <MinimumValue>3</MinimumValue>
+                <MaximumValue>500</MaximumValue>
+                <Required>Y</Required>
+            </reconHostThreshold>
+            <shortBanMinutes type="IntegerField">
+                <Default>15</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>1440</MaximumValue>
+                <Required>Y</Required>
+            </shortBanMinutes>
+            <longBanHours type="IntegerField">
+                <Default>24</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>720</MaximumValue>
+                <Required>Y</Required>
+            </longBanHours>
+            <canaryPorts type="TextField">
+                <Default>31337</Default>
+                <Required>N</Required>
+                <Mask>/^[0-9, ]{0,256}$/D</Mask>
+            </canaryPorts>
+            <dnsAllowlist type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[A-Za-z0-9., _-]{0,4096}$/D</Mask>
+            </dnsAllowlist>
+        </heuristics>
+        <antivirus>
+            <yaraEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </yaraEnabled>
+            <clamavEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </clamavEnabled>
+            <cdrLiteEnabled type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </cdrLiteEnabled>
+            <vtEnabled type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </vtEnabled>
+            <!-- Optional VirusTotal API key (hash-only gray-zone enrichment); keep empty by default -->
+            <vtApiKey type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[a-fA-F0-9]{0,128}$/D</Mask>
+            </vtApiKey>
+            <maxFileSizeMb type="IntegerField">
+                <Default>25</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>25</MaximumValue>
+                <Required>Y</Required>
+            </maxFileSizeMb>
+            <quarantineMaxMb type="IntegerField">
+                <Default>500</Default>
+                <MinimumValue>64</MinimumValue>
+                <MaximumValue>4096</MaximumValue>
+                <Required>Y</Required>
+            </quarantineMaxMb>
+            <customYaraRules type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+            </customYaraRules>
+            <yaraTimeoutSec type="IntegerField">
+                <Default>5</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>5</MaximumValue>
+                <Required>Y</Required>
+            </yaraTimeoutSec>
+            <clamavTimeoutSec type="IntegerField">
+                <Default>10</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>10</MaximumValue>
+                <Required>Y</Required>
+            </clamavTimeoutSec>
+            <blockScore type="IntegerField">
+                <Default>75</Default>
+                <MinimumValue>60</MinimumValue>
+                <MaximumValue>85</MaximumValue>
+                <Required>Y</Required>
+            </blockScore>
+            <malwareBanMinutes type="IntegerField">
+                <Default>15</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>1440</MaximumValue>
+                <Required>Y</Required>
+            </malwareBanMinutes>
+            <clamavMaxRecursion type="IntegerField">
+                <Default>8</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>16</MaximumValue>
+                <Required>Y</Required>
+            </clamavMaxRecursion>
+            <clamavMaxFiles type="IntegerField">
+                <Default>2000</Default>
+                <MinimumValue>100</MinimumValue>
+                <MaximumValue>10000</MaximumValue>
+                <Required>Y</Required>
+            </clamavMaxFiles>
+        </antivirus>
+        <feeds>
+            <autoUpdate type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </autoUpdate>
+            <includeOptIn type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </includeOptIn>
+            <disabledFeeds type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[a-zA-Z0-9_,-.\s]{0,1024}$/D</Mask>
+            </disabledFeeds>
+            <crowdsecPush type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </crowdsecPush>
+        </feeds>
+    </items>
+</model>

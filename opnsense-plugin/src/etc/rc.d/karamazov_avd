@@ -1,0 +1,35 @@
+#!/bin/sh
+#
+# PROVIDE: karamazov_avd
+# REQUIRE: NETWORKING karamazov_enforcer
+# KEYWORD: shutdown
+
+. /etc/rc.subr
+
+name=karamazov_avd
+rcvar=karamazov_avd_enable
+
+load_rc_config $name
+
+: ${karamazov_avd_enable:="NO"}
+: ${karamazov_avd_python:="/usr/local/bin/python3"}
+: ${karamazov_avd_script:="/usr/local/libexec/karamazov/karamazov-avd/scanner.py"}
+
+pidfile="/var/run/karamazov/karamazov_avd.pid"
+procname="${karamazov_avd_python}"
+command="/usr/sbin/daemon"
+command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_avd_python} ${karamazov_avd_script}"
+
+extra_commands="status"
+start_precmd="karamazov_avd_prestart"
+
+karamazov_avd_prestart()
+{
+    install -d -m 0750 /var/run/karamazov /var/db/karamazov /var/spool/karamazov/filestore
+    install -d -m 0700 /var/db/karamazov/quarantine
+    if pw usershow _karamazov >/dev/null 2>&1; then
+        chown _karamazov:_karamazov /var/db/karamazov/quarantine /var/spool/karamazov/filestore
+    fi
+}
+
+run_rc_command "$1"

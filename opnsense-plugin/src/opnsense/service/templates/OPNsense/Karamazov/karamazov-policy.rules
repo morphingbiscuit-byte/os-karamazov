@@ -1,0 +1,9 @@
+# Karamazov Active DPI Policy Rules (/usr/local/etc/karamazov/dpi-policy.conf)
+# Format: action | vlan_id | app | category | sni_pattern | ja4 | min_risk
+{% for rule in helpers.toList('OPNsense.Karamazov.dpiRules.rule') %}
+{%   if rule.enabled|default('0') == '1' %}
+{{ 'alert' if rule.action|default('alert') in ['drop_rst', 'ban'] and OPNsense.Karamazov.general.mode|default('monitor') != 'enforce' else rule.action|default('alert') }} | {{ rule.vlanId if rule.vlanId|default('0') != '0' else '*' }} | {{ rule.protocol|default('*') }} | * | {{ rule.pattern|default('*') }} | * | {{ rule.minRisk if rule.minRisk|default('0') != '0' else '*' }}
+{%   endif %}
+{% endfor %}
+# Default risk-based baseline alerts (high nDPI flow risk >= 100)
+alert | * | * | * | * | * | 100

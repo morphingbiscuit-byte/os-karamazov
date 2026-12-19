@@ -1,0 +1,164 @@
+{#
+ # Copyright (C) 2026 Karamazov NGFW Contributors
+ # All rights reserved.
+ #}
+
+{{ partial("OPNsense/Karamazov/karamazov_styles") }}
+
+<div class="karamazov-page" data-karamazov-page="dashboard">
+    <div id="karamazov-status-banner" class="alert alert-info hidden" role="status"></div>
+
+    <div class="content-box __mb">
+        <div class="content-box-main">
+            <div class="karamazov-head">
+                <div>
+                    <h2>{{ lang._('Status') }}</h2>
+                    <p class="text-muted">
+                        {{ lang._('Suricata blocks known threats inline. Karamazov adds application detection (DPI), behaviour checks and file scanning alongside it.') }}
+                    </p>
+                </div>
+                <div class="karamazov-head-tools">
+                    <span class="text-muted small" id="karamazov-last-updated">{{ lang._('Loading...') }}</span>
+                    <div class="btn-group" role="group" aria-label="{{ lang._('Service Controls') }}">
+                        <button type="button" class="btn btn-default btn-sm" id="btn-svc-start" data-karamazov-svc-action="start">
+                            <span class="fa fa-play text-success"></span> {{ lang._('Start All') }}
+                        </button>
+                        <button type="button" class="btn btn-default btn-sm" id="btn-svc-restart" data-karamazov-svc-action="restart">
+                            <span class="fa fa-refresh"></span> {{ lang._('Restart All') }}
+                        </button>
+                        <button type="button" class="btn btn-default btn-sm" id="btn-svc-stop" data-karamazov-svc-action="stop">
+                            <span class="fa fa-stop text-danger"></span> {{ lang._('Stop All') }}
+                        </button>
+                        <button type="button" class="btn btn-primary btn-sm" id="btn-svc-reconfigure" data-karamazov-svc-action="reconfigure">
+                            <span class="fa fa-check"></span> {{ lang._('Apply') }}
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="karamazov-stats" id="karamazov-summary-cards">
+                <div class="karamazov-stat">
+                    <div class="karamazov-stat-label">{{ lang._('Total findings') }}</div>
+                    <div class="karamazov-stat-value" id="stat-total-findings">...</div>
+                </div>
+                <div class="karamazov-stat">
+                    <div class="karamazov-stat-label">{{ lang._('High severity (score 70+)') }}</div>
+                    <div class="karamazov-stat-value" id="stat-high-severity">...</div>
+                </div>
+                <div class="karamazov-stat">
+                    <div class="karamazov-stat-label">{{ lang._('Blocked actions') }}</div>
+                    <div class="karamazov-stat-value" id="stat-blocked-actions">...</div>
+                </div>
+                <div class="karamazov-stat">
+                    <div class="karamazov-stat-label">{{ lang._('Active feeds') }}</div>
+                    <div class="karamazov-stat-value" id="stat-active-feeds">...</div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="content-box __mb">
+        <div class="content-box-main">
+            <div class="karamazov-head">
+                <h3>{{ lang._('Daemons') }}</h3>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-condensed">
+                    <thead>
+                        <tr>
+                            <th>{{ lang._('Daemon') }}</th>
+                            <th>{{ lang._('Role') }}</th>
+                            <th>{{ lang._('State') }}</th>
+                            <th>{{ lang._('PID') }}</th>
+                            <th class="text-right">{{ lang._('Actions') }}</th>
+                        </tr>
+                    </thead>
+                    <tbody id="karamazov-service-cards">
+                        <tr><td colspan="5" class="text-muted">{{ lang._('Loading...') }}</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="content-box __mb">
+        <div class="content-box-main">
+            <div class="karamazov-head">
+                <div>
+                    <h3>{{ lang._('Zones') }}</h3>
+                    <p class="text-muted">
+                        {{ lang._('Enforce blocks threats; monitor only logs them. Keep a new zone on monitor for 2 to 3 days, then switch it to enforce once the alerts look right.') }}
+                    </p>
+                </div>
+                <div class="karamazov-head-tools">
+                    <a href="/ui/karamazov/index/inspection" class="btn btn-primary btn-sm">
+                        <span class="fa fa-pencil"></span> {{ lang._('Edit zones') }}
+                    </a>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-condensed">
+                    <thead>
+                        <tr>
+                            <th>{{ lang._('Zone') }}</th>
+                            <th>{{ lang._('Mode') }}</th>
+                            <th>{{ lang._('Interfaces') }}</th>
+                        </tr>
+                    </thead>
+                    <tbody id="karamazov-zone-cards">
+                        <tr><td colspan="3" class="text-muted">{{ lang._('Loading...') }}</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="content-box __mb">
+        <div class="content-box-main">
+            <div class="karamazov-head">
+                <h3>{{ lang._('Latest findings') }}</h3>
+                <div class="karamazov-head-tools">
+                    <span id="karamazov-sse-badge" class="label label-default">{{ lang._('Connecting') }}</span>
+                    <a href="/ui/karamazov/index/threats" class="btn btn-default btn-sm">{{ lang._('Open threat monitor') }}</a>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-condensed table-hover">
+                    <thead>
+                        <tr>
+                            <th>{{ lang._('ID') }}</th>
+                            <th>{{ lang._('Zone') }}</th>
+                            <th>{{ lang._('Detector') }}</th>
+                            <th>{{ lang._('Score') }}</th>
+                            <th>{{ lang._('Source') }}</th>
+                            <th>{{ lang._('Destination') }}</th>
+                            <th>{{ lang._('Summary') }}</th>
+                            <th>{{ lang._('Action') }}</th>
+                        </tr>
+                    </thead>
+                    <tbody id="karamazov-dashboard-stream-body">
+                        <tr class="karamazov-empty-row"><td colspan="8" class="text-muted">{{ lang._('No findings yet. New detections appear here as they happen.') }}</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="content-box __mb">
+        <div class="karamazov-settings-head">
+            <h3>{{ lang._('Settings') }}</h3>
+            <p class="text-muted">{{ lang._('Save stores the settings. Validate and Apply checks them and reloads the firewall rules and daemons.') }}</p>
+        </div>
+        {{ partial("layout_partials/base_form", ['fields': generalForm, 'id': 'frm_general']) }}
+        <div class="content-box-main karamazov-form-actions">
+            <button class="btn btn-primary" id="btn-save-general" type="button">
+                <span class="fa fa-save"></span> {{ lang._('Save Settings') }}
+            </button>
+            <button class="btn btn-default" id="btn-apply-general" type="button">
+                <span class="fa fa-check"></span> {{ lang._('Validate and Apply') }}
+            </button>
+        </div>
+    </div>
+</div>
+
+<script src="{{ cache_safe('/ui/js/karamazov/karamazov-ui.js') }}"></script>
