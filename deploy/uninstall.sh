@@ -42,6 +42,11 @@ done < "${LIST}"
 rm -f -- "${LIST}" /usr/local/share/karamazov/VERSION
 rm -rf -- /usr/local/libexec/karamazov /usr/local/etc/karamazov
 rm -f -- /usr/local/etc/suricata/conf.d/karamazov.yaml
+# DNS block list: remove it and restart Unbound so the blocked names resolve again.
+if [ -f /usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf ]; then
+  rm -f -- /usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf
+  /usr/local/sbin/configctl unbound restart >/dev/null 2>&1 || true
+fi
 rmdir /usr/local/share/karamazov/yara /usr/local/share/karamazov 2>/dev/null || true
 if service suricata status >/dev/null 2>&1; then
   note "Restarting Suricata without the Karamazov overrides"

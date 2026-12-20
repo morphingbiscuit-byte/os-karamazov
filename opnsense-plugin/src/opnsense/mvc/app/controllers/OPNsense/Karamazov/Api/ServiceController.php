@@ -221,6 +221,29 @@ class ServiceController extends ApiMutableServiceControllerBase
     }
 
     /**
+     * Read-only setup check: each finding has a status (ok, info, warn, fail) and a fix.
+     *
+     * @return array<string, mixed>
+     */
+    public function healthAction()
+    {
+        $backend = new Backend();
+        $decoded = $this->decodeBackendJson($backend->configdpRun('karamazov health'));
+        if ($decoded === null || !is_array($decoded['checks'] ?? null)) {
+            return [
+                'ok' => false,
+                'checks' => [],
+                'error' => gettext('The setup check did not return a result.'),
+            ];
+        }
+        return [
+            'ok' => !empty($decoded['ok']),
+            'summary' => is_array($decoded['summary'] ?? null) ? $decoded['summary'] : [],
+            'checks' => $decoded['checks'],
+        ];
+    }
+
+    /**
      * Query running status of all Karamazov daemons or a specific allowlisted daemon.
      *
      * @return array<string, mixed>

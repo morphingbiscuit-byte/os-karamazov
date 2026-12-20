@@ -40,6 +40,22 @@
                     <last>Last: your firewall rules decide first</last>
                 </OptionValues>
             </rulePriority>
+            <!-- DNS blocking through Unbound: off, your Rules page domains, or those plus the domain feeds. -->
+            <dnsBlocking type="OptionField">
+                <Required>Y</Required>
+                <Default>off</Default>
+                <OptionValues>
+                    <off>Off</off>
+                    <custom>Your domain list only</custom>
+                    <all>Your domain list and the domain feeds</all>
+                </OptionValues>
+            </dnsBlocking>
+            <dnsBlockMax type="IntegerField">
+                <Default>200000</Default>
+                <MinimumValue>1000</MinimumValue>
+                <MaximumValue>1000000</MaximumValue>
+                <Required>Y</Required>
+            </dnsBlockMax>
             <failSafeBypass type="BooleanField">
                 <Default>1</Default>
                 <Required>Y</Required>

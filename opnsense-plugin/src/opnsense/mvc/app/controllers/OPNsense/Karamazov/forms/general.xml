@@ -48,6 +48,18 @@
         <help>First (recommended): Karamazov's blocks are checked before every firewall rule on every interface, so no pass rule can let a banned or blocklisted address through. Last: your own firewall rules are checked first. Protected networks are never blocked either way.</help>
     </field>
     <field>
+        <id>karamazov.general.dnsBlocking</id>
+        <label>Block bad domains in DNS</label>
+        <type>dropdown</type>
+        <help>Makes the firewall's DNS resolver (Unbound) refuse to look up blocked domains, so devices using it cannot reach them by name. "Your domain list" uses the Rules &amp; Lists page; "and the domain feeds" adds the downloaded malware and phishing domain lists. Works only in Enforce mode and only for devices that use this firewall for DNS. Domains in the behaviour checks' DNS allowlist always resolve.</help>
+    </field>
+    <field>
+        <id>karamazov.general.dnsBlockMax</id>
+        <label>Most domains to block in DNS</label>
+        <type>text</type>
+        <help>Upper limit for the DNS block list. Each 100,000 domains uses roughly 50 MiB of memory in Unbound. Your own domains are always kept; feed domains past the limit are left out. 1000 to 1000000, default 200000.</help>
+    </field>
+    <field>
         <id>karamazov.general.failSafeBypass</id>
         <label>Fail open if Karamazov stops</label>
         <type>checkbox</type>

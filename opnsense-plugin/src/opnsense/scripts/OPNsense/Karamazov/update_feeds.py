@@ -1839,6 +1839,18 @@ def load_karamazov_feed_config(config_path: Path | None) -> tuple[bool, set[str]
     return include_opt_in, disabled
 
 
+def _refresh_dns_blocking(config_path: Path, feeds_dir: Path) -> dict[str, Any]:
+    """Rebuild the Unbound block list from the new domain feeds when DNS blocking uses them."""
+    try:
+        import dns_blocklist  # same directory; imported late so the updater runs without it
+    except ImportError as exc:
+        return {"ok": False, "error": f"dns_blocklist unavailable: {exc}"}
+    cfg = dns_blocklist.load_config(config_path)
+    if dns_blocklist.effective_mode(cfg) != "all":
+        return {"ok": True, "skipped": "DNS blocking does not use the feeds"}
+    return dns_blocklist.apply(cfg, feed_path=feeds_dir / "karamazov-domains.txt")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Karamazov NGFW threat feed updater")
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -1865,7 +1877,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.rollback:
         restored = updater.rollback_feeds()
-        print(json.dumps({"ok": bool(restored), "restored": restored}))
+        out: dict[str, Any] = {"ok": bool(restored), "restored": restored}
+        if restored and args.config:
+            out["dns"] = _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir))
+        print(json.dumps(out))
         return 0 if restored else 1
 
     cfg_opt_in, disabled_feeds = load_karamazov_feed_config(Path(args.config)) if args.config else (False, set())
@@ -1875,9 +1890,11 @@ def main(argv: list[str] | None = None) -> int:
         reload_suricata=args.reload,
         custom_feeds=load_custom_feeds(Path(args.config)) if args.config else [],
     )
+    dns_res = _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir)) if args.config and res.ok else None
     print(
         json.dumps(
             {
+                "dns": dns_res,
                 "ok": res.ok,
                 "updated_feeds": res.updated_feeds,
                 "failed_feeds": res.failed_feeds,

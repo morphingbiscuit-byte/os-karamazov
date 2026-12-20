@@ -185,20 +185,6 @@
       "description": "Abuse.ch active botnet C2 server IP blocklist"
     },
     {
-      "id": "abusech_sslbl_ip",
-      "name": "Abuse.ch SSLBL Botnet C2 IPs",
-      "category": "ip_blocklist",
-      "target": "pf_blocklist",
-      "format": "cidr_txt",
-      "url": "https://sslbl.abuse.ch/blacklist/sslipblacklist.txt",
-      "enabled": true,
-      "opt_in": false,
-      "requires_api_key": false,
-      "max_bytes": 2097152,
-      "update_interval_hours": 2,
-      "description": "Abuse.ch SSL Blacklist malicious TLS C2 server IPs"
-    },
-    {
       "id": "abusech_sslbl_ja3_ja4",
       "name": "Abuse.ch SSLBL JA3/JA4 Suricata Rules",
       "category": "suricata_rules",
@@ -391,6 +377,51 @@
       "max_bytes": 16777216,
       "update_interval_hours": 6,
       "description": "Optional PhishTank verified active phishing domain/URL dataset"
+    },
+    {
+      "id": "hagezi_tif_mini",
+      "name": "HaGeZi Threat Intelligence Feeds (mini)",
+      "category": "domain_blocklist",
+      "target": "domain_list",
+      "format": "domain_txt",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.mini-onlydomains.txt",
+      "enabled": true,
+      "opt_in": false,
+      "requires_api_key": false,
+      "max_bytes": 8388608,
+      "update_interval_hours": 8,
+      "license": "GPL-3.0",
+      "description": "About 125,000 malware, phishing, scam and command-and-control domains, each covering its subdomains. Updated daily."
+    },
+    {
+      "id": "hagezi_tif_medium",
+      "name": "HaGeZi Threat Intelligence Feeds (medium)",
+      "category": "domain_blocklist",
+      "target": "domain_list",
+      "format": "domain_txt",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/tif.medium-onlydomains.txt",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 16777216,
+      "update_interval_hours": 8,
+      "license": "GPL-3.0",
+      "description": "Larger version, about 300,000 domains. More coverage, more memory in Unbound; use instead of the mini list on firewalls with RAM to spare."
+    },
+    {
+      "id": "hagezi_tif_ips",
+      "name": "HaGeZi Threat Intelligence Feeds (IPs)",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/ips/tif.txt",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 4194304,
+      "update_interval_hours": 8,
+      "license": "GPL-3.0",
+      "description": "About 39,000 addresses of malware and command-and-control servers collected from many public sources."
     }
   ]
 }

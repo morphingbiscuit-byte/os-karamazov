@@ -60,6 +60,26 @@
     <div class="content-box __mb">
         <div class="content-box-main">
             <div class="karamazov-head">
+                <div>
+                    <h3>{{ lang._('Setup check') }}</h3>
+                    <p class="text-muted">{{ lang._('What is working, what is not, and how to fix it. Read-only; it changes nothing.') }}</p>
+                </div>
+                <div class="karamazov-head-tools">
+                    <span class="text-muted small" id="karamazov-health-summary"></span>
+                    <button type="button" class="btn btn-default btn-sm" id="btn-health-refresh">
+                        <span class="fa fa-stethoscope"></span> {{ lang._('Check again') }}
+                    </button>
+                </div>
+            </div>
+            <ul class="karamazov-health" id="karamazov-health-list" aria-live="polite">
+                <li class="text-muted">{{ lang._('Checking...') }}</li>
+            </ul>
+        </div>
+    </div>
+
+    <div class="content-box __mb">
+        <div class="content-box-main">
+            <div class="karamazov-head">
                 <h3>{{ lang._('Daemons') }}</h3>
             </div>
             <div class="table-responsive">

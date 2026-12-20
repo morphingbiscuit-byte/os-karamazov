@@ -1,0 +1,211 @@
+"""Enforcer bans survive restarts, the pf table is reconciled, and repeat offenders get longer bans."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-enforcer"))
+
+import karamazov_enforcer as ke  # noqa: E402
+
+# RFC 5737 documentation addresses only.
+ATTACKER = "203.0.113.7"
+OTHER = "198.51.100.77"
+
+
+class Harness:
+    def __init__(self, tmp: Path, protected: str = "192.0.2.0/30\n") -> None:
+        self.tmp = tmp
+        self.protected = tmp / "protected-nets.conf"
+        self.protected.write_text(protected, encoding="utf-8")
+        self.state = tmp / "enforcer" / "bans.json"
+        self.calls: list[list[str]] = []
+        self.replaced: list[list[str]] = []
+        self.now = 1_000_000.0
+
+    def runner(self, argv: list[str]) -> SimpleNamespace:
+        self.calls.append(list(argv))
+        if "replace" in argv:
+            path = Path(argv[argv.index("-f") + 1])
+            self.replaced.append(path.read_text(encoding="utf-8").split())
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def enforcer(self) -> ke.KaramazovEnforcer:
+        return ke.KaramazovEnforcer(
+            protected_nets_path=self.protected,
+            cmd_runner=self.runner,
+            time_fn=lambda: self.now,
+            state_path=self.state,
+        )
+
+
+class TestEscalation(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.h = Harness(Path(self._tmp.name))
+        self.enf = self.h.enforcer()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _ban(self, escalate: bool = True) -> dict:
+        return self.enf.handle_command({"action": "ban", "ip": ATTACKER, "ttl": 900, "reason": "test",
+                                        "escalate": escalate})
+
+    def test_ban_grows_by_four_each_time_the_address_comes_back(self) -> None:
+        ttls = []
+        for _ in range(4):
+            res = self._ban()
+            self.assertTrue(res["ok"], res)
+            ttls.append(res["ttl"])
+            self.h.now = res["expires_at"] + 1  # ban expired, address returns
+            self.enf.expire_bans()
+        self.assertEqual(ttls, [900, 3600, 14400, 57600])
+        self.assertEqual(self.enf.repeat_level(ATTACKER), 3)
+
+    def test_escalation_is_capped_at_the_maximum_ban(self) -> None:
+        ttls = []
+        for _ in range(12):
+            res = self._ban()
+            ttls.append(res["ttl"])
+            self.h.now = res["expires_at"] + 1
+            self.enf.expire_bans()
+        # Stays at the cap once reached, even though each capped ban lasts the whole window.
+        self.assertEqual(ttls[6:], [ke.MAX_TTL_SEC] * 6)
+
+    def test_repeat_requests_while_banned_are_not_new_offences(self) -> None:
+        first = self._ban()
+        self.h.now += 10
+        second = self._ban()
+        self.assertEqual(self.enf.repeat_level(ATTACKER), 0)
+        # Never shortens an existing ban.
+        self.assertGreaterEqual(second["expires_at"], first["expires_at"])
+
+    def test_old_offences_fall_out_of_the_window(self) -> None:
+        res = self._ban()
+        self.h.now = res["expires_at"] + ke.OFFENCE_WINDOW_SEC + 1
+        self.enf.expire_bans()
+        self.assertEqual(self._ban()["ttl"], 900)
+
+    def test_manual_bans_do_not_escalate_and_unban_forgets_history(self) -> None:
+        res = self._ban()
+        self.h.now = res["expires_at"] + 1
+        self.enf.expire_bans()
+        self.assertEqual(self._ban(escalate=False)["ttl"], 900)
+        self.enf.handle_command({"action": "unban", "ip": ATTACKER})
+        self.assertEqual(self.enf.repeat_level(ATTACKER), -1)
+        self.assertEqual(self._ban()["ttl"], 900)
+
+    def test_escalate_must_be_a_real_boolean(self) -> None:
+        res = self._ban()
+        self.h.now = res["expires_at"] + 1
+        self.enf.expire_bans()
+        res = self.enf.handle_command({"action": "ban", "ip": ATTACKER, "ttl": 900, "escalate": "yes"})
+        self.assertEqual(res["ttl"], 900)
+
+
+class TestPersistence(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.h = Harness(Path(self._tmp.name))
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_bans_survive_a_restart_and_the_table_is_replaced_exactly(self) -> None:
+        enf = self.h.enforcer()
+        enf.ban(ATTACKER, ttl=3600, reason="c2", escalate=True)
+        enf.ban(OTHER, ttl=120, reason="scan")
+        self.assertTrue(enf.flush_state(force=True))
+        self.assertEqual(self.h.state.stat().st_mode & 0o777, 0o600)
+
+        self.h.now += 600  # OTHER expired while the enforcer was down
+        restarted = self.h.enforcer()
+        res = restarted.restore()
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["bans"], 1)
+        self.assertEqual(self.h.replaced[-1], [ATTACKER + "/32"])
+        self.assertEqual([b["target"] for b in restarted.list_bans()], [ATTACKER + "/32"])
+        # Offence history came back too, so the next ban still escalates.
+        self.assertEqual(restarted.repeat_level(ATTACKER), 0)
+        self.h.now = restarted.list_bans()[0]["expires_at"] + 1
+        restarted.expire_bans()
+        self.assertEqual(restarted.ban(ATTACKER, ttl=900, escalate=True)["ttl"], 3600)
+
+    def test_restore_with_no_state_empties_the_table(self) -> None:
+        res = self.h.enforcer().restore()
+        self.assertTrue(res["ok"])
+        self.assertEqual(self.h.replaced[-1], [])
+
+    def test_saved_ban_on_a_now_protected_address_is_dropped(self) -> None:
+        enf = self.h.enforcer()
+        enf.ban(ATTACKER, ttl=3600)
+        enf.flush_state(force=True)
+        self.h.protected.write_text("192.0.2.0/30\n203.0.113.0/24\n", encoding="utf-8")
+        res = self.h.enforcer().restore()
+        self.assertEqual((res["bans"], res["dropped_protected"]), (0, 1))
+        self.assertEqual(self.h.replaced[-1], [])
+
+    def test_tampered_or_foreign_state_is_ignored(self) -> None:
+        self.h.state.parent.mkdir(parents=True)
+        bad = {
+            "schema": ke.STATE_SCHEMA,
+            "bans": [
+                {"target": "not-an-ip", "expires_at": self.h.now + 60},
+                {"target": "127.0.0.1", "expires_at": self.h.now + 60},
+                {"target": ATTACKER, "expires_at": "soon"},
+                {"target": OTHER, "expires_at": self.h.now + 10 * ke.MAX_TTL_SEC},
+                {"target": OTHER, "expires_at": float("nan")},
+            ],
+            "offenders": {"bogus": {"level": 1, "last_end": self.h.now},
+                          OTHER: {"level": "x", "last_end": self.h.now},
+                          ATTACKER: {"level": 99, "last_end": self.h.now}},
+        }
+        self.h.state.write_text(json.dumps(bad), encoding="utf-8")
+        res = self.h.enforcer().restore()
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["bans"], res["offenders"]), (0, 0))
+
+        self.h.state.write_text(json.dumps({"schema": "other", "bans": [{"target": ATTACKER}]}), encoding="utf-8")
+        self.assertEqual(self.h.enforcer().restore()["bans"], 0)
+
+        self.h.state.write_text("{not json", encoding="utf-8")
+        self.assertEqual(self.h.enforcer().restore()["bans"], 0)
+
+    def test_symlinked_state_file_is_not_read(self) -> None:
+        target = Path(self._tmp.name) / "elsewhere.json"
+        target.write_text(json.dumps({"schema": ke.STATE_SCHEMA,
+                                      "bans": [{"target": ATTACKER, "expires_at": self.h.now + 60}]}),
+                          encoding="utf-8")
+        self.h.state.parent.mkdir(parents=True)
+        self.h.state.symlink_to(target)
+        self.assertEqual(self.h.enforcer().restore()["bans"], 0)
+
+    def test_state_is_saved_at_most_every_few_seconds_unless_forced(self) -> None:
+        enf = self.h.enforcer()
+        enf.ban(ATTACKER, ttl=600)
+        self.assertTrue(enf.flush_state())
+        enf.ban(OTHER, ttl=600)
+        self.assertFalse(enf.flush_state())
+        self.h.now += ke.STATE_SAVE_INTERVAL_SEC
+        self.assertTrue(enf.flush_state())
+        saved = json.loads(self.h.state.read_text(encoding="utf-8"))
+        self.assertEqual(len(saved["bans"]), 2)
+
+    def test_without_state_path_nothing_is_written(self) -> None:
+        enf = ke.KaramazovEnforcer(protected_nets_path=self.h.protected, cmd_runner=self.h.runner,
+                                   time_fn=lambda: self.h.now)
+        enf.ban(ATTACKER, ttl=600)
+        self.assertFalse(enf.flush_state(force=True))
+        self.assertEqual(enf.restore()["status"], "persistence_off")
+        self.assertFalse(self.h.state.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from typing import Any, Callable, Union
@@ -22,6 +23,12 @@ CmdRunner = Callable[[list[str]], Any]
 
 DEFAULT_PROTECTED_NETS_PATH = Path("/usr/local/etc/karamazov/protected-nets.conf")
 DEFAULT_SOCKET_PATH = Path("/var/run/karamazov/enforcer.sock")
+# Active bans and repeat-offender history, so a restart or reboot neither forgets a ban
+# nor leaves an untracked entry in the pf table that would never expire.
+DEFAULT_STATE_PATH = Path("/var/db/karamazov/enforcer/bans.json")
+STATE_SCHEMA = "karamazov-enforcer-state-v1"
+STATE_SAVE_INTERVAL_SEC = 5.0
+MAX_STATE_BYTES = 32 * 1024 * 1024
 KARAMAZOV_PF_ANCHOR = "karamazov"
 KARAMAZOV_FEED_BAN_TABLE = "karamazov_feed_ban"
 # Fixed path written by update_feeds.py; never taken from an IPC message.
@@ -41,6 +48,14 @@ MAX_IPC_WORKERS = 8
 MAX_CONN_DEADLINE_SEC = 10.0
 MAX_REQUESTS_PER_CONN = 64
 DEFAULT_REASON = "unspecified"
+
+# Repeat offenders: an address banned again within OFFENCE_WINDOW_SEC of its previous ban
+# ending goes up one level, and each level multiplies an escalating ban by 4
+# (15 min, 1 h, 4 h, 16 h, 2.7 days, 10.7 days, then the 30-day cap). A clean window resets it.
+OFFENCE_WINDOW_SEC = 30 * 86400
+ESCALATION_FACTOR = 4
+MAX_ESCALATION_STEPS = 8
+MAX_OFFENDER_TARGETS = 65536
 
 ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table"})
 
@@ -82,6 +97,24 @@ except ImportError:  # pragma: no cover
     grp = None  # type: ignore[assignment]
 
 LOGGER = logging.getLogger("karamazov-enforcer")
+
+
+def _atomic_write_text(path: Path, text: str, mode: int) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".state.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def default_cmd_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
@@ -261,6 +294,7 @@ class KaramazovEnforcer:
         max_active_bans: int = MAX_ACTIVE_BANS,
         pf_anchor: str = KARAMAZOV_PF_ANCHOR,
         ban_table: str = KARAMAZOV_BAN_TABLE,
+        state_path: str | os.PathLike[str] | None = None,
     ) -> None:
         if max_active_bans < 1:
             raise ValueError("max_active_bans must be >= 1")
@@ -279,6 +313,10 @@ class KaramazovEnforcer:
         self.ban_table = ban_table
         self._lock = threading.Lock()
         self._active_bans: dict[str, dict[str, Any]] = {}
+        self._offenders: dict[str, dict[str, float]] = {}
+        self.state_path: Path | None = Path(state_path) if state_path is not None else None
+        self._dirty = False
+        self._last_save = 0.0
 
     def _pf_table_cmd(self, subcmd: str, target: str) -> list[str]:
         if self.pf_anchor:
@@ -319,6 +357,7 @@ class KaramazovEnforcer:
             ok_del, _ = self._run_cmd(self._pf_table_cmd("delete", target))
             if ok_del:
                 self._active_bans.pop(target, None)
+                self._dirty = True
 
     def _evict_if_full_locked(self, now: float) -> tuple[bool, str]:
         self._sweep_expired_locked(now)
@@ -332,6 +371,7 @@ class KaramazovEnforcer:
             if not ok_del:
                 return False, err_del
             self._active_bans.pop(oldest_target, None)
+            self._dirty = True
         return True, ""
 
     def _rollback_pf_ban(self, target_str: str) -> None:
@@ -347,8 +387,14 @@ class KaramazovEnforcer:
         allow_internal: bool = False,
         crowdsec_sync: bool = False,
         now: float | None = None,
+        escalate: bool = False,
     ) -> dict[str, Any]:
-        """Validate target and add to pf karamazov_ban table + kill existing states."""
+        """Validate target and add to pf karamazov_ban table + kill existing states.
+
+        With escalate, a target that comes back after an earlier ban (within OFFENCE_WINDOW_SEC)
+        gets a longer one. A repeat request while the target is still banned is not a new offence;
+        it only extends the ban if the new end is later.
+        """
         try:
             net = validate_target_network(raw_target)
         except ValueError as exc:
@@ -375,6 +421,12 @@ class KaramazovEnforcer:
 
         with self._lock:
             self._sweep_expired_locked(ts)
+
+            already_banned = target_str in self._active_bans
+            repeat = self._level_locked(target_str, ts) if escalate else 0
+            if escalate and not already_banned:
+                repeat = self._next_level_locked(target_str, ts)
+                clamped_ttl = min(MAX_TTL_SEC, clamped_ttl * (ESCALATION_FACTOR ** repeat))
 
             ok_add, err_add = self._run_cmd(self._pf_table_cmd("add", target_str))
             if not ok_add:
@@ -414,6 +466,10 @@ class KaramazovEnforcer:
                     return {"ok": False, "status": "ban_table_full", "error": err_evict}
 
             expires_at = ts + clamped_ttl
+            previous = self._active_bans.get(target_str)
+            if previous is not None and previous["expires_at"] > expires_at:
+                expires_at = previous["expires_at"]
+                clamped_ttl = int(expires_at - ts)
             self._active_bans[target_str] = {
                 "target": target_str,
                 "ttl": clamped_ttl,
@@ -421,7 +477,11 @@ class KaramazovEnforcer:
                 "banned_at": ts,
                 "expires_at": expires_at,
                 "allow_internal": bool(allow_internal),
+                "repeat": repeat,
             }
+            if escalate:
+                self._record_offence_locked(target_str, repeat, expires_at)
+            self._dirty = True
 
         return {
             "ok": True,
@@ -430,7 +490,170 @@ class KaramazovEnforcer:
             "ttl": clamped_ttl,
             "reason": clean_reason,
             "expires_at": expires_at,
+            "repeat": repeat,
         }
+
+    def _level_locked(self, target: str, now: float) -> int:
+        rec = self._offenders.get(target)
+        if rec is None or now - rec["last_end"] > OFFENCE_WINDOW_SEC:
+            return 0
+        return int(rec["level"])
+
+    def _next_level_locked(self, target: str, now: float) -> int:
+        rec = self._offenders.get(target)
+        if rec is None or now - rec["last_end"] > OFFENCE_WINDOW_SEC:
+            return 0
+        return min(int(rec["level"]) + 1, MAX_ESCALATION_STEPS)
+
+    def _record_offence_locked(self, target: str, level: int, ban_end: float) -> None:
+        self._offenders.pop(target, None)
+        self._offenders[target] = {"level": float(level), "last_end": float(ban_end)}
+        while len(self._offenders) > MAX_OFFENDER_TARGETS:
+            # Insertion order: the first key is the target recorded longest ago.
+            self._offenders.pop(next(iter(self._offenders)))
+
+    def repeat_level(self, raw_target: Any, now: float | None = None) -> int:
+        """Escalation level a target is at (0 = first offence or history expired)."""
+        ts = self._time_fn() if now is None else float(now)
+        target = str(validate_target_network(raw_target))
+        with self._lock:
+            return self._level_locked(target, ts) if target in self._offenders else -1
+
+    # ---- persistence -------------------------------------------------------------------
+
+    def _state_payload_locked(self, now: float) -> dict[str, Any]:
+        cutoff = now - OFFENCE_WINDOW_SEC
+        return {
+            "schema": STATE_SCHEMA,
+            "saved_at": now,
+            "bans": [dict(meta) for meta in self._active_bans.values()],
+            "offenders": {t: dict(r) for t, r in self._offenders.items() if r["last_end"] > cutoff},
+        }
+
+    def flush_state(self, force: bool = False, now: float | None = None) -> bool:
+        """Write the state file if it changed (at most every STATE_SAVE_INTERVAL_SEC unless forced)."""
+        if self.state_path is None:
+            return False
+        ts = self._time_fn() if now is None else float(now)
+        with self._lock:
+            if not self._dirty or (not force and ts - self._last_save < STATE_SAVE_INTERVAL_SEC):
+                return False
+            payload = self._state_payload_locked(ts)
+            self._dirty = False
+            self._last_save = ts
+        try:
+            _atomic_write_text(self.state_path, json.dumps(payload, separators=(",", ":")), 0o600)
+        except OSError as exc:
+            LOGGER.error("Could not save enforcer state to %s: %s", self.state_path, exc)
+            with self._lock:
+                self._dirty = True
+            return False
+        return True
+
+    def _load_state(self) -> dict[str, Any]:
+        path = self.state_path
+        if path is None or not path.is_file() or path.is_symlink():
+            return {}
+        try:
+            if path.stat().st_size > MAX_STATE_BYTES:
+                LOGGER.error("Enforcer state %s is too large; starting empty", path)
+                return {}
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            LOGGER.error("Unreadable enforcer state %s (%s); starting empty", path, exc)
+            return {}
+        if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA:
+            return {}
+        return data
+
+    def restore(self, now: float | None = None) -> dict[str, Any]:
+        """Re-apply saved bans after a restart and make the pf table match them exactly.
+
+        Every saved ban is validated again, so an address that has since been added to the
+        protected networks is not re-banned. Entries in the pf table that the enforcer does not
+        track (left from a crash) are removed by the atomic table replace.
+        """
+        if self.state_path is None:
+            return {"ok": True, "status": "persistence_off"}
+        ts = self._time_fn() if now is None else float(now)
+        data = self._load_state()
+        kept: dict[str, dict[str, Any]] = {}
+        dropped_protected = 0
+        for meta in data.get("bans", []) if isinstance(data.get("bans"), list) else []:
+            if not isinstance(meta, dict):
+                continue
+            try:
+                net = validate_target_network(meta.get("target"))
+                expires_at = float(meta.get("expires_at", 0))
+            except (ValueError, TypeError):
+                continue
+            if not math.isfinite(expires_at) or expires_at <= ts or expires_at > ts + MAX_TTL_SEC:
+                continue
+            allow_internal = bool(meta.get("allow_internal", False))
+            if classify_target_block(net, allow_internal=allow_internal,
+                                     site_protected_nets=self._site_protected_nets) is not None:
+                dropped_protected += 1
+                continue
+            if len(kept) >= self.max_active_bans:
+                break
+            target = str(net)
+            kept[target] = {
+                "target": target,
+                "ttl": int(expires_at - ts),
+                "reason": sanitize_reason(meta.get("reason", DEFAULT_REASON)),
+                "banned_at": float(meta.get("banned_at", ts)) if isinstance(meta.get("banned_at"), (int, float)) else ts,
+                "expires_at": expires_at,
+                "allow_internal": allow_internal,
+                "repeat": int(meta.get("repeat", 0)) if isinstance(meta.get("repeat"), int) else 0,
+            }
+
+        offenders: dict[str, dict[str, float]] = {}
+        raw_off = data.get("offenders") if isinstance(data.get("offenders"), dict) else {}
+        for target, rec in raw_off.items():
+            try:
+                clean = str(validate_target_network(target))
+            except ValueError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            level, last_end = rec.get("level"), rec.get("last_end")
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                       for v in (level, last_end)):
+                continue
+            if not (0 <= level <= MAX_ESCALATION_STEPS) or not (ts - OFFENCE_WINDOW_SEC < last_end <= ts + MAX_TTL_SEC):
+                continue
+            offenders[clean] = {"level": float(int(level)), "last_end": float(last_end)}
+            if len(offenders) >= MAX_OFFENDER_TARGETS:
+                break
+
+        # Replace the whole table in one pfctl call: re-adds saved bans after a reboot and
+        # drops anything the enforcer no longer tracks.
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".restore.", dir=str(self.state_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("".join(f"{t}\n" for t in kept))
+            argv = ["pfctl", "-t", self.ban_table, "-T", "replace", "-f", tmp]
+            if self.pf_anchor:
+                argv[1:1] = ["-a", self.pf_anchor]
+            ok, err = self._run_cmd(argv)
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        if not ok:
+            LOGGER.error("Could not restore the ban table: %s", err)
+            return {"ok": False, "status": "pfctl_failed", "error": err}
+
+        with self._lock:
+            self._active_bans = kept
+            self._offenders = dict(sorted(offenders.items(), key=lambda kv: kv[1]["last_end"]))
+            self._dirty = True
+        self.flush_state(force=True, now=ts)
+        LOGGER.info("Restored %d bans (%d dropped as now protected)", len(kept), dropped_protected)
+        return {"ok": True, "status": "restored", "bans": len(kept), "dropped_protected": dropped_protected,
+                "offenders": len(offenders)}
 
     def unban(self, raw_target: Any) -> dict[str, Any]:
         """Validate target and delete it from pf karamazov_ban table."""
@@ -445,6 +668,9 @@ class KaramazovEnforcer:
             if not ok_del:
                 return {"ok": False, "status": "command_failed", "error": err_del}
             self._active_bans.pop(target_str, None)
+            # A manual unban is a judgement that the address is fine: forget its history too.
+            self._offenders.pop(target_str, None)
+            self._dirty = True
 
         return {"ok": True, "status": "unbanned", "target": target_str}
 
@@ -484,6 +710,7 @@ class KaramazovEnforcer:
                 ok_del, _ = self._run_cmd(self._pf_table_cmd("delete", target))
                 if ok_del:
                     self._active_bans.pop(target, None)
+                    self._dirty = True
                     expired.append(target)
         return expired
 
@@ -526,6 +753,7 @@ class KaramazovEnforcer:
                 allow_internal=bool(cmd.get("allow_internal", False)),
                 crowdsec_sync=bool(cmd.get("crowdsec_sync", False)),
                 now=now,
+                escalate=cmd.get("escalate") is True,
             )
         if action == "unban":
             return self.unban(cmd.get("ip"))
@@ -649,6 +877,7 @@ class KaramazovEnforcer:
             with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_IPC_WORKERS) as pool:
                 while stop_event is None or not stop_event.is_set():
                     self.expire_bans()
+                    self.flush_state()
                     try:
                         conn, _ = srv.accept()
                     except TimeoutError:
@@ -668,6 +897,7 @@ class KaramazovEnforcer:
             srv.close()
             if path.exists():
                 path.unlink()
+            self.flush_state(force=True)
 
 
 def main() -> None:
@@ -675,7 +905,8 @@ def main() -> None:
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
-    enforcer = KaramazovEnforcer()
+    enforcer = KaramazovEnforcer(state_path=DEFAULT_STATE_PATH)
+    enforcer.restore()
     enforcer.serve_unix_socket()
 
 

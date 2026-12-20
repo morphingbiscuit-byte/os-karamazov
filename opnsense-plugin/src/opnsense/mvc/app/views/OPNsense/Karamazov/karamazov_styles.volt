@@ -38,6 +38,14 @@
     .karamazov-page .karamazov-list-tools select.form-control, .karamazov-page .karamazov-inline-select { width: 220px; flex: 0 1 auto; }
     .karamazov-page .karamazov-check-list { margin: 4px 0 0; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }
 
+    /* Setup check list: status label, then title, detail and fix; wraps on narrow screens. */
+    .karamazov-page .karamazov-health { list-style: none; margin: 0; padding: 0; }
+    .karamazov-page .karamazov-health > li { display: flex; gap: 10px; align-items: flex-start; padding: 8px 0; border-top: 1px solid #eee; }
+    .karamazov-page .karamazov-health > li:first-child { border-top: 0; }
+    .karamazov-page .karamazov-health .label { flex: 0 0 64px; box-sizing: border-box; text-align: center; margin-top: 2px; }
+    .karamazov-page .karamazov-health-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+    .karamazov-page .karamazov-health-fix { display: block; font-size: 12px; color: #777; margin-top: 2px; }
+
     /* Stat tiles. */
     .karamazov-page .karamazov-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
     .karamazov-page .karamazov-stat { padding: 12px 14px; border-radius: 4px; background: #fff;

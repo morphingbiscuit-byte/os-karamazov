@@ -591,8 +591,69 @@
         });
     }
 
+    var HEALTH_LABELS = {
+        ok: ["label label-success", "OK"],
+        info: ["label label-info", "Note"],
+        warn: ["label label-warning", "Check"],
+        fail: ["label label-danger", "Problem"]
+    };
+
+    function renderHealth(res) {
+        var list = document.getElementById("karamazov-health-list");
+        var summary = document.getElementById("karamazov-health-summary");
+        if (!list) {
+            return;
+        }
+        while (list.firstChild) {
+            list.removeChild(list.firstChild);
+        }
+        var checks = (res && Array.isArray(res.checks)) ? res.checks : [];
+        if (!checks.length) {
+            list.appendChild(el("li", "text-muted", (res && res.error) || "The setup check is not available."));
+            if (summary) {
+                summary.textContent = "";
+            }
+            return;
+        }
+        // Problems first, then things to check, notes, and what is fine.
+        var order = { fail: 0, warn: 1, info: 2, ok: 3 };
+        checks = checks.slice().sort(function (a, b) {
+            return (order[a.status] === undefined ? 9 : order[a.status]) - (order[b.status] === undefined ? 9 : order[b.status]);
+        });
+        checks.forEach(function (c) {
+            var li = document.createElement("li");
+            var lab = HEALTH_LABELS[c.status] || ["label label-default", String(c.status || "")];
+            li.appendChild(el("span", lab[0], lab[1]));
+            var body = el("div", "karamazov-health-body");
+            body.appendChild(el("strong", "", String(c.title || "")));
+            body.appendChild(document.createTextNode(" " + String(c.detail || "")));
+            if (c.fix && c.status !== "ok") {
+                body.appendChild(el("span", "karamazov-health-fix", String(c.fix)));
+            }
+            li.appendChild(body);
+            list.appendChild(li);
+        });
+        if (summary && res.summary) {
+            var parts = [];
+            if (res.summary.fail) { parts.push(res.summary.fail + " problem(s)"); }
+            if (res.summary.warn) { parts.push(res.summary.warn + " to check"); }
+            summary.textContent = parts.length ? parts.join(", ") : "All good";
+        }
+    }
+
+    function loadHealth() {
+        return apiGet("/api/karamazov/service/health").then(renderHealth, function () {
+            renderHealth({ error: "Could not run the setup check." });
+        });
+    }
+
     function initDashboardPage() {
         loadForm("frm_general");
+        loadHealth();
+        var healthBtn = document.getElementById("btn-health-refresh");
+        if (healthBtn) {
+            healthBtn.addEventListener("click", loadHealth);
+        }
 
         function renderServices(data) {
             var tbody = document.getElementById("karamazov-service-cards");

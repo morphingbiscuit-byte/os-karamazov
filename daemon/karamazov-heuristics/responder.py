@@ -344,6 +344,8 @@ class GraduatedResponder:
                     "reason": reason,
                     "allow_internal": use_allow_internal,
                     "crowdsec_sync": crowdsec_push,
+                    # Automatic bans grow for addresses that come back after an earlier one.
+                    "escalate": True,
                 }
             )
             enforced = isinstance(ban_resp, dict) and ban_resp.get("ok") is True

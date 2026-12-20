@@ -54,6 +54,7 @@ from custom_lists import (  # noqa: E402
     DEFAULT_SRC_DIR as DEFAULT_CUSTOM_SRC_DIR,
     build_custom_lists,
 )
+import dns_blocklist  # noqa: E402
 from update_feeds import (  # noqa: E402
     FeedValidationError,
     strip_yara_comments,
@@ -808,6 +809,8 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--custom-out", default=str(DEFAULT_CUSTOM_OUT_DIR))
     p_rec.add_argument("--local-rules", default=str(DEFAULT_LOCAL_RULES_PATH))
     p_rec.add_argument("--enforcer-sock", default=str(DEFAULT_ENFORCER_SOCK))
+    p_rec.add_argument("--dns-conf", default=str(dns_blocklist.DEFAULT_UNBOUND_CONF))
+    p_rec.add_argument("--feed-domains", default=str(dns_blocklist.DEFAULT_FEED_DOMAINS))
 
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("--name", default="")
@@ -1008,6 +1011,14 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=Path(args.custom_out),
             rules_out=Path(args.local_rules),
         )
+        # After the custom lists, so a domain you just added is in the DNS block list too.
+        # Reported, not gating: a resolver problem must not undo the rest of the apply.
+        dns_results = dns_blocklist.apply(
+            cfg_data,
+            feed_path=Path(args.feed_domains),
+            custom_path=Path(args.custom_out) / "domains.txt",
+            out_path=Path(args.dns_conf),
+        )
         _print_json(
             {
                 "ok": ok,
@@ -1016,6 +1027,7 @@ def main(argv: list[str] | None = None) -> int:
                 "results": results,
                 "clamav": clamav_results,
                 "custom": custom_results,
+                "dns": dns_results,
             }
         )
         return 0 if ok else 1
