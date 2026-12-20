@@ -122,11 +122,11 @@ jobs:
           cd dist/openwrt
           ls -l
           # The package Makefiles carry the version, so a tag must match it. Release numbering is
-          # -1 up to 23.05 and -r1 from 24.10; 25.12 builds .apk packages.
+          # -1 up to 23.05 and -r1 from 24.10, LuCI packages carry none, and 25.12 builds .apk.
           for line in 22.03 23.05 24.10; do
-            ls "openwrt-${line}_karamazov_${VERSION}"-*_all.ipk "openwrt-${line}_luci-app-karamazov_${VERSION}"-*_all.ipk
+            ls "openwrt-${line}_karamazov_${VERSION}"-*_all.ipk "openwrt-${line}_luci-app-karamazov_${VERSION}"*_all.ipk
           done
-          ls "openwrt-25.12_karamazov-${VERSION}"-r*.apk "openwrt-25.12_luci-app-karamazov-${VERSION}"-r*.apk
+          ls "openwrt-25.12_karamazov-${VERSION}"*.apk "openwrt-25.12_luci-app-karamazov-${VERSION}"*.apk
           for line in 23.05 24.10 25.12; do
             [ "$(ls "openwrt-${line}"_*_karamazov-dpid* | wc -l)" -ge 1 ]
           done

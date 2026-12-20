@@ -13,7 +13,9 @@ LUCI_PKGARCH:=all
 PKG_VERSION:=1.2.0
 PKG_RELEASE:=1
 PKG_LICENSE:=BSD-2-Clause
-PKG_MAINTAINER:=morphingbiscuit-byte <226322058+morphingbiscuit-byte@users.noreply.github.com>
+# luci.mk takes the maintainer from LUCI_MAINTAINER and leaves the release number out of
+# LuCI package versions (luci-app-karamazov_1.2.0_all.ipk).
+LUCI_MAINTAINER:=os-karamazov <226322058+morphingbiscuit-byte@users.noreply.github.com>
 
 include $(TOPDIR)/feeds/luci/luci.mk
 
