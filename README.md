@@ -30,7 +30,7 @@ Both versions install switched off and start in Monitor mode, where they only re
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/figures/connection-flow-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/figures/connection-flow-light.svg">
-    <img src="docs/figures/connection-flow-light.svg" width="680" alt="How a connection is checked: 1 DNS block lists, 2 firewall block lists (bans, threat feeds and your own list), 3 Suricata on OPNsense. A match stops the connection. Otherwise it goes through at full speed while 4 background checks look at a copy. 5 Their score and the zone mode decide: Monitor records only, Enforce cuts the connection or bans the remote address.">
+    <img src="docs/figures/connection-flow-light.svg" width="640" alt="How a connection is checked: 1 DNS block lists, 2 firewall block lists (bans, threat feeds and your own list), 3 Suricata on OPNsense. A match stops the connection. Otherwise it goes through at full speed while 4 background checks look at a copy. 5 Their score and the zone mode decide: Monitor records only, Enforce cuts the connection or bans the remote address.">
   </picture>
 </p>
 
