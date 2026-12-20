@@ -21,6 +21,7 @@
 
     <div class="content-box __mb">
         <div class="content-box-main">
+            <div class="table-responsive">
             <table id="grid-dpi-rules"
                    class="table table-condensed table-hover table-striped table-responsive"
                    data-editDialog="DialogDpiRule"
@@ -55,6 +56,7 @@
                     </tr>
                 </tfoot>
             </table>
+            </div>
         </div>
         <div class="content-box-main karamazov-actions-row" style="margin-top: 0">
             <button class="btn btn-primary"

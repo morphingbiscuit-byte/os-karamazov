@@ -116,7 +116,8 @@ class TestReconfigureAndStartAll(unittest.TestCase):
     def _custom_args(self) -> list[str]:
         root = self.rc.parent
         return ["--custom-src", str(root / "custom"), "--custom-out", str(root / "custom-out"),
-                "--local-rules", str(root / "local.rules"), "--enforcer-sock", str(root / "missing.sock")]
+                "--local-rules", str(root / "local.rules"), "--enforcer-sock", str(root / "missing.sock"),
+                "--snapshots-dir", str(root / "snapshots")]
 
     def test_reconfigure_stops_switched_off_modules(self) -> None:
         self.cfg.write_text(json.dumps(_cfg(heuristics=False, antivirus=False)), encoding="utf-8")

@@ -25,6 +25,7 @@
     <div class="content-box __mb">
         <div class="content-box-main">
             <h3>{{ lang._('Zones') }}</h3>
+            <div class="table-responsive">
             <table id="grid-zones"
                    class="table table-condensed table-hover table-striped table-responsive"
                    data-editDialog="DialogZone"
@@ -56,6 +57,7 @@
                     </tr>
                 </tfoot>
             </table>
+            </div>
             <p class="karamazov-hint __mt">{{ lang._('No zones yet? Everything is UNZONED and only monitored. A typical home setup has one zone per network: LAN as HOME, an IoT VLAN as IOT in Enforce, a guest VLAN as GUEST.') }}</p>
         </div>
     </div>

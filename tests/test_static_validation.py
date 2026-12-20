@@ -794,6 +794,8 @@ class TestControlAndQueryScripts(unittest.TestCase):
                             str(rc_conf_dir.parent / "local.rules"),
                             "--enforcer-sock",
                             str(rc_conf_dir.parent / "missing.sock"),
+                            "--snapshots-dir",
+                            str(rc_conf_dir.parent / "snapshots"),
                         ]
                     )
             self.assertEqual(rc, 0)
@@ -818,7 +820,8 @@ class TestControlAndQueryScripts(unittest.TestCase):
                 with patch("sys.stdout", io.StringIO()):
                     karamazovctl.main(["reconfigure", "--config", str(cfg), "--protected-nets", str(prot), "--rc-conf-dir", str(rc_conf_dir),
                                       "--custom-src", str(rc_conf_dir.parent / "custom"), "--custom-out", str(rc_conf_dir.parent / "custom-out"),
-                                      "--local-rules", str(rc_conf_dir.parent / "local.rules"), "--enforcer-sock", str(rc_conf_dir.parent / "none.sock")])
+                                      "--local-rules", str(rc_conf_dir.parent / "local.rules"), "--enforcer-sock", str(rc_conf_dir.parent / "none.sock"),
+                                      "--snapshots-dir", str(rc_conf_dir.parent / "snapshots")])
             self.assertIn(("stop", "clamav_clamd"), calls)
             self.assertIn('clamav_clamd_enable="NO"', (rc_conf_dir / "clamav_clamd").read_text(encoding="utf-8"))
 
@@ -830,7 +833,8 @@ class TestControlAndQueryScripts(unittest.TestCase):
                 with patch("sys.stdout", io.StringIO()):
                     karamazovctl.main(["reconfigure", "--config", str(cfg), "--protected-nets", str(prot), "--rc-conf-dir", str(rc_conf_dir),
                                       "--custom-src", str(rc_conf_dir.parent / "custom"), "--custom-out", str(rc_conf_dir.parent / "custom-out"),
-                                      "--local-rules", str(rc_conf_dir.parent / "local.rules"), "--enforcer-sock", str(rc_conf_dir.parent / "none.sock")])
+                                      "--local-rules", str(rc_conf_dir.parent / "local.rules"), "--enforcer-sock", str(rc_conf_dir.parent / "none.sock"),
+                                      "--snapshots-dir", str(rc_conf_dir.parent / "snapshots")])
             self.assertFalse(any(svc.startswith("clamav_") for _, svc in calls))
             self.assertEqual((rc_conf_dir / "clamav_clamd").read_text(encoding="utf-8"), 'clamav_clamd_enable="YES"\n')
 

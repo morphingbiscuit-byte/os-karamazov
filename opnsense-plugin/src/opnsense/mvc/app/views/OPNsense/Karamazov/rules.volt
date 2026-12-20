@@ -62,6 +62,7 @@
         <div class="content-box-main">
             <h3>{{ lang._('Your feeds') }}</h3>
             <p class="text-muted">{{ lang._('Lists you host or subscribe to. They download with the built-in feeds, over HTTPS only, every few hours or with Update feeds on the Policy page.') }}</p>
+            <div class="table-responsive">
             <table id="grid-custom-feeds"
                    class="table table-condensed table-hover table-striped table-responsive"
                    data-editDialog="DialogCustomFeed">
@@ -91,6 +92,7 @@
                     </tr>
                 </tfoot>
             </table>
+            </div>
         </div>
     </div>
 

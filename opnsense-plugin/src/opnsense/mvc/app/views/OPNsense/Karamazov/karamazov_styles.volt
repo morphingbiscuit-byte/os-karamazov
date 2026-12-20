@@ -20,7 +20,7 @@
     /* Section header: title and description on the left, tools on the right, wraps instead of overlapping. */
     .karamazov-page .karamazov-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 16px; margin-bottom: 16px; }
     .karamazov-page .karamazov-head > :first-child { flex: 1 1 280px; min-width: 0; }
-    .karamazov-page .karamazov-head-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .karamazov-page .karamazov-head-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; flex: 0 0 auto; max-width: 100%; }
 
     /* Field grids: label above control, columns fill the space and drop to one column when narrow. */
     .karamazov-page .karamazov-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px 16px; align-items: end; }
@@ -33,8 +33,9 @@
     /* Native selects: the theme's small size draws the arrow over the text, so size them by content. */
     .karamazov-page select.form-control { height: auto; min-height: 34px; padding: 6px 28px 6px 10px; line-height: 1.4; text-overflow: ellipsis; }
     .karamazov-page .form-control { min-width: 0; max-width: 100%; }
-    .karamazov-page textarea.form-control { font-family: Menlo, Consolas, monospace; font-size: 12px; }
-    .karamazov-page .karamazov-list-tools select.form-control, .karamazov-page .karamazov-inline-select { width: auto; flex: 0 1 220px; }
+    .karamazov-page textarea.form-control, .karamazov-page form textarea { width: 100%; font-family: Menlo, Consolas, monospace; font-size: 12px; }
+    .karamazov-page form .table > tbody > tr > td { vertical-align: top; }
+    .karamazov-page .karamazov-list-tools select.form-control, .karamazov-page .karamazov-inline-select { width: 220px; flex: 0 1 auto; }
     .karamazov-page .karamazov-check-list { margin: 4px 0 0; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }
 
     /* Stat tiles. */
