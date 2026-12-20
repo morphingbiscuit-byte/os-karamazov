@@ -13,6 +13,7 @@ import signal
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 _HERE = Path(__file__).resolve()
@@ -93,8 +94,9 @@ def _check_config_files(
         errors.append(f"Missing clamd.conf: {clamd_conf_path}")
     else:
         clam_txt = clamd_conf_path.read_text(encoding="utf-8")
-        if "OLE2BlockMacros yes" not in clam_txt:
-            errors.append("clamd.conf missing 'OLE2BlockMacros yes'")
+        # AlertOLE2Macros is the current name; OLE2BlockMacros is the deprecated alias older configs use.
+        if "AlertOLE2Macros yes" not in clam_txt and "OLE2BlockMacros yes" not in clam_txt:
+            errors.append("clamd.conf missing 'AlertOLE2Macros yes'")
         if "AlertMacros" in clam_txt:
             errors.append("clamd.conf contains forbidden 'AlertMacros'")
 
@@ -202,6 +204,62 @@ def run_self_test(
     }
 
 
+def check_memory_estimate(config_path: Path, rss_mb: Callable[[], int | None] | None = None) -> dict[str, Any]:
+    """Compare what the daemons really use with the memory estimate, and log when it is exceeded.
+
+    The estimate (general.memoryCapMb) is for sizing; nothing is restarted for going over it.
+    """
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        budget = int(cfg.get("general", {}).get("memoryCapMb", 4096))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"checked": False}
+    if rss_mb is None:
+        from health import _karamazov_rss_mb as rss_mb  # noqa: PLC0415
+    used = rss_mb()
+    if used is None:
+        return {"checked": False, "estimate_mb": budget}
+    over = used > budget
+    if over:
+        LOGGER.warning("Karamazov daemons use %d MiB, above the %d MiB memory estimate", used, budget)
+    return {"checked": True, "used_mb": used, "estimate_mb": budget, "over_estimate": over}
+
+
+def check_false_alarms(config_path: Path, db_path: Path, model_dir: Path) -> dict[str, Any]:
+    """Each cycle, roll the ML model back if a zone's false alarms or alert rate breach the limits."""
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"checked": False, "reason": "settings unreadable"}
+    if not isinstance(cfg, dict):
+        return {"checked": False, "reason": "settings unreadable"}
+    import false_alarms  # noqa: PLC0415
+
+    try:
+        return false_alarms.evaluate(cfg, db_path=Path(db_path), model_dir=Path(model_dir))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        LOGGER.error("False-alarm rollback check failed: %s", exc)
+        return {"checked": False, "reason": str(exc)}
+
+
+def check_self_learning(config_path: Path, model_dir: Path) -> dict[str, Any]:
+    """When self-learning is on, try at most once a day to fit and promote a model for this network."""
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "off", "reason": "settings unreadable"}
+    general = cfg.get("general", cfg) if isinstance(cfg, dict) else {}
+    if not isinstance(general, dict) or general.get("mlSelfLearning") is not True:
+        return {"status": "off"}
+    import live_model  # noqa: PLC0415
+
+    try:
+        return live_model.self_learn(Path(model_dir))
+    except (OSError, ValueError) as exc:
+        LOGGER.error("Self-learning failed: %s", exc)
+        return {"status": "error", "reason": str(exc)[:200]}
+
+
 def run_watchdog_once(
     *,
     config_path: Path = DEFAULT_CONFIG_PATH,
@@ -213,8 +271,12 @@ def run_watchdog_once(
     db_path: Path = DEFAULT_DB_PATH,
     consecutive_failures: int = 0,
     rollback_threshold: int = 3,
+    rss_mb: Callable[[], int | None] | None = None,
 ) -> dict[str, Any]:
     """Run one watchdog cycle: verify integrity, log failures, and roll back ML on breach."""
+    memory = check_memory_estimate(config_path, rss_mb)
+    false_alarm_check = check_false_alarms(config_path, db_path, model_dir)
+    self_learning = check_self_learning(config_path, model_dir)
     report = run_self_test(
         config_path=config_path,
         protected_nets_path=protected_nets_path,
@@ -231,6 +293,9 @@ def run_watchdog_once(
             "consecutive_failures": 0,
             "alert_triggered": False,
             "ml_rollback_triggered": False,
+            "memory": memory,
+            "false_alarms": false_alarm_check,
+            "self_learning": self_learning,
             "report": report,
         }
 
@@ -261,6 +326,9 @@ def run_watchdog_once(
         "consecutive_failures": failures,
         "alert_triggered": alert_triggered,
         "ml_rollback_triggered": ml_rollback_triggered,
+        "memory": memory,
+        "false_alarms": false_alarm_check,
+        "self_learning": self_learning,
         "report": report,
     }
 

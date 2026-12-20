@@ -26,7 +26,7 @@
     .karamazov-page .karamazov-fields { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 12px 16px; align-items: end; }
     .karamazov-page .karamazov-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin: 0; }
     .karamazov-page .karamazov-field > label { margin: 0; font-weight: 600; font-size: 12px; }
-    .karamazov-page .karamazov-field .help-block, .karamazov-page .karamazov-hint { margin: 0; font-size: 12px; color: #777; }
+    .karamazov-page .karamazov-field .help-block, .karamazov-page .karamazov-hint { margin: 0; font-size: 12px; color: #666; }
     .karamazov-page .karamazov-actions-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
     .karamazov-page .karamazov-actions-row .text-muted { margin-left: 4px; }
 
@@ -44,13 +44,13 @@
     .karamazov-page .karamazov-health > li:first-child { border-top: 0; }
     .karamazov-page .karamazov-health .label { flex: 0 0 64px; box-sizing: border-box; text-align: center; margin-top: 2px; }
     .karamazov-page .karamazov-health-body { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
-    .karamazov-page .karamazov-health-fix { display: block; font-size: 12px; color: #777; margin-top: 2px; }
+    .karamazov-page .karamazov-health-fix { display: block; font-size: 12px; color: #666; margin-top: 2px; }
 
     /* Stat tiles. */
     .karamazov-page .karamazov-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }
     .karamazov-page .karamazov-stat { padding: 12px 14px; border-radius: 4px; background: #fff;
         box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04); min-width: 0; }
-    .karamazov-page .karamazov-stat-label { font-size: 12px; color: #777; line-height: 1.3; }
+    .karamazov-page .karamazov-stat-label { font-size: 12px; color: #666; line-height: 1.3; }
     .karamazov-page .karamazov-stat-value { margin-top: 4px; font-size: 26px; font-weight: 600; line-height: 1.1; font-variant-numeric: tabular-nums; }
 
     .karamazov-page .karamazov-stat-value.karamazov-stat-text { font-size: 16px; }
@@ -65,7 +65,7 @@
     /* Tables: always scroll inside their box (Bootstrap only does this below 768 px), headers never wrap. */
     .karamazov-page .table-responsive { overflow-x: auto; border: 0; margin-bottom: 0; }
     .karamazov-page .table { margin-bottom: 0; }
-    .karamazov-page .table > thead > tr > th { font-size: 12px; font-weight: 600; color: #777; border-bottom-width: 1px; white-space: nowrap; }
+    .karamazov-page .table > thead > tr > th { font-size: 12px; font-weight: 600; color: #666; border-bottom-width: 1px; white-space: nowrap; }
     .karamazov-page .table > tbody > tr > td { vertical-align: middle; padding-top: 8px; padding-bottom: 8px; }
     .karamazov-page td.karamazov-num, .karamazov-page .karamazov-num { font-variant-numeric: tabular-nums; }
     .karamazov-page td.karamazov-summary { min-width: 200px; max-width: 360px; overflow-wrap: anywhere; }
@@ -73,6 +73,9 @@
     .karamazov-page td.karamazov-actions { white-space: nowrap; text-align: right; height: 41px; }
     .karamazov-page td.karamazov-actions .btn + .btn { margin-left: 4px; }
     .karamazov-page td.karamazov-actions .btn.karamazov-stop { color: #a94442; }
+    /* Findings the admin marked as false alarms: muted text (still 5.7:1 on white), struck summary. */
+    .karamazov-page tr.karamazov-false-alarm-row td { color: #666; }
+    .karamazov-page tr.karamazov-false-alarm-row td.karamazov-summary { text-decoration: line-through; }
     .karamazov-page .karamazov-zone-select { min-width: 130px; }
 
     /* OPNsense settings forms (base_form): wider labels, help text shown under each field. */

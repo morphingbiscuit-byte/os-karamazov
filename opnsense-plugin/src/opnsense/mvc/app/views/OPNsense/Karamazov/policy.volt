@@ -56,6 +56,24 @@
                     </div>
                 </div>
             </div>
+            <h4 class="__mt">{{ lang._('Feed status') }}</h4>
+            <p class="text-muted small">{{ lang._('What each feed contributed at the last update, and the terms it is published under. "Last good copy" means the newest download failed its checks or did not arrive, so the previous entries are still in use.') }}</p>
+            <div class="table-responsive">
+                <table class="table table-condensed">
+                    <thead>
+                        <tr>
+                            <th>{{ lang._('Feed') }}</th>
+                            <th>{{ lang._('State') }}</th>
+                            <th>{{ lang._('Entries') }}</th>
+                            <th>{{ lang._('Updated') }}</th>
+                            <th>{{ lang._('Licence') }}</th>
+                        </tr>
+                    </thead>
+                    <tbody id="karamazov-feed-status">
+                        <tr class="karamazov-empty-row"><td colspan="5" class="text-muted">{{ lang._('Loading...') }}</td></tr>
+                    </tbody>
+                </table>
+            </div>
             <div class="table-responsive __mt">
                 <table class="table table-condensed">
                     <thead>

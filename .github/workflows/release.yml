@@ -16,8 +16,23 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
+  # The full test gate (C sanitizer suites included) for this exact commit. Nothing is built
+  # or published unless it passes.
+  tests:
+    uses: ./.github/workflows/tests.yml
+
+  # OpenWrt packages from the OpenWrt SDK containers, attached to the same release.
+  openwrt:
+    needs: [ tests ]
+    uses: ./.github/workflows/openwrt.yml
+
   build-and-release:
+    needs: [ tests, openwrt ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -51,26 +66,32 @@ jobs:
           echo "version=${TAG#v}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
 
-      - name: Run tests
+      - name: Refuse to rebuild a release from a different commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang php-cli python3-jinja2
-          python3 tests/hygiene.py
-          python3 -m unittest discover -s tests -p "test_*.py" 2>&1 | tee unittest.log
-          if grep -q "^Ran 0 tests" unittest.log || grep -Eq "skipped=|FAILED" unittest.log; then
-            echo "Tests did not pass cleanly" >&2
-            exit 1
+          # An existing tag may only be rebuilt from the commit it already points at (for example
+          # to retry a failed upload). A new commit needs a new version number.
+          if TAG_SHA="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq .sha 2>/dev/null)"; then
+            if [ "${TAG_SHA}" != "${GITHUB_SHA}" ]; then
+              echo "${TAG} already points at ${TAG_SHA}, not ${GITHUB_SHA}. Release a new version instead." >&2
+              exit 1
+            fi
+            echo "${TAG} points at this commit; rebuilding its assets."
+          else
+            echo "${TAG} does not exist yet; it will be created at ${GITHUB_SHA}."
           fi
-          rm -f unittest.log
 
       - name: Build package on FreeBSD 15
         # vmactions/freebsd-vm v1.6.1, pinned to a full commit.
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915
         env:
           PLUGIN_VERSION: ${{ steps.version.outputs.version }}
+          SOURCE_REVISION: ${{ github.sha }}
         with:
           release: '15.0'
-          envs: 'PLUGIN_VERSION'
+          envs: 'PLUGIN_VERSION SOURCE_REVISION'
           usesh: true
           sync: rsync
           prepare: |
@@ -85,6 +106,32 @@ jobs:
             bash deploy/build_pkg.sh --cpu=generic --without=dpi,av --variant=lite
             ls -l dist
 
+      - name: Download OpenWrt packages
+        # v4.3.0, pinned to a full commit.
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: openwrt-*
+          path: dist/openwrt
+          merge-multiple: true
+
+      - name: Check OpenWrt packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist/openwrt
+          ls -l
+          # The package Makefiles carry the version, so a tag must match it. Release numbering is
+          # -1 up to 23.05 and -r1 from 24.10, LuCI packages carry none, and 25.12 builds .apk.
+          for line in 22.03 23.05 24.10; do
+            ls "openwrt-${line}_karamazov_${VERSION}"-*_all.ipk "openwrt-${line}_luci-app-karamazov_${VERSION}"*_all.ipk
+          done
+          ls "openwrt-25.12_karamazov-${VERSION}"*.apk "openwrt-25.12_luci-app-karamazov-${VERSION}"*.apk
+          for line in 23.05 24.10 25.12; do
+            [ "$(ls "openwrt-${line}"_*_karamazov-dpid* | wc -l)" -ge 1 ]
+          done
+          sha256sum -- * > ../SHA256SUMS-openwrt
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -96,10 +143,12 @@ jobs:
           test -f "os-karamazov-${VERSION}-lite.tar.gz"
           test -f SHA256SUMS
           sha256sum -c SHA256SUMS
+          (cd openwrt && sha256sum -c ../SHA256SUMS-openwrt)
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber os-karamazov-"${VERSION}"* SHA256SUMS
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber os-karamazov-"${VERSION}"* SHA256SUMS \
+              SHA256SUMS-openwrt openwrt/*
             exit 0
           fi
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "os-karamazov ${VERSION}" \
-            --notes "Install on OPNsense as root: see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. Verify downloads with SHA256SUMS." \
-            os-karamazov-"${VERSION}"* SHA256SUMS
+            --notes "OPNsense: install as root, see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. OpenWrt 22.03 and later: files starting openwrt-<release>_ (karamazov and luci-app-karamazov for every router; karamazov-dpid per CPU type, 23.05 and later). Verify downloads with SHA256SUMS and SHA256SUMS-openwrt." \
+            os-karamazov-"${VERSION}"* SHA256SUMS SHA256SUMS-openwrt openwrt/*

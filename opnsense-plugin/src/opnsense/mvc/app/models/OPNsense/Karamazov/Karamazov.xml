@@ -70,6 +70,10 @@
                 <Default>1</Default>
                 <Required>Y</Required>
             </mlAutoRollback>
+            <mlSelfLearning type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </mlSelfLearning>
             <memoryCapMb type="IntegerField">
                 <Default>4096</Default>
                 <MinimumValue>1024</MinimumValue>

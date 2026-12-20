@@ -253,6 +253,31 @@ class ThreatsController extends ApiControllerBase
     }
 
     /**
+     * Mark (or clear) one finding as a false alarm. Marks on machine-learning findings feed the
+     * automatic model rollback, which is checked straight away.
+     *
+     * @return array<string, mixed>
+     */
+    public function falseAlarmAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        $this->throwReadOnly();
+
+        $idStr = $this->requireScalarString($this->request->getPost('id'));
+        if ($idStr === null || !preg_match('/^[1-9][0-9]{0,17}$/D', $idStr)) {
+            return ['ok' => false, 'result' => 'failed', 'error' => gettext('A valid finding id is required.')];
+        }
+        $setStr = $this->requireScalarString($this->request->getPost('value'));
+        $set = ($setStr === '0') ? 'no' : 'yes';
+
+        $backend = new Backend();
+        $raw = $backend->configdpRun('karamazov threats falsealarm', [$idStr, $set]);
+        return $this->decodeJsonOrError($raw, gettext('Failed to update the finding.'));
+    }
+
+    /**
      * List sanitized metadata for quarantined payloads (raw payload downloads are never exposed).
      *
      * @return array<string, mixed>

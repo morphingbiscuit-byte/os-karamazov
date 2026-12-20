@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Karamazov NGFW 23 curated threat intelligence feeds (18 zero-key default, 5 optional opt-in)",
+  "description": "Karamazov NGFW curated threat intelligence feeds. Totals are computed from the feeds list; each entry says whether it is on by default, opt-in or off.",
   "feeds": [
     {
       "id": "spamhaus_drop_edrop",
@@ -14,7 +14,9 @@
       "requires_api_key": false,
       "max_bytes": 2097152,
       "update_interval_hours": 12,
-      "description": "Spamhaus Don't Route Or Peer combined DROP/EDROP malicious netblocks"
+      "description": "Spamhaus Don't Route Or Peer combined DROP/EDROP malicious netblocks",
+      "license": "Free use under the Spamhaus DROP terms",
+      "homepage": "https://www.spamhaus.org/blocklists/do-not-route-or-peer/"
     },
     {
       "id": "spamhaus_dropv6",
@@ -28,7 +30,9 @@
       "requires_api_key": false,
       "max_bytes": 1048576,
       "update_interval_hours": 12,
-      "description": "Spamhaus Don't Route Or Peer list for IPv6 netblocks"
+      "description": "Spamhaus Don't Route Or Peer list for IPv6 netblocks",
+      "license": "Free use under the Spamhaus DROP terms",
+      "homepage": "https://www.spamhaus.org/blocklists/do-not-route-or-peer/"
     },
     {
       "id": "clamav_sanesecurity_sigs",
@@ -42,7 +46,9 @@
       "requires_api_key": false,
       "max_bytes": 104857600,
       "update_interval_hours": 12,
-      "description": "Superseded: database.clamav.net serves only freshclam. karamazovctl reconfigure runs freshclam and clamd instead."
+      "description": "Superseded: database.clamav.net serves only freshclam. karamazovctl reconfigure runs freshclam and clamd instead.",
+      "license": "See the provider's terms",
+      "homepage": ""
     },
     {
       "id": "et_compromised_ips",
@@ -56,7 +62,9 @@
       "requires_api_key": false,
       "max_bytes": 4194304,
       "update_interval_hours": 6,
-      "description": "Proofpoint ET Open compromised host IP blocklist"
+      "description": "Proofpoint ET Open compromised host IP blocklist",
+      "license": "See the provider's terms",
+      "homepage": "https://rules.emergingthreats.net/"
     },
     {
       "id": "firehol_level1",
@@ -70,21 +78,9 @@
       "requires_api_key": false,
       "max_bytes": 4194304,
       "update_interval_hours": 6,
-      "description": "FireHOL minimum false-positive composite IP blocklist"
-    },
-    {
-      "id": "firehol_level2",
-      "name": "FireHOL Level 2",
-      "category": "ip_blocklist",
-      "target": "pf_blocklist",
-      "format": "cidr_txt",
-      "url": "https://iplists.firehol.org/files/firehol_level2.netset",
-      "enabled": false,
-      "opt_in": true,
-      "requires_api_key": false,
-      "max_bytes": 8388608,
-      "update_interval_hours": 6,
-      "description": "Optional: attacks seen in the last 48 hours; broader than Level 1 with a few more false positives"
+      "description": "FireHOL minimum false-positive composite IP blocklist",
+      "license": "Aggregate of several sources; see each source",
+      "homepage": "https://iplists.firehol.org/"
     },
     {
       "id": "cins_army",
@@ -98,7 +94,9 @@
       "requires_api_key": false,
       "max_bytes": 4194304,
       "update_interval_hours": 6,
-      "description": "Sentinel IPS CINS Active Threat Intelligence badguys list"
+      "description": "Sentinel IPS CINS Active Threat Intelligence badguys list",
+      "license": "See the provider's terms",
+      "homepage": "https://cinsscore.com/"
     },
     {
       "id": "dshield_block",
@@ -112,7 +110,9 @@
       "requires_api_key": false,
       "max_bytes": 2097152,
       "update_interval_hours": 6,
-      "description": "SANS Internet Storm Center top attacking /24 subnets"
+      "description": "SANS Internet Storm Center top attacking /24 subnets",
+      "license": "See the provider's terms",
+      "homepage": "https://isc.sans.edu/"
     },
     {
       "id": "greensnow_block",
@@ -126,7 +126,9 @@
       "requires_api_key": false,
       "max_bytes": 4194304,
       "update_interval_hours": 6,
-      "description": "GreenSnow multi-vector brute-force and scan attacker IPs"
+      "description": "GreenSnow multi-vector brute-force and scan attacker IPs",
+      "license": "See the provider's terms",
+      "homepage": "https://greensnow.co/"
     },
     {
       "id": "blocklist_de_all",
@@ -140,7 +142,9 @@
       "requires_api_key": false,
       "max_bytes": 8388608,
       "update_interval_hours": 6,
-      "description": "Hosts reported in the last 48 hours for SSH, mail, web and other brute-force attacks"
+      "description": "Hosts reported in the last 48 hours for SSH, mail, web and other brute-force attacks",
+      "license": "See the provider's terms",
+      "homepage": "https://www.blocklist.de/"
     },
     {
       "id": "binary_defense_banlist",
@@ -148,13 +152,15 @@
       "category": "ip_blocklist",
       "target": "pf_blocklist",
       "format": "cidr_txt",
-      "url": "https://www.binarydefense.com/banlist.txt",
+      "url": "https://binarydefense.com/banlist.txt",
       "enabled": true,
       "opt_in": false,
       "requires_api_key": false,
       "max_bytes": 4194304,
       "update_interval_hours": 6,
-      "description": "Binary Defense honeypot-confirmed attacker IP banlist"
+      "description": "Binary Defense honeypot-confirmed attacker IP banlist",
+      "license": "Free to use; no commercial resale",
+      "homepage": "https://www.binarydefense.com/"
     },
     {
       "id": "stamparm_ipsum",
@@ -168,7 +174,9 @@
       "requires_api_key": false,
       "max_bytes": 8388608,
       "update_interval_hours": 12,
-      "description": "Multi-feed aggregated malicious IPs seen on 3+ blacklists"
+      "description": "Multi-feed aggregated malicious IPs seen on 3+ blacklists",
+      "license": "Unlicense",
+      "homepage": "https://github.com/stamparm/ipsum"
     },
     {
       "id": "abusech_feodo_ip",
@@ -182,7 +190,10 @@
       "requires_api_key": false,
       "max_bytes": 2097152,
       "update_interval_hours": 1,
-      "description": "Abuse.ch active botnet C2 server IP blocklist"
+      "description": "Abuse.ch active botnet C2 server IP blocklist. abuse.ch reports this list as empty since Operation Endgame; an empty copy is expected, not an error.",
+      "license": "CC0 (abuse.ch)",
+      "homepage": "https://feodotracker.abuse.ch/",
+      "allow_empty": true
     },
     {
       "id": "abusech_sslbl_ja3_ja4",
@@ -196,7 +207,9 @@
       "requires_api_key": false,
       "max_bytes": 4194304,
       "update_interval_hours": 4,
-      "description": "Abuse.ch malicious TLS client fingerprint Suricata signatures"
+      "description": "Abuse.ch malicious TLS client fingerprint Suricata signatures. Frozen: no new fingerprints since August 2021.",
+      "license": "CC0 (abuse.ch)",
+      "homepage": "https://sslbl.abuse.ch/"
     },
     {
       "id": "abusech_feodo_suricata",
@@ -211,7 +224,9 @@
       "max_bytes": 16777216,
       "update_interval_hours": 6,
       "description": "Replaces the URLhaus Suricata export, which needs an abuse.ch Auth-Key since 2026-10-21. Key-free botnet C2 rules.",
-      "opnsense_ruleset_glob": "abuse.ch.feodotracker.rules"
+      "opnsense_ruleset_glob": "abuse.ch.feodotracker.rules",
+      "license": "CC0 (abuse.ch)",
+      "homepage": "https://feodotracker.abuse.ch/"
     },
     {
       "id": "abusech_sslbl_cert_suricata",
@@ -226,7 +241,9 @@
       "max_bytes": 16777216,
       "update_interval_hours": 6,
       "description": "Replaces the ThreatFox Suricata export, which needs an abuse.ch Auth-Key since 2026-10-21. Key-free malicious TLS certificate rules.",
-      "opnsense_ruleset_glob": "abuse.ch.sslblacklist.rules"
+      "opnsense_ruleset_glob": "abuse.ch.sslblacklist.rules",
+      "license": "CC0 (abuse.ch)",
+      "homepage": "https://sslbl.abuse.ch/"
     },
     {
       "id": "abusech_malwarebazaar_sha256",
@@ -241,7 +258,9 @@
       "max_bytes": 16777216,
       "update_interval_hours": 2,
       "description": "MalwareBazaar recent SHA-256 (48 h). Needs a free abuse.ch Auth-Key in ABUSECH_AUTH_KEY or /usr/local/etc/karamazov/keys/abusech_auth_key (root 0600).",
-      "api_key_env": "ABUSECH_AUTH_KEY"
+      "api_key_env": "ABUSECH_AUTH_KEY",
+      "license": "CC0 (abuse.ch); free Auth-Key required",
+      "homepage": "https://bazaar.abuse.ch/"
     },
     {
       "id": "et_open_suricata",
@@ -256,7 +275,9 @@
       "max_bytes": 33554432,
       "update_interval_hours": 12,
       "description": "Proofpoint Emerging Threats Open ruleset for Suricata 8 (OPNsense 26.7). ET publishes only a same-origin MD5, so integrity rests on HTTPS plus suricata -T before swap.",
-      "opnsense_ruleset_glob": "emerging-*.rules"
+      "opnsense_ruleset_glob": "emerging-*.rules",
+      "license": "See the provider's terms",
+      "homepage": "https://rules.emergingthreats.net/"
     },
     {
       "id": "oisf_trafficid",
@@ -270,7 +291,9 @@
       "requires_api_key": false,
       "max_bytes": 4194304,
       "update_interval_hours": 24,
-      "description": "OISF application and protocol identification Suricata rules"
+      "description": "OISF application and protocol identification Suricata rules",
+      "license": "GPL-2.0",
+      "homepage": "https://github.com/OISF/suricata-trafficid"
     },
     {
       "id": "yara_forge_open",
@@ -284,7 +307,9 @@
       "requires_api_key": false,
       "max_bytes": 33554432,
       "update_interval_hours": 24,
-      "description": "Curated YARA-Forge core rules compiled via yarac for karamazov-avd"
+      "description": "Curated YARA-Forge core rules compiled via yarac for karamazov-avd",
+      "license": "Per-rule licences (see YARA Forge)",
+      "homepage": "https://yarahq.github.io/"
     },
     {
       "id": "virustotal_hash_api",
@@ -300,7 +325,9 @@
       "auth_header": "x-apikey",
       "max_bytes": 1048576,
       "update_interval_hours": 24,
-      "description": "Optional hash-only VirusTotal lookup for gray-zone heuristic scores"
+      "description": "Optional hash-only VirusTotal lookup for gray-zone heuristic scores",
+      "license": "See the provider's terms",
+      "homepage": ""
     },
     {
       "id": "misp_circl_osint",
@@ -315,7 +342,9 @@
       "api_key_env": "MISP_API_KEY",
       "max_bytes": 16777216,
       "update_interval_hours": 12,
-      "description": "Optional CIRCL OSINT MISP IOC feed for hashes and C2 indicators"
+      "description": "Optional CIRCL OSINT MISP IOC feed for hashes and C2 indicators",
+      "license": "See the provider's terms",
+      "homepage": ""
     },
     {
       "id": "alienvault_otx",
@@ -331,7 +360,9 @@
       "auth_header": "X-OTX-API-KEY",
       "max_bytes": 16777216,
       "update_interval_hours": 6,
-      "description": "Optional AlienVault Open Threat Exchange pulse indicators"
+      "description": "Optional AlienVault Open Threat Exchange pulse indicators",
+      "license": "See the provider's terms",
+      "homepage": ""
     },
     {
       "id": "tor_exit_nodes",
@@ -345,7 +376,9 @@
       "requires_api_key": false,
       "max_bytes": 2097152,
       "update_interval_hours": 6,
-      "description": "Optional: current Tor exit relays, for networks that should not accept or reach Tor traffic"
+      "description": "Optional: current Tor exit relays, for networks that should not accept or reach Tor traffic",
+      "license": "Public data (Tor Project)",
+      "homepage": "https://check.torproject.org/"
     },
     {
       "id": "abuseipdb_blacklist",
@@ -361,7 +394,9 @@
       "auth_header": "Key",
       "max_bytes": 8388608,
       "update_interval_hours": 6,
-      "description": "Optional AbuseIPDB high-confidence malicious IPv4/IPv6 blacklist"
+      "description": "Optional AbuseIPDB high-confidence malicious IPv4/IPv6 blacklist",
+      "license": "See the provider's terms",
+      "homepage": ""
     },
     {
       "id": "phishtank_verified",
@@ -376,7 +411,9 @@
       "api_key_env": "PHISHTANK_APP_KEY",
       "max_bytes": 16777216,
       "update_interval_hours": 6,
-      "description": "Optional PhishTank verified active phishing domain/URL dataset"
+      "description": "Optional PhishTank verified active phishing domain/URL dataset",
+      "license": "See the provider's terms",
+      "homepage": ""
     },
     {
       "id": "hagezi_tif_mini",
@@ -391,7 +428,8 @@
       "max_bytes": 8388608,
       "update_interval_hours": 8,
       "license": "GPL-3.0",
-      "description": "About 125,000 malware, phishing, scam and command-and-control domains, each covering its subdomains. Updated daily."
+      "description": "About 125,000 malware, phishing, scam and command-and-control domains, each covering its subdomains. Updated daily.",
+      "homepage": "https://github.com/hagezi/dns-blocklists"
     },
     {
       "id": "hagezi_tif_medium",
@@ -406,7 +444,8 @@
       "max_bytes": 16777216,
       "update_interval_hours": 8,
       "license": "GPL-3.0",
-      "description": "Larger version, about 300,000 domains. More coverage, more memory in Unbound; use instead of the mini list on firewalls with RAM to spare."
+      "description": "Larger version, about 300,000 domains. More coverage, more memory in Unbound; use instead of the mini list on firewalls with RAM to spare.",
+      "homepage": "https://github.com/hagezi/dns-blocklists"
     },
     {
       "id": "hagezi_tif_ips",
@@ -421,7 +460,104 @@
       "max_bytes": 4194304,
       "update_interval_hours": 8,
       "license": "GPL-3.0",
-      "description": "About 39,000 addresses of malware and command-and-control servers collected from many public sources."
+      "description": "About 39,000 addresses of malware and command-and-control servers collected from many public sources.",
+      "homepage": "https://github.com/hagezi/dns-blocklists"
+    },
+    {
+      "id": "offseq_mirage_7d",
+      "name": "OffSeq Mirage honeypot attackers (7 days)",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://feeds.offseq.com/mirage-feed/latest/ipv4-7d.txt",
+      "enabled": true,
+      "opt_in": false,
+      "requires_api_key": false,
+      "max_bytes": 1048576,
+      "update_interval_hours": 24,
+      "description": "Attacker addresses confirmed by a completed handshake on honeypots in the last seven days. Research scanners and VPN or Tor exits are left out by design.",
+      "license": "CC BY 4.0",
+      "homepage": "https://github.com/offseq/mirage-feed"
+    },
+    {
+      "id": "romainmarcoux_full_40k",
+      "name": "romainmarcoux malicious IPs (top 40,000)",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://raw.githubusercontent.com/romainmarcoux/malicious-ip/main/full-40k.txt",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 2097152,
+      "update_interval_hours": 6,
+      "description": "The 40,000 inbound attacker addresses reported by the most sources, refreshed hourly. Meant for blocking inbound (internet to LAN) only.",
+      "license": "MIT",
+      "homepage": "https://github.com/romainmarcoux/malicious-ip"
+    },
+    {
+      "id": "data_shield_standard",
+      "name": "Data-Shield IPv4 blocklist (Standard)",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://raw.githubusercontent.com/duggytuxy/Data-Shield_IPv4_Blocklist/main/prod_data-shield_ipv4_blocklist.txt",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 4194304,
+      "update_interval_hours": 6,
+      "description": "About 100,000 attacker addresses, refreshed every two hours. The maintainer suggests starting in Monitor mode.",
+      "license": "GPL-3.0",
+      "homepage": "https://github.com/duggytuxy/Data-Shield_IPv4_Blocklist"
+    },
+    {
+      "id": "borestad_abuseipdb_7d",
+      "name": "AbuseIPDB top-confidence attackers, 7 days (borestad mirror)",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://raw.githubusercontent.com/borestad/blocklist-abuseipdb/main/abuseipdb-s100-7d.ipv4",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 12582912,
+      "update_interval_hours": 12,
+      "description": "Addresses AbuseIPDB rates at 100% confidence over the last seven days, without needing an AbuseIPDB key. Large (about 125,000 entries). The maintainer advises 30 days or less to avoid false positives.",
+      "license": "No licence file; AbuseIPDB data republished with permission",
+      "homepage": "https://github.com/borestad/blocklist-abuseipdb"
+    },
+    {
+      "id": "cert_polska_warning_list",
+      "name": "CERT Polska warning list (phishing domains)",
+      "category": "domain_blocklist",
+      "target": "domain_list",
+      "format": "domain_txt",
+      "url": "https://hole.cert.pl/domains/v2/domains.txt",
+      "enabled": true,
+      "opt_in": false,
+      "requires_api_key": false,
+      "max_bytes": 8388608,
+      "update_interval_hours": 6,
+      "description": "Active phishing and scam domains published by Poland's national CERT, updated every few minutes and kept for six months.",
+      "license": "Any use, including commercial; no endorsement implied",
+      "homepage": "https://cert.pl/en/warning-list/"
+    },
+    {
+      "id": "interserver_sha256",
+      "name": "InterServer known-malware hashes (ClamAV)",
+      "category": "clamav_sig",
+      "target": "clamav_db",
+      "format": "clamav_hdb",
+      "url": "https://sigs.interserver.net/interserver256.hdb",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 33554432,
+      "update_interval_hours": 6,
+      "description": "SHA-256 hashes of known malware seen on InterServer's hosting platform, for the local ClamAV scanner. Rated low false-positive risk.",
+      "license": "Free to use (InterServer)",
+      "homepage": "https://sigs.interserver.net/"
     }
   ]
 }

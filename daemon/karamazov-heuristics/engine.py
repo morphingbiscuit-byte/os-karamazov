@@ -24,6 +24,7 @@ from detectors import (
     sanitize_telemetry_text,
 )
 from responder import GraduatedResponder
+from sources import normalize_dpid_event
 from intel import DomainIntel
 from zones import ZoneMap
 
@@ -36,8 +37,11 @@ LOGGER = logging.getLogger("karamazov-heuristics.engine")
 
 DEFAULT_EVE_SOCK = Path("/var/run/karamazov/eve.sock")
 DEFAULT_EVE_JSON = Path("/var/log/suricata/eve.json")
+# karamazov-dpid connects here and writes one JSON line per policy hit.
+DEFAULT_DPI_SOCK = Path("/var/run/karamazov/dpi.sock")
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
 DEFAULT_MAX_DB_BYTES = 250 * 1024 * 1024
+RESERVOIR_SAVE_INTERVAL_SEC = 600.0
 MAX_EVE_LINE_BYTES = 65536
 MAX_UNIX_CLIENTS = 16
 
@@ -339,6 +343,70 @@ class DualEveReader:
         self.tailer.close()
 
 
+class NormalizedListener:
+    """A UnixEveListener whose lines are converted (karamazov-dpid telemetry, say)."""
+
+    def __init__(self, listener: UnixEveListener, normalize: Callable[[Any], dict[str, Any] | None]) -> None:
+        self.listener = listener
+        self.normalize = normalize
+
+    @property
+    def has_active_stream(self) -> bool:
+        return self.listener.has_active_stream
+
+    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for raw in self.listener.poll_events(max_events=max_events):
+            ev = self.normalize(raw)
+            if ev is not None:
+                out.append(ev)
+        return out
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+class CombinedReader:
+    """The EVE reader plus extra sources (DPI telemetry), polled in turn so none starves."""
+
+    def __init__(self, primary: DualEveReader, extras: list[Any]) -> None:
+        self.primary = primary
+        self.extras = list(extras)
+
+    @property
+    def active_source(self) -> str:
+        names = [self.primary.active_source]
+        if any(getattr(x, "has_active_stream", False) for x in self.extras):
+            names.append("dpi_socket")
+        return "+".join(names)
+
+    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+        share = max(1, max_events // (1 + len(self.extras)))
+        events = self.primary.poll_events(max_events=share)
+        for extra in self.extras:
+            events.extend(extra.poll_events(max_events=share))
+        return events
+
+    def close(self) -> None:
+        self.primary.close()
+        for extra in self.extras:
+            extra.close()
+
+
+def build_reader(cfg: dict[str, Any]) -> DualEveReader | CombinedReader:
+    """EVE socket/file, plus the DPI daemon's telemetry socket unless dpi_sock is "" in the config."""
+    reader = DualEveReader(
+        sock_path=str(cfg.get("eve_sock", DEFAULT_EVE_SOCK)),
+        eve_json_path=str(cfg.get("eve_json", DEFAULT_EVE_JSON)),
+        bind_socket=True,
+    )
+    dpi_sock = cfg.get("dpi_sock", str(DEFAULT_DPI_SOCK))
+    if not dpi_sock:
+        return reader
+    dpi = NormalizedListener(UnixEveListener(sock_path=str(dpi_sock), bind_socket=True), normalize_dpid_event)
+    return CombinedReader(reader, [dpi])
+
+
 class TelemetryDB:
     """Bounded SQLite WAL findings database with strict telemetry sanitization."""
 
@@ -387,6 +455,17 @@ class TelemetryDB:
             self._conn.execute(
                 "ALTER TABLE findings ADD COLUMN evidence_hash TEXT NOT NULL DEFAULT '';"
             )
+        # Result of a ban attempt: 1 the enforcer acknowledged it, 0 it was attempted and failed,
+        # -1 no ban was attempted (or the row predates this column).
+        if "enforced" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE findings ADD COLUMN enforced INTEGER NOT NULL DEFAULT -1;"
+            )
+        # Set by the admin from the Threats page ("Mark as false alarm"); feeds model rollback.
+        if "false_alarm" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE findings ADD COLUMN false_alarm INTEGER NOT NULL DEFAULT 0;"
+            )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_ts ON findings(ts);")
         # Threat-page filters and dashboard group-bys read these; without them each is a full scan.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_zone ON findings(vlan_zone, id);")
@@ -404,8 +483,12 @@ class TelemetryDB:
                     pass
         return total
 
-    def insert_finding(self, finding: Finding, action: str = "alert") -> int:
-        """Insert a sanitized Finding using parameterized SQL."""
+    def insert_finding(self, finding: Finding, action: str = "alert", enforced: bool | None = None) -> int:
+        """Insert a sanitized Finding using parameterized SQL.
+
+        enforced is the outcome of a ban attempt (True acknowledged, False failed); None when
+        the decision did not try to ban.
+        """
         clean_evidence = sanitize_evidence(finding.evidence)
         evidence_json = json.dumps(clean_evidence, separators=(",", ":"), ensure_ascii=True)
         row = (
@@ -425,6 +508,7 @@ class TelemetryDB:
             evidence_json,
             sanitize_telemetry_text(finding.evidence_snippet, max_len=256),
             sanitize_telemetry_text(finding.evidence_hash, max_len=64),
+            -1 if enforced is None else (1 if enforced else 0),
         )
         with self._lock:
             cur = self._conn.execute(
@@ -432,8 +516,8 @@ class TelemetryDB:
                 INSERT INTO findings (
                     ts, detector, mitre_id, score, src_ip, dst_ip, dst_port,
                     proto, vlan_zone, sni, ja4, summary, action, evidence_json,
-                    evidence_snippet, evidence_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    evidence_snippet, evidence_hash, enforced
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 row,
             )
@@ -553,11 +637,12 @@ class HeuristicEngine:
         detectors: HeuristicDetectors | None = None,
         responder: GraduatedResponder | None = None,
         db: TelemetryDB | None = None,
-        reader: DualEveReader | None = None,
+        reader: DualEveReader | CombinedReader | None = None,
         max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
         prune_interval: int = 500,
         maintenance_interval: float = 3600.0,
         clock: Callable[[], float] = time.monotonic,
+        reservoir_save_interval: float = RESERVOIR_SAVE_INTERVAL_SEC,
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
@@ -570,6 +655,19 @@ class HeuristicEngine:
         self.maintenance_interval = max(1.0, float(maintenance_interval))
         self._clock = clock
         self._last_batch_size = 0
+        # Routers on flash storage save less often (heuristics.json ml.reservoir_save_sec).
+        self.reservoir_save_interval = max(60.0, float(reservoir_save_interval))
+        self._next_reservoir_save = clock() + self.reservoir_save_interval
+
+    def save_ml_reservoir(self) -> None:
+        """Persist the self-learning sample, if learning is on and it changed."""
+        reservoir = getattr(self.detectors, "ml_reservoir", None)
+        if reservoir is None or not reservoir.dirty:
+            return
+        try:
+            reservoir.save()
+        except OSError as exc:
+            LOGGER.warning("Could not save the self-learning sample: %s", exc)
 
     def process_event(self, event: dict[str, Any]) -> list[Finding]:
         """Score one telemetry event, dispatch graduated responses, and persist findings."""
@@ -577,7 +675,15 @@ class HeuristicEngine:
         for finding in findings:
             decision = self.responder.handle_finding(finding)
             if self.db is not None:
-                self.db.insert_finding(finding, action=decision["action"])
+                action = str(decision.get("action", "alert"))
+                # Only ban decisions carry an outcome worth counting; alerts and monitor-mode
+                # decisions are not block attempts.
+                attempted = action.startswith("kill_ban")
+                self.db.insert_finding(
+                    finding,
+                    action=action,
+                    enforced=(decision.get("enforced") is True) if attempted else None,
+                )
                 self._inserts_since_prune += 1
                 if self._inserts_since_prune >= self.prune_interval:
                     self._inserts_since_prune = 0
@@ -609,12 +715,47 @@ class HeuristicEngine:
             if self.db is not None and now >= next_maintenance:
                 next_maintenance = now + self.maintenance_interval
                 self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+            if now >= self._next_reservoir_save:
+                self._next_reservoir_save = now + self.reservoir_save_interval
+                self.save_ml_reservoir()
             # Sleep only when the reader had nothing; a busy batch with no findings is not idle.
             if self._last_batch_size == 0:
                 time.sleep(poll_interval)
 
 
-DEFAULT_HEURISTICS_CONFIG = Path("/usr/local/etc/karamazov/heuristics.json")
+DEFAULT_HEURISTICS_CONFIG = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/usr/local/etc/karamazov") / "heuristics.json"
+DEFAULT_MODEL_PATH = Path("/var/db/karamazov/models/active.karamazovml")
+_ML_MODULE_DIRS = (
+    Path(os.environ.get("KARAMAZOV_LIBEXEC_DIR") or "/usr/local/libexec/karamazov") / "karamazov-ml",
+    Path(__file__).resolve().parent.parent / "karamazov-ml",
+)
+
+
+def _import_live_model() -> Any:
+    for candidate in _ML_MODULE_DIRS:
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+    import live_model  # noqa: PLC0415
+
+    return live_model
+
+
+def build_ml_hooks(cfg: dict[str, Any]) -> tuple[Any, Any]:
+    """(flow scorer, self-learning reservoir or None) from heuristics.json "ml"."""
+    ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
+    if ml_cfg.get("enabled", True) is False:
+        return None, None
+    model_path = Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH))
+    try:
+        live_model = _import_live_model()
+    except ImportError as exc:
+        LOGGER.warning("Anomaly model unavailable (%s); behaviour checks run without it", exc)
+        return None, None
+    model = live_model.LiveModel(model_path)
+    reservoir = None
+    if ml_cfg.get("self_learning", False) is True:
+        reservoir = live_model.FlowReservoir(model_path.parent / live_model.RESERVOIR_FILE)
+    return model.flow_score, reservoir
 
 
 def _load_heuristics_config(config_path: Path) -> dict[str, Any]:
@@ -688,7 +829,12 @@ def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
     kwargs["zone_map"] = ZoneMap.from_config(cfg)
     # Threat feed domains plus the Rules page list; both files are optional and re-read on change.
     kwargs["domain_intel"] = DomainIntel()
-    return HeuristicDetectors(**kwargs)
+    scorer, reservoir = build_ml_hooks(cfg)
+    kwargs["ml_scorer"] = scorer
+    kwargs["ml_sample_sink"] = reservoir.add if reservoir is not None else None
+    detectors = HeuristicDetectors(**kwargs)
+    detectors.ml_reservoir = reservoir  # type: ignore[attr-defined]
+    return detectors
 
 
 def build_responder_from_config(cfg: dict[str, Any]) -> GraduatedResponder:
@@ -731,17 +877,14 @@ def main(argv: list[str] | None = None) -> int:
     cfg = _load_heuristics_config(Path(args.config))
     responder = build_responder_from_config(cfg)
     db = TelemetryDB(db_path=str(cfg.get("db_path", DEFAULT_DB_PATH)))
-    reader = DualEveReader(
-        sock_path=str(cfg.get("eve_sock", DEFAULT_EVE_SOCK)),
-        eve_json_path=str(cfg.get("eve_json", DEFAULT_EVE_JSON)),
-        bind_socket=True,
-    )
+    reader = build_reader(cfg)
     engine = HeuristicEngine(
         detectors=build_detectors_from_config(cfg),
         responder=responder,
         db=db,
         reader=reader,
         max_db_bytes=_cfg_int(cfg, "max_db_bytes", DEFAULT_MAX_DB_BYTES, 1024 * 1024, DEFAULT_MAX_DB_BYTES),
+        reservoir_save_interval=_cfg_int(cfg.get("ml", {}), "reservoir_save_sec", int(RESERVOIR_SAVE_INTERVAL_SEC), 60, 86400),
     )
 
     stop_event = threading.Event()
@@ -758,6 +901,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             engine.run_loop(stop_event=stop_event)
     finally:
+        engine.save_ml_reservoir()
         reader.close()
         db.close()
     return 0

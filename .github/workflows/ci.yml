@@ -2,7 +2,7 @@ name: Karamazov CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, 'release/**' ]
   pull_request:
     branches: [ main ]
 
@@ -10,64 +10,5 @@ permissions:
   contents: read
 
 jobs:
-  hygiene-and-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          persist-credentials: false
-
-      - name: Hygiene and secret leak guard
-        run: python3 tests/hygiene.py
-
-      - name: Install clang, PHP CLI and Jinja2
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang php-cli python3-jinja2
-
-      - name: Build and run C11 tests with ASan and UBSan
-        run: |
-          # Both suites are required: a missing source file fails the build.
-          mkdir -p build
-          clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -Idaemon/karamazov-dpid tests/test_policy.c \
-            daemon/karamazov-dpid/flow_table.c daemon/karamazov-dpid/packet_parse.c daemon/karamazov-dpid/dpi_engine.c \
-            daemon/karamazov-dpid/policy.c daemon/karamazov-dpid/rst_inject.c \
-            -lm -o build/test_policy
-          ./build/test_policy
-
-          clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
-            -Idaemon/karamazov-ml tests/test_ml.c daemon/karamazov-ml/karamazov_ml.c -lm -o build/test_ml
-          ./build/test_ml
-
-      - name: Run Python unit tests
-        run: |
-          # Fail on errors, failures, zero discovered tests, or any skipped test.
-          mkdir -p build
-          python3 -m unittest discover -s tests -p "test_*.py" -v 2>&1 | tee build/unittest.log
-          if grep -q "^Ran 0 tests" build/unittest.log; then
-            echo "ERROR: no Python tests were discovered" >&2
-            exit 1
-          fi
-          if grep -qE "^(OK|FAILED) \(.*skipped=" build/unittest.log; then
-            echo "ERROR: skipped Python tests are not allowed " >&2
-            exit 1
-          fi
-
-      - name: Lint PHP and XML files
-        run: |
-          python3 - <<'PY'
-          import subprocess
-          import sys
-          import xml.etree.ElementTree as ET
-
-          tracked = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
-          for path in tracked:
-              if path.endswith(".xml"):
-                  ET.parse(path)
-              elif path.endswith(".php") or path.endswith(".inc"):
-                  subprocess.check_call(["php", "-l", path])
-          print("PHP and XML static lint OK.")
-          PY
+  tests:
+    uses: ./.github/workflows/tests.yml

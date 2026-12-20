@@ -1,0 +1,96 @@
+#!/bin/sh
+# rpcd plugin behind the Karamazov LuCI pages. Every input is checked
+# against a narrow pattern before it reaches the karamazov command.
+
+. /usr/share/libubox/jshn.sh
+
+KZ=/usr/sbin/karamazov
+FEEDS_PID=/var/run/karamazov/feeds-ui.pid
+
+fail() {
+	json_init
+	json_add_boolean ok 0
+	json_add_string error "$1"
+	json_dump
+	exit 0
+}
+
+run_json() {
+	out="$("$KZ" "$@" 2>/dev/null)"
+	case "$out" in
+		'{'*) printf '%s\n' "$out" ;;
+		*) fail "karamazov command failed" ;;
+	esac
+}
+
+case "$1" in
+	list)
+		json_init
+		json_add_object status; json_close_object
+		json_add_object threats
+		json_add_int limit 50
+		json_add_string search ""
+		json_close_object
+		json_add_object bans; json_close_object
+		json_add_object unban
+		json_add_string target ""
+		json_close_object
+		json_add_object update_feeds; json_close_object
+		json_dump
+		;;
+	call)
+		read -r input
+		case "$2" in
+			status)
+				run_json status
+				;;
+			threats)
+				json_load "$input" 2>/dev/null
+				json_get_var limit limit
+				json_get_var search search
+				case "$limit" in
+					''|*[!0-9]*) limit=50 ;;
+				esac
+				[ "$limit" -ge 1 ] 2>/dev/null || limit=1
+				[ "$limit" -le 500 ] || limit=500
+				case "$search" in
+					*[!A-Za-z0-9._:-]*) fail "invalid search" ;;
+				esac
+				[ "${#search}" -le 64 ] || fail "invalid search"
+				run_json threats --limit "$limit" --search "$search"
+				;;
+			bans)
+				run_json bans
+				;;
+			unban)
+				json_load "$input" 2>/dev/null
+				json_get_var target target
+				case "$target" in
+					''|*[!0-9A-Fa-f.:/]*) fail "invalid address" ;;
+				esac
+				[ "${#target}" -le 49 ] || fail "invalid address"
+				run_json unban "$target"
+				;;
+			update_feeds)
+				pid="$(cat "$FEEDS_PID" 2>/dev/null)"
+				if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+					json_init
+					json_add_boolean ok 1
+					json_add_string status already_running
+					json_dump
+					exit 0
+				fi
+				mkdir -p /var/run/karamazov
+				( "$KZ" update-feeds >/dev/null 2>&1; rm -f "$FEEDS_PID" ) </dev/null >/dev/null 2>&1 &
+				echo $! > "$FEEDS_PID"
+				json_init
+				json_add_boolean ok 1
+				json_add_string status started
+				json_dump
+				;;
+			*)
+				fail "unknown method"
+				;;
+		esac
+		;;
+esac

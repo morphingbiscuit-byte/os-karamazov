@@ -308,7 +308,8 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
 
         clamd_tpl = (TEMPLATES_DIR / "karamazov-clamd.conf").read_text(encoding="utf-8")
         for directive in (
-            "OLE2BlockMacros yes",
+            "AlertOLE2Macros yes",
+            "ConcurrentDatabaseReload no",
             "StreamMaxLength 25M",
             "HeuristicScanPrecedence yes",
             "AlertBrokenExecutables yes",
@@ -377,7 +378,8 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
             self.assertNotIn("-P ${pidfile}", rc_text, rc_path.name)
 
         enforcer_src = (REPO_ROOT / "daemon" / "karamazov-enforcer" / "karamazov_enforcer.py").read_text(encoding="utf-8")
-        self.assertIn('grp.getgrnam("_karamazov")', enforcer_src)
+        # OPNsense uses the _karamazov group; the OpenWrt init script sets KARAMAZOV_GROUP=karamazov.
+        self.assertIn('grp.getgrnam(os.environ.get("KARAMAZOV_GROUP") or "_karamazov")', enforcer_src)
         self.assertIn('KARAMAZOV_PF_ANCHOR = "karamazov"', enforcer_src)
         self.assertIn('"-a", self.pf_anchor', enforcer_src)
 

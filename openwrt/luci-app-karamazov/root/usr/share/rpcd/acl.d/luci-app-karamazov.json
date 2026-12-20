@@ -1,0 +1,17 @@
+{
+	"luci-app-karamazov": {
+		"description": "Grant access to Karamazov",
+		"read": {
+			"ubus": {
+				"luci.karamazov": [ "status", "threats", "bans" ]
+			},
+			"uci": [ "karamazov" ]
+		},
+		"write": {
+			"ubus": {
+				"luci.karamazov": [ "unban", "update_feeds" ]
+			},
+			"uci": [ "karamazov" ]
+		}
+	}
+}

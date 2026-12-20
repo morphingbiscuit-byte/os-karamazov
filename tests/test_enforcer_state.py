@@ -207,5 +207,20 @@ class TestPersistence(unittest.TestCase):
         self.assertFalse(self.h.state.exists())
 
 
+
+class TestPing(unittest.TestCase):
+    """F-008: a read-only ping proves the enforcer is serving requests."""
+
+    def test_ping_answers_and_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp))
+            enf = h.enforcer()
+            self.assertEqual(enf.handle_command({"action": "ping"}),
+                             {"ok": True, "status": "pong", "active_bans": 0})
+            enf.handle_command({"action": "ban", "ip": ATTACKER, "ttl": 900, "reason": "test"})
+            calls = len(h.calls)
+            self.assertEqual(enf.handle_line(b'{"action":"ping"}\n')["active_bans"], 1)
+            self.assertEqual(len(h.calls), calls, "ping must not run pfctl")
+
 if __name__ == "__main__":
     unittest.main()

@@ -55,7 +55,9 @@
                     </button>
                     <button type="button" class="btn btn-default btn-sm" id="btn-threat-prev">{{ lang._('Previous') }}</button>
                     <button type="button" class="btn btn-default btn-sm" id="btn-threat-next">{{ lang._('Next') }}</button>
-                    <span id="threat-page-info" class="text-muted small"></span>
+                    <span id="threat-page-info" class="text-muted small" role="status" aria-live="polite" aria-atomic="true"></span>
+                    {# Not a live region: it changes with every streamed finding and must not be announced each time. #}
+                    <span id="threat-new-note" class="text-muted small hidden"></span>
                 </div>
             </form>
         </div>

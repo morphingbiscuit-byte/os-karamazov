@@ -67,9 +67,9 @@
     </field>
     <field>
         <id>karamazov.general.memoryCapMb</id>
-        <label>Memory budget (MiB)</label>
+        <label>Memory estimate (MiB)</label>
         <type>text</type>
-        <help>Upper limit for all Karamazov daemons together. The watchdog restarts a daemon that pushes the total past this. 4096 suits an 8 GiB firewall; lower it on smaller VMs.</help>
+        <help>How much memory you expect Karamazov's daemons to need together. It is a sizing estimate, not an enforced limit: the Setup check compares it with your RAM, and the watchdog logs a warning when the daemons use more. 4096 suits an 8 GiB firewall; lower it on smaller VMs.</help>
         <hint>4096</hint>
     </field>
     <field>
@@ -87,14 +87,20 @@
         <id>karamazov.general.mlThreshold</id>
         <label>Zero-day model threshold</label>
         <type>text</type>
-        <help>Score (0 to 100) at which the local machine-learning model reports an unknown threat. Lower catches more but raises more false alerts. Default 75.</help>
+        <help>Score (0 to 100) at which the file model reports an unknown malicious file. Lower catches more but raises more false alerts. Default 75. Unusual network flows use a cut-off measured on your own traffic instead (see self-learning below).</help>
         <hint>75</hint>
     </field>
     <field>
         <id>karamazov.general.mlAutoRollback</id>
         <label>Roll back a noisy model automatically</label>
         <type>checkbox</type>
-        <help>If a new model suddenly triples the false alerts, Karamazov switches back to the previous model within a second. Recommended: on.</help>
+        <help>Mark wrong findings with the False alarm button on the Threats page. When at least three of the machine-learning findings in a zone are marked and their share is more than three times normal, or the model floods a zone with alerts, Karamazov switches back to the previous model. Checked whenever you mark a finding and on every watchdog cycle, at most once an hour. Recommended: on.</help>
+    </field>
+    <field>
+        <id>karamazov.general.mlSelfLearning</id>
+        <label>Learn what normal traffic looks like here</label>
+        <type>checkbox</type>
+        <help>Off by default. When on, Karamazov keeps a small sample of flows that no check flagged (no addresses stored, and no single device can fill more than 2% of it). Once it has about 2,000 flows covering a day, it fits a new anomaly model to your network once a day. The new model goes live only if it raises under 5% false alarms on traffic it has not seen and still catches at least 80% of test anomalies; otherwise the current model stays. Unusual-flow findings only ever alert, they never block by themselves. The False alarm button and automatic rollback still apply. Leave it off if the network may already be compromised, because whatever is normal during learning is treated as normal.</help>
     </field>
     <field>
         <type>header</type>

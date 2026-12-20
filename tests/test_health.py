@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import tempfile
 import time
@@ -48,12 +49,27 @@ class TestHealth(unittest.TestCase):
             "dnsbl": str(r / "dnsbl.conf"),
             "unbound_pid": str(r / "unbound.pid"),
             "build": str(r / "build.json"),
+            "dpi_stats": str(r / "dpi-stats.json"),
+            "dns_pending": str(r / "dns-reload.pending"),
             "ndpi_glob": str(r / "libndpi.so*"),
+            "model_dir": str(r / "models"),
         }
+        (r / "models").mkdir()
+        (r / "models" / "active.karamazovml").write_bytes(b"AGML" + bytes(44) + bytes(range(32)))
         self.root = r
+        self.ping_reply: dict = {"ok": True, "status": "pong", "active_bans": 3}
+        self.rss: int | None = 300
+        self._sock: socket.socket | None = None
 
     def tearDown(self) -> None:
+        if self._sock is not None:
+            self._sock.close()
         self.tmp.cleanup()
+
+    def _listen(self) -> None:
+        # A real Unix socket: an ordinary file at that path must not count as a running enforcer.
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.bind(self.paths["enforcer_sock"])
 
     def _healthy(self) -> None:
         r = self.root
@@ -63,13 +79,15 @@ class TestHealth(unittest.TestCase):
         (r / "feeds").mkdir()
         (r / "feeds" / "karamazov-blocklist.txt").write_text("203.0.113.0/24\n", encoding="utf-8")
         (r / "eve.json").write_text("{}\n", encoding="utf-8")
-        (r / "enforcer.sock").write_text("", encoding="utf-8")
+        self._listen()
+        (r / "dpi-stats.json").write_text(json.dumps({"capture": True, "packets_total": 42}), encoding="utf-8")
         (r / "dnsbl.conf").write_text('server:\n  local-zone: "bad.example." always_nxdomain\n', encoding="utf-8")
         (r / "unbound.pid").write_text(f"{os.getpid()}\n", encoding="utf-8")
         (r / "libndpi.so.6").write_text("", encoding="utf-8")
 
     def _run(self, ram: int | None = 16384) -> dict[str, dict]:
-        res = health.run_checks(self.paths, now=time.time(), physical_mb=lambda: ram)
+        res = health.run_checks(self.paths, now=time.time(), physical_mb=lambda: ram,
+                                enforcer_ping=lambda _sock: self.ping_reply, karamazov_rss_mb=lambda: self.rss)
         return {c["id"]: c for c in res["checks"]} | {"_": res}
 
     def test_healthy_setup_is_all_ok(self) -> None:
@@ -127,6 +145,153 @@ class TestHealth(unittest.TestCase):
         self._run()
         after = {p: p.stat().st_mtime_ns for p in self.root.rglob("*")}
         self.assertEqual(before, after)
+
+
+
+class TestAuditStatusFixes(TestHealth):
+    """F-006/7/8/13/14: the setup check reports what is really running."""
+
+    def test_capture_less_build_does_not_claim_dpi_is_watching(self) -> None:
+        self._healthy()
+        (self.root / "build.json").write_text(json.dumps(
+            {"components": ["dpi", "heuristics", "av"], "ndpi": False, "capture": False}), encoding="utf-8")
+        dpi = self._run()["dpi"]
+        self.assertEqual(dpi["status"], "warn")
+        self.assertIn("no packet capture", dpi["detail"])
+        self.assertNotIn("Watching", dpi["detail"])
+
+    def test_old_build_json_without_capture_uses_ndpi_flag(self) -> None:
+        self._healthy()
+        (self.root / "build.json").write_text(json.dumps({"components": ["dpi"], "ndpi": False}), encoding="utf-8")
+        self.assertIn("no packet capture", self._run()["dpi"]["detail"])
+
+    def test_dpi_without_heartbeat_warns(self) -> None:
+        self._healthy()
+        stats = self.root / "dpi-stats.json"
+        old = time.time() - 600
+        os.utime(stats, (old, old))
+        dpi = self._run()["dpi"]
+        self.assertEqual(dpi["status"], "warn")
+        self.assertIn("not reporting", dpi["detail"])
+        stats.unlink()
+        self.assertEqual(self._run()["dpi"]["status"], "warn")
+
+    def test_dpi_heartbeat_ok(self) -> None:
+        self._healthy()
+        dpi = self._run()["dpi"]
+        self.assertEqual(dpi["status"], "ok")
+        self.assertIn("42 packets", dpi["detail"])
+
+    def test_regular_file_is_not_a_running_enforcer(self) -> None:
+        self._healthy()
+        self._sock.close()
+        self._sock = None
+        Path(self.paths["enforcer_sock"]).unlink()
+        Path(self.paths["enforcer_sock"]).write_text("", encoding="utf-8")
+        enf = self._run()["enforcer"]
+        self.assertEqual(enf["status"], "fail")
+        self.assertIn("not a socket", enf["detail"])
+
+    def test_silent_enforcer_socket_fails(self) -> None:
+        self._healthy()
+        self.ping_reply = {"ok": False, "status": "ipc_error: timed out"}
+        enf = self._run()["enforcer"]
+        self.assertEqual(enf["status"], "fail")
+        self.assertIn("not answering", enf["detail"])
+
+    def test_enforcer_ping_reports_active_bans(self) -> None:
+        self._healthy()
+        enf = self._run()["enforcer"]
+        self.assertEqual(enf["status"], "ok")
+        self.assertIn("3 active bans", enf["detail"])
+
+    def test_failed_dns_reload_is_reported(self) -> None:
+        self._healthy()
+        Path(self.paths["dns_pending"]).write_text("reload owed\n", encoding="utf-8")
+        dns = self._run()["dns"]
+        self.assertEqual(dns["status"], "warn")
+        self.assertIn("reload failed", dns["detail"])
+
+    def test_memory_over_estimate_warns(self) -> None:
+        self._healthy()
+        self.rss = 5000
+        mem = self._run()["memory"]
+        self.assertEqual(mem["status"], "warn")
+        self.assertIn("more than the 2048 MiB estimate", mem["detail"])
+
+    def test_clamav_stage_off_leaves_clamav_out_of_the_estimate(self) -> None:
+        self._healthy()
+        cfg = _cfg(antivirus={"clamavEnabled": False})
+        (self.root / "karamazov.json").write_text(json.dumps(cfg), encoding="utf-8")
+        mem = self._run(ram=16384)["memory"]
+        self.assertNotIn("ClamAV", mem["detail"])
+        self.assertIn(str(2048 + health.SURICATA_MB), mem["detail"])
+        cfg = _cfg()
+        (self.root / "karamazov.json").write_text(json.dumps(cfg), encoding="utf-8")
+        self.assertIn("local ClamAV", self._run(ram=16384)["memory"]["detail"])
+
+
+class TestAnomalyModelLine(TestHealth):
+    """The setup check says which model is live and whether self-learning is doing anything."""
+
+    def _ml(self, **general: object) -> dict:
+        if not (self.root / "feeds").exists():
+            self._healthy()
+        cfg = json.loads(Path(self.paths["config"]).read_text(encoding="utf-8"))
+        cfg["general"].update(general)
+        Path(self.paths["config"]).write_text(json.dumps(cfg), encoding="utf-8")
+        return self._run()["ml"]
+
+    def test_factory_model_without_learning_is_fine(self) -> None:
+        line = self._ml()
+        self.assertEqual(line["status"], "ok")
+        self.assertIn("Factory model", line["detail"])
+
+    def test_learning_reports_progress_then_calibration(self) -> None:
+        models = Path(self.paths["model_dir"])
+        (models / "flow-reservoir.json").write_text(json.dumps({"vectors": [[0.1] * 16] * 37}), encoding="utf-8")
+        line = self._ml(mlSelfLearning=True)
+        self.assertEqual(line["status"], "info")
+        self.assertIn("37 of about 2000", line["detail"])
+        sha = bytes(range(32)).hex()
+        (models / "calibration.json").write_text(json.dumps({sha: {"flow_cutoff": 0.3}}), encoding="utf-8")
+        line = self._ml(mlSelfLearning=True)
+        self.assertEqual(line["status"], "ok")
+        self.assertIn("Learned from this network", line["detail"])
+
+    def test_missing_model_is_a_warning(self) -> None:
+        (Path(self.paths["model_dir"]) / "active.karamazovml").unlink()
+        self.assertEqual(self._ml()["status"], "warn")
+
+
+
+class TestFeedStateLine(TestHealth):
+    def test_feeds_on_a_last_good_copy_are_reported(self) -> None:
+        self._healthy()
+        meta = {"feeds": {"cins_army": {"status": "stale_cached", "error": "timed out"},
+                          "data_shield_standard": {"status": "failed"},
+                          "spamhaus_drop_edrop": {"status": "updated"}}}
+        (self.root / "feeds" / "feeds_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+        line = self._run()["feeds"]
+        self.assertEqual(line["status"], "warn")
+        self.assertIn("last good copy of cins_army", line["detail"])
+        self.assertIn("not available: data_shield_standard", line["detail"])
+
+
+
+class TestCaptureDrops(TestHealth):
+    def test_kernel_drops_are_reported(self) -> None:
+        self._healthy()
+        stats_path = Path(self.paths["dpi_stats"])
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        stats.update(packets_total=9000, kernel_dropped=1000)
+        stats_path.write_text(json.dumps(stats), encoding="utf-8")
+        line = self._run()["dpi"]
+        self.assertEqual(line["status"], "warn")
+        self.assertIn("10.0% of packets were dropped", line["detail"])
+        stats.update(kernel_dropped=5)
+        stats_path.write_text(json.dumps(stats), encoding="utf-8")
+        self.assertEqual(self._run()["dpi"]["status"], "ok")
 
 
 if __name__ == "__main__":

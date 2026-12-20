@@ -20,7 +20,12 @@ NDPI_INC := $(shell pkg-config --cflags libndpi 2>/dev/null)
 ifeq ($(strip $(NDPI_INC)),)
 NDPI_INC := -I/usr/local/include/ndpi -I/usr/include/ndpi
 endif
-ALL_CFLAGS += -DHAVE_NDPI -DHAVE_PCAP $(NDPI_INC)
+# Newer nDPI releases add a licence argument to ndpi_init_detection_module(); 5.0 does not.
+# Probe the installed headers once instead of guessing from the version number.
+NDPI_LICENSE_ARG ?= $(shell printf '\043include <ndpi_api.h>\nint main(void){(void)ndpi_init_detection_module(0, NDPI_LICENSE_NOT_FOR_PROFIT_LGPL);return 0;}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
+# nDPI's headers use the BSD types u_int8_t..u_int64_t, which musl (OpenWrt) and glibc hide
+# under -std=c11 unless _DEFAULT_SOURCE is set. FreeBSD always has them.
+ALL_CFLAGS += -D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=$(NDPI_LICENSE_ARG) $(NDPI_INC)
 LDLIBS += -lndpi -lpcap
 endif
 

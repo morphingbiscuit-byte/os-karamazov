@@ -60,11 +60,13 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 - **Compact GBDT Ensemble:** Up to 64 trees, `depth <= 5` (`KARAMAZOV_ML_GBDT_MAX_NODES=63`, `64 * 63 * 16` bytes = `~63 KiB`), 16 `float32` file features (`< 2 us/file`). Total static `karamazov_ml_model_t` footprint is `~574 KiB` (`< 1 MiB`, zero hot-path `malloc`).
 - **Welford Baseline Drift Guard:** Online running mean/variance tracks clean flows (`score < 20` only) to prevent adversarial baseline poisoning.
 - **Model Integrity:** `.karamazovml` binary files contain an 80-byte little-endian header (`AGML`, version, tree/node bounds, embedded SHA-256 over `header[0:48] + payload`). Pure-C11 SHA-256 verification runs before any model is activated.
+- **Live scoring (1.2 and later):** `live_model.py` scores every finished flow with the active model. The cut-off comes from `calibration.json` for that model's SHA-256; without one, the factory default `0.78` applies. Findings (`ml_zeroday_flow`) score 50 to 65, so they alert and never ban on their own. Releases before 1.2 shipped the model without scoring live traffic.
+- **Self-learning (opt-in, `ml.self_learning`):** a reservoir of up to 4,096 unflagged flow vectors, sources kept as salted SHA-256 prefixes, each source capped at 2% of the reservoir. With at least 2,000 vectors spanning 24 hours, at most once a day: shuffle and split 70/15/15, fit a 32-tree isolation forest on the first part, set the cut-off at the 99.5th percentile of the second part plus 0.01, then call `ModelManager.promote_candidate()` with the last part as benign shadow traffic and planted anomalies as canaries. Promotion needs under 5% false positives and at least 80% recall; otherwise the active model stays and the reason is recorded in `self-learn.json`.
 
 ## 4. 4-Stage Telemetry & Heuristics (`karamazov-heuristics`)
 
 - Installed at `/usr/local/libexec/karamazov/karamazov-heuristics/` (`engine.py`, `detectors.py`, `responder.py`).
-- **Dual EVE Ingestion:** Primary non-blocking Unix stream socket (`/var/run/karamazov/eve.sock`) with automatic inode-tracked fallback tailing `/var/log/suricata/eve.json`, merged with `karamazov-dpid` telemetry on `/var/run/karamazov/dpi.sock`.
+- **Dual EVE Ingestion:** Primary non-blocking Unix stream socket (`/var/run/karamazov/eve.sock`) with automatic inode-tracked fallback tailing `/var/log/suricata/eve.json`, merged with `karamazov-dpid` telemetry on `/var/run/karamazov/dpi.sock`. Since 1.2 the engine always binds and reads `dpi.sock` (unless `dpi_sock` is set to an empty string); before that, the DPI daemon wrote to a socket that nothing listened on.
 - **Detectors (`detectors.py`)**, led by a threat-intel domain match (your domain list scores 95, feed domains 88, parent domains included; a DNS-only hit never bans the resolver):
   1. RITA-style C2 beaconing (inter-arrival CV `< 0.15` over `>= 10` callbacks).
   2. DGA & DNS tunneling (Shannon entropy `> 3.8`, consonant/vowel skew, long subdomains, NXDOMAIN/TXT/NULL bursts).
@@ -132,3 +134,26 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 ## 9. Setup Check
 
 - `scripts/OPNsense/Karamazov/health.py` (configd `karamazov health`, API `GET /api/karamazov/service/health`, Dashboard card) reads the generated settings and the system and returns `ok`, `info`, `warn` or `fail` findings, each with a fix: on/off and mode, zones, protected networks, rule priority, feed age, DNS blocking and Unbound, Suricata EVE freshness, DPI prerequisites, enforcer socket and planned memory against RAM. It never changes anything.
+
+## 10. OpenWrt port (22.03 and later)
+
+The OpenWrt packages reuse the same Python daemons and the same C DPI engine. What differs:
+
+| Part | OPNsense | OpenWrt |
+| --- | --- | --- |
+| Settings | `config.xml`, rendered by configd templates | `/etc/config/karamazov` (UCI), rendered by `karamazov render` into `/var/etc/karamazov/` |
+| Firewall | pf tables in the `karamazov` anchor | nftables table `inet karamazov`, hooks at priority -100 (before firewall4); sets `ban4/6`, `feed4/6`, `custom4/6`, `protect4/6` |
+| Events | Suricata EVE | `sources.py`: `conntrack -E -e DESTROY` (finished flows with byte counts), `logread -f -e dnsmasq` (queries and NXDOMAIN answers), forwarded to `eve.sock` |
+| DPI | `karamazov-dpid` on nDPI 4.8/5.0 | same binary from the `karamazov-dpid` package, OpenWrt 23.05 and later |
+| DNS blocking | Unbound include file | `karamazov-dnsbl.conf` in dnsmasq's conf-dir (`local=/name/` lines packed to 1,000 characters), checked with `dnsmasq --test` before use |
+| Feeds | every target | IP lists and domain lists only (`--targets pf_blocklist,domain_list`) |
+| File scanning | `karamazov-avd`, ClamAV, YARA | not included |
+| Services | rc.d scripts | one procd script with instances `enforcer` (root), `heuristics` (user `karamazov`), `collect`, `dpid` and a one-shot first feed download |
+| Web UI | Volt views | LuCI JavaScript views and an rpcd plugin (`luci.karamazov`) |
+
+Storage: findings, feeds and the runtime ban list live in `/var` (RAM). The models, the learning reservoir and an hourly copy of the bans live in `/etc/karamazov/state` (flash), and the reservoir is saved at most hourly to limit flash writes.
+
+Files: `/usr/libexec/karamazov/` (daemons and scripts), `/usr/share/karamazov/factory-default.karamazovml`, `/usr/sbin/karamazov` (command line), `/etc/init.d/karamazov`, `/etc/config/karamazov`, `/etc/karamazov/dpi-policy.conf`.
+
+Builds: `.github/workflows/openwrt.yml` builds the packages in the official OpenWrt SDK containers for 22.03, 23.05 and 24.10 (`.ipk`) and 25.12 (`.apk`), and `karamazov-dpid` for eight CPU families from 23.05.
+

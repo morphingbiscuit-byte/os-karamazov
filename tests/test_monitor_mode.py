@@ -57,7 +57,7 @@ class TestGlobalMonitorModeCapsZones(unittest.TestCase):
     def test_global_monitor_overrides_an_enforcing_zone(self) -> None:
         resp, sender = _responder({"mode": "monitor", "zones": {"LAB": "enforce"}})
         decision = resp.handle_finding(_high_score_finding("LAB"))
-        self.assertEqual(decision["action"], "monitor_alert")
+        self.assertTrue(decision["action"].startswith("monitor_"), decision["action"])
         self.assertFalse(decision["enforced"])
         self.assertEqual(sender.calls, [], "monitor mode must never call the enforcer")
 
@@ -79,7 +79,7 @@ class TestGlobalMonitorModeCapsZones(unittest.TestCase):
 
     def test_global_enforce_keeps_a_monitor_zone_in_monitor(self) -> None:
         resp, sender = _responder({"mode": "enforce", "zones": {"SERVERS": "monitor"}})
-        self.assertEqual(resp.handle_finding(_high_score_finding("SERVERS"))["action"], "monitor_alert")
+        self.assertEqual(resp.handle_finding(_high_score_finding("SERVERS"))["action"][:8], "monitor_")
         self.assertEqual(sender.calls, [])
 
 

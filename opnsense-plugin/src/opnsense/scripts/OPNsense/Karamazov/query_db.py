@@ -40,14 +40,66 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+BAN_ACTIONS = ("kill_ban_short", "kill_ban_long")
+# Actions recorded by stages that block by construction (an inline drop or a pf table entry).
+DIRECT_BLOCK_ACTIONS = ("ban", "drop_rst")
+
+
+def _columns(conn: sqlite3.Connection) -> set[str]:
+    return {str(r[1]) for r in conn.execute("PRAGMA table_info(findings);").fetchall()}
+
+
+def _generation(conn: sqlite3.Connection) -> list[int]:
+    """Cheap change key for the findings table: inserts move MAX(id), pruning moves MIN(id).
+
+    Both are primary-key lookups, so checking it costs nothing next to the full-table summary.
+    """
+    row = conn.execute("SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) FROM findings;").fetchone()
+    return [int(row[0]), int(row[1])] if row else [0, 0]
+
+
+def _summary_cache_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + ".summary.json")
+
+
+def _read_cache(path: Path, generation: list[int]) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("generation") != generation:
+        return None
+    counts = data.get("counts")
+    return counts if isinstance(counts, dict) else None
+
+
+def _write_cache(path: Path, generation: list[int], counts: dict[str, Any]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps({"generation": generation, "counts": counts}), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
-    """Return high-level threat and feed summary counts using parameterized queries."""
+    """Return high-level threat and feed summary counts using parameterized queries.
+
+    The table-wide counts are cached beside the database and reused until a finding is added
+    or pruned, so several open dashboards polling every few seconds do not each rescan history.
+    """
     summary: dict[str, Any] = {
         "ok": True,
         "total_findings": 0,
         "high_severity": 0,
         "medium_severity": 0,
         "blocked_actions": 0,
+        "failed_blocks": 0,
+        "false_alarms": 0,
+        "would_block": 0,
         "by_zone": {},
         "top_detectors": [],
         "feeds": query_feeds(feeds_dir),
@@ -56,38 +108,68 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
     if conn is None:
         return summary
     try:
-        # One read transaction so totals and breakdowns come from the same snapshot.
+        # One read transaction so the generation, totals and breakdowns share a snapshot.
         conn.execute("BEGIN")
+        generation = _generation(conn)
+        cache_path = _summary_cache_path(db_path)
+        cached = _read_cache(cache_path, generation)
+        if cached is not None:
+            summary.update(cached)
+            summary["cached"] = True
+            return summary
+
+        cols = _columns(conn)
+        if "enforced" in cols:
+            # A block counts once the enforcer acknowledged it. Older rows (enforced = -1) only
+            # count when their action was a block by construction.
+            blocked_sql = (
+                "COALESCE(SUM(CASE WHEN enforced = 1 OR (enforced = -1 AND action IN (?, ?)) "
+                "THEN 1 ELSE 0 END), 0)"
+            )
+            failed_sql = "COALESCE(SUM(CASE WHEN enforced = 0 THEN 1 ELSE 0 END), 0)"
+        else:
+            blocked_sql = "COALESCE(SUM(CASE WHEN action IN (?, ?) THEN 1 ELSE 0 END), 0)"
+            failed_sql = "0"
+        false_sql = "COALESCE(SUM(false_alarm), 0)" if "false_alarm" in cols else "0"
         row = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_cnt,
                 COALESCE(SUM(CASE WHEN score >= ? THEN 1 ELSE 0 END), 0) AS high_cnt,
                 COALESCE(SUM(CASE WHEN score >= ? AND score < ? THEN 1 ELSE 0 END), 0) AS med_cnt,
-                COALESCE(SUM(CASE WHEN action IN (?, ?) THEN 1 ELSE 0 END), 0) AS blk_cnt
+                {blocked_sql} AS blk_cnt,
+                {failed_sql} AS failed_cnt,
+                {false_sql} AS false_cnt,
+                COALESCE(SUM(CASE WHEN action LIKE 'monitor_would_ban%' THEN 1 ELSE 0 END), 0) AS would_cnt
             FROM findings;
             """,
-            (70, 40, 70, "ban", "drop_rst"),
+            (70, 40, 70, *DIRECT_BLOCK_ACTIONS),
         ).fetchone()
+        counts: dict[str, Any] = {}
         if row is not None:
-            summary["total_findings"] = int(row["total_cnt"])
-            summary["high_severity"] = int(row["high_cnt"])
-            summary["medium_severity"] = int(row["med_cnt"])
-            summary["blocked_actions"] = int(row["blk_cnt"])
+            counts["total_findings"] = int(row["total_cnt"])
+            counts["high_severity"] = int(row["high_cnt"])
+            counts["medium_severity"] = int(row["med_cnt"])
+            counts["blocked_actions"] = int(row["blk_cnt"])
+            counts["failed_blocks"] = int(row["failed_cnt"])
+            counts["false_alarms"] = int(row["false_cnt"])
+            counts["would_block"] = int(row["would_cnt"])
 
         zone_rows = conn.execute(
             "SELECT vlan_zone, COUNT(*) AS cnt FROM findings GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",
             (20,),
         ).fetchall()
-        summary["by_zone"] = {str(r["vlan_zone"]): int(r["cnt"]) for r in zone_rows}
+        counts["by_zone"] = {str(r["vlan_zone"]): int(r["cnt"]) for r in zone_rows}
 
         det_rows = conn.execute(
             "SELECT detector, COUNT(*) AS cnt FROM findings GROUP BY detector ORDER BY cnt DESC LIMIT ?;",
             (10,),
         ).fetchall()
-        summary["top_detectors"] = [
+        counts["top_detectors"] = [
             {"detector": str(r["detector"]), "count": int(r["cnt"])} for r in det_rows
         ]
+        summary.update(counts)
+        _write_cache(cache_path, generation, counts)
         return summary
     finally:
         conn.close()
@@ -98,10 +180,12 @@ def _findings_select_columns(conn: sqlite3.Connection) -> str:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(findings);").fetchall()}
     snippet_expr = "evidence_snippet" if "evidence_snippet" in cols else "'' AS evidence_snippet"
     hash_expr = "evidence_hash" if "evidence_hash" in cols else "'' AS evidence_hash"
+    false_expr = "false_alarm" if "false_alarm" in cols else "0 AS false_alarm"
+    enforced_expr = "enforced" if "enforced" in cols else "-1 AS enforced"
     return (
         "id, ts, detector, mitre_id, score, src_ip, dst_ip, dst_port, "
         "proto, vlan_zone, sni, ja4, summary, action, evidence_json, "
-        f"{snippet_expr}, {hash_expr}"
+        f"{snippet_expr}, {hash_expr}, {false_expr}, {enforced_expr}"
     )
 
 
@@ -125,6 +209,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "evidence_json": _strip_surrogates(row["evidence_json"]),
         "evidence_snippet": _strip_surrogates(row.get("evidence_snippet", "")),
         "evidence_hash": _strip_surrogates(row.get("evidence_hash", "")),
+        "false_alarm": bool(row.get("false_alarm", 0)),
+        "enforced": int(row.get("enforced", -1)),
     }
 
 
@@ -158,7 +244,12 @@ def query_events(
     min_score: int | str = 0,
     search: str = "",
 ) -> dict[str, Any]:
-    """Query findings with strictly parameterized SQL filters."""
+    """Query findings with strictly parameterized SQL filters.
+
+    Returns max_id, the newest finding id in the table, so a live view can load this page and
+    then stream from that id without a gap. With a text search the exact total is skipped (a
+    miss would scan history twice); one extra row tells whether a next page exists.
+    """
     safe_limit = max(1, min(MAX_LIMIT, _parse_int_arg(limit, 100)))
     safe_offset = max(0, min(MAX_OFFSET, _parse_int_arg(offset, 0)))
     safe_min_score = max(0, min(100, _parse_int_arg(min_score, 0)))
@@ -168,7 +259,8 @@ def query_events(
 
     conn = _open_readonly_db(db_path)
     if conn is None:
-        return {"ok": True, "total": 0, "limit": safe_limit, "offset": safe_offset, "items": []}
+        return {"ok": True, "total": 0, "total_exact": True, "has_more": False, "max_id": 0,
+                "limit": safe_limit, "offset": safe_offset, "items": []}
 
     clauses: list[str] = ["score >= ?"]
     params: list[Any] = [safe_min_score]
@@ -195,15 +287,42 @@ def query_events(
             "SELECT " + select_cols + " "
             "FROM findings WHERE " + where_sql + " ORDER BY id DESC LIMIT ? OFFSET ?;"
         )
-        total = int(conn.execute(count_sql, tuple(params)).fetchone()["cnt"])
-        rows = conn.execute(data_sql, tuple(params + [safe_limit, safe_offset])).fetchall()
+        max_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM findings;").fetchone()
+        max_id = int(max_row["m"]) if max_row else 0
+        rows = conn.execute(data_sql, tuple(params + [safe_limit + 1, safe_offset])).fetchall()
+        has_more = len(rows) > safe_limit
+        rows = rows[:safe_limit]
+        if search_clean:
+            total: int | None = None
+        else:
+            total = int(conn.execute(count_sql, tuple(params)).fetchone()["cnt"])
         return {
             "ok": True,
             "total": total,
+            "total_exact": total is not None,
+            "has_more": has_more,
+            "max_id": max_id,
             "limit": safe_limit,
             "offset": safe_offset,
             "items": [_row_to_dict(r) for r in rows],
         }
+    finally:
+        conn.close()
+
+
+STREAM_BATCH = 100
+
+
+def latest_id(db_path: Path) -> int:
+    """Newest finding id, or 0 for an empty or missing database (a primary-key lookup)."""
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return 0
+    try:
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM findings;").fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return 0
     finally:
         conn.close()
 
@@ -228,18 +347,50 @@ def query_stream_once(db_path: Path, since_id: int = 0, limit: int = 100) -> dic
         conn.close()
 
 
-def query_feeds(feeds_dir: Path) -> dict[str, Any]:
-    """Read feeds_metadata.json safely."""
-    meta_path = feeds_dir / "feeds_metadata.json"
-    if not meta_path.is_file():
-        return {"ok": True, "active_feed_count": 0, "suricata_rule_count": 0, "feeds": {}}
+FEEDS_MANIFEST_PATH = Path(__file__).resolve().with_name("feeds_manifest.json")
+_CATALOG_TEXT_FIELDS = ("id", "name", "license", "homepage", "description")
+
+
+def feed_catalog(records: dict[str, Any], manifest_path: Path = FEEDS_MANIFEST_PATH) -> list[dict[str, Any]]:
+    """Every shipped feed with its licence and how the last update went for it."""
     try:
-        data = json.loads(meta_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {"ok": True, **data}
-    except (OSError, json.JSONDecodeError) as exc:
-        return {"ok": False, "error": str(exc)}
-    return {"ok": True, "active_feed_count": 0, "feeds": {}}
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        feeds = manifest.get("feeds", []) if isinstance(manifest, dict) else []
+    except (OSError, json.JSONDecodeError):
+        feeds = []
+    out: list[dict[str, Any]] = []
+    for feed in feeds:
+        if not isinstance(feed, dict) or not feed.get("id"):
+            continue
+        rec = records.get(str(feed["id"]), {}) if isinstance(records, dict) else {}
+        rec = rec if isinstance(rec, dict) else {}
+        item = {k: _strip_surrogates(feed.get(k, ""))[:300] for k in _CATALOG_TEXT_FIELDS}
+        item["enabled"] = feed.get("enabled") is True
+        item["opt_in"] = feed.get("opt_in") is True
+        item["status"] = _strip_surrogates(rec.get("status", "not_used"))[:32]
+        for key in ("entries", "fetched_at", "age_sec"):
+            if isinstance(rec.get(key), int):
+                item[key] = rec[key]
+        if rec.get("error"):
+            item["error"] = _strip_surrogates(rec["error"])[:200]
+        out.append(item)
+    return out
+
+
+def query_feeds(feeds_dir: Path) -> dict[str, Any]:
+    """Read feeds_metadata.json safely, plus the catalogue with licences and per-feed state."""
+    meta_path = feeds_dir / "feeds_metadata.json"
+    data: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"ok": False, "error": str(exc), "catalog": feed_catalog({})}
+    base = {"active_feed_count": 0, "suricata_rule_count": 0, "feeds": {}}
+    merged = {"ok": True, **base, **data}
+    merged["catalog"] = feed_catalog(merged.get("feeds", {}))
+    return merged
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -302,20 +453,25 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "stream":
         cursor = max(0, _parse_int_arg(args.since_id, 0))
+        if cursor == 0:
+            # A fresh live view: start at the newest finding instead of replaying all history
+            # through the rate-limited stream. Pages load history with the events query.
+            cursor = latest_id(Path(args.db))
         deadline = time.monotonic() + max(1, min(60, int(args.duration)))
         # An SSE comment first: EventSource only reports "open" once a byte arrives,
         # so an idle stream would otherwise look stuck on "connecting".
         print(": stream open\n", flush=True)
         next_keepalive = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            batch = query_stream_once(Path(args.db), since_id=cursor, limit=100)
+            batch = query_stream_once(Path(args.db), since_id=cursor, limit=STREAM_BATCH)
             for item in batch["items"]:
                 cursor = max(cursor, int(item["id"]))
                 print(f"data: {json.dumps(item, separators=(',', ':'))}\n", flush=True)
             if time.monotonic() >= next_keepalive:
                 print(": keepalive\n", flush=True)
                 next_keepalive = time.monotonic() + 15.0
-            time.sleep(1.0)
+            if len(batch["items"]) < STREAM_BATCH:
+                time.sleep(1.0)  # caught up; a full batch means more is waiting
         return 0
 
     if args.command == "feeds":

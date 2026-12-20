@@ -149,5 +149,49 @@ class TestZoneTemplates(unittest.TestCase):
         self.assertEqual(self.render("karamazov-custom-local.rules", cfg).strip(), "")
 
 
+@unittest.skipIf(jinja2 is None, "jinja2 not installed")
+class TestProtectedNetsTemplate(unittest.TestCase):
+    """The firewall's own upstreams can never be banned, and the file always parses."""
+
+    def test_upstreams_are_protected_and_only_address_literals_are_written(self) -> None:
+        enforcer_dir = REPO_ROOT / "daemon" / "karamazov-enforcer"
+        if str(enforcer_dir) not in sys.path:
+            sys.path.insert(0, str(enforcer_dir))
+        import tempfile
+
+        import karamazov_enforcer
+
+        cfg = _config(ZONES)
+        cfg["interfaces"]["opt3"] = {"if": "igb3", "ipaddr": "dhcp", "ipaddrv6": "track6"}
+        cfg["system"] = {"dnsserver": ["198.51.100.53", "2001:db8::53", "dns.example.net"],
+                         "timeservers": "0.opnsense.pool.ntp.org 192.0.2.123 time.example"}
+        cfg["OPNsense"]["Gateways"] = {"gateway_item": [{"gateway": "203.0.113.1"}, {"gateway": "dynamic"},
+                                                          {"gateway": "2001:db8::1"}]}
+        env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATE_ROOT)), trim_blocks=True)
+        ctx = dict(cfg)
+        ctx["helpers"] = FakeHelpers(cfg)
+        out = env.get_template("OPNsense/Karamazov/protected-nets.conf").render(ctx)
+        for wanted in ("198.51.100.53", "2001:db8::53", "192.0.2.123", "203.0.113.1", "2001:db8::1",
+                       "fd00:1::1/128", "192.168.1.1/32"):
+            self.assertIn(wanted, out)
+        for unwanted in ("dns.example.net", "pool.ntp.org", "time.example", "dynamic", "track6", "dhcp"):
+            self.assertNotIn(unwanted, out)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "protected-nets.conf"
+            path.write_text(out, encoding="utf-8")
+            nets = karamazov_enforcer.load_protected_nets(path)  # raises on any bad line
+        self.assertIn(karamazov_enforcer.ipaddress.ip_network("203.0.113.1/32"), nets)
+
+    def test_public_resolvers_are_never_banned(self) -> None:
+        enforcer_dir = REPO_ROOT / "daemon" / "karamazov-enforcer"
+        if str(enforcer_dir) not in sys.path:
+            sys.path.insert(0, str(enforcer_dir))
+        import karamazov_enforcer as ke
+
+        for ip in ("1.1.1.1/32", "8.8.8.8/32", "2620:fe::fe/128"):
+            self.assertEqual(ke.classify_target_block(ke.ipaddress.ip_network(ip)), "blocked_protected", ip)
+        self.assertIsNone(ke.classify_target_block(ke.ipaddress.ip_network("45.1.2.3/32")))
+
+
 if __name__ == "__main__":
     unittest.main()

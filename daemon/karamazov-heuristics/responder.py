@@ -16,6 +16,7 @@ from typing import Any, Callable
 from detectors import Finding, sanitize_telemetry_text
 
 LOGGER = logging.getLogger("karamazov-heuristics.responder")
+ALERT_ONLY_DETECTOR_PREFIX = "ml_"
 
 DEFAULT_ENFORCER_SOCK = Path("/var/run/karamazov/enforcer.sock")
 # Empty means "no syslog server": findings stay local. A placeholder address here
@@ -302,7 +303,13 @@ class GraduatedResponder:
             }
 
         if mode == "monitor":
-            action = "monitor_alert"
+            # Record what Enforce mode would have done, so the switch can be judged on evidence.
+            would_ban = (finding.score >= self.short_ban_threshold
+                         and not str(finding.detector).startswith(ALERT_ONLY_DETECTOR_PREFIX))
+            if would_ban:
+                action = "monitor_would_ban_long" if finding.score >= self.long_ban_threshold else "monitor_would_ban_short"
+            else:
+                action = "monitor_alert"
             self._ship_syslog(finding, action, mode, False)
             return {
                 "action": action,
@@ -312,7 +319,9 @@ class GraduatedResponder:
             }
 
         # mode == "enforce"
-        if finding.score < self.short_ban_threshold:
+        # Anomaly-model findings are evidence, never a ban on their own: a model fitted on one
+        # network's traffic can be wrong in ways a signature cannot. They alert at any score.
+        if finding.score < self.short_ban_threshold or str(finding.detector).startswith(ALERT_ONLY_DETECTOR_PREFIX):
             action = "alert"
             self._ship_syslog(finding, action, mode, False)
             return {

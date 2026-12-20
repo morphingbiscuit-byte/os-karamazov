@@ -738,7 +738,7 @@ class TestResponderEngineAndDB(unittest.TestCase):
             evidence={},
         )
         res_srv = resp.handle_finding(f_servers)
-        self.assertEqual(res_srv["action"], "monitor_alert")
+        self.assertTrue(res_srv["action"].startswith("monitor_"), res_srv["action"])
         self.assertEqual(len(enforcer_calls), 0)
         self.assertEqual(len(syslog_msgs), 1)
         self.assertTrue(syslog_msgs[0][0].startswith(b"<132>1 "))

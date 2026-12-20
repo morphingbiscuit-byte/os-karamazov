@@ -10,10 +10,21 @@ BASH ?= bash
 HAVE_NDPI ?= 0
 PROFILE ?= generic
 
+# PROFILE maps onto build_pkg.sh's --cpu profiles so build.json names the target really used.
 ifeq ($(PROFILE),x86-64-v3)
 OPT_FLAGS ?= -O3 -march=x86-64-v3 -flto
-else
+CPU_PROFILE := v3
+else ifeq ($(PROFILE),v3)
+OPT_FLAGS ?= -O3 -march=x86-64-v3 -flto
+CPU_PROFILE := v3
+else ifeq ($(PROFILE),v2)
+OPT_FLAGS ?= -O2 -march=x86-64-v2
+CPU_PROFILE := v2
+else ifeq ($(PROFILE),generic)
 OPT_FLAGS ?= -O2
+CPU_PROFILE := generic
+else
+$(error Unknown PROFILE '$(PROFILE)' (use generic, v2, v3 or x86-64-v3))
 endif
 
 BUILD_DIR ?= build
@@ -49,10 +60,10 @@ test: hygiene
 	$(PYTHON) -B -m unittest discover -s tests -p "test_*.py" -v
 
 stage: build-dpid build-ml
-	USE_PREBUILT=1 STAGE_ONLY=1 OPT_FLAGS="$(OPT_FLAGS)" HAVE_NDPI="$(HAVE_NDPI)" STAGE_DIR="$(STAGE_DIR)" DIST_DIR="$(DIST_DIR)" $(BASH) deploy/build_pkg.sh --stage-only
+	USE_PREBUILT=1 STAGE_ONLY=1 CPU_PROFILE="$(CPU_PROFILE)" OPT_FLAGS="$(OPT_FLAGS)" HAVE_NDPI="$(HAVE_NDPI)" STAGE_DIR="$(STAGE_DIR)" DIST_DIR="$(DIST_DIR)" $(BASH) deploy/build_pkg.sh --stage-only
 
 pkg: build-dpid build-ml
-	USE_PREBUILT=1 OPT_FLAGS="$(OPT_FLAGS)" HAVE_NDPI="$(HAVE_NDPI)" STAGE_DIR="$(STAGE_DIR)" DIST_DIR="$(DIST_DIR)" $(BASH) deploy/build_pkg.sh
+	USE_PREBUILT=1 CPU_PROFILE="$(CPU_PROFILE)" OPT_FLAGS="$(OPT_FLAGS)" HAVE_NDPI="$(HAVE_NDPI)" STAGE_DIR="$(STAGE_DIR)" DIST_DIR="$(DIST_DIR)" $(BASH) deploy/build_pkg.sh
 
 clean:
 	$(MAKE) -C daemon/karamazov-dpid clean

@@ -1,0 +1,133 @@
+name: OpenWrt packages
+
+# Builds the OpenWrt packages with the official OpenWrt SDK containers:
+#   karamazov, luci-app-karamazov  architecture-independent, one build per release line
+#                                  (.ipk for 22.03, 23.05 and 24.10; .apk for 25.12)
+#   karamazov-dpid                 compiled per CPU architecture, 23.05 and later only
+#                                  (22.03 ships nDPI 4.0; karamazov-dpid needs 4.8 or later)
+# Pull requests that touch the port get a build check. The release workflow calls this one and
+# attaches the packages to the GitHub release.
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'openwrt/**'
+      - 'daemon/**'
+      - 'opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov/**'
+      - '.github/workflows/openwrt.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  noarch:
+    name: karamazov + LuCI (OpenWrt ${{ matrix.release }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [ '22.03.7', '23.05.6', '24.10.8', '25.12.6' ]
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Build with the OpenWrt SDK
+        # openwrt/gh-action-sdk v9, pinned to a full commit.
+        uses: openwrt/gh-action-sdk@b8cc97d1072dedff455e2945a73fc43f5c7e1749
+        env:
+          ARCH: x86_64-${{ matrix.release }}
+          FEEDNAME: karamazov
+          PACKAGES: karamazov luci-app-karamazov
+          NO_REFRESH_CHECK: '1'
+          V: s
+
+      - name: Collect packages
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: |
+          set -euo pipefail
+          line="${RELEASE%.*}"
+          mkdir -p out
+          found=0
+          while IFS= read -r -d '' f; do
+            cp "$f" "out/openwrt-${line}_$(basename "$f")"
+            found=$((found + 1))
+          done < <(find bin/packages -path '*/karamazov/*' \( -name '*.ipk' -o -name '*.apk' \) -print0)
+          ls -l out
+          # Two packages per release line, nothing silently missing.
+          [ "$found" -eq 2 ]
+
+      - name: Upload packages
+        # v4.6.2, pinned to a full commit.
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: openwrt-noarch-${{ matrix.release }}
+          path: out/
+          if-no-files-found: error
+
+  dpid:
+    name: karamazov-dpid (OpenWrt ${{ matrix.release }}, ${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [ '23.05.6', '24.10.8', '25.12.6' ]
+        # The CPU families most routers that can run DPI use.
+        arch:
+          - x86_64
+          - aarch64_cortex-a53
+          - aarch64_cortex-a72
+          - aarch64_generic
+          - arm_cortex-a7_neon-vfpv4
+          - arm_cortex-a9_vfpv3-d16
+          - mipsel_24kc
+          - mips_24kc
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Build with the OpenWrt SDK
+        # openwrt/gh-action-sdk v9, pinned to a full commit.
+        uses: openwrt/gh-action-sdk@b8cc97d1072dedff455e2945a73fc43f5c7e1749
+        env:
+          ARCH: ${{ matrix.arch }}-${{ matrix.release }}
+          FEEDNAME: karamazov
+          PACKAGES: karamazov-dpid
+          NO_REFRESH_CHECK: '1'
+          V: s
+
+      - name: Collect package
+        env:
+          RELEASE: ${{ matrix.release }}
+          PKGARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          line="${RELEASE%.*}"
+          mkdir -p out
+          found=0
+          while IFS= read -r -d '' f; do
+            cp "$f" "out/openwrt-${line}_${PKGARCH}_$(basename "$f")"
+            found=$((found + 1))
+          done < <(find bin/packages -path '*/karamazov/*' -name 'karamazov-dpid*' \( -name '*.ipk' -o -name '*.apk' \) -print0)
+          ls -l out
+          [ "$found" -eq 1 ]
+
+      - name: Upload package
+        # v4.6.2, pinned to a full commit.
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: openwrt-dpid-${{ matrix.release }}-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error

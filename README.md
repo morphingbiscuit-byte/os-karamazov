@@ -1,57 +1,84 @@
 # os-karamazov
 
-Karamazov is a plugin that turns an OPNsense firewall into a next-generation firewall. It watches what is actually crossing your network (which apps, which servers, which domains, which files) and blocks what is known to be bad or behaves like an attack. Everything runs on the firewall itself, from open-source parts, with no cloud service and no subscription.
+Karamazov adds next-generation firewall features to an OPNsense firewall or an OpenWrt router. It watches what crosses your network (which servers your devices talk to, which domains they look up, how often and how much) and blocks what is known to be bad or behaves like an attack. Everything runs on your own device, from open-source parts, with no cloud service and no subscription.
 
-It works on **OPNsense 26.7** (amd64) and lives under **Services > Karamazov NGFW**.
+| | OPNsense | OpenWrt |
+| --- | --- | --- |
+| Versions | 26.7 (amd64) | 22.03, 23.05, 24.10 and 25.12, any CPU |
+| Where to find it | Services > Karamazov NGFW | Services > Karamazov (LuCI) |
+| What you get | Everything below | Blocking, feeds, DNS blocking, behaviour checks, the learning model and, from 23.05, app detection. No Suricata or file scanning. |
 
-> This is an early release. It runs on a real OPNsense 26.7 firewall but has not yet been tried on many different setups. It installs switched off and starts in Monitor mode, where it only logs.
+Both versions install switched off and start in Monitor mode, where they only record what they find. This is still a young project: it runs on real firewalls and routers, but not yet on many different setups.
 
 ## What it protects against
 
 | Threat | What Karamazov does |
 | --- | --- |
-| Known attackers, botnets and scanners | Drops their traffic in both directions using 11 public IP blocklists (Spamhaus, FireHOL, DShield, blocklist.de and others), checked before any of your own firewall rules. |
-| Malware, phishing and scam domains | Optionally makes your DNS resolver answer "does not exist" for about 125,000 known-bad domains, so devices never connect. Lookups and TLS connections to those names are also reported. |
-| Malware calling home | Spots devices contacting a server on a regular timer (command-and-control beaconing), cuts the connection and bans the server. |
+| Known attackers, botnets and scanners | Drops their traffic in both directions using 12 public IP blocklists (Spamhaus, FireHOL, DShield, blocklist.de, Feodo Tracker and others), checked before your own firewall rules. |
+| Malware, phishing and scam domains | Can make your DNS server answer "does not exist" for known-bad domains, so devices never connect. |
+| Malware calling home | Spots a device contacting the same server on a regular timer (command-and-control beaconing), cuts the connection and bans the server. |
 | Data smuggled out | Flags data hidden in DNS lookups, random-looking generated domain names and unusually large uploads. |
 | Attacks inside your network | Reports port scans and one device probing many others. It can also isolate an infected internal device if you allow that. |
-| Malicious downloads | Scans files in five steps (hash lists, similarity to known malware, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
+| Malicious downloads (OPNsense) | Scans files in five steps (hash lists, similarity to known malware, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
 | Unwanted applications | Recognises apps such as Tor, BitTorrent or remote-desktop tools even on unusual ports, and can log, reset or ban them per rule. |
-| Devices dodging your DNS | Reports devices that use their own encrypted DNS (DoH, DoT) instead of yours. |
-| Attackers who keep coming back | Bans grow each time the same address returns: 15 minutes, then 1 hour, 4 hours, 16 hours, and up to 30 days. |
-| Threats nobody has listed yet | A small machine-learning model on the firewall scores unusual traffic and files. It rolls itself back if a new model starts raising false alerts. |
+| Attackers who keep coming back | Each return makes the ban longer: 15 minutes, then 1 hour, 4 hours, 16 hours, up to 30 days. |
+| Threats nobody has listed yet | A small anomaly model scores every finished connection. It can learn what normal looks like on your network; see [Self-learning model](#self-learning-model). |
 
-## How it works
+## How a connection is checked
 
-A connection meets the layers in this order:
+```mermaid
+flowchart TD
+    A[A device opens a connection] --> B{Domain on a block list?}
+    B -- yes --> X1[DNS answers 'does not exist']
+    B -- no --> C{Address banned, in a feed or in your list?}
+    C -- yes --> X2[Dropped before any of your firewall rules]
+    C -- no --> D[Connection goes through normally]
+    D -. a copy of the traffic and its events .-> E[Behaviour checks, app detection, anomaly model, file scanning]
+    E --> F{Score and zone mode}
+    F -- Monitor --> G[Recorded, with what it would have done]
+    F -- Enforce --> H[Connection cut or remote address banned]
+```
 
-1. **DNS** (optional). If the name is on a block list, the firewall's resolver answers that it does not exist and nothing else happens.
-2. **Firewall blocks.** Banned addresses, the IP feeds and your own IP list are checked at the very top of the ruleset, so no pass rule can let them through.
-3. **Suricata.** Your existing intrusion detection runs its rules inline, including Karamazov's feed rules and any Suricata rules you add.
-4. **Watching in parallel.** Application detection, behaviour checks and file scanning look at copies of the traffic and Suricata's events, so a slow check never slows your connection.
-5. **Response.** Depending on the score and the zone's mode, a finding is logged, its connection is cut, or the remote address is banned. Only one small privileged component, the enforcer, is allowed to change the firewall, and it refuses to ban anything protected.
-
-Feeds update every few hours over HTTPS. Each download is checked before it replaces the current set, and the previous set is kept for rollback.
+1. DNS (optional). If the name is on a block list, your DNS server (Unbound on OPNsense, dnsmasq on OpenWrt) says it does not exist and nothing else happens.
+2. Firewall blocks. Banned addresses, the IP feeds and your own IP list sit at the very top: OPNsense checks them before any other rule, and OpenWrt keeps them in an nftables table of their own that runs before firewall4.
+3. Suricata (OPNsense only). Your existing intrusion detection runs inline, with Karamazov's feed rules and any rules you add.
+4. Watching. The checks look at copies of the traffic and at events (Suricata on OPNsense; finished connections and DNS lookups on OpenWrt), so a slow check never slows your connection.
+5. Response. Depending on the score and the zone's mode, a finding is logged, its connection is cut, or the remote address is banned. One small privileged part, the enforcer, is the only one allowed to change the firewall, and it refuses to ban anything protected.
 
 ## Built-in safety
 
-- It installs switched off, and the first mode is Monitor, which blocks nothing.
-- The firewall's own addresses, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
-- Addresses in private ranges are not banned automatically unless you turn on internal isolation.
-- Bans are saved and come back after a restart or reboot. When the enforcer starts, it rebuilds the ban table from the saved list, so no ban outlives its time.
-- The Dashboard's **Setup check** lists anything that is not working (feeds missing, Suricata not logging, no zones, DNS blocking without a running resolver, too little memory) with the fix for each.
-- Four levels of rollback: the model, the feeds, Karamazov's config files, or the whole firewall from your own backup.
+- It installs switched off, and the first mode is Monitor, which blocks nothing. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
+- The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
+- Private addresses are not banned automatically unless you turn on internal isolation.
+- Each feed keeps a last good copy. If a download fails, does not parse, or suddenly shrinks, the last good copy stays in use and the feed list marks it "Last good copy", next to its licence and when it last updated.
+- Bans survive a restart. When the enforcer starts it rebuilds the ban list from what it saved, so no ban outlives its time.
+- OPNsense has a Setup check on the Dashboard that lists anything not working (feeds missing, Suricata not logging, DNS blocking without a resolver, too little memory) with the fix for each.
 
-What it does not do: it does not decrypt HTTPS unless you set up web proxy scanning for chosen zones. DNS blocking only covers devices that use the firewall as their DNS server. It does not replace antivirus and updates on your devices; it adds a layer in front of them.
+What it does not do: it does not decrypt HTTPS (OPNsense can scan files through its web proxy for zones you choose). DNS blocking only covers devices that use the firewall or router as their DNS server. It does not replace updates and antivirus on your devices; it adds a layer in front of them.
 
-## Before you install
+## Self-learning model
 
-- OPNsense 26.7 on amd64. Other versions are untested.
-- Memory: about 1 GiB for Karamazov, plus about 1.4 GiB for local ClamAV and about 1.8 GiB for Suricata. 8 GiB of RAM is comfortable. On 4 GiB, use the lite package or point file scanning at a ClamAV server elsewhere. DNS blocking adds roughly 50 MiB per 100,000 domains.
-- Suricata set up under Services > Intrusion Detection, with EVE logging. Karamazov adds to it and never edits its main config.
-- A backup: System > Configuration > Backups, and a VM snapshot if the firewall is virtual.
+Every package ships with a factory anomaly model. It was trained on fixed synthetic data and uses a cautious fixed cut-off, so it is the same on every network and is not tuned to yours. Its job is to catch connections that look unlike ordinary traffic in general.
 
-## Install
+You can let Karamazov learn what normal looks like on your network instead. It is off until you turn on "Learn what normal traffic looks like here" (on the OPNsense Dashboard under Machine learning, or in LuCI's Karamazov settings). Once on:
+
+1. It keeps a rolling sample of finished connections that no check flagged. Devices are stored as salted hashes, never as addresses, and no single device may make up more than 2% of the sample, so one busy machine cannot define "normal".
+2. When it has at least 2,000 connections collected over at least a day, it trains a new model, at most once a day.
+3. It sets the new model's alarm cut-off from part of your own traffic, so that only the most unusual sliver of normal traffic would cross it.
+4. It tests the new model on traffic it did not train on, plus anomalies it plants into that traffic. The new model is used only if it raises false alarms on under 5% of the held-back traffic and catches at least 80% of the planted anomalies. Otherwise the current model stays and the reason is shown.
+
+Limits worth knowing:
+
+- Findings from the connection model raise alerts only. It never bans anything on its own score.
+- On OPNsense, the file-scanning model can make a file suspicious but can block it only when the other file checks already found something.
+- If you mark its findings as false alarms on the Threats page and they pile up, OPNsense switches back to the previous model.
+- Learning needs traffic that is mostly normal. If something on your network is already compromised while it learns, that behaviour can end up counted as normal. Keep the blocklists and behaviour checks on; the model adds to them.
+
+Before version 1.2 the model shipped but did not score live traffic. 1.2 is the first release where it does.
+
+## Install on OPNsense
+
+You need OPNsense 26.7 on amd64, Suricata set up under [Services > Intrusion Detection](https://docs.opnsense.org/manual/ips.html) with EVE logging, and a backup (System > Configuration > Backups, plus a VM snapshot if the firewall is virtual). Memory: about 1 GiB for Karamazov, about 1.4 GiB more for local ClamAV and about 1.8 GiB for Suricata. 8 GiB of RAM is comfortable; on 4 GiB use the lite package. DNS blocking adds about 50 MiB per 100,000 domains.
 
 On the firewall, as root (console option 8, or SSH):
 
@@ -61,44 +88,91 @@ sh /tmp/karamazov-install.sh          # full package
 sh /tmp/karamazov-install.sh --lite   # or the lite package
 ```
 
-There are two packages on each release:
-
 | Package | Includes | Good for |
 | --- | --- | --- |
-| full | Everything above | Firewalls with 8 GiB of RAM or more |
-| lite | Firewall blocking, feeds, DNS blocking, your lists and behaviour checks; no app detection or file scanning | Small boxes and VMs |
+| full | Everything | Firewalls with 8 GiB of RAM or more |
+| lite | Blocking, feeds, DNS blocking, your lists, behaviour checks and the model; no app detection or file scanning | Small boxes and VMs |
 
 The script downloads the release, checks it against the published SHA-256 sums, installs what it needs with `pkg` and registers the plugin. `--version X.Y.Z` picks a release, `--file PATH` installs a package you built, and `--no-deps` skips `pkg install`. The script is short; read it before you run it.
 
-## First steps
+### First steps on OPNsense
 
-1. Reload the web page and open **Services > Karamazov NGFW**.
-2. On **Inspection**, add a zone for each network you want covered. You choose the names (HOME, IOT, GUEST...), the interfaces and the mode. Add your admin network to **Protected networks**.
-3. On the **Dashboard**, switch off any module your firewall does not need, turn Karamazov on with the mode left on **Monitor**, and choose **Apply**.
-4. On **Policy & Rollback**, choose **Update now** to download the feeds.
-5. Go back to the Dashboard and fix anything the **Setup check** marks as a problem.
-6. Watch **Threats** for a few days. When the findings look right, set the global mode and the zones you trust it with to **Enforce**.
-7. Optionally set **Block bad domains in DNS** to include the domain feeds. Add any domain that must keep working to the DNS allowlist on the Heuristics page.
+1. Reload the web page and open Services > Karamazov NGFW.
+2. On Inspection, add a zone for each network you want covered (HOME, IOT, GUEST, whatever suits you), with its interfaces and mode. Add your admin network to Protected networks.
+3. On the Dashboard, switch off any module you do not need, turn Karamazov on with the mode left on Monitor, and choose Apply.
+4. On Policy & Rollback, choose Update now to download the feeds.
+5. Back on the Dashboard, fix anything the Setup check marks as a problem.
+6. Watch Threats for a few days. When the findings look right, set the global mode and the zones you trust it with to Enforce.
+7. If you like, set Block bad domains in DNS to include the domain feeds, and add any domain that must keep working to the DNS allowlist on the Heuristics page.
 
-Zones, modules, thresholds and feeds are all settings, so the same plugin fits a home network with one LAN or an office with a dozen VLANs. Traffic outside every zone shows as `UNZONED` and is only monitored unless you change that.
+Traffic outside every zone shows as `UNZONED` and is only monitored unless you change that.
+
+## Install on OpenWrt
+
+You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at least 256 MB of RAM and about 25 MB of free storage, mostly for Python. App detection (karamazov-dpid) needs OpenWrt 23.05 or later and is best on routers with 512 MB of RAM or more.
+
+| OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid |
+| --- | --- | --- | --- |
+| 22.03 | `.ipk` | yes | no (its nDPI 4.0 is too old) |
+| 23.05 | `.ipk` | yes | yes |
+| 24.10 | `.ipk` | yes | yes |
+| 25.12 | `.apk` | yes | yes |
+
+1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. For app detection also get `openwrt-23.05_<your CPU>_karamazov-dpid_...`; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints your CPU type. Check them against `SHA256SUMS-openwrt`.
+2. Copy them to `/tmp` on the router (with `scp`, or with `wget` on the router itself).
+3. Install, letting the package manager fetch Python and the other dependencies from the OpenWrt feeds:
+
+   On 22.03, 23.05 and 24.10 ([opkg guide](https://openwrt.org/docs/guide-user/additional-software/opkg)):
+
+   ```sh
+   opkg update
+   opkg install /tmp/openwrt-*_karamazov_*.ipk /tmp/openwrt-*_luci-app-karamazov_*.ipk
+   ```
+
+   On 25.12 and later ([apk guide](https://openwrt.org/docs/guide-user/additional-software/apk)). The packages are not signed with an OpenWrt key, so apk needs `--allow-untrusted`:
+
+   ```sh
+   apk update
+   apk add --allow-untrusted /tmp/openwrt-*_karamazov-*.apk /tmp/openwrt-*_luci-app-karamazov-*.apk
+   ```
+
+### First steps on OpenWrt
+
+1. Open Services > Karamazov > Settings in LuCI, tick Enable, leave the mode on Monitor, and choose Save & Apply.
+2. The first feed download starts about a minute later; after that, feeds update every 12 hours. Overview has an Update feeds now button.
+3. To include DNS lookups in the checks, tick DNS questions on the What to watch tab and turn on Log queries under Network > DHCP and DNS.
+4. Watch the Overview page for a few days. When the findings look right, switch to Enforce, either for everything or only for a zone (a guest network, say).
+
+The same works from the command line:
+
+```sh
+uci set karamazov.main.enabled=1 && uci commit karamazov
+service karamazov restart
+karamazov status          # services, counts, feeds, learning state (JSON)
+karamazov threats         # recent findings
+karamazov bans            # active bans; karamazov unban <address> lifts one
+```
+
+Notes for routers: findings and feeds are kept in RAM (`/var`) so flash is not worn by constant writes, and the findings database is capped at 16 MB by default. Bans are copied to flash every hour and when the service stops. Stopping the service removes its firewall table and DNS block list, so a stopped Karamazov never blocks.
 
 ## Threat feeds
 
-29 feeds are built in. 18 are on by default and 10 are opt-in (some need a free account key from the provider).
+34 feeds are built in. 20 are on by default and 14 are opt-in; some opt-in feeds need a free account key from the provider.
 
-| Type | On by default | Opt-in |
-| --- | --- | --- |
-| IP blocklists | 11 | 4 (FireHOL level 2, Tor exit nodes, AbuseIPDB, HaGeZi IPs) |
-| Suricata rules | 5 (ET Open, abuse.ch, OISF traffic ID) | |
-| Domains | 1 (HaGeZi Threat Intelligence, about 125,000 domains) | 2 (HaGeZi medium, PhishTank) |
-| YARA rules | 1 (YARA Forge core) | |
-| File hashes and threat-intel platforms | | 4 (MalwareBazaar, VirusTotal lookups, MISP, AlienVault OTX) |
+| Type | On by default | Opt-in | OpenWrt |
+| --- | --- | --- | --- |
+| IP blocklists | 12 | 6 (Tor exit nodes, AbuseIPDB, HaGeZi IPs and others) | yes |
+| Domains | 2 (HaGeZi Threat Intelligence, CERT Polska) | 2 (HaGeZi medium, PhishTank) | yes |
+| Suricata rules | 5 (ET Open, abuse.ch, OISF traffic ID) | | no |
+| YARA rules | 1 (YARA Forge core) | | no |
+| File hashes and ClamAV signatures | | 3 (MalwareBazaar, Sanesecurity, InterServer) | no |
+| Threat-intel platforms | | 3 (VirusTotal lookups, MISP, AlienVault OTX) | no |
 
-Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only to signed-in users, so those need your own key. The full list with licences is in `feeds_manifest.json`.
+Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only to signed-in users, so those need your own key. The full list with licences is in [`feeds_manifest.json`](opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov/feeds_manifest.json).
 
 ## Your own rules and feeds
 
-The **Rules & Lists** page holds four lists you can type into or fill from a text file:
+On OPNsense, the Rules & Lists page holds four lists you can type into or fill from a text file:
 
 | List | Used by |
 | --- | --- |
@@ -107,50 +181,64 @@ The **Rules & Lists** page holds four lists you can type into or fill from a tex
 | SHA-256 file hashes | The first file-scanning step |
 | Suricata rules | Intrusion detection, as the "Karamazov local" ruleset (enable it once under Intrusion Detection) |
 
-Every line is checked when you save. Lines that are too broad, malformed or would hit a protected network are skipped, and the page tells you which ones and why.
+Every line is checked when you save. Lines that are too broad, malformed or would hit a protected network are skipped, and the page says which ones and why. You can add up to 32 feeds of your own (IP, domain, hash, Suricata or YARA) by HTTPS address, and copy your whole setup to another firewall by exporting one rules file and importing it there.
 
-You can also add up to 32 feeds of your own (IP, domain, hash, Suricata or YARA) by HTTPS address; they update with the built-in ones. To copy your setup to another firewall, export one rules file and import it there, either merged with what is already there or replacing it.
+On OpenWrt, the Feeds and lists tab takes your own blocked addresses and domains, and My feeds takes IP or domain feeds by HTTPS address. Addresses that are private, carrier-grade NAT or protected are skipped.
 
 ## Upgrade and remove
 
-Run the installer again to upgrade. Settings, feeds, bans and the active model are kept.
+OPNsense: run the installer again to upgrade; settings, feeds, bans and the active model are kept.
 
 ```sh
 sh /usr/local/share/karamazov/uninstall.sh          # remove, keep data in /var/db/karamazov
-sh /usr/local/share/karamazov/uninstall.sh --purge  # remove data, quarantine and the service account too
+sh /usr/local/share/karamazov/uninstall.sh --purge  # also remove data, quarantine and the service account
 ```
 
-Removing the plugin also removes its DNS block list and restarts Unbound.
+OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` is kept. To remove:
+
+```sh
+opkg remove luci-app-karamazov karamazov-dpid karamazov   # 22.03 to 24.10
+apk del luci-app-karamazov karamazov-dpid karamazov       # 25.12 and later
+```
+
+Removing it also removes its firewall table, DNS block list and scheduled jobs.
 
 ## Build it yourself
 
-You need a FreeBSD 15 or OPNsense 26.7 machine with a C compiler.
+OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 
 ```sh
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-1.0.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-1.2.0.tar.gz   # on the firewall
 ```
-
-The build can be trimmed to what you need:
 
 | Option | Effect |
 | --- | --- |
-| `--components=dpi,heuristics,av` | Build only these parts. Firewall blocking, feeds, DNS blocking and your lists are always included. |
+| `--components=dpi,heuristics,av` | Build only these parts. Blocking, feeds, DNS blocking and your lists are always included. |
 | `--without=dpi,av` | Leave parts out. |
 | `--cpu=generic`, `v2`, `v3`, `native` | `generic` runs on any amd64 CPU. `v3` is faster on CPUs with AVX2 but will not run on Atom, Celeron J/N or older chips. |
 | `--with-ndpi` | Include app detection (needs the `ndpi` package). |
 | `--variant=NAME` | Add a suffix to the output file names. |
 
-On Linux, `make test` runs the full test suite without building the FreeBSD binaries.
+OpenWrt: this repository is also an OpenWrt package feed. In an [OpenWrt SDK](https://openwrt.org/docs/guide-developer/toolchain/using_the_sdk) for your release and CPU:
+
+```sh
+echo "src-git karamazov https://github.com/morphingbiscuit-byte/os-karamazov.git" >> feeds.conf.default
+./scripts/feeds update -a
+./scripts/feeds install -p karamazov karamazov luci-app-karamazov karamazov-dpid
+make package/karamazov/compile package/luci-app-karamazov/compile package/karamazov-dpid/compile
+```
+
+On Linux, `make test` runs the full test suite without building anything.
 
 ## More detail
 
-- [Architecture](docs/ARCHITECTURE.md): how the parts fit together, with a diagram, memory use and file layout.
+- [Architecture](docs/ARCHITECTURE.md): how the parts fit together, memory use and file layout.
 - [Security model](docs/SECURITY-MODEL.md): trust boundaries, rule order, DNS blocking, ban persistence and feed handling.
-- [Operations runbook](docs/OPERATIONS-RUNBOOK.md): going from Monitor to Enforce, feeds, rollback and troubleshooting.
-- [Web UI guide](docs/UI-GUIDE.md): every page under Services > Karamazov NGFW.
+- [Operations runbook](docs/OPERATIONS-RUNBOOK.md): moving from Monitor to Enforce, feeds, rollback and troubleshooting.
+- [Web UI guide](docs/UI-GUIDE.md): every page under Services > Karamazov NGFW, and the LuCI pages.
 - [Development](docs/DEVELOPMENT.md): repository layout, tests and coding rules.
 
 ## Security
@@ -159,4 +247,4 @@ Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.m
 
 ## License
 
-BSD 2-Clause, the same as OPNsense. See [LICENSE](LICENSE). Bundled rules and feeds keep their own licenses; feed terms are listed in `feeds_manifest.json`.
+BSD 2-Clause, the same as OPNsense. See [LICENSE](LICENSE). Bundled rules and feeds keep their own licences; feed terms are listed in `feeds_manifest.json`.

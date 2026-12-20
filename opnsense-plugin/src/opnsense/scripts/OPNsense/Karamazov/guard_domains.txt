@@ -1,0 +1,74 @@
+# Domains a threat feed must never block. An entry here also protects its parents (a feed
+# listing google.com is dropped because it would block docs.google.com), but not its other
+# subdomains, so evil.blogspot.com can still be blocked. Add your own on the Rules page
+# allowlist; this file is replaced on upgrade.
+# Search, mail, documents and storage
+google.com
+www.google.com
+docs.google.com
+drive.google.com
+sites.google.com
+mail.google.com
+accounts.google.com
+storage.googleapis.com
+gstatic.com
+youtube.com
+microsoft.com
+login.microsoftonline.com
+outlook.office365.com
+outlook.com
+office.com
+sharepoint.com
+onedrive.live.com
+live.com
+windowsupdate.com
+update.microsoft.com
+apple.com
+icloud.com
+mzstatic.com
+# Code, packages and operating-system updates
+github.com
+raw.githubusercontent.com
+objects.githubusercontent.com
+gitlab.com
+pypi.org
+files.pythonhosted.org
+registry.npmjs.org
+pkg.opnsense.org
+opnsense.org
+downloads.openwrt.org
+openwrt.org
+freebsd.org
+debian.org
+ubuntu.com
+# Cloud, CDN and certificates
+amazonaws.com
+s3.amazonaws.com
+cloudfront.net
+cloudflare.com
+akamaized.net
+fastly.net
+azureedge.net
+letsencrypt.org
+digicert.com
+sectigo.com
+# Everyday services
+amazon.com
+wikipedia.org
+facebook.com
+whatsapp.net
+instagram.com
+x.com
+twitter.com
+linkedin.com
+zoom.us
+slack.com
+dropbox.com
+paypal.com
+# Time and DNS
+pool.ntp.org
+time.apple.com
+time.windows.com
+dns.google
+cloudflare-dns.com
+dns.quad9.net

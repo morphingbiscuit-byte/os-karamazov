@@ -1,0 +1,6 @@
+#!/bin/sh
+# Leave the service stopped until it is turned on; enabling the init script just makes it
+# start at boot once option enabled is 1.
+mkdir -p /etc/karamazov/state/models
+chown -R karamazov:karamazov /etc/karamazov/state 2>/dev/null
+exit 0

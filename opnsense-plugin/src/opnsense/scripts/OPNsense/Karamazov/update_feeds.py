@@ -22,8 +22,10 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 from typing import Any, Callable, Iterable, Union
 import urllib.error
 import urllib.parse
@@ -36,11 +38,18 @@ Fetcher = Callable[..., bytes]
 CmdRunner = Callable[[list[str]], Any]
 SignatureVerifier = Callable[[bytes, bytes, dict[str, Any]], bool]
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import feed_guard  # noqa: E402
+
 LOGGER = logging.getLogger("karamazov-feeds")
 
 DEFAULT_MANIFEST_PATH = Path(__file__).resolve().with_name("feeds_manifest.json")
 DEFAULT_FEEDS_DIR = Path("/var/db/karamazov/feeds")
-DEFAULT_CLAMAV_DIR = Path("/var/db/karamazov/clamav")
+# clamd's own DatabaseDirectory (see karamazov-clamd.conf): extra signatures only count if clamd
+# reads them, and it picks up changes there on its periodic self-check.
+DEFAULT_CLAMAV_DIR = Path("/var/db/clamav")
 DEFAULT_STAGING_ROOT = Path("/var/db/karamazov/staging")
 DEFAULT_SURICATA_RULES_DIR = Path("/usr/local/etc/suricata/rules.d")
 # Rulesets installed by the OPNsense IDS (Services > Intrusion Detection > Download).
@@ -158,6 +167,7 @@ class FeedUpdateResult:
     failed_feeds: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     stripped_protected_cidrs: int = 0
+    guarded_domains: int = 0
     rolled_back: bool = False
     reloaded_suricata: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -1049,8 +1059,12 @@ def parse_misp_json(raw_text: str) -> tuple[list[str], list[str], list[str]]:
     return ips, domains, hashes
 
 
-def validate_clamav_payload(payload: bytes, fmt: str) -> tuple[str, bytes]:
-    """Validate ClamAV CVD header or .hdb/.ndb signature lines."""
+def validate_clamav_payload(payload: bytes, fmt: str) -> list[tuple[str, bytes]]:
+    """Validate a ClamAV CVD or signature lines; return (file name, bytes) per ClamAV database type.
+
+    ClamAV chooses the parser from the extension: MD5 hashes belong in .hdb, SHA-1 and SHA-256 in
+    .hsb, body signatures in .ndb. A file of SHA-256 lines named .hdb would not load.
+    """
     if not payload:
         raise FeedValidationError("ClamAV signature payload is empty")
     if payload.startswith(b"ClamAV-VDB:"):
@@ -1059,21 +1073,28 @@ def validate_clamav_payload(payload: bytes, fmt: str) -> tuple[str, bytes]:
         header_line = payload[:512].split(b"\x00", 1)[0].decode("ascii", errors="replace")
         if header_line.count(":") < 4:
             raise FeedValidationError("Malformed ClamAV-VDB header fields")
-        return "karamazov-daily.cvd", payload
+        return [("karamazov-daily.cvd", payload)]
 
     text = payload.decode("utf-8", errors="replace")
     _check_not_html_or_empty(text, "ClamAV signatures")
-    valid_lines: list[str] = []
+    groups: dict[str, list[str]] = {"karamazov-clamav.hdb": [], "karamazov-clamav.hsb": [], "karamazov-clamav.ndb": []}
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if not (_CLAMAV_HDB_RE.match(line) or _CLAMAV_NDB_RE.match(line)):
+        if _CLAMAV_HDB_RE.match(line):
+            digest_len = len(line.split(":", 1)[0])
+            if digest_len not in (32, 40, 64):
+                raise FeedValidationError(f"ClamAV hash on line {line_no} is not MD5, SHA-1 or SHA-256")
+            groups["karamazov-clamav.hdb" if digest_len == 32 else "karamazov-clamav.hsb"].append(line)
+        elif _CLAMAV_NDB_RE.match(line):
+            groups["karamazov-clamav.ndb"].append(line)
+        else:
             raise FeedValidationError(f"Malformed ClamAV signature line {line_no}")
-        valid_lines.append(line)
-    if not valid_lines:
+    out = [(name, ("\n".join(lines) + "\n").encode("utf-8")) for name, lines in groups.items() if lines]
+    if not out:
         raise FeedValidationError("ClamAV signature feed contained zero active signatures")
-    return "karamazov-clamav.hdb", ("\n".join(valid_lines) + "\n").encode("utf-8")
+    return out
 
 
 def _validate_archive_member_name(name: str) -> None:
@@ -1286,6 +1307,14 @@ def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_s
     return parsed if isinstance(parsed, dict) else {"ok": False, "error": "invalid enforcer reply"}
 
 
+# Targets whose parsed entries are merged into one list and kept per feed as a last good copy.
+CACHED_TARGETS: dict[str, Callable[[list[str], list[str], list[str]], list[str]]] = {
+    "pf_blocklist": lambda ips, _doms, _hashes: ips,
+    "domain_list": lambda _ips, doms, _hashes: doms,
+    "av_hashes": lambda _ips, _doms, hashes: hashes,
+}
+
+
 class FeedUpdater:
     """Stage, verify, atomically swap, and rollback Karamazov NGFW threat feeds."""
 
@@ -1313,6 +1342,7 @@ class FeedUpdater:
         yarac_bin: str = "yarac",
         pfctl_bin: str = "pfctl",
         reload_cmd: list[str] | None = None,
+        firewall: str = "pf",
     ) -> None:
         self.manifest_path = Path(manifest_path)
         self.feeds_dir = Path(feeds_dir)
@@ -1335,6 +1365,11 @@ class FeedUpdater:
         self.yarac_bin = yarac_bin
         self.pfctl_bin = pfctl_bin
         self.reload_cmd = reload_cmd or ["configctl", "ids", "reload"]
+        # "nft" on OpenWrt: the enforcer loads the list into nftables sets, so there is no
+        # pfctl to preflight with; every entry has already been parsed as an IP network.
+        if firewall not in ("pf", "nft"):
+            raise ValueError(f"Unknown firewall: {firewall!r}")
+        self.firewall = firewall
 
     def load_manifest(self) -> list[dict[str, Any]]:
         data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -1405,7 +1440,7 @@ class FeedUpdater:
         has_suri: bool,
         has_yara: bool,
     ) -> None:
-        if has_pf:
+        if has_pf and self.firewall == "pf":
             pf_preflight = stage_dir / "karamazov-pf-blocklist.preflight.conf"
             proc = self.cmd_runner([self.pfctl_bin, "-nf", str(pf_preflight)])
             if getattr(proc, "returncode", 1) != 0:
@@ -1469,6 +1504,8 @@ class FeedUpdater:
             "karamazov-feeds.rules": self.suricata_rules_dir / "karamazov-feeds.rules",
             "karamazov-daily.cvd": self.clamav_dir / "karamazov-daily.cvd",
             "karamazov-clamav.hdb": self.clamav_dir / "karamazov-clamav.hdb",
+            "karamazov-clamav.hsb": self.clamav_dir / "karamazov-clamav.hsb",
+            "karamazov-clamav.ndb": self.clamav_dir / "karamazov-clamav.ndb",
         }
         for fname, dst in target_map.items():
             src = prev_dir / fname
@@ -1485,6 +1522,7 @@ class FeedUpdater:
         disabled_feeds: set[str] | None = None,
         reload_suricata: bool = False,
         custom_feeds: list[dict[str, Any]] | None = None,
+        targets: set[str] | None = None,
     ) -> FeedUpdateResult:
         """Download, verify, stage, validate, and atomically swap threat feeds."""
         result = FeedUpdateResult(ok=False)
@@ -1498,13 +1536,19 @@ class FeedUpdater:
 
         try:
             manifest_feeds = self.load_manifest() + list(custom_feeds or [])
-            protected_nets = load_protected_nets(self.protected_nets_path)
+            protected_nets = load_protected_nets(self.protected_nets_path) | frozenset(feed_guard.guard_networks())
+            guard_domains = feed_guard.load_guard_domains()
+            cache = feed_guard.FeedCache(self.feeds_dir / "cache")
+            pending_cache: dict[str, tuple[list[str], str]] = {}
             disabled_set = {f.strip() for f in (disabled_feeds or set()) if f.strip()}
 
             selected = []
             for feed in manifest_feeds:
                 fid = str(feed.get("id", ""))
                 if fid in disabled_set:
+                    continue
+                # A system without Suricata, YARA or ClamAV skips the feeds only they can use.
+                if targets is not None and str(feed.get("target", "")) not in targets:
                     continue
                 if feed_ids is not None:
                     if fid not in feed_ids:
@@ -1553,11 +1597,28 @@ class FeedUpdater:
                     payload = self._download(url, max_bytes, headers=headers)
                     payload_sha = self._verify_integrity(feed, payload, stage_dir)
 
-                    if target == "pf_blocklist":
+                    if target in CACHED_TARGETS:
                         text = payload.decode("utf-8", errors="replace")
-                        cidrs, stripped = parse_and_filter_ip_blocklist(text, protected_nets, fmt=fmt)
-                        ip_entries.extend(cidrs)
-                        result.stripped_protected_cidrs += stripped
+                        if feed.get("allow_empty") and not text.strip():
+                            entries = []  # a list its publisher has emptied, not a broken download
+                        elif target == "pf_blocklist":
+                            entries, stripped = parse_and_filter_ip_blocklist(text, protected_nets, fmt=fmt)
+                            result.stripped_protected_cidrs += stripped
+                        elif target == "domain_list":
+                            raw_domains = parse_phishtank_csv(text) if fmt == "csv" else parse_domain_list(text)
+                            entries, dropped = feed_guard.filter_domains(raw_domains, guard_domains)
+                            result.guarded_domains += len(dropped)
+                        else:
+                            entries = parse_sha256_hashes(text, fmt=fmt)
+                        previous = cache.load(fid)
+                        problem = feed_guard.shrink_problem(
+                            len(entries), int(previous.get("count", 0)) if previous else 0,
+                            allow_empty=bool(feed.get("allow_empty")),
+                        )
+                        if problem:
+                            raise FeedValidationError(problem)
+                        CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(entries)
+                        pending_cache[fid] = (entries, target)
                     elif target == "suricata_rules":
                         if fmt in ("suricata_tar_gz", "suricata_rules_targz") or str(feed["url"]).endswith(".tar.gz"):
                             text = _extract_from_tar_gz(payload, (".rules",))
@@ -1570,15 +1631,6 @@ class FeedUpdater:
                         else:
                             text = payload.decode("utf-8", errors="replace")
                         yara_blocks.append(validate_yara_source_syntax(text))
-                    elif target == "av_hashes":
-                        text = payload.decode("utf-8", errors="replace")
-                        sha256_hashes.extend(parse_sha256_hashes(text, fmt=fmt))
-                    elif target == "domain_list":
-                        text = payload.decode("utf-8", errors="replace")
-                        if fmt == "csv":
-                            domains.extend(parse_phishtank_csv(text))
-                        else:
-                            domains.extend(parse_domain_list(text))
                     elif target == "ioc_feed":
                         text = payload.decode("utf-8", errors="replace")
                         if fmt == "otx_json":
@@ -1594,15 +1646,19 @@ class FeedUpdater:
                         domains.extend(doms)
                         sha256_hashes.extend(hlist)
                     elif target == "clamav_db":
-                        clam_name, clam_bytes = validate_clamav_payload(payload, fmt)
-                        clamav_artifacts[clam_name] = clam_bytes
+                        for clam_name, clam_bytes in validate_clamav_payload(payload, fmt):
+                            # Several feeds may produce the same database type: append, do not overwrite.
+                            clamav_artifacts[clam_name] = clamav_artifacts.get(clam_name, b"") + clam_bytes
 
                     feed_records[fid] = {
                         "status": "updated",
                         "sha256": payload_sha,
                         "bytes": len(payload),
                         "target": target,
+                        "fetched_at": int(time.time()),
                     }
+                    if fid in pending_cache:
+                        feed_records[fid]["entries"] = len(pending_cache[fid][0])
                 except FeedUpdateError as exc:
                     # One unreachable or invalid feed must not block the others (database.clamav.net,
                     # for example, answers 403 to anything that is not freshclam). Its artifacts stay out
@@ -1611,7 +1667,16 @@ class FeedUpdater:
                     LOGGER.warning("Feed %s skipped: %s", fid, msg)
                     result.failed_feeds.append(fid)
                     result.errors.append(f"{fid}: {msg}")
-                    feed_records[fid] = {"status": "failed", "target": target, "error": msg[:200]}
+                    kept = cache.fresh(feed) if target in CACHED_TARGETS else None
+                    if kept is not None:
+                        # The merged lists are rebuilt every run; without this the feed's entries
+                        # would vanish until it recovers.
+                        CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(kept["entries"])
+                        feed_records[fid] = {"status": "stale_cached", "target": target, "error": msg[:200],
+                                             "entries": len(kept["entries"]), "age_sec": kept["age_sec"],
+                                             "fetched_at": int(kept.get("fetched_at", 0) or 0)}
+                    else:
+                        feed_records[fid] = {"status": "failed", "target": target, "error": msg[:200]}
                     continue
 
             if result.failed_feeds and not any(r.get("status") == "updated" for r in feed_records.values()):
@@ -1697,6 +1762,7 @@ class FeedUpdater:
                 "updated_at_utc": datetime.now(timezone.utc).isoformat(),
                 "active_feed_count": active_updated,
                 "stripped_protected_cidrs": result.stripped_protected_cidrs,
+                "guarded_domains": result.guarded_domains,
                 "ip_cidr_count": len(set(ip_entries)),
                 "suricata_rule_count": len(suricata_rules),
                 "sha256_hash_count": len(set(sha256_hashes)),
@@ -1732,6 +1798,11 @@ class FeedUpdater:
             if has_pf:
                 # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
                 metadata["feed_table_reload"] = self.enforcer_notifier()
+            for cached_id, (entries, kind) in pending_cache.items():
+                try:
+                    cache.store(cached_id, entries, kind)
+                except OSError as exc:
+                    LOGGER.warning("Could not keep a last good copy of %s: %s", cached_id, exc)
             result.ok = True
             result.updated_feeds = active_updated
             result.metadata = metadata
@@ -1851,6 +1922,27 @@ def _refresh_dns_blocking(config_path: Path, feeds_dir: Path) -> dict[str, Any]:
     return dns_blocklist.apply(cfg, feed_path=feeds_dir / "karamazov-domains.txt")
 
 
+def _refresh_dnsmasq_blocking(config_path: Path, feeds_dir: Path, out: str = "") -> dict[str, Any]:
+    """OpenWrt: rebuild the dnsmasq block list (dnsmasq_blocklist.py ships with the OpenWrt package)."""
+    try:
+        import dnsmasq_blocklist  # noqa: PLC0415
+    except ImportError as exc:
+        return {"ok": False, "error": f"dnsmasq_blocklist unavailable: {exc}"}
+    cfg = dns_blocklist_config(config_path)
+    kwargs: dict[str, Any] = {"feed_path": feeds_dir / "karamazov-domains.txt"}
+    if out:
+        kwargs["out_path"] = Path(out)
+    return dnsmasq_blocklist.apply(cfg, **kwargs)
+
+
+def dns_blocklist_config(config_path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Karamazov NGFW threat feed updater")
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -1864,7 +1956,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-opt-in", action="store_true")
     parser.add_argument("--reload", action="store_true")
     parser.add_argument("--rollback", action="store_true")
+    parser.add_argument("--firewall", choices=("pf", "nft"), default="pf")
+    parser.add_argument("--targets", default="", help="comma separated feed targets to keep (default: all)")
+    parser.add_argument("--ca-bundle", default=str(DEFAULT_CA_BUNDLE))
+    parser.add_argument("--dns-backend", choices=("unbound", "dnsmasq"), default="unbound")
+    parser.add_argument("--dns-out", default="", help="dnsmasq: file to write (default: its conf-dir)")
     args = parser.parse_args(argv)
+    targets = {t.strip() for t in args.targets.split(",") if t.strip()} or None
 
     updater = FeedUpdater(
         manifest_path=args.manifest,
@@ -1874,12 +1972,20 @@ def main(argv: list[str] | None = None) -> int:
         suricata_rules_dir=args.rules_dir,
         protected_nets_path=args.protected_nets,
         custom_yara_path=args.custom_yara,
+        ca_bundle=args.ca_bundle,
+        firewall=args.firewall,
     )
+
+    def _dns() -> dict[str, Any]:
+        if args.dns_backend == "dnsmasq":
+            return _refresh_dnsmasq_blocking(Path(args.config), Path(args.feeds_dir), args.dns_out)
+        return _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir))
+
     if args.rollback:
         restored = updater.rollback_feeds()
         out: dict[str, Any] = {"ok": bool(restored), "restored": restored}
         if restored and args.config:
-            out["dns"] = _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir))
+            out["dns"] = _dns()
         print(json.dumps(out))
         return 0 if restored else 1
 
@@ -1889,8 +1995,9 @@ def main(argv: list[str] | None = None) -> int:
         disabled_feeds=disabled_feeds,
         reload_suricata=args.reload,
         custom_feeds=load_custom_feeds(Path(args.config)) if args.config else [],
+        targets=targets,
     )
-    dns_res = _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir)) if args.config and res.ok else None
+    dns_res = _dns() if args.config and res.ok else None
     print(
         json.dumps(
             {

@@ -296,7 +296,7 @@ cp "${REPO_ROOT}/daemon/karamazov-enforcer/karamazov_enforcer.py" \
 chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov_enforcer.py"
 
 if [[ "${WITH_HEUR}" == "1" ]]; then
-for mod in detectors.py engine.py responder.py zones.py intel.py; do
+for mod in detectors.py engine.py responder.py zones.py intel.py sources.py; do
   cp "${REPO_ROOT}/daemon/karamazov-heuristics/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
@@ -318,7 +318,7 @@ chmod 0755 \
   "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/icap_server.py"
 fi
 
-for mod in model_manager.py train_karamazov_ml.py; do
+for mod in model_manager.py train_karamazov_ml.py live_model.py; do
   cp "${REPO_ROOT}/daemon/karamazov-ml/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/${mod}"
@@ -364,9 +364,19 @@ if [[ "${WITH_HEUR}" == "1" ]]; then COMPONENTS_JSON="${COMPONENTS_JSON}\"heuris
 if [[ "${WITH_AV}" == "1" ]]; then COMPONENTS_JSON="${COMPONENTS_JSON}\"av\", "; fi
 COMPONENTS_JSON="${COMPONENTS_JSON%, }"
 NDPI_JSON=false
-if [[ "${HAVE_NDPI}" == "1" ]]; then NDPI_JSON=true; fi
-printf '{"version": "%s", "variant": "%s", "components": [%s], "cpu": "%s", "ndpi": %s}\n' \
-  "${PLUGIN_VERSION}" "${VARIANT:-full}" "${COMPONENTS_JSON}" "${CPU_PROFILE}" "${NDPI_JSON}" \
+# Packet capture (libpcap) is only compiled in together with nDPI; without it karamazov-dpid idles.
+CAPTURE_JSON=false
+if [[ "${HAVE_NDPI}" == "1" ]]; then NDPI_JSON=true; CAPTURE_JSON=true; fi
+if [[ "${WITH_DPI}" != "1" ]]; then CAPTURE_JSON=false; fi
+# The flags actually used: after the compiler probe's fallback, or as passed in for prebuilt binaries.
+USED_CFLAGS="${EFFECTIVE_OPT:-${OPT_FLAGS}}"
+if [[ "${SKIP_C_BUILD}" == "1" ]]; then USED_CFLAGS="none"; fi
+SOURCE_REVISION="${SOURCE_REVISION:-$(git -C "${REPO_ROOT}" rev-parse HEAD 2>/dev/null || echo unknown)}"
+if [[ ! "${SOURCE_REVISION}" =~ ^([0-9a-f]{40}|unknown)$ ]]; then SOURCE_REVISION="unknown"; fi
+USED_CFLAGS="${USED_CFLAGS//\"/}"
+printf '{"version": "%s", "variant": "%s", "components": [%s], "cpu": "%s", "cflags": "%s", "ndpi": %s, "capture": %s, "source_revision": "%s"}\n' \
+  "${PLUGIN_VERSION}" "${VARIANT:-full}" "${COMPONENTS_JSON}" "${CPU_PROFILE}" "${USED_CFLAGS}" "${NDPI_JSON}" \
+  "${CAPTURE_JSON}" "${SOURCE_REVISION}" \
   > "${STAGE_DIR}/usr/local/share/karamazov/build.json"
 chmod 0644 "${STAGE_DIR}/usr/local/share/karamazov/build.json"
 

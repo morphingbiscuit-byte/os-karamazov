@@ -1,0 +1,199 @@
+#!/bin/sh /etc/rc.common
+# Karamazov: behaviour-based threat detection and blocking for OpenWrt.
+
+START=95
+STOP=10
+USE_PROCD=1
+EXTRA_COMMANDS="save_state"
+EXTRA_HELP="	save_state	Copy active bans from RAM to flash"
+
+PY=/usr/bin/python3
+LIB=/usr/libexec/karamazov
+RUN_ETC=/var/etc/karamazov
+STATE=/etc/karamazov/state
+RUNTIME_BANS=/var/db/karamazov/enforcer/bans.json
+SVC_USER=karamazov
+CRON_TAG="# karamazov"
+
+log() {
+	logger -t karamazov "$*"
+}
+
+prepare_dirs() {
+	mkdir -p /var/run/karamazov /var/db/karamazov/feeds /var/db/karamazov/custom \
+		/var/db/karamazov/staging /var/db/karamazov/enforcer "$RUN_ETC" "$STATE/models"
+	# Models and the learning sample live on flash; findings and feeds live in RAM.
+	[ -f "$STATE/models/factory-default.karamazovml" ] || \
+		cp /usr/share/karamazov/factory-default.karamazovml "$STATE/models/"
+	[ -f "$STATE/models/active.karamazovml" ] || \
+		cp "$STATE/models/factory-default.karamazovml" "$STATE/models/active.karamazovml"
+	# Bans are written often, so they are kept in RAM and copied to flash hourly and at stop.
+	[ -f "$RUNTIME_BANS" ] || { [ -f "$STATE/bans.json" ] && cp "$STATE/bans.json" "$RUNTIME_BANS"; }
+	chown -R "$SVC_USER:$SVC_USER" /var/run/karamazov /var/db/karamazov "$STATE/models" "$RUN_ETC"
+	chmod 0750 /var/run/karamazov "$RUN_ETC"
+}
+
+save_state() {
+	[ -f "$RUNTIME_BANS" ] || return 0
+	mkdir -p "$STATE"
+	cmp -s "$RUNTIME_BANS" "$STATE/bans.json" || cp "$RUNTIME_BANS" "$STATE/bans.json"
+}
+
+update_cron() {
+	local hours="$1" want=""
+	[ -n "$hours" ] && want=1
+	touch /etc/crontabs/root
+	grep -v "$CRON_TAG" /etc/crontabs/root > /tmp/karamazov.cron.$$
+	if [ -n "$want" ]; then
+		cat >> /tmp/karamazov.cron.$$ <<-EOF
+		11 */$hours * * * /usr/sbin/karamazov update-feeds >/dev/null 2>&1 $CRON_TAG
+		17 3 * * * /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
+		41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
+		EOF
+	fi
+	if ! cmp -s /tmp/karamazov.cron.$$ /etc/crontabs/root; then
+		cat /tmp/karamazov.cron.$$ > /etc/crontabs/root
+		/etc/init.d/cron reload 2>/dev/null
+	fi
+	rm -f /tmp/karamazov.cron.$$
+}
+
+# dnsmasq block list: written by the feed updater; applied (or removed) here when settings change.
+apply_dns() {
+	"$PY" "$LIB/scripts/dnsmasq_blocklist.py" --config "$RUN_ETC/karamazov.json" >/dev/null 2>&1 || \
+		log "DNS blocking: dnsmasq rejected the list, previous list kept"
+}
+
+remove_dns() {
+	ls /tmp/dnsmasq*.d/karamazov-dnsbl.conf >/dev/null 2>&1 || return 0
+	rm -f /tmp/dnsmasq*.d/karamazov-dnsbl.conf
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+load_table() {
+	if nft list table inet karamazov >/dev/null 2>&1; then
+		# Keep the ban and feed sets: refresh only the addresses that must never be blocked.
+		nft -f "$RUN_ETC/protect-update.nft"
+	else
+		nft -f "$RUN_ETC/karamazov.nft"
+	fi
+}
+
+start_service() {
+	local enabled flow dns dpi dpi_if hours
+	config_load karamazov
+	config_get_bool enabled main enabled 0
+	if [ "$enabled" != 1 ]; then
+		nft delete table inet karamazov 2>/dev/null
+		remove_dns
+		update_cron ""
+		return 0
+	fi
+	config_get_bool flow main flow_events 1
+	config_get_bool dns main dns_events 0
+	config_get_bool dpi main dpi 0
+	config_get dpi_if main dpi_interface br-lan
+	config_get hours main feeds_interval_hours 12
+	case "$hours" in ''|*[!0-9]*) hours=12 ;; esac
+	[ "$hours" -lt 1 ] && hours=1
+	[ "$hours" -gt 23 ] && hours=23
+
+	prepare_dirs
+	if ! "$PY" "$LIB/karamazov_openwrt.py" render >/dev/null; then
+		log "could not write configuration; not starting"
+		return 1
+	fi
+	if ! load_table; then
+		log "nftables rejected the karamazov table; not starting"
+		return 1
+	fi
+	apply_dns
+
+	# The enforcer edits nftables sets and conntrack, so it runs as root. It accepts only
+	# validated addresses over a socket that the karamazov group alone can open.
+	procd_open_instance enforcer
+	procd_set_param command "$PY" "$LIB/enforcer/karamazov_enforcer.py" --backend nft \
+		--protected-nets "$RUN_ETC/protected-nets.conf" --state "$RUNTIME_BANS"
+	procd_set_param env KARAMAZOV_GROUP="$SVC_USER" KARAMAZOV_ETC_DIR="$RUN_ETC"
+	procd_set_param no_new_privs 1
+	procd_set_param respawn 3600 5 5
+	procd_set_param stderr 1
+	procd_close_instance
+
+	# The behaviour engine reads network-derived text (names, fingerprints), so it runs
+	# unprivileged.
+	procd_open_instance heuristics
+	procd_set_param command "$PY" "$LIB/heuristics/engine.py" --config "$RUN_ETC/heuristics.json"
+	procd_set_param env KARAMAZOV_ETC_DIR="$RUN_ETC" KARAMAZOV_LIBEXEC_DIR="$LIB"
+	procd_set_param user "$SVC_USER"
+	procd_set_param group "$SVC_USER"
+	procd_set_param no_new_privs 1
+	procd_set_param respawn 3600 5 5
+	procd_set_param stderr 1
+	procd_close_instance
+
+	if [ "$flow" = 1 ] || [ "$dns" = 1 ]; then
+		local args=""
+		if [ "$flow" = 1 ]; then
+			args="--conntrack"
+			# Byte counts per connection (exfiltration checks) need conntrack accounting.
+			sysctl -q -w net.netfilter.nf_conntrack_acct=1 2>/dev/null
+			sysctl -q -w net.netfilter.nf_conntrack_timestamp=1 2>/dev/null
+		fi
+		if [ "$dns" = 1 ]; then
+			args="$args --dnsmasq"
+			[ "$(uci -q get dhcp.@dnsmasq[0].logqueries)" = 1 ] || \
+				log "dns_events is on but dnsmasq is not logging queries (DHCP and DNS > Log queries)"
+		fi
+		procd_open_instance collect
+		procd_set_param command "$PY" "$LIB/heuristics/sources.py" $args \
+			--forward /var/run/karamazov/eve.sock
+		procd_set_param no_new_privs 1
+		procd_set_param respawn 3600 5 5
+		procd_set_param stderr 1
+		procd_close_instance
+	fi
+
+	if [ "$dpi" = 1 ]; then
+		if [ -x /usr/sbin/karamazov-dpid ]; then
+			# Opens the capture as root, then drops to the karamazov user.
+			procd_open_instance dpid
+			procd_set_param command /usr/sbin/karamazov-dpid -i "$dpi_if" -u "$SVC_USER" -p /etc/karamazov/dpi-policy.conf \
+				-e /var/run/karamazov/enforcer.sock -t /var/run/karamazov/dpi.sock
+			procd_set_param respawn 3600 5 5
+			procd_set_param stderr 1
+			procd_close_instance
+		else
+			log "dpi is on but karamazov-dpid is not installed"
+		fi
+	fi
+
+	# First feed download after boot, once the network is up.
+	if [ ! -s /var/db/karamazov/feeds/karamazov-blocklist.txt ]; then
+		procd_open_instance feeds
+		procd_set_param command /bin/sh -c "sleep 60; exec /usr/sbin/karamazov update-feeds"
+		procd_set_param stderr 1
+		procd_close_instance
+	fi
+	update_cron "$hours"
+}
+
+stop_service() {
+	save_state
+}
+
+service_stopped() {
+	# Stopped means not blocking: remove the table and the DNS list (enabled or not).
+	nft delete table inet karamazov 2>/dev/null
+	remove_dns
+}
+
+reload_service() {
+	start
+}
+
+service_triggers() {
+	procd_add_reload_trigger "karamazov"
+	# A new WAN lease can bring new DNS servers or a new gateway: protect them too.
+	procd_add_raw_trigger "interface.*.up" 3000 /etc/init.d/karamazov reload
+}

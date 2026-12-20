@@ -14,6 +14,8 @@ import glob
 import ipaddress
 import json
 import os
+import stat
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -30,12 +32,19 @@ DEFAULT_PATHS = {
     "dnsbl": "/usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf",
     "unbound_pid": "/var/run/unbound.pid",
     "build": "/usr/local/share/karamazov/build.json",
+    "dpi_stats": "/var/run/karamazov/dpi-stats.json",
+    "dns_pending": "/var/db/karamazov/dns-reload.pending",
     "ndpi_glob": "/usr/local/lib/libndpi.so*",
+    "model_dir": "/var/db/karamazov/models",
 }
 
 BASE_PROTECTED = {"127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"}
 FEED_STALE_SEC = 48 * 3600
 EVE_STALE_SEC = 15 * 60
+# karamazov-dpid rewrites dpi-stats.json every 5 seconds while it runs.
+DPI_HEARTBEAT_STALE_SEC = 60
+# Share of packets the kernel dropped before dpid read them that is worth telling the user about.
+DPI_DROP_WARN_SHARE = 0.01
 LOCAL_CLAMAV_MB = 1400
 SURICATA_MB = 1800
 
@@ -101,6 +110,37 @@ def _pid_alive(pid_file: Path) -> bool:
         return False
 
 
+def _ctl():
+    """karamazovctl, imported on demand: the setup check shares its service and build predicates."""
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import karamazovctl  # noqa: PLC0415
+
+    return karamazovctl
+
+
+def _enforcer_ping(sock: Path) -> dict[str, Any]:
+    return _ctl()._send_enforcer_ipc(sock, {"action": "ping"})
+
+
+def _karamazov_rss_mb() -> int | None:
+    """Resident memory of the running Karamazov daemons, from ps (FreeBSD and Linux)."""
+    import subprocess  # noqa: PLC0415
+
+    try:
+        out = subprocess.run(["ps", "-ax", "-o", "rss=", "-o", "command="], capture_output=True,
+                             text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    total_kb = 0
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit() and "karamazov" in parts[1] and "health.py" not in parts[1]:
+            total_kb += int(parts[0])
+    return total_kb // 1024
+
+
 def _physical_mb() -> int | None:
     try:
         return int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024))
@@ -129,7 +169,9 @@ def _user_protected_entries(path: Path) -> int:
 
 
 def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
-               physical_mb: Callable[[], int | None] = _physical_mb) -> dict[str, Any]:
+               physical_mb: Callable[[], int | None] = _physical_mb,
+               enforcer_ping: Callable[[Path], dict[str, Any]] = _enforcer_ping,
+               karamazov_rss_mb: Callable[[], int | None] = _karamazov_rss_mb) -> dict[str, Any]:
     p = {k: Path(v) for k, v in {**DEFAULT_PATHS, **(paths or {})}.items() if k != "ndpi_glob"}
     ndpi_glob = (paths or {}).get("ndpi_glob", DEFAULT_PATHS["ndpi_glob"])
     ts = time.time() if now is None else now
@@ -196,13 +238,30 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         rep.add("feeds", "Threat feeds", "warn", f"Feeds were last updated {_hours(age)} ago.",
                 "Policy & Rollback: choose Update now and check that automatic updates are on.")
     else:
-        rep.add("feeds", "Threat feeds", "ok",
-                f"{_count_lines(blocklist)} blocked addresses, updated {_hours(age)} ago.")
+        records = _load_json(p["feeds_dir"] / "feeds_metadata.json").get("feeds", {})
+        records = records if isinstance(records, dict) else {}
+        stale = sorted(k for k, v in records.items() if isinstance(v, dict) and v.get("status") == "stale_cached")
+        failed = sorted(k for k, v in records.items() if isinstance(v, dict) and v.get("status") == "failed")
+        base = f"{_count_lines(blocklist)} blocked addresses, updated {_hours(age)} ago."
+        if stale or failed:
+            parts = []
+            if stale:
+                parts.append("using the last good copy of " + ", ".join(stale[:6]))
+            if failed:
+                parts.append("not available: " + ", ".join(failed[:6]))
+            rep.add("feeds", "Threat feeds", "warn", base + " Some feeds did not update: " + "; ".join(parts) + ".",
+                    "Policy & Rollback, Feed status: hover a state for the reason. A feed that keeps failing can be turned off.")
+        else:
+            rep.add("feeds", "Threat feeds", "ok", base)
 
     # 6. DNS blocking.
     dns = cfg.get("dns", {}) if isinstance(cfg.get("dns"), dict) else {}
     dns_setting = dns.get("blocking", "off")
-    if dns_setting in ("custom", "all"):
+    if p["dns_pending"].is_file() and dns_setting in ("custom", "all"):
+        rep.add("dns", "DNS blocking", "warn",
+                "The last Unbound reload failed, so the resolver may still use the previous block list.",
+                "Dashboard: choose Apply to retry. If it fails again, check Services > Unbound DNS and its log.")
+    elif dns_setting in ("custom", "all"):
         if not (enabled and mode == "enforce"):
             rep.add("dns", "DNS blocking", "info", "Set, but it only takes effect in Enforce mode.")
         elif not p["dnsbl"].is_file():
@@ -236,11 +295,16 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         else:
             rep.add("eve", "Suricata events", "ok", "Suricata is writing events.")
 
-    # 8. Application detection prerequisites.
+    # 8. Application detection: built with capture, library present, interface chosen, daemon alive.
     if enabled and modules.get("dpi", True):
+        capture = _ctl().build_has_capture(p["build"])
         if "dpi" not in built:
             rep.add("dpi", "Application detection", "info", "This package was built without it (lite).",
                     "Install the full package if you need it, or switch the module off.")
+        elif not capture:
+            rep.add("dpi", "Application detection", "warn",
+                    "This build has no packet capture (it was built without nDPI), so application detection cannot run.",
+                    "Install the full release package, which is built with nDPI, or switch the module off.")
         elif not glob.glob(ndpi_glob):
             rep.add("dpi", "Application detection", "warn", "The ndpi library is not installed.",
                     "Run pkg install ndpi as root, or switch the module off on the Dashboard.")
@@ -252,33 +316,109 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
                         iface = line.split("=", 1)[1].strip()
             except OSError:
                 pass
+            stats_age = _age(p["dpi_stats"], ts)
+            stats = _load_json(p["dpi_stats"])
             if not iface:
                 rep.add("dpi", "Application detection", "warn", "No interface is chosen, so it stays idle.",
                         "Inspection: pick the DPI interface.")
+            elif stats_age is None or stats_age > DPI_HEARTBEAT_STALE_SEC:
+                rep.add("dpi", "Application detection", "warn",
+                        f"Set to watch {iface}, but karamazov-dpid is not reporting (no recent heartbeat).",
+                        "Dashboard: choose Apply, or Start karamazov_dpid, then check System > Log Files.")
+            elif stats.get("capture") is False:
+                rep.add("dpi", "Application detection", "warn",
+                        f"karamazov-dpid is running on {iface} but without packet capture.",
+                        "Install the full release package, which is built with nDPI.")
             else:
-                rep.add("dpi", "Application detection", "ok", f"Watching {iface}.")
+                packets = int(stats.get("packets_total", 0) or 0)
+                dropped = int(stats.get("kernel_dropped", 0) or 0)
+                share = dropped / float(packets + dropped) if packets + dropped else 0.0
+                if share > DPI_DROP_WARN_SHARE:
+                    rep.add("dpi", "Application detection", "warn",
+                            f"Watching {iface}, but {share:.1%} of packets were dropped before inspection "
+                            f"({dropped} of {packets + dropped}).",
+                            "The firewall is too busy for full inspection on this interface: narrow the zones that "
+                            "use application detection, or move it to a less busy interface.")
+                else:
+                    rep.add("dpi", "Application detection", "ok", f"Watching {iface}; {packets} packets seen.")
 
-    # 9. Enforcer.
+    # 9. Enforcer: the socket must exist, be a socket, and answer a ping.
     if enabled:
-        if p["enforcer_sock"].exists():
-            rep.add("enforcer", "Enforcer", "ok", "Running; bans and table updates can be applied.")
-        else:
+        sock = p["enforcer_sock"]
+        try:
+            is_sock = stat.S_ISSOCK(sock.stat().st_mode)
+        except OSError:
+            is_sock = None
+        if is_sock is None:
             rep.add("enforcer", "Enforcer", "fail", "The enforcer is not running, so no ban can be applied.",
                     "Dashboard: choose Apply, or Start for karamazov_enforcer, and check System > Log Files.")
-
-    # 10. Memory.
-    total = physical_mb()
-    if total:
-        need = int(general.get("memoryCapMb", 4096)) + SURICATA_MB
-        inspection = cfg.get("inspection", {}) if isinstance(cfg.get("inspection"), dict) else {}
-        if modules.get("antivirus", True) and "av" in built and inspection.get("clamdMode", "local") == "local":
-            need += LOCAL_CLAMAV_MB
-        if total < need:
-            rep.add("memory", "Memory", "warn",
-                    f"About {need} MiB is planned (Karamazov's budget, Suricata and local ClamAV) on {total} MiB of RAM.",
-                    "Lower the memory budget, use a remote ClamAV, switch off modules you do not need, or install the lite package.")
+        elif not is_sock:
+            rep.add("enforcer", "Enforcer", "fail", f"{sock} is not a socket, so the enforcer cannot be reached.",
+                    "Stop karamazov_enforcer, remove that file, then Start it again.")
         else:
-            rep.add("memory", "Memory", "ok", f"{total} MiB of RAM for about {need} MiB planned.")
+            reply = enforcer_ping(sock)
+            if reply.get("ok") and reply.get("status") == "pong":
+                rep.add("enforcer", "Enforcer", "ok",
+                        f"Running and answering; {int(reply.get('active_bans', 0) or 0)} active bans.")
+            else:
+                rep.add("enforcer", "Enforcer", "fail",
+                        "The enforcer's socket exists but it is not answering, so bans cannot be applied.",
+                        "Dashboard: Restart karamazov_enforcer, then check System > Log Files.")
+
+    # 10. Anomaly model: which one is live, is it calibrated for this network, is it learning.
+    model_file = p["model_dir"] / "active.karamazovml"
+    try:
+        with model_file.open("rb") as fh:
+            header = fh.read(80)
+        sha = header[48:80].hex() if len(header) == 80 and header[:4] == b"AGML" else ""
+    except OSError:
+        sha = ""
+    learning = general.get("mlSelfLearning") is True
+    if not sha:
+        rep.add("ml", "Anomaly model", "warn", "No valid model is installed, so unusual traffic and files are not scored.",
+                "Settings: Machine learning, Roll back to factory default.")
+    else:
+        calibrated = sha in _load_json(p["model_dir"] / "calibration.json")
+        state = _load_json(p["model_dir"] / "self-learn.json")
+        last = state.get("last_result", {}) if isinstance(state.get("last_result"), dict) else {}
+        reservoir = _load_json(p["model_dir"] / "flow-reservoir.json")
+        samples = len(reservoir.get("vectors", [])) if isinstance(reservoir.get("vectors"), list) else 0
+        if calibrated:
+            detail = "Learned from this network's traffic; unusual flows are judged against it."
+        else:
+            detail = "Factory model: it scores files, and only very unusual flows (it has not seen this network)."
+        if learning:
+            if last.get("status") == "rejected":
+                detail += " The last learning attempt was not used: " + str(last.get("reason", ""))[:120]
+            elif not calibrated:
+                detail += f" Self-learning is collecting: {samples} of about 2000 flows so far, over at least a day."
+        status = "ok" if (calibrated or not learning) else "info"
+        rep.add("ml", "Anomaly model", status, detail,
+                "" if learning else "Optional: Settings, Machine learning, turn on self-learning.")
+
+    # 11. Memory. The budget is a sizing estimate, not an enforced limit: compare it with the RAM
+    # and with what the daemons really use.
+    total = physical_mb()
+    budget = int(general.get("memoryCapMb", 4096))
+    avd_on = enabled and modules.get("antivirus", True) is not False and "av" in built
+    clamav_local = _ctl().local_clamav_wanted(cfg, avd_on)
+    need = budget + SURICATA_MB + (LOCAL_CLAMAV_MB if clamav_local else 0)
+    used = karamazov_rss_mb() if enabled else None
+    parts = "Karamazov's estimate, Suricata" + (" and local ClamAV" if clamav_local else "")
+    if total and total < need:
+        rep.add("memory", "Memory", "warn",
+                f"About {need} MiB is estimated ({parts}) on {total} MiB of RAM.",
+                "Lower the memory estimate, use a remote ClamAV or switch its stage off, switch off modules you "
+                "do not need, or install the lite package.")
+    elif used is not None and used > budget:
+        rep.add("memory", "Memory", "warn",
+                f"Karamazov's daemons use {used} MiB, more than the {budget} MiB estimate.",
+                "Raise the estimate to match, or switch off modules you do not need. The estimate is not enforced.")
+    elif total:
+        detail = f"{total} MiB of RAM for about {need} MiB estimated ({parts})."
+        if used is not None:
+            detail += f" The daemons use {used} MiB now."
+        rep.add("memory", "Memory", "ok", detail)
 
     return rep.as_dict()
 

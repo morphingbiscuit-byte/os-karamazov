@@ -1,0 +1,29 @@
+{
+	"admin/services/karamazov": {
+		"title": "Karamazov",
+		"order": 60,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-karamazov" ],
+			"uci": { "karamazov": true }
+		}
+	},
+	"admin/services/karamazov/overview": {
+		"title": "Overview",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "karamazov/overview"
+		}
+	},
+	"admin/services/karamazov/settings": {
+		"title": "Settings",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "karamazov/settings"
+		}
+	}
+}

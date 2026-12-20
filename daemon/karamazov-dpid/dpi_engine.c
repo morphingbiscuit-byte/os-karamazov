@@ -19,6 +19,20 @@
 #endif
 #endif /* HAVE_NDPI */
 
+#ifdef HAVE_NDPI
+/* nDPI 5.0 (OpenWrt 25.12) and later keep master/app protocols in a nested struct and have
+ * JA4; nDPI 4.8 (OpenWrt 23.05 and 24.10) has neither. */
+#if defined(NDPI_MAJOR) && NDPI_MAJOR >= 5
+#define KARAMAZOV_NDPI_V5 1
+#define KZ_MASTER_PROTO(p) ((p).proto.master_protocol)
+#define KZ_APP_PROTO(p) ((p).proto.app_protocol)
+#else
+#define KARAMAZOV_NDPI_V5 0
+#define KZ_MASTER_PROTO(p) ((p).master_protocol)
+#define KZ_APP_PROTO(p) ((p).app_protocol)
+#endif
+#endif
+
 /*
  * Precomputed 256-entry log2(1 + i/256) LUT for fast branch-light Shannon
  * entropy calculation without per-byte log2() calls.
@@ -161,17 +175,21 @@ dpi_engine_t *dpi_engine_create(void) {
         return NULL;
     }
 
-#if defined(NDPI_MAJOR) && NDPI_MAJOR >= 5
-    /* nDPI 5+ takes a global context and a license type (OPNsense 26.7 ships 6.0). */
+    /* Three init signatures: 4.x takes prefs, 5.0 a global context, later releases add a
+     * licence type. The Makefile probes for the licence form (KARAMAZOV_NDPI_LICENSE_ARG). */
+#if defined(KARAMAZOV_NDPI_LICENSE_ARG) && KARAMAZOV_NDPI_LICENSE_ARG
     eng->ndpi = ndpi_init_detection_module(NULL, NDPI_LICENSE_NOT_FOR_PROFIT_LGPL);
-#else
+#elif KARAMAZOV_NDPI_V5
     eng->ndpi = ndpi_init_detection_module(NULL);
+#else
+    eng->ndpi = ndpi_init_detection_module(ndpi_no_prefs);
 #endif
     if (eng->ndpi == NULL) {
         free(eng);
         return NULL;
     }
 
+#if KARAMAZOV_NDPI_V5
     if (ndpi_set_config(eng->ndpi, "tls", "metadata.ja4c_fingerprint", "enable") !=
         NDPI_CFG_OK) {
         ndpi_exit_detection_module(eng->ndpi);
@@ -185,12 +203,17 @@ dpi_engine_t *dpi_engine_create(void) {
         free(eng);
         return NULL;
     }
+#endif
 
+#if KARAMAZOV_NDPI_V5
     if (ndpi_finalize_initialization(eng->ndpi) != 0) {
         ndpi_exit_detection_module(eng->ndpi);
         free(eng);
         return NULL;
     }
+#else
+    ndpi_finalize_initialization(eng->ndpi); /* returns void before nDPI 5 */
+#endif
 
     eng->flow_struct_size = ndpi_detection_get_sizeof_ndpi_flow_struct();
     if (eng->flow_struct_size == 0u) {
@@ -261,8 +284,8 @@ int dpi_engine_inspect(dpi_engine_t *eng,
         now_ms,
         NULL);
 
-    out->master_proto = proto.proto.master_protocol;
-    out->app_proto = proto.proto.app_protocol;
+    out->master_proto = KZ_MASTER_PROTO(proto);
+    out->app_proto = KZ_APP_PROTO(proto);
 
     pname = ndpi_get_proto_name(
         eng->ndpi,
@@ -280,11 +303,13 @@ int dpi_engine_inspect(dpi_engine_t *eng,
                            sizeof(nflow->host_server_name));
     }
 
+#if KARAMAZOV_NDPI_V5
     if (nflow->protos.tls_quic.ja4_client[0] != '\0') {
         copy_sanitized_str(out->ja4, sizeof(out->ja4),
                            nflow->protos.tls_quic.ja4_client,
                            sizeof(nflow->protos.tls_quic.ja4_client));
     }
+#endif
 
     out->risk_bitmap = (uint64_t)nflow->risk;
     out->risk_score = ndpi_risk2score(nflow->risk, &cli_score, &srv_score);

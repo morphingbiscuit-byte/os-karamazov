@@ -161,7 +161,7 @@ class _CountingDB:
         self.size_checks = 0
         self.inserts = 0
 
-    def insert_finding(self, _finding, action: str = "alert") -> int:
+    def insert_finding(self, _finding, action: str = "alert", enforced: bool | None = None) -> int:
         self.inserts += 1
         return self.inserts
 
@@ -278,24 +278,40 @@ class TestB1PackageDependenciesAgree(unittest.TestCase):
 
 class TestC1C2WorkflowIsPinnedAndStrict(unittest.TestCase):
     def setUp(self) -> None:
-        self.ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        wf = REPO_ROOT / ".github" / "workflows"
+        self.files = {p.name: p.read_text(encoding="utf-8") for p in sorted(wf.glob("*.yml"))}
+        self.ci = self.files["ci.yml"]
 
     def test_every_action_is_pinned_to_a_full_commit(self) -> None:
-        uses = re.findall(r"^\s*-?\s*uses:\s*(\S+)", self.ci, re.M)
-        self.assertTrue(uses)
-        for ref in uses:
-            self.assertRegex(ref, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$", f"unpinned action {ref}")
+        seen = 0
+        for name, text in self.files.items():
+            for ref in re.findall(r"^\s*-?\s*uses:\s*(\S+)", text, re.M):
+                seen += 1
+                if ref.startswith("./.github/workflows/"):
+                    self.assertTrue((REPO_ROOT / ref).is_file(), f"{name}: missing local workflow {ref}")
+                    continue
+                self.assertRegex(ref, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$", f"{name}: unpinned action {ref}")
+        self.assertTrue(seen)
 
     def test_checkout_does_not_persist_credentials(self) -> None:
-        self.assertTrue(re.search(r"persist-credentials:\s*false", self.ci), "checkout persists credentials")
+        for name, text in self.files.items():
+            for _ in re.findall(r"uses:\s*actions/checkout@", text):
+                self.assertTrue(re.search(r"persist-credentials:\s*false", text), f"{name}: checkout persists credentials")
 
     def test_no_test_family_can_be_skipped_silently(self) -> None:
-        self.assertFalse("skipping" in self.ci.lower(), "ci.yml still has a skipping fallback")
-        self.assertFalse(re.search(r"if \[ -f tests/|if ls tests/", self.ci), "ci.yml still guards a test family")
+        for name, text in self.files.items():
+            self.assertFalse("skipping" in text.lower(), f"{name} still has a skipping fallback")
+            self.assertFalse(re.search(r"if \[ -f tests/|if ls tests/", text), f"{name} still guards a test family")
 
     def test_python_step_rejects_zero_tests_and_skips(self) -> None:
-        self.assertTrue("skipped=" in self.ci, "ci.yml does not reject skipped tests")
-        self.assertTrue("Ran 0 tests" in self.ci, "ci.yml does not reject zero discovered tests")
+        # The rejection lives in run_all.check_unittest (exercised by test_ci_gate); the workflows
+        # must run it in strict mode under bash so pipefail is on.
+        tests_wf = self.files["tests.yml"]
+        self.assertIn("run_all.py --strict", tests_wf)
+        self.assertIn("shell: bash", tests_wf)
+        runner = (REPO_ROOT / "tests" / "run_all.py").read_text(encoding="utf-8")
+        self.assertIn("skipped=", runner)
+        self.assertIn("Ran (", runner)
 
 
 if __name__ == "__main__":
