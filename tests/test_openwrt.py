@@ -598,6 +598,14 @@ class TestPackageFiles(unittest.TestCase):
         self.assertIn('procd_set_param user "$SVC_USER"', heur)
         self.assertIn("SVC_USER=karamazov", text)
         self.assertIn("no_new_privs", text)
+        # Stopped or switched off means not blocking: firewall table and DNS list both go.
+        stopped = text.split("service_stopped() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("nft delete table inet karamazov", stopped)
+        self.assertIn("remove_dns", stopped)
+        self.assertIn("apply_dns", text.split("start_service() {", 1)[1])
+        prerm = (PKG / "Makefile").read_text(encoding="utf-8").split("define Package/karamazov/prerm", 1)[1]
+        self.assertIn("karamazov-dnsbl.conf", prerm)
+        self.assertIn("nft delete table inet karamazov", prerm)
 
     def test_rpcd_plugin_validates_inputs(self) -> None:
         text = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")

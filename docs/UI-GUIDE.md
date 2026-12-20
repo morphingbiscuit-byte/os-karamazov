@@ -75,3 +75,9 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Level 4** is a whole-firewall restore from your hypervisor snapshot or an OPNsense configuration backup. See the [operations runbook](OPERATIONS-RUNBOOK.md).
 - **Pre-Save Custom YARA Rule Validator:** Validates custom YARA source (`/api/karamazov/policy/validateYara`) against the 64 KiB cap, allowed imports (`pe`, `elf`, `hash`, `math`), balanced braces, no greedy `.*`/`.+` regexes, and required file-magic/`filesize`/offset or `>= 4`-byte literal guards.
 - **Manual IP/CIDR Ban & Unban Form:** Client-side and server-side validated IPv4/IPv6 CIDR ban/unban controls with TTL and sanitized reason strings.
+
+## 10. OpenWrt: `Services -> Karamazov` (LuCI)
+
+- **Overview** shows the mode, findings, high-severity findings, blocks, what it would have blocked in Monitor mode, and active bans; which services are running; whether the firewall table is loaded; the self-learning state (off, collecting with sample count and hours, learned model in use, or last attempt rejected); and the number of active feeds. Below are the 50 most recent findings and the blocked addresses, each with an Unblock button. Update feeds now starts a download in the background. The page refreshes every 10 seconds.
+- **Settings** has five tabs. General: enable, mode, and "Learn what normal traffic looks like here". What to watch: finished connections, DNS questions (needs Log queries under Network -> DHCP and DNS), deep packet inspection and its interface. Blocking: the alert, short-block and long-block scores and lengths, internal blocking, and addresses never to block. DNS blocking: off, your list only, or your list and the domain feeds, an allowlist and a cap. Feeds and lists: update interval, opt-in feeds, feeds to turn off, and your own blocked addresses and domains. Below the tabs, Zones sets a mode per network and My feeds adds HTTPS feeds of IP addresses or domains.
+

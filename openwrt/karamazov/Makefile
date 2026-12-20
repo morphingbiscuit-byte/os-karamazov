@@ -91,6 +91,10 @@ define Package/karamazov/prerm
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 /etc/init.d/karamazov stop >/dev/null 2>&1
 nft delete table inet karamazov >/dev/null 2>&1
+if ls /tmp/dnsmasq*.d/karamazov-dnsbl.conf >/dev/null 2>&1; then
+	rm -f /tmp/dnsmasq*.d/karamazov-dnsbl.conf
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+fi
 if [ -f /etc/crontabs/root ]; then
 	grep -v '# karamazov' /etc/crontabs/root > /tmp/karamazov.cron
 	cat /tmp/karamazov.cron > /etc/crontabs/root
