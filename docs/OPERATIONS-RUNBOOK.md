@@ -19,7 +19,7 @@ The global mode caps every zone. In **Monitor**, nothing is blocked anywhere. In
 ### Phase A: observe (first 2 to 3 days)
 
 1. Add your zones (Inspection), switch off modules you do not need (Dashboard), and enable Karamazov with the global mode on **Monitor**.
-2. Run **Sync feeds** (Policy & Rollback).
+2. Under Policy & Rollback, choose **Update now** to download the feeds.
 3. Review **Threats** daily, per zone. Look at recurring findings from `ja4_mismatch`, `beacon_c2`, `dga_dns`, `nrd_domain`, `exfil_asym` and `rogue_doh`.
 4. Allow legitimate scanners, backup jobs and known CDNs with an `allow` DPI rule (Active DPI) or add them to Protected networks.
 5. Check that `self_test.py --json` reports `ml_models.ok = true`.

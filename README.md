@@ -1,90 +1,117 @@
-# os-karamazov: Karamazov NGFW plugin for OPNsense
+# os-karamazov
 
-`os-karamazov` adds next-generation firewall features to **OPNsense 26.7** (FreeBSD 15, amd64), all built from open-source components and managed from **Services > Karamazov NGFW**:
+Karamazov is a plugin that turns an OPNsense firewall into a next-generation firewall. It watches what is actually crossing your network (which apps, which servers, which files) and blocks what is known to be bad or behaves like an attack. Everything runs on the firewall itself, from open-source parts, with no cloud service and no subscription.
 
-- **Active DPI** (`karamazov-dpid`, C11 + nDPI): application and TLS/QUIC SNI/JA4 classification on a mirror of your traffic, with per-rule alert, TCP reset or ban.
-- **Local zero-day ML** (`karamazov-ml`): a small Isolation Forest for flows and a gradient-boosted model for files, signed with SHA-256 and rolled back automatically on false-positive spikes. No cloud, no GPU.
-- **Behavioral heuristics** (`karamazov-heuristics`): C2 beaconing, DGA and DNS tunneling, newly registered domains, JA4+ mismatches, TLS downgrade and ECH hiding, port/protocol mismatch, lateral movement, exfiltration, rogue encrypted DNS and optional deception canaries, scored from Suricata EVE and DPI telemetry.
-- **Active antivirus** (`karamazov-avd`, `karamazov-icapd`): a 5-stage scanner (hash cache, TLSH similarity, static PE/ELF/PDF/Office/archive heuristics, YARA, ClamAV) for Suricata file-store extracts and, optionally, Squid ICAP.
-- **Threat intelligence**: 27 curated HTTPS feeds (18 on by default, 8 opt-in), verified and swapped in atomically.
-- **Safe operation**: a privilege-separated enforcer is the only component that touches `pf`, your firewall's own addresses and private networks are never auto-banned, and four levels of rollback.
+It works on **OPNsense 26.7** (amd64) and lives under **Services > Karamazov NGFW**.
 
-> **Status:** early release. It runs on a real OPNsense 26.7 firewall, but it has not been tested across many setups. Start in **Monitor** mode and read [Before you install](#before-you-install).
+## What it does
+
+- Recognises applications and encrypted connections (for example Tor, BitTorrent or remote-desktop tools) and can log, reset or block them per rule.
+- Spots attack behaviour in Suricata's events: malware calling home on a timer, data hidden in DNS, scans, lateral movement and unusually large uploads.
+- Scans downloaded files in five steps, from a quick hash check through YARA rules to ClamAV, and quarantines what fails.
+- Pulls in 27 public threat feeds over HTTPS (18 on by default, 8 you can opt into) and checks every download before using it.
+- Runs a small machine-learning model locally to flag unusual traffic and files that no feed knows yet. It rolls itself back if a new model starts raising false alerts.
+- Takes your own block lists, Suricata rules, YARA rules and feeds, and applies each one at the stage where it fits.
+
+By default its blocks sit at the top of the firewall: they are checked before any of your own rules on every interface, so a pass rule cannot let a banned address back in. Your firewall's own addresses and any network you mark as protected are never blocked, whatever a feed, a rule or the model says.
+
+> This is an early release. It runs on a real OPNsense 26.7 firewall but has not yet been tried on many different setups. It installs switched off and starts in Monitor mode, where it only logs.
 
 ## Before you install
 
-- **OPNsense 26.7 on amd64.** Other versions are untested; the package targets the FreeBSD 15 ABI.
-- **Memory:** about 1 GiB for Karamazov itself, plus about 1.4 GiB if you use local ClamAV and about 1.8 GiB for Suricata. 8 GiB of RAM is comfortable; 4 GiB works with ClamAV offloaded or off.
-- **Suricata (Services > Intrusion Detection)** should already be set up; Karamazov adds to it and never edits `suricata.yaml`.
-- **Take a backup first:** System > Configuration > Backups, and a VM snapshot if your firewall is virtual.
-
-Karamazov installs **disabled**, and its global mode starts at **Monitor**: it logs findings and blocks nothing until you choose **Enforce**.
+- OPNsense 26.7 on amd64. Other versions are untested.
+- Memory: about 1 GiB for Karamazov, plus about 1.4 GiB for local ClamAV and about 1.8 GiB for Suricata. 8 GiB of RAM is comfortable. On 4 GiB, use the lite package or point file scanning at a ClamAV server elsewhere.
+- Suricata set up under Services > Intrusion Detection. Karamazov adds to it and never edits its main config.
+- A backup: System > Configuration > Backups, and a VM snapshot if the firewall is virtual.
 
 ## Install
 
-On the firewall, as root (Console option 8, or SSH):
+On the firewall, as root (console option 8, or SSH):
 
 ```sh
 fetch -o /tmp/karamazov-install.sh https://raw.githubusercontent.com/morphingbiscuit-byte/os-karamazov/main/deploy/install.sh
-sh /tmp/karamazov-install.sh
+sh /tmp/karamazov-install.sh          # full package
+sh /tmp/karamazov-install.sh --lite   # or the lite package
 ```
 
-The script downloads the latest release, checks its SHA-256 against the release's `SHA256SUMS`, installs dependencies with `pkg`, creates the `_karamazov` service account and registers the plugin with OPNsense. Options: `--version X.Y.Z` for a specific release, `--file PATH` for a local build, `--no-deps` to skip `pkg install`. Read the script before running it: it is short.
+There are two packages on each release:
 
-Then, in the web UI:
+| Package | Includes | Good for |
+| --- | --- | --- |
+| full | Everything above | Firewalls with 8 GiB of RAM or more |
+| lite | Firewall blocking, feeds, your lists and behaviour checks; no app detection or file scanning | Small boxes and VMs |
 
-1. Reload the page and open **Services > Karamazov NGFW**.
-2. Under **Inspection**, add your zones: one row per network you want handled, with a name you choose (HOME, IOT, GUEST, SERVERS...), its interfaces and a mode. Add any address that must never be blocked to **Protected networks**, and pick the **DPI interface** if you want Active DPI (it stays off until you do).
-3. Under **Dashboard > Modules**, turn off what your firewall does not need or cannot run: application detection (needs `ndpi`), behaviour checks (need Suricata) and file scanning (local ClamAV needs about 1.4 GiB of RAM).
-4. On the **Dashboard**, enable Karamazov with the global mode on **Monitor** and choose **Apply**.
-5. Under **Policy & Rollback**, run **Sync feeds**.
-6. Watch **Threats** for a few days. When the findings look right, set the global mode to **Enforce**. Only zones set to enforce will then block.
+The script downloads the release, checks it against the published SHA-256 sums, installs what it needs with `pkg` and registers the plugin. `--version X.Y.Z` picks a release, `--file PATH` installs a package you built, and `--no-deps` skips `pkg install`. The script is short; read it before you run it.
 
-### Fitting it to your network
+## First steps
 
-Nothing in Karamazov assumes a particular layout:
+1. Reload the web page and open **Services > Karamazov NGFW**.
+2. On **Inspection**, add a zone for each network you want covered. You choose the names (HOME, IOT, GUEST...), the interfaces and the mode. Add anything that must never be blocked to **Protected networks**.
+3. On the **Dashboard**, switch off any module your firewall does not need, turn Karamazov on with the mode left on **Monitor**, and choose **Apply**.
+4. On **Policy & Rollback**, choose **Update now** to download the feeds.
+5. Watch **Threats** for a few days. When the findings look right, set the zones you trust it with to **Enforce**.
 
-- **Zones** are yours to define: any number, any names, one or more interfaces or VLANs each, each with its own mode (disabled, monitor, enforce) and an opt-in for web proxy scanning. Traffic is placed in a zone by the interface it arrives on, then by the networks on those interfaces. Traffic outside every zone shows as `UNZONED` and follows its own setting (monitor by default).
-- **Modules** can be switched off one by one, so a small firewall can run only the parts it has room for.
-- **Thresholds, detectors, feeds and file scanning** each have their own settings page.
+Zones, modules, thresholds and feeds are all settings, so the same plugin fits a home network with one LAN or an office with a dozen VLANs. Traffic outside every zone shows as `UNZONED` and is only monitored unless you change that.
 
-Dependencies: `suricata` and `py313-sqlite3` are required. `ndpi` (Active DPI), `clamav` and `py313-yara` (antivirus stages) are optional: if your package mirror lacks one, the installer warns and that feature stays off.
+## Your own rules and feeds
+
+The **Rules & Lists** page holds four lists you can type into or fill from a text file:
+
+| List | Used by |
+| --- | --- |
+| IP addresses and ranges | The firewall, in both directions, before your other rules |
+| Domains (subdomains included) | DNS, TLS and HTTP checks |
+| SHA-256 file hashes | The first file-scanning step |
+| Suricata rules | Intrusion detection, as the "Karamazov local" ruleset (enable it once under Intrusion Detection) |
+
+Every line is checked when you save. Lines that are too broad, malformed or would hit a protected network are skipped, and the page tells you which ones and why.
+
+You can also add up to 32 feeds of your own (IP, domain, hash, Suricata or YARA) by HTTPS address; they update with the built-in ones. To copy your setup to another firewall, export one rules file and import it there, either merged with what is already there or replacing it.
 
 ## Upgrade and remove
 
-Run the installer again to upgrade; feeds, the active ML model and your settings are kept.
+Run the installer again to upgrade. Settings, feeds and the active model are kept.
 
 ```sh
-sh /usr/local/share/karamazov/uninstall.sh          # remove the plugin, keep data in /var/db/karamazov
-sh /usr/local/share/karamazov/uninstall.sh --purge  # also remove data, quarantine and the _karamazov account
+sh /usr/local/share/karamazov/uninstall.sh          # remove, keep data in /var/db/karamazov
+sh /usr/local/share/karamazov/uninstall.sh --purge  # remove data, quarantine and the service account too
 ```
 
-## Build from source
+## Build it yourself
 
-You need a FreeBSD 15 (or OPNsense 26.7) build host with a C compiler for the native parts; the Python and PHP parts need nothing to build.
+You need a FreeBSD 15 or OPNsense 26.7 machine with a C compiler.
 
 ```sh
 pkg install -y gmake python3 ndpi libpcap
-gmake test                          # hygiene, C tests (ASan/UBSan when available), Python tests
-HAVE_NDPI=1 OPT_FLAGS=-O2 bash deploy/build_pkg.sh
-# -> dist/os-karamazov-<version>.tar.gz and dist/SHA256SUMS
-sh deploy/install.sh --file dist/os-karamazov-1.0.tar.gz   # on the firewall
+gmake test
+bash deploy/build_pkg.sh --with-ndpi
+sh deploy/install.sh --file dist/os-karamazov-1.0.0.tar.gz   # on the firewall
 ```
 
-`OPT_FLAGS="-O3 -march=x86-64-v3 -flto"` gives a faster build for CPUs with AVX2 (not for Atom, Celeron J/N or other pre-AVX2 CPUs). On Linux, `make test` runs the full offline test suite without building the FreeBSD binaries.
+The build can be trimmed to what you need:
 
-## Documentation
+| Option | Effect |
+| --- | --- |
+| `--components=dpi,heuristics,av` | Build only these parts. Firewall blocking, feeds and your lists are always included. |
+| `--without=dpi,av` | Leave parts out. |
+| `--cpu=generic`, `v2`, `v3`, `native` | `generic` runs on any amd64 CPU. `v3` is faster on CPUs with AVX2 but will not run on Atom, Celeron J/N or older chips. |
+| `--with-ndpi` | Include app detection (needs the `ndpi` package). |
+| `--variant=NAME` | Add a suffix to the output file names. |
 
-- [Architecture](docs/ARCHITECTURE.md): pipeline, components, memory use and file layout.
-- [Security model](docs/SECURITY-MODEL.md): trust boundaries, anti-lockout, feed and file handling.
-- [Operations runbook](docs/OPERATIONS-RUNBOOK.md): monitor-to-enforce rollout, feeds, rollback and troubleshooting.
+On Linux, `make test` runs the full test suite without building the FreeBSD binaries.
+
+## More detail
+
+- [Architecture](docs/ARCHITECTURE.md): how the parts fit together, memory use and file layout.
+- [Security model](docs/SECURITY-MODEL.md): trust boundaries, rule order, lockout protection and feed handling.
+- [Operations runbook](docs/OPERATIONS-RUNBOOK.md): going from Monitor to Enforce, feeds, rollback and troubleshooting.
 - [Web UI guide](docs/UI-GUIDE.md): every page under Services > Karamazov NGFW.
 - [Development](docs/DEVELOPMENT.md): repository layout, tests and coding rules.
 
 ## Security
 
-Please report vulnerabilities privately; see [SECURITY.md](SECURITY.md). Do not open public issues for them.
+Please report vulnerabilities privately as described in [SECURITY.md](SECURITY.md), not in public issues.
 
 ## License
 
-BSD 2-Clause, the same license as OPNsense. See [LICENSE](LICENSE). Bundled rule files and feeds keep their own licenses; feed terms are listed in `feeds_manifest.json`.
+BSD 2-Clause, the same as OPNsense. See [LICENSE](LICENSE). Bundled rules and feeds keep their own licenses; feed terms are listed in `feeds_manifest.json`.

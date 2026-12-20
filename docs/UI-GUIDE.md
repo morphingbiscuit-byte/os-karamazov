@@ -58,10 +58,17 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **5-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`), CDR-Lite active content blocking, and optional hash-only VirusTotal enrichment (`vtEnabled` + masked `vtApiKey`, never transmitting raw file bytes). Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
 - **Quarantine Vault Table:** Displays SHA-256, filename, detection stage, heuristic score, timestamp, and file size. Supports **Delete** (single SHA-256 verified entry) and **Purge Vault**. Raw payload downloads are intentionally disabled in both UI and API.
 
-## 8. Policy, Feed Sync & 4-Level Rollback (`Services -> Karamazov NGFW -> Policy & Rollback`)
+## 8. Rules & Lists (`Services -> Karamazov NGFW -> Rules & Lists`)
+
+- **Lists:** four text boxes, one entry per line: blocked IP addresses or CIDRs (pf table `karamazov_custom_ban`, both directions, ahead of your own rules), blocked domains (DNS, TLS SNI and HTTP host, subdomains included), blocked SHA-256 file hashes (file scanning stage 1) and local Suricata rules (sid 1000000 to 1999999, loaded as the "Karamazov local" ruleset). **Import file** appends the new lines of a text file to the selected list; **Download** saves it.
+- **Save and check** saves, renders the lists and reports every skipped line with the reason (too broad, special-use range, protected network, bad syntax, duplicate sid). Nothing on the list ever overrides Protected networks.
+- **Your feeds:** up to 32 HTTPS feeds of type IP, domain, SHA-256, Suricata or YARA. They download with the built-in feeds and pass the same size and format checks.
+- **Move rules between firewalls:** export one JSON file with the lists, custom YARA rules, feeds and Active DPI rules; import it with **Merge** (adds only new entries) or **Replace**. An import is saved only if the whole file passes validation.
+
+## 9. Policy, Feed Sync & 4-Level Rollback (`Services -> Karamazov NGFW -> Policy & Rollback`)
 
 - **Level 1 (Local Zero-Day ML):** One-click rollback of `active.karamazovml` to `previous` or `factory-default`.
-- **Level 2 (threat feeds, 17 on by default and 6 opt-in):** View active feed and Suricata rule counts, trigger HTTPS-only atomic **Sync feeds** (`/api/karamazov/policy/updateFeeds`), or **Rollback Feeds** (`/api/karamazov/policy/rollbackFeeds`).
+- **Level 2 (threat feeds, 18 on by default and 8 opt-in):** View active feed and Suricata rule counts, trigger an HTTPS-only atomic update with **Update now** (`/api/karamazov/policy/updateFeeds`), or **Rollback Feeds** (`/api/karamazov/policy/rollbackFeeds`).
 - **Level 3 configuration snapshots**. Choose **Create snapshot** to save the following files when present: `karamazov.json`, `dpi-policy.conf`, `custom.yar`, `protected-nets.conf`, `pf-karamazov.conf`. Other rendered files are excluded. Only one restore can run at a time. The list keeps up to 20 entries, newest first. Select a UTC timestamp and inspect the file names before choosing **Restore files**. Cancel leaves the files unchanged. A restore checks every SHA-256 digest before replacing files individually. Files absent from the snapshot stay in place. Existing protected networks are never replaced. If their file differs, the restore stops before writing any files. Reconcile these protections before retrying.
 - **After restoring**, run **Self-Test** and check the protected networks. Restore leaves running services and OPNsense `config.xml` unchanged. Applying settings regenerates files and can overwrite the restore. Reconcile the saved settings before applying them.
 - **Level 4** is a whole-firewall restore from your hypervisor snapshot or an OPNsense configuration backup. See the [operations runbook](OPERATIONS-RUNBOOK.md).
