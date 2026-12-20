@@ -55,6 +55,38 @@ class TestBuildOptions(unittest.TestCase):
         self.assertTrue((stage / "usr/local/etc/rc.d/karamazov_dpid").exists())
         self.assertIn("clamav", (stage.parent / "pkg-meta" / "+MANIFEST").read_text())
 
+    def test_build_json_records_capture_flags_and_source(self) -> None:
+        rev = "0123456789abcdef0123456789abcdef01234567"
+        os.environ["SOURCE_REVISION"] = rev
+        self.addCleanup(os.environ.pop, "SOURCE_REVISION", None)
+        proc, stage = self.stage()
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        info = json.loads((stage / "usr/local/share/karamazov/build.json").read_text())
+        # Without nDPI there is no libpcap capture, so Setup must not claim DPI is watching.
+        self.assertIs(info["ndpi"], False)
+        self.assertIs(info["capture"], False)
+        self.assertEqual(info["source_revision"], rev)
+        self.assertEqual(info["cflags"], "none")  # --skip-c-build compiles nothing
+
+    def test_bad_source_revision_is_not_recorded(self) -> None:
+        os.environ["SOURCE_REVISION"] = 'x"; rm -rf /'
+        self.addCleanup(os.environ.pop, "SOURCE_REVISION", None)
+        proc, stage = self.stage()
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        info = json.loads((stage / "usr/local/share/karamazov/build.json").read_text())
+        self.assertEqual(info["source_revision"], "unknown")
+
+    @unittest.skipIf(shutil.which("make") is None, "make not installed")
+    def test_makefile_profile_reaches_the_packager(self) -> None:
+        for profile, cpu in (("x86-64-v3", "v3"), ("v3", "v3"), ("v2", "v2"), ("generic", "generic")):
+            out = subprocess.run(["make", "-n", f"PROFILE={profile}", "pkg"], cwd=REPO_ROOT,
+                                 capture_output=True, text=True, check=True).stdout
+            line = next(l for l in out.splitlines() if "build_pkg.sh" in l)
+            self.assertIn(f'CPU_PROFILE="{cpu}"', line, profile)
+        bad = subprocess.run(["make", "-n", "PROFILE=fast", "pkg"], cwd=REPO_ROOT,
+                             capture_output=True, text=True, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
     def test_bad_options_are_refused(self) -> None:
         for args in (["--without=firewall"], ["--cpu=fast"], ["--variant=Bad Name"], ["--bogus"]):
             proc, _ = self.stage(*args)

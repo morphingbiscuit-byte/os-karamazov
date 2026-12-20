@@ -316,9 +316,39 @@ def check_c11(require_c: bool = False) -> CheckResult:
     return CheckResult("c11", "PASS", f"Compiled & passed test_policy + test_ml ({cc_bin} ASan/UBSan)")
 
 
-def check_unittest(test_pattern: str = "test_*.py") -> CheckResult:
+def check_js(require_node: bool = False) -> CheckResult:
+    """Syntax-check every tracked JavaScript file and run the policy page snapshot test."""
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return CheckResult("js", "FAIL" if require_node else "SKIP", "Node.js not found")
+    js_files = sorted(p for p in PLUGIN_ROOT.rglob("*.js") if not any(part in SKIP_DIR_NAMES for part in p.parts))
+    if not js_files:
+        return CheckResult("js", "FAIL", "No JavaScript files found under opnsense-plugin/")
+    errors = []
+    for path in js_files:
+        # ES modules (the dashboard widget) need --input-type; node --check reads them as modules by extension.
+        proc = subprocess.run([node_bin, "--check", str(path)], capture_output=True, text=True, check=False)
+        if proc.returncode != 0 and "Cannot use import statement" not in proc.stderr:
+            errors.append(f"{path.relative_to(REPO_ROOT)}: {proc.stderr.strip()[:200]}")
+    views = PLUGIN_ROOT / "src" / "opnsense" / "mvc" / "app" / "views" / "OPNsense" / "Karamazov"
+    ui_js = PLUGIN_ROOT / "src" / "opnsense" / "www" / "js" / "karamazov" / "karamazov-ui.js"
+    snap = subprocess.run(
+        [node_bin, str(REPO_ROOT / "tests" / "policy_snapshots.js"), str(views / "policy.volt"), str(ui_js)],
+        capture_output=True, text=True, check=False,
+    )
+    if snap.returncode != 0:
+        errors.append(f"policy_snapshots.js: {(snap.stderr or snap.stdout).strip()[:300]}")
+    if errors:
+        return CheckResult("js", "FAIL", "; ".join(errors))
+    return CheckResult("js", "PASS", f"Checked {len(js_files)} JavaScript files and the policy snapshot test")
+
+
+def check_unittest(test_pattern: str = "test_*.py", start_dir: Path | None = None) -> CheckResult:
+    """Run the Python suite and accept only a clean, non-empty run (exit 0, no skips, no failures)."""
+    start = start_dir or (REPO_ROOT / "tests")
     proc = subprocess.run(
-        [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-p", test_pattern, "-v"],
+        [sys.executable, "-B", "-m", "unittest", "discover", "-s", str(start), "-t", str(start),
+         "-p", test_pattern, "-v"],
         cwd=str(REPO_ROOT),
         capture_output=True,
         text=True,
@@ -330,9 +360,11 @@ def check_unittest(test_pattern: str = "test_*.py") -> CheckResult:
         return CheckResult("unittest", "FAIL", tail)
     if re.search(r"\bskipped=\d+", combined):
         return CheckResult("unittest", "FAIL", "Skipped unittest assertions are forbidden")
-    ran_match = re.search(r"Ran (\d+) test", combined)
+    ran_match = re.search(r"^Ran (\d+) tests? in ", combined, re.M)
     if not ran_match or int(ran_match.group(1)) <= 0:
-        return CheckResult("unittest", "FAIL", f"Expected > 0 Python unit tests, got: {combined!r}")
+        return CheckResult("unittest", "FAIL", f"Expected > 0 Python unit tests, got: {combined[-500:]!r}")
+    if not re.search(r"^OK$", combined, re.M) or re.search(r"^FAILED \(", combined, re.M):
+        return CheckResult("unittest", "FAIL", "The run did not end with a plain OK summary")
     count_str = ran_match.group(1)
     return CheckResult("unittest", "PASS", f"Ran {count_str} Python unit tests with 0 skips/failures")
 
@@ -344,14 +376,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Fail if no C compiler (clang/cc) is installed for C11 ASan/UBSan tests",
     )
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="CI mode: every check must run (C compiler and Node.js required); nothing may be skipped",
+    )
     args = parser.parse_args(argv)
+    strict = bool(args.strict)
 
     results = [
         check_hygiene(),
         check_xml(),
         check_php(),
         check_bash(),
-        check_c11(require_c=bool(args.require_c)),
+        check_c11(require_c=bool(args.require_c) or strict),
+        check_js(require_node=strict),
         check_unittest(),
     ]
 

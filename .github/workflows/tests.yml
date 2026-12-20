@@ -1,0 +1,32 @@
+name: Tests
+
+# The one test gate. CI calls it on every push and pull request, and the release job will not
+# build or publish until it passes for the same commit. Every step runs under bash with
+# -eo pipefail, and tests/run_all.py --strict fails on any failing, erroring, skipped or empty run.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install clang, PHP CLI and Jinja2
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang php-cli python3-jinja2
+
+      - name: Hygiene, XML, PHP, shell, C11 (ASan and UBSan), JavaScript and Python suites
+        run: python3 -B tests/run_all.py --strict
