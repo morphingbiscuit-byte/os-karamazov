@@ -24,6 +24,7 @@ from detectors import (
     sanitize_telemetry_text,
 )
 from responder import GraduatedResponder
+from intel import DomainIntel
 from zones import ZoneMap
 
 try:
@@ -685,6 +686,8 @@ def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
     if allow:
         kwargs["dns_allowlist"] = allow[:256]
     kwargs["zone_map"] = ZoneMap.from_config(cfg)
+    # Threat feed domains plus the Rules page list; both files are optional and re-read on change.
+    kwargs["domain_intel"] = DomainIntel()
     return HeuristicDetectors(**kwargs)
 
 

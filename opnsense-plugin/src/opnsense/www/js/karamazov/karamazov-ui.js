@@ -1342,6 +1342,214 @@
         }
     }
 
+    var RULES_LIST_LABELS = {
+        ip: "Blocked IP addresses",
+        domains: "Blocked domains",
+        sha256: "Blocked file hashes",
+        rules: "IDS/IPS rules"
+    };
+    var MAX_IMPORT_BYTES = 4 * 1024 * 1024;
+
+    /**
+     * Read a user-picked file as text, refusing anything over the size limit.
+     */
+    function readFileText(file, maxBytes) {
+        return new Promise(function (resolve, reject) {
+            if (!file) {
+                reject(new Error("No file selected."));
+                return;
+            }
+            if (file.size > maxBytes) {
+                reject(new Error("The file is larger than " + Math.round(maxBytes / 1048576) + " MiB."));
+                return;
+            }
+            var reader = new root.FileReader();
+            reader.onload = function () { resolve(String(reader.result || "")); };
+            reader.onerror = function () { reject(new Error("Could not read the file.")); };
+            reader.readAsText(file);
+        });
+    }
+
+    /**
+     * Append lines to a textarea value, skipping lines it already has.
+     */
+    function appendUniqueLines(current, incoming) {
+        var seen = {};
+        var base = String(current || "").replace(/\r/g, "");
+        base.split("\n").forEach(function (line) { seen[line.trim()] = true; });
+        var added = [];
+        String(incoming || "").replace(/\r/g, "").split("\n").forEach(function (line) {
+            var key = line.trim();
+            if (key && !seen[key]) {
+                seen[key] = true;
+                added.push(line);
+            }
+        });
+        if (added.length === 0) {
+            return { text: base, added: 0 };
+        }
+        var trimmed = base.replace(/\n+$/, "");
+        return { text: (trimmed ? trimmed + "\n" : "") + added.join("\n") + "\n", added: added.length };
+    }
+
+    function downloadText(filename, text, mime) {
+        var blob = new root.Blob([text], { type: mime || "text/plain" });
+        var url = root.URL.createObjectURL(blob);
+        var a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        root.setTimeout(function () { root.URL.revokeObjectURL(url); }, 1000);
+    }
+
+    function renderRulesCheck(res) {
+        var box = document.getElementById("karamazov-rules-check");
+        if (!box) {
+            return;
+        }
+        var lists = res && res.lists && typeof res.lists === "object" ? res.lists : null;
+        if (!lists) {
+            box.className = "alert alert-danger __mt";
+            box.textContent = (res && res.error) ? String(res.error) : "The check did not return a result.";
+            return;
+        }
+        var anySkipped = false;
+        var parts = [];
+        Object.keys(RULES_LIST_LABELS).forEach(function (key) {
+            var item = lists[key] || {};
+            var count = Number(item.count) || 0;
+            var skipped = Number(item.skipped) || 0;
+            var row = el("div", "");
+            row.appendChild(el("strong", "", RULES_LIST_LABELS[key] + ": "));
+            row.appendChild(document.createTextNode(count + " used" + (skipped ? ", " + skipped + " skipped" : "")));
+            if (skipped && Array.isArray(item.skipped_lines)) {
+                anySkipped = true;
+                var ul = el("ul", "karamazov-check-list");
+                item.skipped_lines.forEach(function (line) { ul.appendChild(el("li", "", line)); });
+                row.appendChild(ul);
+            }
+            parts.push(row);
+        });
+        box.className = (anySkipped ? "alert alert-warning" : "alert alert-success") + " __mt";
+        box.replaceChildren.apply(box, parts);
+    }
+
+    function initRulesPage() {
+        var $ = root.jQuery;
+        if ($ && $.fn && typeof $.fn.UIBootgrid === "function") {
+            $("#grid-custom-feeds").UIBootgrid({
+                search: "/api/karamazov/settings/searchCustomFeeds",
+                get: "/api/karamazov/settings/getCustomFeed/",
+                set: "/api/karamazov/settings/setCustomFeed/",
+                add: "/api/karamazov/settings/addCustomFeed",
+                del: "/api/karamazov/settings/delCustomFeed/",
+                toggle: "/api/karamazov/settings/toggleCustomFeed/",
+                options: {
+                    formatters: {
+                        karamazovSafeText: karamazovSafeTextFormatter
+                    }
+                }
+            });
+        }
+        initSimpleFormPage("frm_rules", "btn-save-rules", "btn-apply-rules");
+
+        var pick = document.getElementById("karamazov-list-pick");
+        var listFile = document.getElementById("karamazov-list-file");
+        var importBtn = document.getElementById("btn-list-import");
+        if (importBtn && listFile && pick) {
+            importBtn.addEventListener("click", function () {
+                listFile.value = "";
+                listFile.click();
+            });
+            listFile.addEventListener("change", function () {
+                var area = document.getElementById(pick.value);
+                readFileText(listFile.files && listFile.files[0], MAX_IMPORT_BYTES).then(function (text) {
+                    if (!area) {
+                        throw new Error("List field not found.");
+                    }
+                    var merged = appendUniqueLines(area.value, text);
+                    area.value = merged.text;
+                    showBanner("success", merged.added + " new line(s) added. Save, then Apply to use them.");
+                }).catch(function (err) {
+                    showBanner("danger", err.message);
+                });
+            });
+        }
+        var dlBtn = document.getElementById("btn-list-download");
+        if (dlBtn && pick) {
+            dlBtn.addEventListener("click", function () {
+                var area = document.getElementById(pick.value);
+                var name = pick.value.split(".").pop() + (pick.value.indexOf("suricata") >= 0 ? ".rules" : ".txt");
+                downloadText(name, area ? area.value : "");
+            });
+        }
+
+        var checkBtn = document.getElementById("btn-check-rules");
+        if (checkBtn) {
+            checkBtn.addEventListener("click", function () {
+                saveForm("frm_rules", function () {
+                    showBanner("info", "Checking every line...");
+                    apiPost("/api/karamazov/policy/checkCustomLists", {}).then(function (res) {
+                        renderRulesCheck(res);
+                        showBanner("success", "Check finished. Apply to put the lists into use.");
+                    }).catch(function (err) {
+                        showBanner("danger", err.message || "Check failed.");
+                    });
+                });
+            });
+        }
+
+        var exportBtn = document.getElementById("btn-bundle-export");
+        if (exportBtn) {
+            exportBtn.addEventListener("click", function () {
+                apiGet("/api/karamazov/policy/exportRules").then(function (bundle) {
+                    var stamp = new Date().toISOString().slice(0, 10);
+                    downloadText("karamazov-rules-" + stamp + ".json", JSON.stringify(bundle, null, 2), "application/json");
+                }).catch(function (err) {
+                    showBanner("danger", err.message || "Export failed.");
+                });
+            });
+        }
+        var bundleFile = document.getElementById("karamazov-bundle-file");
+        var bundleBtn = document.getElementById("btn-bundle-import");
+        var modeSel = document.getElementById("karamazov-bundle-mode");
+        if (bundleBtn && bundleFile) {
+            bundleBtn.addEventListener("click", function () {
+                bundleFile.value = "";
+                bundleFile.click();
+            });
+            bundleFile.addEventListener("change", function () {
+                var mode = modeSel && modeSel.value === "replace" ? "replace" : "merge";
+                readFileText(bundleFile.files && bundleFile.files[0], 8 * 1024 * 1024).then(function (text) {
+                    if (mode === "replace" && !root.confirm("Replace every list, feed and DPI rule that this file contains?")) {
+                        return null;
+                    }
+                    return apiPost("/api/karamazov/policy/importRules", { bundle: text, mode: mode });
+                }).then(function (res) {
+                    if (res === null) {
+                        return;
+                    }
+                    if (res && res.ok) {
+                        showBanner("success", "Imported (" + mode + "): " + (res.feeds_added || 0) + " feed(s), "
+                            + (res.dpi_added || 0) + " DPI rule(s), lists: " + ((res.lists || []).join(", ") || "none")
+                            + ". Click Validate and apply to use them.");
+                        loadForm("frm_rules");
+                        if ($ && $.fn && typeof $.fn.bootgrid === "function") {
+                            $("#grid-custom-feeds").bootgrid("reload");
+                        }
+                    } else {
+                        var errs = res && Array.isArray(res.errors) ? res.errors.join(" | ") : "Import failed.";
+                        showBanner("danger", errs);
+                    }
+                }).catch(function (err) {
+                    showBanner("danger", err.message || "Import failed.");
+                });
+            });
+        }
+    }
+
     function bootPage() {
         if (typeof document === "undefined") {
             return;
@@ -1372,6 +1580,8 @@
             initAntivirusPage();
         } else if (page === "policy") {
             initPolicyPage();
+        } else if (page === "rules") {
+            initRulesPage();
         }
     }
 
@@ -1398,6 +1608,7 @@
         prependCappedRow: prependCappedRow,
         trackSeenId: trackSeenId,
         formatApiError: formatApiError,
+        appendUniqueLines: appendUniqueLines,
         apiPost: apiPost,
         MAX_STREAM_ROWS: MAX_STREAM_ROWS,
         MAX_SEEN_IDS: MAX_SEEN_IDS

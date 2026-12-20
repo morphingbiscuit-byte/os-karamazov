@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from zones import UNZONED, ZoneMap
+from intel import SOURCE_CUSTOM, DomainIntel
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _XSS_CHAR_RE = re.compile(r'[<>"\'\\]')
@@ -423,7 +424,7 @@ def load_karamazovml_iforest_scorer(model_path: str) -> Callable[[Sequence[float
 
 
 class HeuristicDetectors:
-    """Stateful bounded sliding-window implementation of all 10 behavioral detectors."""
+    """Stateful bounded sliding-window behavioral detectors plus the domain blocklist check."""
 
     def __init__(
         self,
@@ -449,9 +450,11 @@ class HeuristicDetectors:
         nxdomain_burst: int = 25,
         exfil_ratio: float = 5.0,
         zone_map: ZoneMap | None = None,
+        domain_intel: DomainIntel | None = None,
     ) -> None:
         # Without a zone map (tests, ad-hoc use) only explicit vlan_zone tags place an event.
         self.zone_map = zone_map if zone_map is not None else ZoneMap()
+        self.domain_intel = domain_intel
         # Tuning knobs are clamped to the Web UI ranges; deque sizes bound the upper limits.
         self.beacon_min_callbacks = max(5, min(60, int(beacon_min_callbacks)))
         self.recon_port_threshold = max(5, min(500, int(recon_port_threshold)))
@@ -671,6 +674,31 @@ class HeuristicDetectors:
                 "size_cv": round(size_cv, 4),
             },
         )
+
+    def _detect_threat_intel_domain(self, f: dict[str, Any]) -> Finding | None:
+        """A DNS name, TLS SNI or HTTP host on a threat feed or on the admin's own domain list."""
+        if self.domain_intel is None:
+            return None
+        for field, value in (("sni", f["sni"]), ("http_host", f["http_host"]), ("dns_query", f["dns_query"])):
+            domain = _normalize_domain(value)
+            if not domain or _is_domain_allowlisted(domain, self.dns_allowlist):
+                continue
+            hit = self.domain_intel.match(domain)
+            if hit is None:
+                continue
+            source, listed = hit
+            # A DNS answer's peer is the resolver, never the threat: keep it out of the ban target
+            # so a public resolver is not banned. The connection that follows carries the real server.
+            target = f if field != "dns_query" or f["sni"] or f["http_host"] else dict(f, dst_ip="")
+            return self._mk_finding(
+                target,
+                detector="threat_intel_domain",
+                mitre_id="T1071",
+                score=95 if source == SOURCE_CUSTOM else 88,
+                summary=f"{domain} is on the {'custom' if source == SOURCE_CUSTOM else 'threat feed'} domain list ({listed}) via {field}",
+                evidence={"domain": domain, "listed": listed, "source": source, "field": field},
+            )
+        return None
 
     def _detect_dga_dns_tunnel(self, f: dict[str, Any]) -> Finding | None:
         if f["event_type"] != "dns" and not f["dns_query"]:
@@ -1283,6 +1311,7 @@ class HeuristicDetectors:
             return []
         f = self._extract_fields(event)
         pipeline = (
+            ("threat_intel_domain", self._detect_threat_intel_domain),
             ("c2_beacon", self._detect_c2_beacon),
             ("dga_dns_tunnel", self._detect_dga_dns_tunnel),
             ("nrd_nod", self._detect_nrd_nod),

@@ -9,3 +9,7 @@ karamazov-heuristics.json:/usr/local/etc/karamazov/heuristics.json
 karamazov-avd.json:/usr/local/etc/karamazov/avd.json
 karamazov-policy.rules:/usr/local/etc/karamazov/dpi-policy.conf
 karamazov-custom.yar:/usr/local/etc/karamazov/custom.yar
+karamazov-custom-ip.txt:/usr/local/etc/karamazov/custom/ip.txt
+karamazov-custom-domains.txt:/usr/local/etc/karamazov/custom/domains.txt
+karamazov-custom-sha256.txt:/usr/local/etc/karamazov/custom/sha256.txt
+karamazov-custom-local.rules:/usr/local/etc/karamazov/custom/local.rules

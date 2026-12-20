@@ -1,0 +1,33 @@
+<form>
+    <field>
+        <id>karamazov.custom.ipBlocklist</id>
+        <label>Blocked IP addresses</label>
+        <type>textbox</type>
+        <height>8</height>
+        <help>One address or CIDR per line, IPv4 or IPv6. Text after # is a comment. Blocked in both directions before any other firewall rule. Protected networks and special ranges are always skipped; private ranges are skipped unless internal isolation is on.</help>
+        <hint>203.0.113.7  # port scanner</hint>
+    </field>
+    <field>
+        <id>karamazov.custom.domainBlocklist</id>
+        <label>Blocked domains</label>
+        <type>textbox</type>
+        <height>8</height>
+        <help>One domain per line; it also covers every subdomain. Matched against DNS lookups, TLS server names and HTTP hosts. A connection to a listed domain is cut and its server blocked (in zones set to Enforce). A DNS lookup alone only raises an alert.</help>
+        <hint>bad.example</hint>
+    </field>
+    <field>
+        <id>karamazov.custom.sha256Blocklist</id>
+        <label>Blocked file hashes</label>
+        <type>textbox</type>
+        <height>6</height>
+        <help>One SHA-256 per line. A file with a listed hash is quarantined at the first scanning stage, before any other check.</help>
+    </field>
+    <field>
+        <id>karamazov.custom.suricataRules</id>
+        <label>IDS/IPS rules</label>
+        <type>textbox</type>
+        <height>8</height>
+        <help>Suricata rules, one per line, with sid between 1000000 and 1999999. Rules using lua, dataset or datarep are refused. They load as the "Karamazov local" ruleset in Intrusion Detection; enable it there once.</help>
+        <hint>alert tls any any -> any any (msg:"blocked SNI"; tls.sni; content:"bad.example"; sid:1000001; rev:1;)</hint>
+    </field>
+</form>

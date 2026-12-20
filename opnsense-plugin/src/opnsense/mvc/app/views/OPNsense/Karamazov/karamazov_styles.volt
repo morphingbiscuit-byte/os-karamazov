@@ -34,6 +34,8 @@
     .karamazov-page select.form-control { height: auto; min-height: 34px; padding: 6px 28px 6px 10px; line-height: 1.4; text-overflow: ellipsis; }
     .karamazov-page .form-control { min-width: 0; max-width: 100%; }
     .karamazov-page textarea.form-control { font-family: Menlo, Consolas, monospace; font-size: 12px; }
+    .karamazov-page .karamazov-list-tools select.form-control, .karamazov-page .karamazov-inline-select { width: auto; flex: 0 1 220px; }
+    .karamazov-page .karamazov-check-list { margin: 4px 0 0; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }
 
     /* Stat tiles. */
     .karamazov-page .karamazov-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 12px; }

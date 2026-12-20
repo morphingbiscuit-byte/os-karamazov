@@ -1,0 +1,4 @@
+{# Raw SHA-256 hashes from the Rules page. custom_lists.py checks every line before anything uses it. #}
+{% if helpers.exists('OPNsense.Karamazov.custom.sha256Blocklist') %}
+{{ OPNsense.Karamazov.custom.sha256Blocklist|replace('\r', '') }}
+{% endif %}

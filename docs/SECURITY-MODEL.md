@@ -27,13 +27,20 @@
 - **Minimum Prefix Bounds:**
   `karamazov_enforcer.py` and `karamazov-ui.js` reject overly broad bans (`prefixlen < 8` IPv4 or `< 32` IPv6; UI validates `/16..32` IPv4 and `/48..128` IPv6).
 
-## 3. Zero-MITM Default & Per-Zone ICAP Opt-In
+## 3. Rule Precedence (Karamazov decides first)
+
+- `karamazov.inc` registers the `karamazov` anchor at the **head** of the filter with `quick` (`general.rulePriority=first`, the default). Every Karamazov block (bans, feed tables, custom blocklists, Force-TCP) is evaluated before any OPNsense interface, floating or NAT-associated pass rule, so no allow rule elsewhere can let a banned address through.
+- Each block rule in the anchor exempts `<karamazov_allowlist>` (the protected networks), and the anchor holds no `pass` rules, so it can only take traffic away; it never opens anything your own rules close.
+- Banning or killing a host removes its states in both directions (`pfctl -k X` and `pfctl -k 0.0.0.0/0 -k X`, or `::/0` for IPv6), so an established session to or from that address ends immediately.
+- Set **Rule priority** to `last` to place the anchor at the tail instead, where your own rules are matched first.
+
+## 4. Zero-MITM Default & Per-Zone ICAP Opt-In
 
 - Every zone runs in **Zero-MITM** mode by default (`enableIcap=0`, and each zone's `icap` flag off): visibility comes from Force-TCP QUIC blocking (`UDP/443`), JA4+/SNI/cert/NRD heuristics, and Suricata `file-store` v2 carving.
 - ICAP scanning needs two explicit choices: `enableIcap=1` and at least one zone with `icap=1` (the model refuses the first without the second). Squid's `adaptation_access` rules allow only the static networks of those zones and deny everything else; if those zones have no static network, `icap_enable off` is rendered.
 - When ICAP is off (or the file scanning module is off), `karamazovctl.py reconfigure` stops `karamazov_icapd` and renders `icap_enable off` in `/usr/local/etc/karamazov/squid-icap.conf`.
 
-## 4. SSRF, Archive-Bomb & Quarantine Protections
+## 5. SSRF, Archive-Bomb & Quarantine Protections
 
 - **Feed Updater SSRF Guard (`update_feeds.py`):**
   - Rejects non-HTTPS URLs, embedded URL credentials, control characters, IPv6 scope IDs (`%`), `.local`/`.internal`/`.arpa` hostnames, non-443 ports, and DNS answers resolving to loopback/private/link-local/transition (`64:ff9b::/96`, `2002::/16`, `100::/64`) ranges.
@@ -44,14 +51,14 @@
   - Flags compression ratios `> 100:1` or nested archive depth `> 3`.
   - Quarantines payloads under `/var/db/karamazov/quarantine/` (`0700 _karamazov`) as non-executable `0600` `.karamazovq` blobs capped at a 500 MiB ring buffer. No Web UI or API endpoint allows downloading raw quarantined bytes.
 
-## 5. `.karamazovml` Cryptographic Integrity & Anti-Poisoning
+## 6. `.karamazovml` Cryptographic Integrity & Anti-Poisoning
 
 - Every `.karamazovml` file embeds a SHA-256 digest over `header[0:48] + payload`. Both C11 (`karamazov_ml.c`) and Python (`train_karamazov_ml.py`) verify this digest before loading weights.
 - `ModelManager.promote_candidate()` requires passing shadow-canary false-positive and recall gates before atomically updating `previous.karamazovml` and `active.karamazovml`.
 - Welford drift tracking updates running statistics exclusively on low-score clean samples (`score < 20`), preventing attackers from poisoning anomaly baselines.
 - False-positive spikes (`> 3x` baseline or `> 50/min` in any zone, or only in the zones passed as `protected_zones`) trigger automatic `< 1s` rollback to `previous.karamazovml` or `factory-default.karamazovml`.
 
-## 6. Web UI, API & Secret Hygiene
+## 7. Web UI, API & Secret Hygiene
 
 - **No DOM XSS Sinks:** `karamazov-ui.js`, `KaramazovStatus.js`, and all 7 `.volt` views prohibit `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function`, `.html()`, and inline `on*=` attributes. All untrusted network telemetry is rendered via `document.createElement()` and `textContent`.
 - **Safe `configd` Dispatch:** `actions_karamazov.conf` invokes fixed Python entrypoints without shell metacharacters. API controllers validate every parameter (`PolicyController` enforces `^[A-Za-z0-9_]` YARA checks and `previous`/`factory-default` allowlists; `ThreatsController` validates IP/CIDR and `^[a-f0-9]{64}$` hashes; `SettingsController` masks `vtApiKey`).

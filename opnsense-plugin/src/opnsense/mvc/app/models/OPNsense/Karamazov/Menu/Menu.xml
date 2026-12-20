@@ -7,6 +7,7 @@
             <DPI order="40" VisibleName="Active DPI" url="/ui/karamazov/index/dpi"/>
             <Heuristics order="50" url="/ui/karamazov/index/heuristics"/>
             <Antivirus order="60" VisibleName="Active AV" url="/ui/karamazov/index/antivirus"/>
+            <Rules order="65" VisibleName="Rules &amp; Lists" url="/ui/karamazov/index/rules"/>
             <Policy order="70" VisibleName="Policy &amp; Rollback" url="/ui/karamazov/index/policy"/>
         </Karamazov>
     </Services>

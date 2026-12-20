@@ -149,7 +149,8 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
             "enableIcap",
             "karamazov_module_enabled('dpiEnabled')",
             "karamazovNode->zones->zone",
-            "registerAnchor('karamazov', 'fw')",
+            "$fw->registerAnchor('karamazov', 'fw', 0, $placement, $placement === 'head')",
+            "return $priority === 'last' ? 'tail' : 'head';",
             "pfctl -a karamazov -f /usr/local/etc/karamazov/pf-karamazov.conf",
         ):
             self.assertIn(token, text)
@@ -785,6 +786,14 @@ class TestControlAndQueryScripts(unittest.TestCase):
                             str(prot),
                             "--rc-conf-dir",
                             str(rc_conf_dir),
+                            "--custom-src",
+                            str(rc_conf_dir.parent / "custom"),
+                            "--custom-out",
+                            str(rc_conf_dir.parent / "custom-out"),
+                            "--local-rules",
+                            str(rc_conf_dir.parent / "local.rules"),
+                            "--enforcer-sock",
+                            str(rc_conf_dir.parent / "missing.sock"),
                         ]
                     )
             self.assertEqual(rc, 0)
@@ -807,7 +816,9 @@ class TestControlAndQueryScripts(unittest.TestCase):
             calls.clear()
             with patch.object(karamazovctl, "_service_cmd", side_effect=_fake_svc):
                 with patch("sys.stdout", io.StringIO()):
-                    karamazovctl.main(["reconfigure", "--config", str(cfg), "--protected-nets", str(prot), "--rc-conf-dir", str(rc_conf_dir)])
+                    karamazovctl.main(["reconfigure", "--config", str(cfg), "--protected-nets", str(prot), "--rc-conf-dir", str(rc_conf_dir),
+                                      "--custom-src", str(rc_conf_dir.parent / "custom"), "--custom-out", str(rc_conf_dir.parent / "custom-out"),
+                                      "--local-rules", str(rc_conf_dir.parent / "local.rules"), "--enforcer-sock", str(rc_conf_dir.parent / "none.sock")])
             self.assertIn(("stop", "clamav_clamd"), calls)
             self.assertIn('clamav_clamd_enable="NO"', (rc_conf_dir / "clamav_clamd").read_text(encoding="utf-8"))
 
@@ -817,7 +828,9 @@ class TestControlAndQueryScripts(unittest.TestCase):
             calls.clear()
             with patch.object(karamazovctl, "_service_cmd", side_effect=_fake_svc):
                 with patch("sys.stdout", io.StringIO()):
-                    karamazovctl.main(["reconfigure", "--config", str(cfg), "--protected-nets", str(prot), "--rc-conf-dir", str(rc_conf_dir)])
+                    karamazovctl.main(["reconfigure", "--config", str(cfg), "--protected-nets", str(prot), "--rc-conf-dir", str(rc_conf_dir),
+                                      "--custom-src", str(rc_conf_dir.parent / "custom"), "--custom-out", str(rc_conf_dir.parent / "custom-out"),
+                                      "--local-rules", str(rc_conf_dir.parent / "local.rules"), "--enforcer-sock", str(rc_conf_dir.parent / "none.sock")])
             self.assertFalse(any(svc.startswith("clamav_") for _, svc in calls))
             self.assertEqual((rc_conf_dir / "clamav_clamd").read_text(encoding="utf-8"), 'clamav_clamd_enable="YES"\n')
 
@@ -896,6 +909,8 @@ class TestTask9MvcApiAndForms(unittest.TestCase):
         FORMS_DIR / "zone.xml",
         FORMS_DIR / "heuristics.xml",
         FORMS_DIR / "antivirus.xml",
+        FORMS_DIR / "rules.xml",
+        FORMS_DIR / "customFeed.xml",
     ]
 
     @staticmethod
@@ -954,12 +969,19 @@ class TestTask9MvcApiAndForms(unittest.TestCase):
                             valid_paths.add(f"zone.{sub.tag}")
                     else:
                         valid_paths.add(f"karamazov.zones.{field.tag}")
+            elif section.tag == "custom":
+                for field in list(section):
+                    if field.tag == "feed":
+                        for sub in list(field):
+                            valid_paths.add(f"feed.{sub.tag}")
+                    else:
+                        valid_paths.add(f"karamazov.custom.{field.tag}")
             else:
                 for field in list(section):
                     valid_paths.add(f"karamazov.{section.tag}.{field.tag}")
 
         seen_ids: set[str] = set()
-        for form_name in ("general", "inspection", "dpiRule", "zone", "heuristics", "antivirus"):
+        for form_name in ("general", "inspection", "dpiRule", "zone", "heuristics", "antivirus", "rules", "customFeed"):
             form_path = self.FORMS_DIR / f"{form_name}.xml"
             root = ET.parse(form_path).getroot()
             self.assertEqual(root.tag, "form", f"Root tag must be <form> in {form_path}")
@@ -1021,9 +1043,10 @@ class TestTask9MvcApiAndForms(unittest.TestCase):
             "OPNsense/Karamazov/heuristics",
             "OPNsense/Karamazov/antivirus",
             "OPNsense/Karamazov/policy",
+            "OPNsense/Karamazov/rules",
         ):
             self.assertIn(view_name, idx_text)
-        for form_name in ("general", "inspection", "dpiRule", "zone", "heuristics", "antivirus"):
+        for form_name in ("general", "inspection", "dpiRule", "zone", "heuristics", "antivirus", "rules", "customFeed"):
             self.assertIn(f"getForm('{form_name}')", idx_text)
 
     def test_api_controllers_security_audit(self) -> None:
@@ -1044,6 +1067,10 @@ class TestTask9MvcApiAndForms(unittest.TestCase):
                 "setZoneAction",
                 "delZoneAction",
                 "toggleZoneAction",
+                "addCustomFeedAction",
+                "setCustomFeedAction",
+                "delCustomFeedAction",
+                "toggleCustomFeedAction",
             ],
             "ThreatsController.php": [
                 "banAction",
@@ -1057,6 +1084,8 @@ class TestTask9MvcApiAndForms(unittest.TestCase):
                 "updateFeedsAction",
                 "rollbackFeedsAction",
                 "validateYaraAction",
+                "checkCustomListsAction",
+                "importRulesAction",
             ],
         }
 

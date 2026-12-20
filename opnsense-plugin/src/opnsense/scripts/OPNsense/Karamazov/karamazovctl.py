@@ -48,6 +48,12 @@ from quarantine import (  # noqa: E402
     QuarantineVault,
     validate_sha256_hex,
 )
+from custom_lists import (  # noqa: E402
+    DEFAULT_OUT_DIR as DEFAULT_CUSTOM_OUT_DIR,
+    DEFAULT_RULES_OUT as DEFAULT_LOCAL_RULES_PATH,
+    DEFAULT_SRC_DIR as DEFAULT_CUSTOM_SRC_DIR,
+    build_custom_lists,
+)
 from update_feeds import (  # noqa: E402
     FeedValidationError,
     strip_yara_comments,
@@ -643,6 +649,42 @@ def _service_cmd(action: str, service_name: str) -> dict[str, Any]:
     }
 
 
+def apply_custom_lists(
+    cfg_data: dict[str, Any],
+    *,
+    protected_nets_path: Path,
+    enforcer_sock: Path,
+    src_dir: Path = DEFAULT_CUSTOM_SRC_DIR,
+    out_dir: Path = DEFAULT_CUSTOM_OUT_DIR,
+    rules_out: Path = DEFAULT_LOCAL_RULES_PATH,
+    cmd_runner: Any = None,
+) -> dict[str, Any]:
+    """Publish the Rules page lists, then refresh only what changed (pf table, IDS rules)."""
+    network = cfg_data.get("network", {}) if isinstance(cfg_data.get("network"), dict) else {}
+    try:
+        res = build_custom_lists(
+            src_dir=src_dir,
+            out_dir=out_dir,
+            rules_out=rules_out,
+            protected_nets_path=protected_nets_path,
+            allow_internal=bool(network.get("internalIsolationOptIn", False)),
+        )
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)}
+    if "ip" in res["changed"]:
+        res["pf_table"] = _send_enforcer_ipc(enforcer_sock, {"action": "reload_custom_table"})
+    if "rules" in res["changed"]:
+        runner = cmd_runner or (
+            lambda argv: subprocess.run(argv, shell=False, capture_output=True, text=True, timeout=120, check=False)
+        )
+        try:
+            proc = runner(["/usr/local/sbin/configctl", "ids", "reload"])
+            res["ids_reload"] = {"returncode": getattr(proc, "returncode", 1)}
+        except (OSError, subprocess.SubprocessError) as exc:
+            res["ids_reload"] = {"returncode": -1, "error": str(exc)}
+    return res
+
+
 def _send_enforcer_ipc(sock_path: Path, payload: dict[str, Any]) -> dict[str, Any]:
     if not sock_path.exists():
         return {"ok": False, "status": "enforcer_socket_unavailable", "socket": str(sock_path)}
@@ -739,6 +781,10 @@ def main(argv: list[str] | None = None) -> int:
     p_rec.add_argument("--snapshots-dir", default=str(DEFAULT_SNAPSHOTS_DIR))
     p_rec.add_argument("--rc-conf-dir", default=str(DEFAULT_RC_CONF_DIR))
     p_rec.add_argument("--dpid-conf", default=None, help="defaults to dpid.conf next to --config")
+    p_rec.add_argument("--custom-src", default=str(DEFAULT_CUSTOM_SRC_DIR))
+    p_rec.add_argument("--custom-out", default=str(DEFAULT_CUSTOM_OUT_DIR))
+    p_rec.add_argument("--local-rules", default=str(DEFAULT_LOCAL_RULES_PATH))
+    p_rec.add_argument("--enforcer-sock", default=str(DEFAULT_ENFORCER_SOCK))
 
     p_snap = sub.add_parser("snapshot")
     p_snap.add_argument("--name", default="")
@@ -930,7 +976,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         # Reported, not gating: karamazov-avd keeps its own heuristics if clamd is down.
         clamav_results = _manage_local_clamav(rc_conf_dir, clamav_local)
-        _print_json({"ok": ok, "stage": "reload", "snapshot_id": snapshot_id, "results": results, "clamav": clamav_results})
+        # After the services loop, so the enforcer that refreshes the pf table is already running.
+        custom_results = apply_custom_lists(
+            cfg_data,
+            protected_nets_path=Path(args.protected_nets),
+            enforcer_sock=Path(args.enforcer_sock),
+            src_dir=Path(args.custom_src),
+            out_dir=Path(args.custom_out),
+            rules_out=Path(args.local_rules),
+        )
+        _print_json(
+            {
+                "ok": ok,
+                "stage": "reload",
+                "snapshot_id": snapshot_id,
+                "results": results,
+                "clamav": clamav_results,
+                "custom": custom_results,
+            }
+        )
         return 0 if ok else 1
 
     if args.command in ("ban", "unban"):

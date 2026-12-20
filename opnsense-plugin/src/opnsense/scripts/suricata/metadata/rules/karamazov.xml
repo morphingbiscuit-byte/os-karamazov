@@ -4,5 +4,6 @@
     <files>
         <file description="Karamazov NGFW custom JA4+, DoH, exploit, and filestore rules">karamazov-custom.rules</file>
         <file description="Karamazov NGFW validated threat intelligence feed rules">karamazov-feeds.rules</file>
+        <file description="Karamazov NGFW your own rules (Rules page)">karamazov-local.rules</file>
     </files>
 </ruleset>

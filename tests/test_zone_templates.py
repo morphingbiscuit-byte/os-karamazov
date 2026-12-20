@@ -131,6 +131,23 @@ class TestZoneTemplates(unittest.TestCase):
         out = self.render("karamazov-squid-icap.conf", _config(ZONES, antivirusEnabled="0"))
         self.assertIn("icap_enable off", out)
 
+    def test_custom_feeds_and_lists_render(self) -> None:
+        cfg = _config([])
+        cfg["OPNsense"]["Karamazov"]["custom"] = {
+            "ipBlocklist": "203.0.113.7\r\n# note\r\n",
+            "feed": [
+                {"enabled": "1", "name": "mine", "url": "https://lists.example/a.txt?x=1&y=2", "type": "ip"},
+                {"enabled": "0", "name": "off", "url": "https://lists.example/b.txt", "type": "domain"},
+            ],
+        }
+        data = json.loads(self.render("karamazov.json", cfg))
+        self.assertEqual(data["feeds"]["custom"], [{"name": "mine", "url": "https://lists.example/a.txt?x=1&y=2", "type": "ip"}])
+        self.assertEqual(json.loads(self.render("karamazov.json", _config([])))["feeds"]["custom"], [])
+        ip_txt = self.render("karamazov-custom-ip.txt", cfg)
+        self.assertIn("203.0.113.7\n# note", ip_txt)
+        self.assertNotIn("\r", ip_txt)
+        self.assertEqual(self.render("karamazov-custom-local.rules", cfg).strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

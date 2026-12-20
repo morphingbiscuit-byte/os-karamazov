@@ -53,6 +53,12 @@ class KaramazovAliases
                 'descr' => gettext('Karamazov NGFW threat intelligence feed blocklist'),
                 'content' => [],
             ],
+            'karamazov_custom_ban' => [
+                'name' => 'karamazov_custom_ban',
+                'type' => 'external',
+                'descr' => gettext('Karamazov NGFW custom blocklist (Rules page)'),
+                'content' => [],
+            ],
             'karamazov_allowlist' => [
                 'name' => 'karamazov_allowlist',
                 'type' => 'external',

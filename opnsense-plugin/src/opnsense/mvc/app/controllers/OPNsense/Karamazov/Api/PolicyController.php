@@ -28,12 +28,18 @@
 
 namespace OPNsense\Karamazov\Api;
 
+use OPNsense\Karamazov\Karamazov;
+use OPNsense\Karamazov\RulesBundle;
 use OPNsense\Karamazov\YaraValidator;
 use OPNsense\Base\ApiControllerBase;
 use OPNsense\Core\Backend;
+use OPNsense\Core\Config;
 
 if (!class_exists(YaraValidator::class)) {
     require_once dirname(__DIR__, 4) . '/models/OPNsense/Karamazov/YaraValidator.php';
+}
+if (!class_exists(RulesBundle::class)) {
+    require_once dirname(__DIR__, 4) . '/models/OPNsense/Karamazov/RulesBundle.php';
 }
 
 /**
@@ -251,5 +257,126 @@ class PolicyController extends ApiControllerBase
             ];
         }
         return $this->validateYaraSource($rulesStr);
+    }
+
+    /**
+     * Report which lines of the saved Rules page lists would be used or skipped.
+     *
+     * @return array<string, mixed>
+     */
+    public function checkCustomListsAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        $backend = new Backend();
+        // Render the saved settings first, so the check covers what was just saved, not the last Apply.
+        $backend->configdpRun('template reload', ['OPNsense/Karamazov']);
+        $raw = $backend->configdpRun('karamazov custom check');
+        return $this->decodeJsonOrError($raw, gettext('Failed to check the custom lists.'));
+    }
+
+    /**
+     * Export the admin's own lists, feeds and DPI rules as one portable file.
+     *
+     * @return array<string, mixed>
+     */
+    public function exportRulesAction()
+    {
+        $mdl = new Karamazov();
+        $lists = [];
+        foreach (RulesBundle::LISTS as $key => $field) {
+            $lists[$key] = $key === 'yara' ? (string)$mdl->antivirus->customYaraRules : (string)$mdl->custom->$field;
+        }
+        $rowsOf = function ($arrayField, array $fields): array {
+            $rows = [];
+            foreach ($arrayField->iterateItems() as $node) {
+                $row = [];
+                foreach ($fields as $f) {
+                    $row[$f] = (string)$node->$f;
+                }
+                $rows[] = $row;
+            }
+            return $rows;
+        };
+        return [
+            'schema' => RulesBundle::SCHEMA,
+            'exported_at' => gmdate('Y-m-d\TH:i:s\Z'),
+            'lists' => $lists,
+            'feeds' => $rowsOf($mdl->custom->feed, RulesBundle::FEED_FIELDS),
+            'dpiRules' => $rowsOf($mdl->dpiRules->rule, RulesBundle::DPI_FIELDS),
+        ];
+    }
+
+    /**
+     * Import a rules file. mode=merge adds what is new; mode=replace swaps every list, feed and DPI rule.
+     * Nothing is saved unless the whole result passes the model validation. Apply afterwards.
+     *
+     * @return array<string, mixed>
+     */
+    public function importRulesAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        $this->throwReadOnly();
+        $raw = $this->request->getPost('bundle');
+        $mode = $this->requireScalarString($this->request->getPost('mode')) ?? 'merge';
+        if (!is_string($raw) || !in_array($mode, ['merge', 'replace'], true)) {
+            return ['ok' => false, 'result' => 'failed', 'errors' => [gettext('Send the file contents and a mode of merge or replace.')]];
+        }
+        $parsed = RulesBundle::parse($raw);
+        if (!$parsed['ok']) {
+            return ['ok' => false, 'result' => 'failed', 'errors' => $parsed['errors']];
+        }
+        $bundle = $parsed['bundle'];
+
+        Config::getInstance()->lock();
+        $mdl = new Karamazov();
+        $summary = ['mode' => $mode, 'lists' => [], 'feeds_added' => 0, 'feeds_skipped' => 0, 'dpi_added' => 0, 'dpi_skipped' => 0];
+
+        foreach ($bundle['lists'] as $key => $text) {
+            $node = $key === 'yara' ? $mdl->antivirus->customYaraRules : $mdl->custom->{RulesBundle::LISTS[$key]};
+            $value = $mode === 'replace' ? $text : RulesBundle::mergeText((string)$node, $text);
+            if ($key === 'yara' && trim($value) !== '') {
+                $yaraCheck = YaraValidator::validate($value);
+                if (empty($yaraCheck['ok'])) {
+                    return ['ok' => false, 'result' => 'failed', 'errors' => array_map('strval', $yaraCheck['errors'])];
+                }
+            }
+            $node->setValue($value);
+            $summary['lists'][] = $key;
+        }
+
+        foreach (['feeds' => [$mdl->custom->feed, 'name', 'feeds'], 'dpiRules' => [$mdl->dpiRules->rule, 'sid', 'dpi']] as $section => [$arrayField, $key, $label]) {
+            if (!isset($bundle[$section]) || ($bundle[$section] === [] && $mode === 'merge')) {
+                continue;
+            }
+            $existing = [];
+            foreach (iterator_to_array($arrayField->iterateItems()) as $uuid => $node) {
+                if ($mode === 'replace') {
+                    $arrayField->del($uuid);
+                } else {
+                    $existing[] = (string)$node->$key;
+                }
+            }
+            $picked = RulesBundle::newRows($bundle[$section], $existing, $key);
+            foreach ($picked['add'] as $row) {
+                $arrayField->Add()->setNodes($row);
+            }
+            $summary[$label . '_added'] = count($picked['add']);
+            $summary[$label . '_skipped'] = $picked['skipped'];
+        }
+
+        $messages = [];
+        foreach ($mdl->performValidation() as $msg) {
+            $messages[] = $msg->getField() . ': ' . $msg->getMessage();
+        }
+        if ($messages !== []) {
+            return ['ok' => false, 'result' => 'failed', 'errors' => array_slice($messages, 0, 50)];
+        }
+        $mdl->serializeToConfig();
+        Config::getInstance()->save();
+        return ['ok' => true, 'result' => 'saved'] + $summary;
     }
 }

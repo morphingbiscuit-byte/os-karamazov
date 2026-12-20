@@ -236,12 +236,20 @@ class PipelineScanner:
         max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
         yara_timeout_sec: int = DEFAULT_YARA_TIMEOUT_SEC,
         block_score: int = DEFAULT_BLOCK_SCORE,
+        hash_files: dict[str, str | Path] | None = None,
+        hash_recheck_sec: float = 60.0,
     ) -> None:
         self.sha256_cache: set[str] = {
             h.strip().lower()
             for h in (sha256_cache or ())
             if isinstance(h, str) and _SHA256_RE.match(h.strip().lower())
         }
+        # Known-bad hash files by source ("custom" = Rules page, "feed" = threat feeds), re-read on change.
+        self._hash_files: dict[str, Path] = {k: Path(v) for k, v in (hash_files or {}).items()}
+        self._hash_sets: dict[str, frozenset[str]] = {k: frozenset() for k in self._hash_files}
+        self._hash_mtimes: dict[str, float | None] = {k: None for k in self._hash_files}
+        self._hash_recheck_sec = max(0.0, float(hash_recheck_sec))
+        self._hash_next_check = float("-inf")
         self.tlsh_cache: dict[str, str] = _normalize_tlsh_cache(tlsh_cache)
         self.tlsh_threshold = int(tlsh_threshold)
         self.ml_gbdt_scorer = ml_gbdt_scorer
@@ -294,6 +302,33 @@ class PipelineScanner:
                 LOGGER.warning("YARA scan error: %s", exc)
         return matches
 
+    def refresh_hash_files(self) -> None:
+        for source, path in self._hash_files.items():
+            try:
+                mtime: float | None = path.stat().st_mtime
+            except OSError:
+                mtime = None
+            if mtime == self._hash_mtimes[source]:
+                continue
+            self._hash_mtimes[source] = mtime
+            self._hash_sets[source] = _load_hash_file(path) if mtime is not None else frozenset()
+
+    def _hash_source(self, sha256_hex: str) -> str | None:
+        if self._hash_files:
+            now = time.monotonic()
+            if now >= self._hash_next_check:
+                self._hash_next_check = now + self._hash_recheck_sec
+                self.refresh_hash_files()
+        if sha256_hex in self.sha256_cache:
+            return "cache"
+        for source in ("custom", "feed"):
+            if sha256_hex in self._hash_sets.get(source, ()):
+                return source
+        for source, hashes in self._hash_sets.items():
+            if sha256_hex in hashes:
+                return source
+        return None
+
     def scan_bytes(
         self,
         data: bytes,
@@ -317,16 +352,18 @@ class PipelineScanner:
                 details={"size_bytes": len(buf), "max_scan_bytes": self.max_scan_bytes},
             )
 
-        # Stage 1: SHA-256 threat hash cache (<1 ms).
-        if sha256_hex in self.sha256_cache:
+        # Stage 1: known-bad SHA-256 (threat feeds and the Rules page list), a set lookup.
+        hash_source = self._hash_source(sha256_hex)
+        if hash_source is not None:
+            prefix = "Custom.SHA256" if hash_source == "custom" else "SHA256"
             return ScanVerdict(
                 malicious=True,
                 stage="sha256",
-                signature=f"SHA256.{sha256_hex[:12]}",
+                signature=f"{prefix}.{sha256_hex[:12]}",
                 score=100,
                 sha256=sha256_hex,
                 tlsh="",
-                details={"size_bytes": len(buf)},
+                details={"size_bytes": len(buf), "hash_list": hash_source},
             )
 
         # Stage 2: Structural TLSH fuzzy similarity hash.
@@ -756,6 +793,29 @@ def _cfg_int(cfg: dict[str, Any], key: str, default: int, lo: int, hi: int) -> i
     return max(lo, min(hi, value))
 
 
+MAX_HASH_FILE_BYTES = 256 * 1024 * 1024
+DEFAULT_HASH_FILES: dict[str, str] = {
+    "feed": "/var/db/karamazov/feeds/karamazov-sha256.txt",
+    "custom": "/var/db/karamazov/custom/sha256.txt",
+}
+
+
+def _load_hash_file(path: Path) -> frozenset[str]:
+    """One SHA-256 per line (first token); anything else is ignored. Missing or odd files are empty."""
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_HASH_FILE_BYTES:
+            return frozenset()
+        out: set[str] = set()
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                token = raw.split("#", 1)[0].strip().split(" ", 1)[0].lower()
+                if _SHA256_RE.match(token):
+                    out.add(token)
+        return frozenset(out)
+    except OSError:
+        return frozenset()
+
+
 def build_scanner_from_config(cfg: dict[str, Any]) -> PipelineScanner:
     """Build a PipelineScanner configured from avd.json fields."""
     max_scan_bytes = int(cfg.get("max_scan_bytes", DEFAULT_MAX_SCAN_BYTES))
@@ -788,6 +848,7 @@ def build_scanner_from_config(cfg: dict[str, Any]) -> PipelineScanner:
         max_scan_bytes=max_scan_bytes,
         yara_timeout_sec=_cfg_int(cfg, "yara_timeout_sec", DEFAULT_YARA_TIMEOUT_SEC, 1, MAX_YARA_TIMEOUT_SEC),
         block_score=_cfg_int(cfg, "block_score", DEFAULT_BLOCK_SCORE, MIN_BLOCK_SCORE, MAX_BLOCK_SCORE),
+        hash_files=dict(DEFAULT_HASH_FILES),
     )
 
 

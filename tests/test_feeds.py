@@ -22,7 +22,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 
 class TestFeedManifestAndStaticRules(unittest.TestCase):
-    def test_manifest_has_23_https_feeds_16_default_6_optional(self) -> None:
+    def test_manifest_has_27_https_feeds_18_default_8_optional(self) -> None:
         self.assertTrue(MANIFEST_PATH.is_file(), f"Missing manifest: {MANIFEST_PATH}")
         raw_text = MANIFEST_PATH.read_text(encoding="utf-8")
         self.assertNotIn("\u2014", raw_text)
@@ -31,13 +31,13 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
         self.assertIsInstance(data, dict)
         feeds = data.get("feeds")
         self.assertIsInstance(feeds, list)
-        self.assertEqual(len(feeds), 23)
+        self.assertEqual(len(feeds), 27)
 
         default_enabled = [f for f in feeds if f.get("enabled") is True]
         opt_in = [f for f in feeds if f.get("enabled") is False and f.get("opt_in") is True]
         # 2026-12-18: ClamAV CVD superseded by freshclam; MalwareBazaar now needs an abuse.ch Auth-Key (opt-in).
-        self.assertEqual(len(default_enabled), 16)
-        self.assertEqual(len(opt_in), 6)
+        self.assertEqual(len(default_enabled), 18)
+        self.assertEqual(len(opt_in), 8)
 
         seen_ids: set[str] = set()
         valid_categories = {

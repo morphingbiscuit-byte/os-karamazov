@@ -183,6 +183,38 @@ class Karamazov extends BaseModel
             }
         }
 
+        // 7. Custom feeds: names become feed ids (custom_<name>) and must be unique; at most 32 feeds.
+        $feedNames = [];
+        $feedCount = 0;
+        foreach ($this->custom->feed->iterateItems() as $feed) {
+            $feedCount++;
+            $feedName = strtolower(trim((string)$feed->name));
+            if ($feedName !== '' && isset($feedNames[$feedName])) {
+                $messages->appendMessage(new Message(
+                    sprintf(gettext('Feed name %s is already used.'), (string)$feed->name),
+                    $feed->name->__reference
+                ));
+            }
+            $feedNames[$feedName] = true;
+            if ($feedCount > 32) {
+                $messages->appendMessage(new Message(
+                    gettext('At most 32 custom feeds are supported.'),
+                    $feed->name->__reference
+                ));
+                break;
+            }
+        }
+
+        // 8. Size limits for the pasted lists, so config.xml stays manageable.
+        foreach (['ipBlocklist', 'domainBlocklist', 'sha256Blocklist', 'suricataRules'] as $listField) {
+            if (strlen((string)$this->custom->$listField) > 4 * 1024 * 1024) {
+                $messages->appendMessage(new Message(
+                    gettext('This list is larger than 4 MiB. Host it and add it as a custom feed instead.'),
+                    'custom.' . $listField
+                ));
+            }
+        }
+
         return $messages;
     }
 }

@@ -181,8 +181,10 @@ class TestKaramazovEnforcer(unittest.TestCase):
             [
                 ["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T", "add", "172.16.50.10/32"],
                 ["pfctl", "-k", "172.16.50.10"],
+                ["pfctl", "-k", "0.0.0.0/0", "-k", "172.16.50.10"],
                 ["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T", "add", "100.64.0.1/32"],
                 ["pfctl", "-k", "100.64.0.1"],
+                ["pfctl", "-k", "0.0.0.0/0", "-k", "100.64.0.1"],
             ],
         )
 
@@ -252,6 +254,7 @@ class TestKaramazovEnforcer(unittest.TestCase):
             [
                 ["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T", "add", "203.0.113.44/32"],
                 ["pfctl", "-k", "203.0.113.44"],
+                ["pfctl", "-k", "0.0.0.0/0", "-k", "203.0.113.44"],
                 [
                     "cscli",
                     "decisions",
@@ -285,6 +288,7 @@ class TestKaramazovEnforcer(unittest.TestCase):
             [
                 ["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T", "add", "203.0.113.0/24"],
                 ["pfctl", "-k", "203.0.113.0/24"],
+                ["pfctl", "-k", "0.0.0.0/0", "-k", "203.0.113.0/24"],
                 [
                     "cscli",
                     "decisions",
@@ -326,7 +330,7 @@ class TestKaramazovEnforcer(unittest.TestCase):
         self.invoked.clear()
         kill_res = self.enforcer.handle_command({"action": "kill_state", "ip": "203.0.113.99"})
         self.assertTrue(kill_res["ok"])
-        self.assertEqual(self.invoked, [["pfctl", "-k", "203.0.113.99"]])
+        self.assertEqual(self.invoked, [["pfctl", "-k", "203.0.113.99"], ["pfctl", "-k", "0.0.0.0/0", "-k", "203.0.113.99"]])
 
         self.invoked.clear()
         unban_res = self.enforcer.handle_command({"action": "unban", "ip": "203.0.113.99"})
@@ -389,6 +393,8 @@ class TestKaramazovEnforcer(unittest.TestCase):
             self.invoked,
         )
         self.assertIn(["pfctl", "-k", "2001:db8:dead::44"], self.invoked)
+        # States the banned address did not start (inbound to it) are cut too.
+        self.assertIn(["pfctl", "-k", "::/0", "-k", "2001:db8:dead::44"], self.invoked)
 
         if hasattr(socket, "AF_UNIX"):
             sock_path = Path(self.tmp_dir.name) / "enforcer.sock"
@@ -493,6 +499,7 @@ class TestKaramazovEnforcer(unittest.TestCase):
             [
                 ["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T", "add", "203.0.113.78/32"],
                 ["pfctl", "-k", "203.0.113.78"],
+                ["pfctl", "-k", "0.0.0.0/0", "-k", "203.0.113.78"],
                 [
                     "cscli",
                     "decisions",

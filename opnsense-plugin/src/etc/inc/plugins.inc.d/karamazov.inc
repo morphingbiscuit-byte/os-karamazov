@@ -144,11 +144,18 @@ function karamazov_configure()
  */
 function karamazov_load_pf_anchor()
 {
-    if (!is_dir('/var/db/karamazov/feeds')) {
-        @mkdir('/var/db/karamazov/feeds', 0750, true);
+    // pfctl refuses the whole anchor when a "persist file" table source is missing.
+    $tableFiles = ['/var/db/karamazov/feeds/karamazov-blocklist.txt', '/var/db/karamazov/custom/blocklist.txt'];
+    if (defined('KARAMAZOV_DB_DIR')) {  // test harness only
+        $tableFiles = str_replace('/var/db/karamazov', KARAMAZOV_DB_DIR, $tableFiles);
     }
-    if (!file_exists('/var/db/karamazov/feeds/karamazov-blocklist.txt')) {
-        @touch('/var/db/karamazov/feeds/karamazov-blocklist.txt');
+    foreach ($tableFiles as $tableFile) {
+        if (!is_dir(dirname($tableFile))) {
+            @mkdir(dirname($tableFile), 0750, true);
+        }
+        if (!file_exists($tableFile)) {
+            @touch($tableFile);
+        }
     }
     if (file_exists('/usr/local/etc/karamazov/pf-karamazov.conf') && function_exists('mwexec')) {
         mwexec('/sbin/pfctl -a karamazov -f /usr/local/etc/karamazov/pf-karamazov.conf', true);
@@ -172,7 +179,7 @@ function karamazov_configure_do($verbose = false)
         return;
     }
 
-    foreach (['/var/run/karamazov', '/var/db/karamazov', '/var/db/karamazov/feeds', '/var/db/karamazov/quarantine', '/var/spool/karamazov/filestore'] as $dir) {
+    foreach (['/var/run/karamazov', '/var/db/karamazov', '/var/db/karamazov/feeds', '/var/db/karamazov/custom', '/var/db/karamazov/quarantine', '/var/spool/karamazov/filestore'] as $dir) {
         if (!is_dir($dir)) {
             @mkdir($dir, 0750, true);
         }
@@ -185,6 +192,16 @@ function karamazov_configure_do($verbose = false)
     if ($verbose) {
         echo "done.\n";
     }
+}
+
+/**
+ * pf anchor placement for Karamazov: "head" (default, decides before all filter rules) or "tail".
+ */
+function karamazov_rule_placement($karamazovNode)
+{
+    $priority = ($karamazovNode !== null && isset($karamazovNode->general->rulePriority))
+        ? trim((string)$karamazovNode->general->rulePriority) : 'first';
+    return $priority === 'last' ? 'tail' : 'head';
 }
 
 /**
@@ -235,11 +252,14 @@ function karamazov_firewall($fw)
     // Only interfaces in an active zone are touched; with no zones defined, no QUIC rules are added.
     $inspectedIfs = karamazov_inspected_interfaces($node);
 
-    // 1. Register the Karamazov pf anchor (2-arg OPNsense Plugin::registerAnchor signature).
-    // Persistent tables <karamazov_allowlist>, <karamazov_ban>, and <karamazov_feed_ban> and their
-    // pass/block rules are self-contained inside /usr/local/etc/karamazov/pf-karamazov.conf so the
-    // main rules.debug never references anchor-only tables.
-    $fw->registerAnchor('karamazov', 'fw');
+    // 1. Register the Karamazov pf anchor. "head" puts it before every OPNsense filter rule on every
+    // interface, so a ban or blocklist entry cannot be bypassed by an earlier "pass quick" rule; "quick"
+    // stops evaluation when one of its block rules matches. Protected networks stay exempt inside the
+    // anchor (they are never banned and never dropped), which is what keeps the GUI reachable.
+    // Tables <karamazov_allowlist>, <karamazov_ban>, <karamazov_feed_ban> and <karamazov_custom_ban>
+    // live only in /usr/local/etc/karamazov/pf-karamazov.conf; rules.debug never references them.
+    $placement = karamazov_rule_placement($node);
+    $fw->registerAnchor('karamazov', 'fw', 0, $placement, $placement === 'head');
     karamazov_load_pf_anchor();
 
     // 2. Force-TCP Web visibility: block outbound QUIC (UDP/443 ONLY via to_port) when blockQuic=1.

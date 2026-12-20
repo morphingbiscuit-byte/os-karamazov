@@ -319,4 +319,76 @@ class SettingsController extends ApiMutableModelControllerBase
         }
         return $this->toggleBase('zones.zone', $uuid, $enabled);
     }
+
+    /**
+     * Search the admin's own feeds.
+     *
+     * @return array<string, mixed>
+     */
+    public function searchCustomFeedsAction()
+    {
+        return $this->searchBase('custom.feed', ['enabled', 'name', 'url', 'type', 'description'], 'name');
+    }
+
+    /**
+     * Fetch one custom feed by UUID (or defaults when null).
+     *
+     * @return array<string, mixed>
+     */
+    public function getCustomFeedAction($uuid = null)
+    {
+        return $this->getBase('feed', 'custom.feed', $uuid);
+    }
+
+    /**
+     * Add a custom feed.
+     *
+     * @return array<string, mixed>
+     */
+    public function addCustomFeedAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        return $this->addBase('feed', 'custom.feed');
+    }
+
+    /**
+     * Update a custom feed by UUID.
+     *
+     * @return array<string, mixed>
+     */
+    public function setCustomFeedAction($uuid)
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        return $this->setBase('feed', 'custom.feed', $uuid);
+    }
+
+    /**
+     * Delete a custom feed by UUID.
+     *
+     * @return array<string, mixed>
+     */
+    public function delCustomFeedAction($uuid)
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        return $this->delBase('custom.feed', $uuid);
+    }
+
+    /**
+     * Toggle a custom feed's enabled state by UUID.
+     *
+     * @return array<string, mixed>
+     */
+    public function toggleCustomFeedAction($uuid, $enabled = null)
+    {
+        if (!$this->request->isPost()) {
+            return ['result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        return $this->toggleBase('custom.feed', $uuid, $enabled);
+    }
 }

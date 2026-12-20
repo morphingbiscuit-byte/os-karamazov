@@ -1334,7 +1334,7 @@ class FeedUpdater:
         self.suricata_bin = suricata_bin
         self.yarac_bin = yarac_bin
         self.pfctl_bin = pfctl_bin
-        self.reload_cmd = reload_cmd or ["configctl", "intrusion", "reload"]
+        self.reload_cmd = reload_cmd or ["configctl", "ids", "reload"]
 
     def load_manifest(self) -> list[dict[str, Any]]:
         data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -1484,6 +1484,7 @@ class FeedUpdater:
         feed_ids: set[str] | None = None,
         disabled_feeds: set[str] | None = None,
         reload_suricata: bool = False,
+        custom_feeds: list[dict[str, Any]] | None = None,
     ) -> FeedUpdateResult:
         """Download, verify, stage, validate, and atomically swap threat feeds."""
         result = FeedUpdateResult(ok=False)
@@ -1496,7 +1497,7 @@ class FeedUpdater:
             os.chmod(stage_dir, 0o700)
 
         try:
-            manifest_feeds = self.load_manifest()
+            manifest_feeds = self.load_manifest() + list(custom_feeds or [])
             protected_nets = load_protected_nets(self.protected_nets_path)
             disabled_set = {f.strip() for f in (disabled_feeds or set()) if f.strip()}
 
@@ -1746,6 +1747,75 @@ class FeedUpdater:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+CUSTOM_FEED_MAX_BYTES = 16 * 1024 * 1024
+CUSTOM_FEED_LIMIT = 32
+_CUSTOM_FEED_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}\Z")
+_CUSTOM_FEED_TARGETS: dict[str, tuple[str, str]] = {
+    "ip": ("pf_blocklist", "cidr_txt"),
+    "domain": ("domain_list", "domain_txt"),
+    "sha256": ("av_hashes", "sha256_txt"),
+    "suricata": ("suricata_rules", "rules_txt"),
+    "yara": ("yara_compiled", "yara_txt"),
+}
+
+
+def custom_feeds_to_manifest(raw_feeds: Any) -> list[dict[str, Any]]:
+    """Turn the Web UI's custom feeds into manifest entries; bad entries are dropped, never trusted.
+
+    Each one goes through the same HTTPS-only, SSRF-guarded download and the same parser as the
+    built-in feeds of its type, with a smaller size cap.
+    """
+    if not isinstance(raw_feeds, list):
+        return []
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for raw in raw_feeds[:CUSTOM_FEED_LIMIT]:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name", ""))
+        url = str(raw.get("url", ""))
+        kind = str(raw.get("type", ""))
+        if not _CUSTOM_FEED_NAME_RE.match(name) or kind not in _CUSTOM_FEED_TARGETS:
+            continue
+        if not url.lower().startswith("https://") or len(url) > 2048 or any(c.isspace() for c in url):
+            continue
+        if "{" in url or "}" in url:  # never let a custom URL pick up a built-in feed's API key
+            continue
+        fid = f"custom_{name.lower()}"
+        if fid in seen:
+            continue
+        seen.add(fid)
+        target, fmt = _CUSTOM_FEED_TARGETS[kind]
+        entries.append(
+            {
+                "id": fid,
+                "name": name,
+                "category": "custom",
+                "target": target,
+                "format": fmt,
+                "url": url,
+                "enabled": True,
+                "opt_in": False,
+                "requires_api_key": False,
+                "max_bytes": CUSTOM_FEED_MAX_BYTES,
+                "custom": True,
+            }
+        )
+    return entries
+
+
+def load_custom_feeds(config_path: Path | None) -> list[dict[str, Any]]:
+    """Read feeds.custom from karamazov.json."""
+    if config_path is None or not config_path.is_file():
+        return []
+    try:
+        parsed = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    feeds_cfg = parsed.get("feeds", {}) if isinstance(parsed, dict) else {}
+    return custom_feeds_to_manifest(feeds_cfg.get("custom") if isinstance(feeds_cfg, dict) else None)
+
+
 def load_karamazov_feed_config(config_path: Path | None) -> tuple[bool, set[str]]:
     """Read includeOptIn and disabledFeeds from karamazov.json when present."""
     if config_path is None or not config_path.is_file():
@@ -1803,6 +1873,7 @@ def main(argv: list[str] | None = None) -> int:
         include_opt_in=bool(args.include_opt_in or cfg_opt_in),
         disabled_feeds=disabled_feeds,
         reload_suricata=args.reload,
+        custom_feeds=load_custom_feeds(Path(args.config)) if args.config else [],
     )
     print(
         json.dumps(

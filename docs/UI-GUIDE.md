@@ -14,7 +14,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Daemon Status Table:** Per-daemon status (`Running`/`Stopped`), PID, and single-service `Start` / `Restart` / `Stop` actions for `karamazov_dpid`, `karamazov_enforcer`, `karamazov_heuristics`, `karamazov_avd`, `karamazov_watchdog`, and `karamazov_icapd`.
 - **Modules (`generalForm`):** switch off application detection (`dpiEnabled`), behaviour checks (`heuristicsEnabled`) or file scanning (`antivirusEnabled`, which also covers web proxy scanning). Switched-off daemons are stopped on Apply, skipped by Start All and hidden from the services list. DPI also stays stopped until a DPI interface is chosen.
 - **Zones card:** read-only list of your zones with their mode and interfaces, plus `UNZONED`; **Edit zones** opens the Inspection page.
-- **General Settings (`generalForm`):** Global Enable toggle, Global mode (`monitor` by default; zones set to enforce only block when this is `enforce`), Fail-Safe Bypass, ML Anomaly Threshold (`0-100`), ML Auto-Rollback toggle, and Memory Cap (MiB, default `4096`).
+- **General Settings (`generalForm`):** Global Enable toggle, Global mode (`monitor` by default; zones set to enforce only block when this is `enforce`), Fail-Safe Bypass, ML Anomaly Threshold (`0-100`), ML Auto-Rollback toggle, and Memory Cap (MiB, default `4096`). **Rule priority** (`first` by default) puts Karamazov's blocks ahead of every OPNsense rule; `last` lets your own rules match first. Protected networks are exempt either way.
 
 ## 3. Unified Threat Monitor (`Services -> Karamazov NGFW -> Threats`)
 

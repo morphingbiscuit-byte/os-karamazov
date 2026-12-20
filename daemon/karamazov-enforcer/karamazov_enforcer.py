@@ -26,6 +26,9 @@ KARAMAZOV_PF_ANCHOR = "karamazov"
 KARAMAZOV_FEED_BAN_TABLE = "karamazov_feed_ban"
 # Fixed path written by update_feeds.py; never taken from an IPC message.
 FEED_BLOCKLIST_PATH = "/var/db/karamazov/feeds/karamazov-blocklist.txt"
+KARAMAZOV_CUSTOM_BAN_TABLE = "karamazov_custom_ban"
+# Fixed path written by custom_lists.py after it strips protected networks.
+CUSTOM_BLOCKLIST_PATH = "/var/db/karamazov/custom/blocklist.txt"
 KARAMAZOV_BAN_TABLE = "karamazov_ban"
 _PF_IDENT_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}\Z")
 
@@ -39,7 +42,7 @@ MAX_CONN_DEADLINE_SEC = 10.0
 MAX_REQUESTS_PER_CONN = 64
 DEFAULT_REASON = "unspecified"
 
-ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table"})
+ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table"})
 
 TARGET_ALLOWLIST_RE = re.compile(r"^[0-9a-fA-F.:/]{2,49}\Z")
 REASON_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_.:-]")
@@ -236,6 +239,17 @@ def _format_kill_target(net: IPNetwork) -> tuple[str, bool]:
     return str(net), False
 
 
+def kill_state_commands(net: IPNetwork) -> list[list[str]]:
+    """pfctl commands that drop every state to or from the target, in both directions.
+
+    "pfctl -k X" alone only matches states whose source is X, so a connection an internal host
+    opened to a banned C2 server would survive the ban. The second form matches destination X.
+    """
+    target, _ = _format_kill_target(net)
+    any_net = "0.0.0.0/0" if net.version == 4 else "::/0"
+    return [["pfctl", "-k", target], ["pfctl", "-k", any_net, "-k", target]]
+
+
 class KaramazovEnforcer:
     """Privilege-separated firewall state and table enforcer."""
 
@@ -366,10 +380,11 @@ class KaramazovEnforcer:
             if not ok_add:
                 return {"ok": False, "status": "command_failed", "error": err_add}
 
-            ok_kill, err_kill = self._run_cmd(["pfctl", "-k", kill_target])
-            if not ok_kill:
-                self._rollback_pf_ban(target_str)
-                return {"ok": False, "status": "command_failed", "error": err_kill}
+            for kill_cmd in kill_state_commands(net):
+                ok_kill, err_kill = self._run_cmd(kill_cmd)
+                if not ok_kill:
+                    self._rollback_pf_ban(target_str)
+                    return {"ok": False, "status": "command_failed", "error": err_kill}
 
             if crowdsec_sync:
                 cscli_flag = "--ip" if is_single_host else "--range"
@@ -449,11 +464,11 @@ class KaramazovEnforcer:
             LOGGER.warning("Rejected kill_state target %s (%s)", net, block_reason)
             return {"ok": False, "status": block_reason, "target": str(net)}
 
-        kill_target, _ = _format_kill_target(net)
         with self._lock:
-            ok_kill, err_kill = self._run_cmd(["pfctl", "-k", kill_target])
-            if not ok_kill:
-                return {"ok": False, "status": "command_failed", "error": err_kill}
+            for kill_cmd in kill_state_commands(net):
+                ok_kill, err_kill = self._run_cmd(kill_cmd)
+                if not ok_kill:
+                    return {"ok": False, "status": "command_failed", "error": err_kill}
 
         return {"ok": True, "status": "state_killed", "target": str(net)}
 
@@ -477,15 +492,22 @@ class KaramazovEnforcer:
         with self._lock:
             return [dict(meta) for meta in self._active_bans.values()]
 
-    def reload_feed_table(self) -> dict[str, Any]:
-        """Refresh <karamazov_feed_ban> from the swapped feed blocklist (persist-file tables load only once)."""
-        argv = ["pfctl", "-t", KARAMAZOV_FEED_BAN_TABLE, "-T", "replace", "-f", FEED_BLOCKLIST_PATH]
+    def _reload_table(self, table: str, path: str, status: str) -> dict[str, Any]:
+        argv = ["pfctl", "-t", table, "-T", "replace", "-f", path]
         if self.pf_anchor:
             argv[1:1] = ["-a", self.pf_anchor]
         ok, err = self._run_cmd(argv)
         if not ok:
             return {"ok": False, "status": "pfctl_failed", "error": err}
-        return {"ok": True, "status": "feed_table_reloaded"}
+        return {"ok": True, "status": status}
+
+    def reload_feed_table(self) -> dict[str, Any]:
+        """Refresh <karamazov_feed_ban> from the swapped feed blocklist (persist-file tables load only once)."""
+        return self._reload_table(KARAMAZOV_FEED_BAN_TABLE, FEED_BLOCKLIST_PATH, "feed_table_reloaded")
+
+    def reload_custom_table(self) -> dict[str, Any]:
+        """Refresh <karamazov_custom_ban> from the admin's checked custom blocklist."""
+        return self._reload_table(KARAMAZOV_CUSTOM_BAN_TABLE, CUSTOM_BLOCKLIST_PATH, "custom_table_reloaded")
 
     def handle_command(self, cmd: Any, now: float | None = None) -> dict[str, Any]:
         """Dispatch a parsed IPC command dictionary."""
@@ -511,6 +533,8 @@ class KaramazovEnforcer:
             return self.kill_state(cmd.get("ip"))
         if action == "reload_feed_table":
             return self.reload_feed_table()
+        if action == "reload_custom_table":
+            return self.reload_custom_table()
         if action == "list":
             bans = self.list_bans()
             return {"ok": True, "status": "ok", "count": len(bans), "bans": bans}

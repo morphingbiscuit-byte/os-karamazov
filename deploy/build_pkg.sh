@@ -204,7 +204,7 @@ cp "${REPO_ROOT}/daemon/karamazov-enforcer/karamazov_enforcer.py" \
   "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov_enforcer.py"
 chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov_enforcer.py"
 
-for mod in detectors.py engine.py responder.py zones.py; do
+for mod in detectors.py engine.py responder.py zones.py intel.py; do
   cp "${REPO_ROOT}/daemon/karamazov-heuristics/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
@@ -277,7 +277,7 @@ name: os-${PLUGIN_NAME}
 version: "${PLUGIN_VERSION}"
 origin: security/os-${PLUGIN_NAME}
 comment: "Active DPI, Zero-Day ML, Behavioral Heuristics, and Active AV NGFW for OPNsense"
-desc: "Native OPNsense 26.7 plugin providing Suricata inline IPS coordination, out-of-band libndpi Active DPI with Capsicum, local zero-day ML, 10-detector heuristics, 5-stage Active AV/ICAP, and 23 threat intelligence feeds."
+desc: "Native OPNsense 26.7 plugin providing Suricata inline IPS coordination, out-of-band libndpi Active DPI with Capsicum, local zero-day ML, 10-detector heuristics, 5-stage Active AV/ICAP, and 27 threat intelligence feeds plus your own."
 maintainer: "karamazov-maintainers@example.invalid"
 www: "https://github.com/morphingbiscuit-byte/os-karamazov"
 prefix: "/usr/local"

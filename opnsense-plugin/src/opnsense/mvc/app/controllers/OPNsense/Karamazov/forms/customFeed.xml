@@ -1,0 +1,32 @@
+<form>
+    <field>
+        <id>feed.enabled</id>
+        <label>Enabled</label>
+        <type>checkbox</type>
+    </field>
+    <field>
+        <id>feed.name</id>
+        <label>Name</label>
+        <type>text</type>
+        <help>Letters, digits, dashes or underscores, up to 32 characters. Shown as custom_name in the feed status.</help>
+        <hint>my_blocklist</hint>
+    </field>
+    <field>
+        <id>feed.url</id>
+        <label>Address</label>
+        <type>text</type>
+        <help>An https:// address that returns plain text. Addresses on private or local networks are refused. Downloads are capped at 16 MiB.</help>
+        <hint>https://lists.example.org/blocklist.txt</hint>
+    </field>
+    <field>
+        <id>feed.type</id>
+        <label>Contains</label>
+        <type>dropdown</type>
+        <help>What the list holds decides where it is used: IP addresses go to the firewall, domains to the DNS and TLS checks, hashes and YARA rules to file scanning, Suricata rules to the IDS.</help>
+    </field>
+    <field>
+        <id>feed.description</id>
+        <label>Description</label>
+        <type>text</type>
+    </field>
+</form>

@@ -103,6 +103,17 @@ class IndexController extends \OPNsense\Base\IndexController
     }
 
     /**
+     * The admin's own block lists, IDS rules, feeds, and the rules file import/export.
+     */
+    public function rulesAction()
+    {
+        $this->view->title = gettext('Karamazov NGFW - Rules & Lists');
+        $this->view->rulesForm = $this->getForm('rules');
+        $this->view->formDialogCustomFeed = $this->getForm('customFeed');
+        $this->view->pick('OPNsense/Karamazov/rules');
+    }
+
+    /**
      * Threat intelligence feeds, ML model rollback, bans, and self-test.
      */
     public function policyAction()

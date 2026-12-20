@@ -42,7 +42,7 @@ Karamazov intentionally avoids Netmap on `vtnet` (which stalls VirtIO rings unde
 ```
 
 ### Path 1: Inline Suricata IPS & Protocol Normalization
-- `opnsense-plugin/src/etc/inc/plugins.inc.d/karamazov.inc` registers the `karamazov` `pf` anchor (`/usr/local/etc/karamazov/pf-karamazov.conf`) and optional per-interface Force-TCP `block drop quick proto udp to port 443` rules via `karamazov_firewall($fw)`.
+- `opnsense-plugin/src/etc/inc/plugins.inc.d/karamazov.inc` registers the `karamazov` `pf` anchor (`/usr/local/etc/karamazov/pf-karamazov.conf`) at the head of the ruleset with `quick` (or at the tail when **Rule priority** is `last`), so its blocks win over every OPNsense pass rule, and optional per-interface Force-TCP `block drop quick proto udp to port 443` rules via `karamazov_firewall($fw)`.
 - Suricata overrides are written to `/usr/local/etc/suricata/conf.d/karamazov.yaml` via OPNsense's Jinja2 `+TARGETS` template engine. `/usr/local/etc/suricata/suricata.yaml` is never modified.
 - Custom Suricata rules are placed in `/usr/local/etc/suricata/rules.d/karamazov-custom.rules` (plus feed-synced `karamazov-feeds.rules`) and exposed to OPNsense via `/usr/local/opnsense/scripts/suricata/metadata/rules/karamazov.xml`.
 

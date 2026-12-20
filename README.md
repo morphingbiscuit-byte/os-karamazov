@@ -6,7 +6,7 @@
 - **Local zero-day ML** (`karamazov-ml`): a small Isolation Forest for flows and a gradient-boosted model for files, signed with SHA-256 and rolled back automatically on false-positive spikes. No cloud, no GPU.
 - **Behavioral heuristics** (`karamazov-heuristics`): C2 beaconing, DGA and DNS tunneling, newly registered domains, JA4+ mismatches, TLS downgrade and ECH hiding, port/protocol mismatch, lateral movement, exfiltration, rogue encrypted DNS and optional deception canaries, scored from Suricata EVE and DPI telemetry.
 - **Active antivirus** (`karamazov-avd`, `karamazov-icapd`): a 5-stage scanner (hash cache, TLSH similarity, static PE/ELF/PDF/Office/archive heuristics, YARA, ClamAV) for Suricata file-store extracts and, optionally, Squid ICAP.
-- **Threat intelligence**: 23 curated HTTPS feeds (17 on by default, 6 opt-in), verified and swapped in atomically.
+- **Threat intelligence**: 27 curated HTTPS feeds (18 on by default, 8 opt-in), verified and swapped in atomically.
 - **Safe operation**: a privilege-separated enforcer is the only component that touches `pf`, your firewall's own addresses and private networks are never auto-banned, and four levels of rollback.
 
 > **Status:** early release. It runs on a real OPNsense 26.7 firewall, but it has not been tested across many setups. Start in **Monitor** mode and read [Before you install](#before-you-install).

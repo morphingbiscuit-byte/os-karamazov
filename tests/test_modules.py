@@ -102,10 +102,15 @@ class TestReconfigureAndStartAll(unittest.TestCase):
             rc = self.ctl.main(argv)
         return rc, json.loads(out.getvalue())
 
+    def _custom_args(self) -> list[str]:
+        root = self.rc.parent
+        return ["--custom-src", str(root / "custom"), "--custom-out", str(root / "custom-out"),
+                "--local-rules", str(root / "local.rules"), "--enforcer-sock", str(root / "missing.sock")]
+
     def test_reconfigure_stops_switched_off_modules(self) -> None:
         self.cfg.write_text(json.dumps(_cfg(heuristics=False, antivirus=False)), encoding="utf-8")
         rc, out = self._main(["reconfigure", "--config", str(self.cfg), "--protected-nets", str(self.prot),
-                              "--rc-conf-dir", str(self.rc)])
+                              "--rc-conf-dir", str(self.rc), *self._custom_args()])
         self.assertEqual(rc, 0, out)
         self.assertIn(("stop", "karamazov_heuristics"), self.calls)
         self.assertIn(("stop", "karamazov_avd"), self.calls)

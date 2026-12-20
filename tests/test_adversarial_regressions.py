@@ -380,6 +380,16 @@ namespace {
     $mdl->heuristics = $mkNode(['alertThreshold' => '40', 'banShortThreshold' => '70', 'banLongThreshold' => '90'], 'heuristics.');
     $mdl->antivirus = $mkNode(['vtEnabled' => '0', 'customYaraRules' => $metaBypass], 'antivirus.');
     $mdl->zones = $mkNode(['protectedCidrs' => '', 'zone' => $zoneList], 'zones.');
+    $feedList = new class([
+        'f1' => $mkNode(['enabled' => '1', 'name' => 'mylist'], 'custom.feed.f1.'),
+        'f2' => $mkNode(['enabled' => '1', 'name' => 'MyList'], 'custom.feed.f2.'),
+    ]) {
+        private array $rows;
+        public function __construct(array $r) { $this->rows = $r; }
+        public function iterateItems() { foreach ($this->rows as $k => $v) { yield $k => $v; } }
+    };
+    $mdl->custom = $mkNode(['feed' => $feedList, 'ipBlocklist' => str_repeat('a', 4 * 1024 * 1024 + 1),
+        'domainBlocklist' => '', 'sha256Blocklist' => '', 'suricataRules' => ''], 'custom.');
     $msgs = $mdl->performValidation();
     $fields = array_map(fn($m) => $m->field, $msgs->items);
     foreach ([
@@ -388,6 +398,8 @@ namespace {
         'zones.zone.u3.name',             // UNZONED is reserved
         'zones.zone.u3.interfaces',       // opt1 already in HOME
         'inspection.enableIcap',          // no zone opted in to proxy scanning
+        'custom.feed.f2.name',            // duplicate custom feed name (case-insensitive)
+        'custom.ipBlocklist',             // pasted list over 4 MiB
     ] as $want) {
         if (!in_array($want, $fields, true)) {
             fwrite(STDERR, "Karamazov::performValidation missed $want; got: " . implode(',', $fields) . "\n");
@@ -1601,6 +1613,14 @@ class TestRound2Hardening(unittest.TestCase):
                             str(snaps_reconf_dir),
                             "--rc-conf-dir",
                             str(rc_dir),
+                            "--custom-src",
+                            str(cfg_dir / "custom"),
+                            "--custom-out",
+                            str(cfg_dir / "custom-out"),
+                            "--local-rules",
+                            str(cfg_dir / "karamazov-local.rules"),
+                            "--enforcer-sock",
+                            str(cfg_dir / "missing.sock"),
                         ]
                     )
             self.assertEqual(rc_rec, 0, buf_rec.getvalue())

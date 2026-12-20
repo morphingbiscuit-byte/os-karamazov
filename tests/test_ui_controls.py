@@ -31,7 +31,7 @@ class TestUiControls(unittest.TestCase):
     def test_every_form_field_exists_in_model_and_has_help(self) -> None:
         fields = _model_fields()
         for form in FORMS.glob("*.xml"):
-            if form.stem in ("dpiRule", "zone"):  # grid dialogs: covered by the static form test
+            if form.stem in ("dpiRule", "zone", "customFeed"):  # grid dialogs: covered by the static form test
                 continue
             for field in ET.parse(form).getroot():
                 if field.findtext("type") == "header":

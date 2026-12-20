@@ -42,6 +42,12 @@
         <label>Safety</label>
     </field>
     <field>
+        <id>karamazov.general.rulePriority</id>
+        <label>Rule priority</label>
+        <type>dropdown</type>
+        <help>First (recommended): Karamazov's blocks are checked before every firewall rule on every interface, so no pass rule can let a banned or blocklisted address through. Last: your own firewall rules are checked first. Protected networks are never blocked either way.</help>
+    </field>
+    <field>
         <id>karamazov.general.failSafeBypass</id>
         <label>Fail open if Karamazov stops</label>
         <type>checkbox</type>

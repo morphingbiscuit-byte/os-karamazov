@@ -17,6 +17,20 @@
       "description": "Spamhaus Don't Route Or Peer combined DROP/EDROP malicious netblocks"
     },
     {
+      "id": "spamhaus_dropv6",
+      "name": "Spamhaus DROPv6",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://www.spamhaus.org/drop/dropv6.txt",
+      "enabled": true,
+      "opt_in": false,
+      "requires_api_key": false,
+      "max_bytes": 1048576,
+      "update_interval_hours": 12,
+      "description": "Spamhaus Don't Route Or Peer list for IPv6 netblocks"
+    },
+    {
       "id": "clamav_sanesecurity_sigs",
       "name": "ClamAV / Sanesecurity Open Signature Database",
       "category": "clamav_sig",
@@ -59,6 +73,20 @@
       "description": "FireHOL minimum false-positive composite IP blocklist"
     },
     {
+      "id": "firehol_level2",
+      "name": "FireHOL Level 2",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://iplists.firehol.org/files/firehol_level2.netset",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 8388608,
+      "update_interval_hours": 6,
+      "description": "Optional: attacks seen in the last 48 hours; broader than Level 1 with a few more false positives"
+    },
+    {
       "id": "cins_army",
       "name": "CINSscore Army List",
       "category": "ip_blocklist",
@@ -99,6 +127,20 @@
       "max_bytes": 4194304,
       "update_interval_hours": 6,
       "description": "GreenSnow multi-vector brute-force and scan attacker IPs"
+    },
+    {
+      "id": "blocklist_de_all",
+      "name": "blocklist.de All Attackers",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://lists.blocklist.de/lists/all.txt",
+      "enabled": true,
+      "opt_in": false,
+      "requires_api_key": false,
+      "max_bytes": 8388608,
+      "update_interval_hours": 6,
+      "description": "Hosts reported in the last 48 hours for SSH, mail, web and other brute-force attacks"
     },
     {
       "id": "binary_defense_banlist",
@@ -304,6 +346,20 @@
       "max_bytes": 16777216,
       "update_interval_hours": 6,
       "description": "Optional AlienVault Open Threat Exchange pulse indicators"
+    },
+    {
+      "id": "tor_exit_nodes",
+      "name": "Tor Exit Nodes",
+      "category": "ip_blocklist",
+      "target": "pf_blocklist",
+      "format": "cidr_txt",
+      "url": "https://check.torproject.org/torbulkexitlist",
+      "enabled": false,
+      "opt_in": true,
+      "requires_api_key": false,
+      "max_bytes": 2097152,
+      "update_interval_hours": 6,
+      "description": "Optional: current Tor exit relays, for networks that should not accept or reach Tor traffic"
     },
     {
       "id": "abuseipdb_blacklist",

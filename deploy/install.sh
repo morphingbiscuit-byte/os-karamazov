@@ -118,6 +118,8 @@ install -d -m 0700 -o _karamazov -g _karamazov /var/db/karamazov/quarantine
 [ -e /var/db/karamazov/feeds/karamazov-blocklist.txt ] || touch /var/db/karamazov/feeds/karamazov-blocklist.txt
 chown _karamazov:_karamazov /var/db/karamazov/feeds/karamazov-blocklist.txt
 chmod 0640 /var/db/karamazov/feeds/karamazov-blocklist.txt
+install -d -m 0750 /var/db/karamazov/custom
+[ -e /var/db/karamazov/custom/blocklist.txt ] || touch /var/db/karamazov/custom/blocklist.txt
 
 note "Registering with OPNsense"
 rm -f /var/lib/php/tmp/opnsense_menu_cache.xml /var/lib/php/tmp/opnsense_acl_cache.json

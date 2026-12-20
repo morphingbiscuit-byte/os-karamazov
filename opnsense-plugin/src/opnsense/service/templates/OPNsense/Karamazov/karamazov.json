@@ -40,6 +40,13 @@
     "autoUpdate": {{ (OPNsense.Karamazov.feeds.autoUpdate|default('1') == '1')|lower }},
     "includeOptIn": {{ (OPNsense.Karamazov.feeds.includeOptIn|default('0') == '1')|lower }},
     "crowdsecPush": {{ (OPNsense.Karamazov.feeds.crowdsecPush|default('0') == '1')|lower }},
-    "disabledFeeds": "{{ OPNsense.Karamazov.feeds.disabledFeeds|default('')|replace('\r', '')|replace('\n', '')|replace('\t', '')|replace('"', '')|replace('\\', '') }}"
+    "disabledFeeds": "{{ OPNsense.Karamazov.feeds.disabledFeeds|default('')|replace('\r', '')|replace('\n', '')|replace('\t', '')|replace('"', '')|replace('\\', '') }}",
+    "custom": [
+{%- set fns = namespace(first=true) -%}
+{%- for feed in helpers.toList('OPNsense.Karamazov.custom.feed') if feed.enabled|default('1') == '1' and feed.name|default('') != '' and feed.url|default('') != '' %}
+{%- if not fns.first %},{% endif %}{% set fns.first = false %}
+      {"name": {{ feed.name|tojson }}, "url": {{ feed.url|tojson }}, "type": {{ feed.type|default('ip')|tojson }}}
+{%- endfor %}
+    ]
   }
 }

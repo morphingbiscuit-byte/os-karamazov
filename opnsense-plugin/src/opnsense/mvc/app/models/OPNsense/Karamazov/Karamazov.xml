@@ -31,6 +31,15 @@
                 <Default>1</Default>
                 <Required>Y</Required>
             </antivirusEnabled>
+            <!-- Where Karamazov's blocks sit in the pf ruleset: before every OPNsense rule, or after them. -->
+            <rulePriority type="OptionField">
+                <Required>Y</Required>
+                <Default>first</Default>
+                <OptionValues>
+                    <first>First: Karamazov decides before all firewall rules</first>
+                    <last>Last: your firewall rules decide first</last>
+                </OptionValues>
+            </rulePriority>
             <failSafeBypass type="BooleanField">
                 <Default>1</Default>
                 <Required>Y</Required>
@@ -486,5 +495,63 @@
                 <Required>Y</Required>
             </crowdsecPush>
         </feeds>
+        <custom>
+            <!-- Your own lists and rules (Rules page). Checked line by line by custom_lists.py on Apply. -->
+            <ipBlocklist type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[\x20-\x7E\t\r\n]*$/D</Mask>
+                <ValidationMessage>Use plain text: one address or CIDR per line, # starts a comment.</ValidationMessage>
+            </ipBlocklist>
+            <domainBlocklist type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[\x20-\x7E\t\r\n]*$/D</Mask>
+                <ValidationMessage>Use plain text: one domain per line, # starts a comment.</ValidationMessage>
+            </domainBlocklist>
+            <sha256Blocklist type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[\x20-\x7E\t\r\n]*$/D</Mask>
+                <ValidationMessage>Use plain text: one SHA-256 hash per line, # starts a comment.</ValidationMessage>
+            </sha256Blocklist>
+            <suricataRules type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^[\x20-\x7E\t\r\n]*$/D</Mask>
+                <ValidationMessage>Use plain text: one Suricata rule per line.</ValidationMessage>
+            </suricataRules>
+            <feed type="ArrayField">
+                <enabled type="BooleanField">
+                    <Default>1</Default>
+                    <Required>Y</Required>
+                </enabled>
+                <name type="TextField">
+                    <Required>Y</Required>
+                    <Mask>/^[A-Za-z0-9_-]{1,32}$/D</Mask>
+                    <ValidationMessage>Use 1-32 letters, digits, dashes or underscores.</ValidationMessage>
+                </name>
+                <url type="TextField">
+                    <Required>Y</Required>
+                    <Mask>/^https:\/\/[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?(\/[A-Za-z0-9._~%!$&amp;'()*+,;=:@\/?-]*)?$/D</Mask>
+                    <ValidationMessage>Use an https:// address.</ValidationMessage>
+                </url>
+                <type type="OptionField">
+                    <Required>Y</Required>
+                    <Default>ip</Default>
+                    <OptionValues>
+                        <ip>IP addresses (firewall)</ip>
+                        <domain>Domains (DNS and TLS checks)</domain>
+                        <sha256>SHA-256 hashes (file scanning)</sha256>
+                        <suricata>Suricata rules (IDS/IPS)</suricata>
+                        <yara>YARA rules (file scanning)</yara>
+                    </OptionValues>
+                </type>
+                <description type="TextField">
+                    <Required>N</Required>
+                    <Mask>/^[^\x00-\x1F\x7F"\\]{0,255}$/D</Mask>
+                </description>
+            </feed>
+        </custom>
     </items>
 </model>
