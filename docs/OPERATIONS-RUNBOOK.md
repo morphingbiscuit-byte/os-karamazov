@@ -20,25 +20,30 @@ The global mode caps every zone. In **Monitor**, nothing is blocked anywhere. In
 
 1. Add your zones (Inspection), switch off modules you do not need (Dashboard), and enable Karamazov with the global mode on **Monitor**.
 2. Under Policy & Rollback, choose **Update now** to download the feeds.
-3. Review **Threats** daily, per zone. Look at recurring findings from `ja4_mismatch`, `beacon_c2`, `dga_dns`, `nrd_domain`, `exfil_asym` and `rogue_doh`.
-4. Allow legitimate scanners, backup jobs and known CDNs with an `allow` DPI rule (Active DPI) or add them to Protected networks.
-5. Check that `self_test.py --json` reports `ml_models.ok = true`.
+3. Open the **Setup check** on the Dashboard and work through anything marked Problem or Check.
+4. Review **Threats** daily, per zone. Look at recurring findings from `ja4_mismatch`, `beacon_c2`, `dga_dns`, `nrd_domain`, `exfil_asym` and `rogue_doh`.
+5. Allow legitimate scanners, backup jobs and known CDNs with an `allow` DPI rule (Active DPI) or add them to Protected networks.
+6. Check that `self_test.py --json` reports `ml_models.ok = true`.
 
 ### Phase B: enforce
 
 1. Keep **Allow blocking internal hosts** off unless you want infected internal machines isolated; with it off, only external addresses are banned.
 2. Set the zones that should block to `enforce`, then switch the global mode to **Enforce** and choose **Apply** (it validates before reloading).
-3. Watch Dashboard and Threats closely for the next couple of hours.
+3. Optionally set **Block bad domains in DNS** to include the domain feeds. Devices that use the firewall's Unbound resolver then get NXDOMAIN for known malware, phishing and command-and-control names. Add any domain that must keep working to the DNS allowlist on the Heuristics page.
+4. Watch Dashboard and Threats closely for the next couple of hours.
+
+Automatic bans start at 15 minutes (or 24 hours for high scores) and grow four times for each return within 30 days of the previous ban ending, up to 30 days. Unbanning an address by hand also clears its history. Bans are saved to `/var/db/karamazov/enforcer/bans.json` and come back after a restart or reboot.
 
 ## 4. Threat feeds
 
-- 23 HTTPS feeds are listed in `feeds_manifest.json`: 17 are on by default, 6 are opt-in (4 of those need an API key you supply).
+- 29 HTTPS feeds are listed in `feeds_manifest.json`: 18 are on by default and 10 are opt-in (some of those need an account key you supply). Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only with an Auth-Key, so those stay opt-in.
+- The default domain feed is HaGeZi's Threat Intelligence Feeds (mini, about 125,000 domains). It drives the domain detector and, when enabled, DNS blocking.
 - Manual sync and rollback:
   ```sh
   configctl karamazov updatefeeds
   configctl karamazov rollbackfeeds
   ```
-- `update_feeds.py` downloads into `/var/db/karamazov/staging/`, removes any entry overlapping your protected networks, validates with `suricata -T`, `yarac` and a staged `pfctl -nf`, keeps the previous set in `previous/`, swaps atomically and reloads Suricata.
+- `update_feeds.py` downloads into `/var/db/karamazov/staging/`, removes any entry overlapping your protected networks, validates with `suricata -T`, `yarac` and a staged `pfctl -nf`, keeps the previous set in `previous/`, swaps atomically and reloads Suricata. When DNS blocking uses the feeds, it then rebuilds the Unbound block list.
 - With **Update feeds automatically** on (Dashboard), feeds refresh every 4 hours (`17 */4 * * *`).
 
 ## 5. Rollback
@@ -46,7 +51,7 @@ The global mode caps every zone. In **Monitor**, nothing is blocked anywhere. In
 | Level | What it restores | Web UI | Command |
 |---|---|---|---|
 | 1 | ML model: `active.karamazovml` to `previous` or `factory-default` | Policy & Rollback > Level 1 | `configctl karamazov policy mlrollback factory-default` |
-| 2 | Threat feeds, rules and the feed ban table | Policy & Rollback > Level 2 | `configctl karamazov rollbackfeeds` |
+| 2 | Threat feeds, rules, the feed ban table and the DNS block list | Policy & Rollback > Level 2 | `configctl karamazov rollbackfeeds` |
 | 3 | Selected Karamazov configuration files from a snapshot | Policy & Rollback > Restore files | `/usr/local/opnsense/scripts/OPNsense/Karamazov/karamazovctl.py rollback --to <id>` |
 | 4 | The whole firewall | n/a | Restore your VM snapshot or OPNsense configuration backup |
 
@@ -59,6 +64,7 @@ If Karamazov blocks something it should not and you need it out of the path imme
 pfctl -a karamazov -F all                       # drop Karamazov's pf rules and ban tables
 rm -f /usr/local/etc/suricata/conf.d/karamazov.yaml
 configctl ids restart                           # only if Suricata is in use
+rm -f /usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf && configctl unbound restart   # DNS blocking
 ```
 
 Then disable Karamazov on the Dashboard so it stays off after a reboot. To remove it completely, run `sh /usr/local/share/karamazov/uninstall.sh`.
@@ -67,11 +73,13 @@ Then disable Karamazov on the Dashboard so it stays off after a reboot. To remov
 
 ```sh
 K=/usr/local/opnsense/scripts/OPNsense/Karamazov
+$K/health.py | python3 -m json.tool              # setup check (same as the Dashboard card)
 $K/karamazovctl.py status                       # daemon states
 $K/karamazovctl.py validate                     # config, protected networks, DPI policy
 $K/self_test.py --json                          # configs, model SHA-256, compiled YARA, database
 $K/query_db.py events --min-score 70 --limit 25 # recent high-severity findings
 pfctl -a karamazov -t karamazov_ban -T show     # current bans
+$K/dns_blocklist.py --no-reload                 # rebuild the DNS block list and print its counts
 cat /usr/local/share/karamazov/VERSION          # installed release
 ```
 
@@ -81,4 +89,6 @@ cat /usr/local/share/karamazov/VERSION          # installed release
 - **`karamazov-dpid` will not start:** run `ldd /usr/local/sbin/karamazov-dpid`. A `not found` line usually means the `ndpi` package is missing; install it or leave Active DPI off.
 - **Suricata `eve.sock` absent:** `karamazov-heuristics` falls back to tailing `/var/log/suricata/eve.json` automatically.
 - **Remote ClamAV unreachable:** check `clamd_mode`, `clamd_host` and `clamd_port` (3310) in `/usr/local/etc/karamazov/avd.json`, or switch back to local.
+- **A site stopped resolving after enabling DNS blocking:** look the name up with `drill name @127.0.0.1`. NXDOMAIN means it is on a list; add it (or its parent domain) to the DNS allowlist on the Heuristics page and choose Apply.
+- **DNS blocking shows no effect:** devices must use the firewall as their DNS server. Clients with hard-coded DNS or DNS over HTTPS bypass it; the `rogue_doh` detector reports those.
 - **Custom YARA rule rejected:** rules must be at most 64 KiB, have no unbounded `.*` or `.+`, and include a file-magic, `filesize` or offset guard or a literal of at least 4 bytes.

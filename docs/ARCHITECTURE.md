@@ -14,33 +14,28 @@ This document describes the runtime architecture, packet/file dataflows, C11 and
 
 Karamazov intentionally avoids Netmap on `vtnet` (which stalls VirtIO rings under load) and avoids chaining dual `ipfw` + `pf` divert hooks (FreeBSD `pf` state tracks a single divert target and fails closed when no listener is bound). Instead, traffic flows through two decoupled paths:
 
-```text
-                       +-----------------------+
-   LAN / VLANs   ---> | pf (karamazov anchor +    | ---> Suricata IPS (divert :8000, SO_REUSEPORT_LB)
-   & WAN               | QUIC UDP/443 block)   |        |
-                       +-----------------------+        +--> /var/run/karamazov/eve.sock (+ eve.json fallback)
-                                  |                     +--> /var/spool/karamazov/filestore (tmpfs 256 MiB)
-                                  | (zero-copy bpf(4))               |
-                                  v                                  v
-                       +-----------------------+        +-----------------------+
-                       | karamazov-dpid (C11)      |        | karamazov-avd (Python)    |
-                       | libndpi 4.x +         |        | 5-Stage + GBDT ML +   |
-                       | karamazov-ml iForest      |        | YARA + clamd +        |
-                       | [Capsicum Sandbox]    |        | 0600 .karamazovq Vault    |
-                       +-----------------------+        +-----------------------+
-                          |                |                         |
-       dual TCP RST <-----+                +----> /var/run/karamazov/enforcer.sock <----+
-                                                      |                              |
-   Squid (zone opt-in) --> karamazov-icapd (127.0.0.1:1344)                              |
-                                                      v                              |
-                       +-----------------------+   +-----------------------+         |
-                       | karamazov-heuristics      |   | karamazov-enforcer (root) | --------+
-                       | 10 Detectors +        |-->| pfctl -a karamazov        |
-                       | karamazov-ml + SQLite WAL |   | <karamazov_ban> + cscli   |
-                       +-----------------------+   +-----------------------+
-                                  |
-                                  +--> RFC 5424 syslog (optional server)
+```mermaid
+flowchart LR
+    C[Devices on your networks] -->|DNS lookups| U[Unbound resolver<br/>Karamazov DNS block list]
+    C --> PF[pf: karamazov anchor<br/>bans, feed and custom tables, QUIC block]
+    PF --> S[Suricata IPS<br/>ET Open and other rule feeds, your rules]
+    PF -. copy of traffic .-> D[karamazov-dpid<br/>nDPI + iForest]
+    S -->|EVE events| H[karamazov-heuristics<br/>behaviour detectors + domain intel]
+    S -->|carved files| A[karamazov-avd<br/>hash, TLSH, static, YARA, ClamAV]
+    Q[Squid, opt-in zones] --> I[karamazov-icapd]
+    I --> A
+    D --> H
+    D -->|ban request| E[karamazov-enforcer<br/>only pfctl caller]
+    H -->|ban request, escalating| E
+    A -->|quarantine + ban| E
+    E -->|add, kill states, restore| PF
+    F[update_feeds.py<br/>29 HTTPS feeds] --> PF
+    F --> S
+    F --> U
+    F --> A
 ```
+
+The order a connection meets the layers: a name lookup is answered by Unbound first (NXDOMAIN for a blocked domain), then every packet meets the `karamazov` pf anchor (bans and blocklists, ahead of your own rules), then Suricata's inline rules. Application detection, behaviour checks and file scanning watch in parallel and send ban requests back through the enforcer, which is the only component allowed to change pf.
 
 ### Path 1: Inline Suricata IPS & Protocol Normalization
 - `opnsense-plugin/src/etc/inc/plugins.inc.d/karamazov.inc` registers the `karamazov` `pf` anchor (`/usr/local/etc/karamazov/pf-karamazov.conf`) at the head of the ruleset with `quick` (or at the tail when **Rule priority** is `last`), so its blocks win over every OPNsense pass rule, and optional per-interface Force-TCP `block drop quick proto udp to port 443` rules via `karamazov_firewall($fw)`.
@@ -54,6 +49,10 @@ Karamazov intentionally avoids Netmap on `vtnet` (which stalls VirtIO rings unde
 - Parses L2 Ethernet / 802.1Q / IPv4 / IPv6 (`ext_depth <= 8`) / TCP / UDP headers with strict bounds checking, strips L2 headers before invoking `ndpi_detection_process_packet()`, and uses `ndpi_detection_get_sizeof_ndpi_flow_struct()`.
 - Policy violations trigger `< 2 ms` dual-direction TCP RST injection and an IPC request to `karamazov-enforcer` for `pfctl -k` state kill and `<karamazov_ban>` insertion. Stopping or restarting `karamazov-dpid` never blackholes forwarded traffic.
 
+### Path 0: DNS blocking (optional, `dns_blocklist.py`)
+- With **Block bad domains in DNS** set and the global mode on Enforce, `karamazovctl reconfigure` and every successful feed update write `/usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf`: your Rules page domains, then the domain feeds (HaGeZi Threat Intelligence Feeds by default), minus the DNS allowlist, capped at `dnsBlockMax`.
+- The file is validated with `unbound-checkconf` and Unbound is restarted only when the content changed. It stops lookups before any connection starts, for every device that uses the firewall as its resolver.
+
 ## 3. Barebone Local Zero-Day ML (`karamazov-ml`)
 
 - Implemented in `daemon/karamazov-ml/karamazov_ml.c` and `daemon/karamazov-ml/karamazov_ml.h` (zero PyTorch, TensorFlow, or NumPy dependencies), accompanied by `train_karamazov_ml.py` and `model_manager.py`.
@@ -62,11 +61,11 @@ Karamazov intentionally avoids Netmap on `vtnet` (which stalls VirtIO rings unde
 - **Welford Baseline Drift Guard:** Online running mean/variance tracks clean flows (`score < 20` only) to prevent adversarial baseline poisoning.
 - **Model Integrity:** `.karamazovml` binary files contain an 80-byte little-endian header (`AGML`, version, tree/node bounds, embedded SHA-256 over `header[0:48] + payload`). Pure-C11 SHA-256 verification runs before any model is activated.
 
-## 4. 4-Stage Telemetry & 10-Detector Heuristics (`karamazov-heuristics`)
+## 4. 4-Stage Telemetry & Heuristics (`karamazov-heuristics`)
 
 - Installed at `/usr/local/libexec/karamazov/karamazov-heuristics/` (`engine.py`, `detectors.py`, `responder.py`).
 - **Dual EVE Ingestion:** Primary non-blocking Unix stream socket (`/var/run/karamazov/eve.sock`) with automatic inode-tracked fallback tailing `/var/log/suricata/eve.json`, merged with `karamazov-dpid` telemetry on `/var/run/karamazov/dpi.sock`.
-- **10 Detectors (`detectors.py`):**
+- **Detectors (`detectors.py`)**, led by a threat-intel domain match (your domain list scores 95, feed domains 88, parent domains included; a DNS-only hit never bans the resolver):
   1. RITA-style C2 beaconing (inter-arrival CV `< 0.15` over `>= 10` callbacks).
   2. DGA & DNS tunneling (Shannon entropy `> 3.8`, consonant/vowel skew, long subdomains, NXDOMAIN/TXT/NULL bursts).
   3. Newly Registered / First-Seen Domain (NRD/NOD) elevation.
@@ -77,14 +76,14 @@ Karamazov intentionally avoids Netmap on `vtnet` (which stalls VirtIO rings unde
   8. Data exfiltration asymmetry (`> 5:1` upload/download with `> 10 MB` upload in 10 min).
   9. Rogue encrypted DNS bypass (DoH/DoT/DoQ bypassing the configured DNS resolver).
   10. Optional internal deception canary sensor (`+95` score on decoy access).
-- **Graduated Responder (`responder.py`):** `40-69` Alert, `70-89` State Kill + 15m External Ban, `90-100` State Kill + 24h External Ban + optional CrowdSec push. Respects per-zone `disabled`/`monitor`/`enforce` modes, capped by the global mode: nothing is blocked unless the global mode is Enforce.
+- **Graduated Responder (`responder.py`):** `40-69` Alert, `70-89` State Kill + 15m External Ban, `90-100` State Kill + 24h External Ban + optional CrowdSec push. Respects per-zone `disabled`/`monitor`/`enforce` modes, capped by the global mode: nothing is blocked unless the global mode is Enforce. Its ban requests carry `escalate: true`, so the enforcer lengthens bans for repeat offenders (section 8).
 - **Storage & Forwarding:** Bounded SQLite WAL DB (`/var/db/karamazov/karamazov.db`, capped at 250 MiB with pruning) and optional structured RFC 5424 syslog export to the configured syslog server.
 
 ## 5. 5-Stage Active AV & Pre-Delivery ICAP (`karamazov-avd` + `karamazov-icapd`)
 
 - Installed at `/usr/local/libexec/karamazov/karamazov-avd/` (`scanner.py`, `file_heuristics.py`, `clamd_client.py`, `quarantine.py`, `icap_server.py`).
 - **5-Stage Pipeline (`scanner.py`, 25 MiB cap):**
-  1. SHA-256 malware hash cache (MalwareBazaar + ThreatFox).
+  1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs.
   2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback).
   3. Deep static heuristics (`file_heuristics.py`): PE/ELF section entropy (`> 7.2`), suspicious API imports, OLE2/OOXML macros (`vbaProject.bin`), PDF active actions (`/JavaScript`, `/Launch`, `/OpenAction`, `/EmbeddedFile`), LNK/ISO/VHD/OneNote/HTA smuggling, script obfuscation, magic-vs-MIME mismatch, and zero-extraction ZIP/GZIP bomb guard (ratio `> 100:1` or depth `> 3`), fused with `karamazov-ml` GBDT.
   4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules).
@@ -102,6 +101,7 @@ Karamazov intentionally avoids Netmap on `vtnet` (which stalls VirtIO rings unde
 | `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons |
 | `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | Root IPC server + periodic self-test |
 | `/var/spool/karamazov/filestore` (`tmpfs`) | 256 MiB | Hard `tmpfs` size cap, `noexec,nosuid,nodev` |
+| Unbound DNS block list (optional) | ~50 MiB per 100,000 domains | Capped by `dnsBlockMax` (default 200,000) |
 | **Total Peak Footprint** | **~4.1 GiB** | Comfortable on 8 GiB; offload or disable ClamAV on 4 GiB systems |
 
 ## 7. Installed File Layout on OPNsense 26.7
@@ -119,3 +119,16 @@ Karamazov intentionally avoids Netmap on `vtnet` (which stalls VirtIO rings unde
 | `opnsense-plugin/src/etc/rc.d/karamazov_*` | `/usr/local/etc/rc.d/karamazov_*` |
 | `opnsense-plugin/src/opnsense/*` | `/usr/local/opnsense/*` |
 | Factory `.karamazovml` models | `/var/db/karamazov/models/{factory-default,active}.karamazovml` |
+| `scripts/OPNsense/Karamazov/dns_blocklist.py` output | `/usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf` |
+| Enforcer state (bans, repeat offenders) | `/var/db/karamazov/enforcer/bans.json` |
+| Build choices | `/usr/local/share/karamazov/build.json` |
+
+## 8. Enforcer State and Repeat Offenders
+
+- The enforcer saves active bans and per-address escalation levels to `/var/db/karamazov/enforcer/bans.json` (atomic, `0600`, at most every 5 seconds and on shutdown).
+- At start it restores unexpired bans, skips any address that is now protected, and makes `<karamazov_ban>` match exactly with one `pfctl -T replace`, so a crash or reboot neither loses bans nor leaves entries that never expire.
+- Escalating bans: 15 minutes, 1 hour, 4 hours, 16 hours, 2.7 days, 10.7 days, then the 30-day cap, for an address that returns within 30 days of its last ban ending.
+
+## 9. Setup Check
+
+- `scripts/OPNsense/Karamazov/health.py` (configd `karamazov health`, API `GET /api/karamazov/service/health`, Dashboard card) reads the generated settings and the system and returns `ok`, `info`, `warn` or `fail` findings, each with a fix: on/off and mode, zones, protected networks, rule priority, feed age, DNS blocking and Unbound, Suricata EVE freshness, DPI prerequisites, enforcer socket and planned memory against RAM. It never changes anything.

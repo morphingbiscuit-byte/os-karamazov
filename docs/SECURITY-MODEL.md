@@ -11,7 +11,8 @@
 | 3. Suricata Filestore (`karamazov-avd`) | Malicious executables, macro docs, ZIP bombs, symlinks | `256 MiB` `tmpfs` (`noexec,nosuid,nodev`), `O_NOFOLLOW`, 25 MiB cap, zero disk extraction, `0600` `.karamazovq` vault |
 | 4. Squid HTTP Streams (`karamazov-icapd`) | Slowloris, chunk smuggling, `0; ieof` desync, exploit payloads | Strict RFC 3507 parser, connection/request deadlines, exact `Encapsulated` offsets, per-zone opt-in |
 | 5. Threat Intelligence Feeds (`update_feeds.py`) | Compromised HTTP mirrors, SSRF redirects, HTML error pages, broken rules | HTTPS-only (`ca-root-nss.crt`), DNS pinning, redirect header stripping, staged `suricata -T` / `yarac` / `pfctl -nf` before atomic swap |
-| 6. Firewall Enforcement (`karamazov-enforcer`) | Spoofed source IPs, internal scan noise, command injection over IPC | Sole `pfctl` caller, immutable protected CIDRs, default `allow_internal=False`, `shell=False` argv execution, `TTL` clamping |
+| 6. Firewall Enforcement (`karamazov-enforcer`) | Spoofed source IPs, internal scan noise, command injection over IPC, a tampered state file | Sole `pfctl` caller, immutable protected CIDRs, default `allow_internal=False`, `shell=False` argv execution, `TTL` clamping, saved bans re-validated on restore |
+| 6a. DNS resolver (`dns_blocklist.py`) | Feed domains crafted to inject Unbound directives | Strict hostname regex (letters, digits, hyphen, dot only), `unbound-checkconf` before reload with rollback, size cap, allowlist overrides |
 | 7. OPNsense MVC & `configd` (`actions_karamazov.conf`) | Malicious API parameters, shell metacharacters, raw YARA DoS | `Karamazov.xml` model types, regex allowlists (`^[a-f0-9]{64}$`, `ip_network()`), zero shell interpolation, `vtApiKey` masking |
 | 8. Web UI (`dashboard`..`policy.volt`, `karamazov-ui.js`) | Untrusted SNI, HTTP User-Agent, DNS queries, filenames | Strict DOM text-node rendering (`textContent`, `createElement`, `replaceChildren`); zero `innerHTML` or inline `on*=` handlers |
 | 9. Installation & Repo Hygiene (`deploy/install.sh`, CI) | Tampered release archives, archive path traversal, leaked credentials | SHA-256 check against the release `SHA256SUMS` before extraction, refusal of absolute or `..` paths, plugin installed disabled in Monitor mode, CI hygiene gate for keys and local-only files |
@@ -34,13 +35,27 @@
 - Banning or killing a host removes its states in both directions (`pfctl -k X` and `pfctl -k 0.0.0.0/0 -k X`, or `::/0` for IPv6), so an established session to or from that address ends immediately.
 - Set **Rule priority** to `last` to place the anchor at the tail instead, where your own rules are matched first.
 
-## 4. Zero-MITM Default & Per-Zone ICAP Opt-In
+## 4. DNS Blocking
+
+- Optional (`general.dnsBlocking`: `off`, `custom` or `all`; default `off`) and active only when Karamazov is enabled in Enforce mode, like every other block.
+- `dns_blocklist.py` writes `/usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf` with one `local-zone: "name." always_nxdomain` per domain. Names must match `^[a-z0-9.-]+$` label rules before they reach the file, so a feed cannot add quotes, spaces, newlines or other Unbound directives.
+- Before Unbound restarts, `unbound-checkconf` validates the whole resolver config; on failure the previous file is restored and Unbound is left alone. A symlinked target is refused.
+- Your Rules page domains are always kept; feed domains are capped (`dnsBlockMax`, default 200,000). Children of a blocked parent are collapsed into it.
+- The heuristics DNS allowlist wins: an allowlisted name and its subdomains are never blocked, and if a feed lists its parent, a `transparent` zone keeps it resolving.
+
+## 5. Ban Persistence and Repeat Offenders
+
+- The enforcer keeps active bans and offender history in `/var/db/karamazov/enforcer/bans.json` (root-owned, mode `0600`, atomic writes, at most every 5 seconds and on shutdown).
+- On start it reads the file (schema-checked, size-capped, symlinks refused), drops expired entries and any address now covered by the protected networks, and replaces `<karamazov_ban>` in one `pfctl -T replace`. Entries left in the table by a crash are removed, so no ban outlives its TTL.
+- Automatic bans (`escalate: true` from the responder) move up one level when an address returns within 30 days of its previous ban ending; each level multiplies the TTL by 4, capped at 30 days. A repeat request while the address is still banned is not a new offence and never shortens a ban. Manual bans do not escalate, and a manual unban clears the history.
+
+## 6. Zero-MITM Default & Per-Zone ICAP Opt-In
 
 - Every zone runs in **Zero-MITM** mode by default (`enableIcap=0`, and each zone's `icap` flag off): visibility comes from Force-TCP QUIC blocking (`UDP/443`), JA4+/SNI/cert/NRD heuristics, and Suricata `file-store` v2 carving.
 - ICAP scanning needs two explicit choices: `enableIcap=1` and at least one zone with `icap=1` (the model refuses the first without the second). Squid's `adaptation_access` rules allow only the static networks of those zones and deny everything else; if those zones have no static network, `icap_enable off` is rendered.
 - When ICAP is off (or the file scanning module is off), `karamazovctl.py reconfigure` stops `karamazov_icapd` and renders `icap_enable off` in `/usr/local/etc/karamazov/squid-icap.conf`.
 
-## 5. SSRF, Archive-Bomb & Quarantine Protections
+## 7. SSRF, Archive-Bomb & Quarantine Protections
 
 - **Feed Updater SSRF Guard (`update_feeds.py`):**
   - Rejects non-HTTPS URLs, embedded URL credentials, control characters, IPv6 scope IDs (`%`), `.local`/`.internal`/`.arpa` hostnames, non-443 ports, and DNS answers resolving to loopback/private/link-local/transition (`64:ff9b::/96`, `2002::/16`, `100::/64`) ranges.
@@ -51,14 +66,14 @@
   - Flags compression ratios `> 100:1` or nested archive depth `> 3`.
   - Quarantines payloads under `/var/db/karamazov/quarantine/` (`0700 _karamazov`) as non-executable `0600` `.karamazovq` blobs capped at a 500 MiB ring buffer. No Web UI or API endpoint allows downloading raw quarantined bytes.
 
-## 6. `.karamazovml` Cryptographic Integrity & Anti-Poisoning
+## 8. `.karamazovml` Cryptographic Integrity & Anti-Poisoning
 
 - Every `.karamazovml` file embeds a SHA-256 digest over `header[0:48] + payload`. Both C11 (`karamazov_ml.c`) and Python (`train_karamazov_ml.py`) verify this digest before loading weights.
 - `ModelManager.promote_candidate()` requires passing shadow-canary false-positive and recall gates before atomically updating `previous.karamazovml` and `active.karamazovml`.
 - Welford drift tracking updates running statistics exclusively on low-score clean samples (`score < 20`), preventing attackers from poisoning anomaly baselines.
 - False-positive spikes (`> 3x` baseline or `> 50/min` in any zone, or only in the zones passed as `protected_zones`) trigger automatic `< 1s` rollback to `previous.karamazovml` or `factory-default.karamazovml`.
 
-## 7. Web UI, API & Secret Hygiene
+## 9. Web UI, API & Secret Hygiene
 
 - **No DOM XSS Sinks:** `karamazov-ui.js`, `KaramazovStatus.js`, and all 7 `.volt` views prohibit `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function`, `.html()`, and inline `on*=` attributes. All untrusted network telemetry is rendered via `document.createElement()` and `textContent`.
 - **Safe `configd` Dispatch:** `actions_karamazov.conf` invokes fixed Python entrypoints without shell metacharacters. API controllers validate every parameter (`PolicyController` enforces `^[A-Za-z0-9_]` YARA checks and `previous`/`factory-default` allowlists; `ThreatsController` validates IP/CIDR and `^[a-f0-9]{64}$` hashes; `SettingsController` masks `vtApiKey`).
