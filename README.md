@@ -26,18 +26,13 @@ Both versions install switched off and start in Monitor mode, where they only re
 
 ## How a connection is checked
 
-```mermaid
-flowchart TD
-    A[A device opens a connection] --> B{Domain on a block list?}
-    B -- yes --> X1[DNS answers 'does not exist']
-    B -- no --> C{Address banned, in a feed or in your list?}
-    C -- yes --> X2[Dropped before any of your firewall rules]
-    C -- no --> D[Connection goes through normally]
-    D -. a copy of the traffic and its events .-> E[Behaviour checks, app detection, anomaly model, file scanning]
-    E --> F{Score and zone mode}
-    F -- Monitor --> G[Recorded, with what it would have done]
-    F -- Enforce --> H[Connection cut or remote address banned]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/figures/connection-flow-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="docs/figures/connection-flow-light.svg">
+    <img src="docs/figures/connection-flow-light.svg" width="680" alt="How a connection is checked: 1 DNS block lists, 2 firewall block lists (bans, threat feeds and your own list), 3 Suricata on OPNsense. A match stops the connection. Otherwise it goes through at full speed while 4 background checks look at a copy. 5 Their score and the zone mode decide: Monitor records only, Enforce cuts the connection or bans the remote address.">
+  </picture>
+</p>
 
 1. DNS (optional). If the name is on a block list, your DNS server (Unbound on OPNsense, dnsmasq on OpenWrt) says it does not exist and nothing else happens.
 2. Firewall blocks. Banned addresses, the IP feeds and your own IP list sit at the very top: OPNsense checks them before any other rule, and OpenWrt keeps them in an nftables table of their own that runs before firewall4.
