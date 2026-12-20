@@ -24,6 +24,7 @@ from detectors import (
     sanitize_telemetry_text,
 )
 from responder import GraduatedResponder
+from sources import normalize_dpid_event
 from intel import DomainIntel
 from zones import ZoneMap
 
@@ -36,6 +37,8 @@ LOGGER = logging.getLogger("karamazov-heuristics.engine")
 
 DEFAULT_EVE_SOCK = Path("/var/run/karamazov/eve.sock")
 DEFAULT_EVE_JSON = Path("/var/log/suricata/eve.json")
+# karamazov-dpid connects here and writes one JSON line per policy hit.
+DEFAULT_DPI_SOCK = Path("/var/run/karamazov/dpi.sock")
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
 DEFAULT_MAX_DB_BYTES = 250 * 1024 * 1024
 RESERVOIR_SAVE_INTERVAL_SEC = 600.0
@@ -340,6 +343,70 @@ class DualEveReader:
         self.tailer.close()
 
 
+class NormalizedListener:
+    """A UnixEveListener whose lines are converted (karamazov-dpid telemetry, say)."""
+
+    def __init__(self, listener: UnixEveListener, normalize: Callable[[Any], dict[str, Any] | None]) -> None:
+        self.listener = listener
+        self.normalize = normalize
+
+    @property
+    def has_active_stream(self) -> bool:
+        return self.listener.has_active_stream
+
+    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for raw in self.listener.poll_events(max_events=max_events):
+            ev = self.normalize(raw)
+            if ev is not None:
+                out.append(ev)
+        return out
+
+    def close(self) -> None:
+        self.listener.close()
+
+
+class CombinedReader:
+    """The EVE reader plus extra sources (DPI telemetry), polled in turn so none starves."""
+
+    def __init__(self, primary: DualEveReader, extras: list[Any]) -> None:
+        self.primary = primary
+        self.extras = list(extras)
+
+    @property
+    def active_source(self) -> str:
+        names = [self.primary.active_source]
+        if any(getattr(x, "has_active_stream", False) for x in self.extras):
+            names.append("dpi_socket")
+        return "+".join(names)
+
+    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+        share = max(1, max_events // (1 + len(self.extras)))
+        events = self.primary.poll_events(max_events=share)
+        for extra in self.extras:
+            events.extend(extra.poll_events(max_events=share))
+        return events
+
+    def close(self) -> None:
+        self.primary.close()
+        for extra in self.extras:
+            extra.close()
+
+
+def build_reader(cfg: dict[str, Any]) -> DualEveReader | CombinedReader:
+    """EVE socket/file, plus the DPI daemon's telemetry socket unless dpi_sock is "" in the config."""
+    reader = DualEveReader(
+        sock_path=str(cfg.get("eve_sock", DEFAULT_EVE_SOCK)),
+        eve_json_path=str(cfg.get("eve_json", DEFAULT_EVE_JSON)),
+        bind_socket=True,
+    )
+    dpi_sock = cfg.get("dpi_sock", str(DEFAULT_DPI_SOCK))
+    if not dpi_sock:
+        return reader
+    dpi = NormalizedListener(UnixEveListener(sock_path=str(dpi_sock), bind_socket=True), normalize_dpid_event)
+    return CombinedReader(reader, [dpi])
+
+
 class TelemetryDB:
     """Bounded SQLite WAL findings database with strict telemetry sanitization."""
 
@@ -570,11 +637,12 @@ class HeuristicEngine:
         detectors: HeuristicDetectors | None = None,
         responder: GraduatedResponder | None = None,
         db: TelemetryDB | None = None,
-        reader: DualEveReader | None = None,
+        reader: DualEveReader | CombinedReader | None = None,
         max_db_bytes: int = DEFAULT_MAX_DB_BYTES,
         prune_interval: int = 500,
         maintenance_interval: float = 3600.0,
         clock: Callable[[], float] = time.monotonic,
+        reservoir_save_interval: float = RESERVOIR_SAVE_INTERVAL_SEC,
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
@@ -587,7 +655,9 @@ class HeuristicEngine:
         self.maintenance_interval = max(1.0, float(maintenance_interval))
         self._clock = clock
         self._last_batch_size = 0
-        self._next_reservoir_save = clock() + RESERVOIR_SAVE_INTERVAL_SEC
+        # Routers on flash storage save less often (heuristics.json ml.reservoir_save_sec).
+        self.reservoir_save_interval = max(60.0, float(reservoir_save_interval))
+        self._next_reservoir_save = clock() + self.reservoir_save_interval
 
     def save_ml_reservoir(self) -> None:
         """Persist the self-learning sample, if learning is on and it changed."""
@@ -646,17 +716,17 @@ class HeuristicEngine:
                 next_maintenance = now + self.maintenance_interval
                 self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
             if now >= self._next_reservoir_save:
-                self._next_reservoir_save = now + RESERVOIR_SAVE_INTERVAL_SEC
+                self._next_reservoir_save = now + self.reservoir_save_interval
                 self.save_ml_reservoir()
             # Sleep only when the reader had nothing; a busy batch with no findings is not idle.
             if self._last_batch_size == 0:
                 time.sleep(poll_interval)
 
 
-DEFAULT_HEURISTICS_CONFIG = Path("/usr/local/etc/karamazov/heuristics.json")
+DEFAULT_HEURISTICS_CONFIG = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/usr/local/etc/karamazov") / "heuristics.json"
 DEFAULT_MODEL_PATH = Path("/var/db/karamazov/models/active.karamazovml")
 _ML_MODULE_DIRS = (
-    Path("/usr/local/libexec/karamazov/karamazov-ml"),
+    Path(os.environ.get("KARAMAZOV_LIBEXEC_DIR") or "/usr/local/libexec/karamazov") / "karamazov-ml",
     Path(__file__).resolve().parent.parent / "karamazov-ml",
 )
 
@@ -807,17 +877,14 @@ def main(argv: list[str] | None = None) -> int:
     cfg = _load_heuristics_config(Path(args.config))
     responder = build_responder_from_config(cfg)
     db = TelemetryDB(db_path=str(cfg.get("db_path", DEFAULT_DB_PATH)))
-    reader = DualEveReader(
-        sock_path=str(cfg.get("eve_sock", DEFAULT_EVE_SOCK)),
-        eve_json_path=str(cfg.get("eve_json", DEFAULT_EVE_JSON)),
-        bind_socket=True,
-    )
+    reader = build_reader(cfg)
     engine = HeuristicEngine(
         detectors=build_detectors_from_config(cfg),
         responder=responder,
         db=db,
         reader=reader,
         max_db_bytes=_cfg_int(cfg, "max_db_bytes", DEFAULT_MAX_DB_BYTES, 1024 * 1024, DEFAULT_MAX_DB_BYTES),
+        reservoir_save_interval=_cfg_int(cfg.get("ml", {}), "reservoir_save_sec", int(RESERVOIR_SAVE_INTERVAL_SEC), 60, 86400),
     )
 
     stop_event = threading.Event()

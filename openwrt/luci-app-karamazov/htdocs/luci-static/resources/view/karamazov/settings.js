@@ -1,0 +1,154 @@
+'use strict';
+'require view';
+'require form';
+'require uci';
+'require tools.widgets as widgets';
+
+return view.extend({
+	load: function() {
+		return uci.load('karamazov');
+	},
+
+	render: function() {
+		var m, s, o;
+
+		m = new form.Map('karamazov', _('Karamazov settings'),
+			_('Start in Monitor mode and watch the Overview page for a few days. Switch to Enforce when the findings look right for your network.'));
+
+		s = m.section(form.NamedSection, 'main', 'karamazov');
+		s.tab('general', _('General'));
+		s.tab('watch', _('What to watch'));
+		s.tab('blocking', _('Blocking'));
+		s.tab('dns', _('DNS blocking'));
+		s.tab('feeds', _('Feeds and lists'));
+
+		o = s.taboption('general', form.Flag, 'enabled', _('Enable'));
+		o.rmempty = false;
+
+		o = s.taboption('general', form.ListValue, 'mode', _('Mode'),
+			_('Monitor records what it finds and what it would have blocked. Enforce also blocks.'));
+		o.value('monitor', _('Monitor (records only)'));
+		o.value('enforce', _('Enforce (blocks)'));
+		o.default = 'monitor';
+
+		o = s.taboption('general', form.Flag, 'ml_self_learning', _('Learn what normal traffic looks like here'),
+			_('Collects about 2000 ordinary connections over at least a day, then trains an anomaly model once a day. A new model is used only if it raises false alarms on under 5% of held-back normal traffic and catches at least 80% of planted anomalies. Its findings only raise alerts, never blocks. Addresses are stored hashed.'));
+
+		o = s.taboption('watch', form.Flag, 'flow_events', _('Finished connections'),
+			_('Reads each finished connection from conntrack: beaconing, scanning and large uploads show up here.'));
+		o.default = '1';
+
+		o = s.taboption('watch', form.Flag, 'dns_events', _('DNS questions'),
+			_('Reads the dnsmasq query log for random-looking or very long names. Also turn on "Log queries" under Network > DHCP and DNS.'));
+
+		o = s.taboption('watch', form.Flag, 'dpi', _('Deep packet inspection'),
+			_('Needs the karamazov-dpid package. Uses more CPU; best on routers with 512 MB of RAM or more.'));
+
+		o = s.taboption('watch', widgets.DeviceSelect, 'dpi_interface', _('Inspect on'));
+		o.depends('dpi', '1');
+		o.noaliases = true;
+		o.default = 'br-lan';
+
+		o = s.taboption('blocking', form.Value, 'alert_threshold', _('Alert at score'));
+		o.datatype = 'range(1,100)';
+		o.placeholder = '40';
+
+		o = s.taboption('blocking', form.Value, 'ban_short_threshold', _('Short block at score'));
+		o.datatype = 'range(1,100)';
+		o.placeholder = '70';
+
+		o = s.taboption('blocking', form.Value, 'ban_long_threshold', _('Long block at score'));
+		o.datatype = 'range(1,100)';
+		o.placeholder = '90';
+
+		o = s.taboption('blocking', form.Value, 'short_ban_ttl', _('Short block length (seconds)'));
+		o.datatype = 'range(60,86400)';
+		o.placeholder = '900';
+
+		o = s.taboption('blocking', form.Value, 'long_ban_ttl', _('Long block length (seconds)'));
+		o.datatype = 'range(3600,2592000)';
+		o.placeholder = '86400';
+
+		o = s.taboption('blocking', form.Flag, 'allow_internal_ban', _('Allow blocking devices on my network'),
+			_('Off: only outside addresses are ever blocked.'));
+
+		o = s.taboption('blocking', form.DynamicList, 'protected_net', _('Never block'),
+			_('The router itself, its DNS servers and its gateways are protected automatically.'));
+		o.datatype = 'ipaddr';
+
+		o = s.taboption('dns', form.ListValue, 'dns_blocking', _('DNS blocking'),
+			_('Blocked names get "does not exist" from dnsmasq. Works only in Enforce mode.'));
+		o.value('off', _('Off'));
+		o.value('custom', _('My list only'));
+		o.value('all', _('My list and the domain feeds'));
+		o.default = 'off';
+
+		o = s.taboption('dns', form.DynamicList, 'dns_allowlist', _('Always allow'),
+			_('These names and their subdomains always resolve, even if a feed lists them.'));
+		o.datatype = 'hostname';
+
+		o = s.taboption('dns', form.Value, 'dns_max_domains', _('Most domains to block'),
+			_('About 100000 suits a 256 MB router.'));
+		o.datatype = 'range(1000,1000000)';
+		o.placeholder = '100000';
+
+		o = s.taboption('feeds', form.Value, 'feeds_interval_hours', _('Update feeds every (hours)'));
+		o.datatype = 'range(1,23)';
+		o.placeholder = '12';
+
+		o = s.taboption('feeds', form.Flag, 'include_opt_in', _('Also use opt-in feeds'),
+			_('Larger or stricter lists that can block more than you expect.'));
+
+		o = s.taboption('feeds', form.DynamicList, 'disabled_feed', _('Turn off these feeds'),
+			_('Feed IDs, as shown by "karamazov status".'));
+
+		o = s.taboption('feeds', form.DynamicList, 'block_ip', _('My blocked addresses'));
+		o.datatype = 'ipaddr';
+
+		o = s.taboption('feeds', form.DynamicList, 'block_domain', _('My blocked domains'));
+		o.datatype = 'hostname';
+
+		s = m.section(form.GridSection, 'zone', _('Zones'),
+			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else.'));
+		s.anonymous = true;
+		s.addremove = true;
+		s.nodescriptions = true;
+
+		o = s.option(form.Value, 'name', _('Name'));
+		o.datatype = 'and(uciname,maxlength(32))';
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'mode', _('Mode'));
+		o.value('monitor', _('Monitor'));
+		o.value('enforce', _('Enforce'));
+
+		o = s.option(form.DynamicList, 'network', _('Networks'));
+		o.datatype = 'cidr';
+
+		s = m.section(form.GridSection, 'feed', _('My feeds'),
+			_('Your own lists, downloaded over HTTPS with the same checks as the built-in feeds.'));
+		s.anonymous = true;
+		s.addremove = true;
+
+		o = s.option(form.Flag, 'enabled', _('Enabled'));
+		o.default = '1';
+
+		o = s.option(form.Value, 'name', _('Name'));
+		o.datatype = 'and(uciname,maxlength(32))';
+		o.rmempty = false;
+
+		o = s.option(form.Value, 'url', _('URL'));
+		o.validate = function(section_id, value) {
+			if (value && !/^https:\/\/\S+$/.test(value))
+				return _('Use an https:// address');
+			return true;
+		};
+		o.rmempty = false;
+
+		o = s.option(form.ListValue, 'type', _('Contains'));
+		o.value('ip', _('IP addresses'));
+		o.value('domain', _('Domains'));
+
+		return m.render();
+	}
+});

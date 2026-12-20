@@ -21,7 +21,9 @@ from typing import Any, Callable, Union
 IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 CmdRunner = Callable[[list[str]], Any]
 
-DEFAULT_PROTECTED_NETS_PATH = Path("/usr/local/etc/karamazov/protected-nets.conf")
+# KARAMAZOV_ETC_DIR moves the config directory (OpenWrt keeps it in /etc/karamazov).
+ETC_DIR = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/usr/local/etc/karamazov")
+DEFAULT_PROTECTED_NETS_PATH = ETC_DIR / "protected-nets.conf"
 DEFAULT_SOCKET_PATH = Path("/var/run/karamazov/enforcer.sock")
 # Active bans and repeat-offender history, so a restart or reboot neither forgets a ban
 # nor leaves an untracked entry in the pf table that would never expire.
@@ -292,6 +294,128 @@ def kill_state_commands(net: IPNetwork) -> list[list[str]]:
     return [["pfctl", "-k", target], ["pfctl", "-k", any_net, "-k", target]]
 
 
+class PfBackend:
+    """FreeBSD pf tables (OPNsense)."""
+
+    name = "pf"
+    # A failed state kill rolls the ban back: pfctl -k only fails when pf itself is broken.
+    kill_best_effort = False
+
+    def __init__(self, pf_anchor: str = KARAMAZOV_PF_ANCHOR, ban_table: str = KARAMAZOV_BAN_TABLE) -> None:
+        if pf_anchor and not _PF_IDENT_RE.match(pf_anchor):
+            raise ValueError(f"Invalid pf_anchor: {pf_anchor!r}")
+        if not _PF_IDENT_RE.match(ban_table):
+            raise ValueError(f"Invalid ban_table: {ban_table!r}")
+        self.pf_anchor = pf_anchor
+        self.ban_table = ban_table
+        self._tables = {"ban": ban_table, "feed": KARAMAZOV_FEED_BAN_TABLE, "custom": KARAMAZOV_CUSTOM_BAN_TABLE}
+
+    def _table_cmd(self, subcmd: str, target: str) -> list[str]:
+        if self.pf_anchor:
+            return ["pfctl", "-a", self.pf_anchor, "-t", self.ban_table, "-T", subcmd, target]
+        return ["pfctl", "-t", self.ban_table, "-T", subcmd, target]
+
+    def add_cmds(self, target: str) -> list[list[str]]:
+        return [self._table_cmd("add", target)]
+
+    def delete_cmds(self, target: str) -> list[list[str]]:
+        return [self._table_cmd("delete", target)]
+
+    def kill_cmds(self, net: IPNetwork) -> list[list[str]]:
+        return kill_state_commands(net)
+
+    def replace_cmds(self, kind: str, path: str) -> list[list[str]]:
+        argv = ["pfctl", "-t", self._tables[kind], "-T", "replace", "-f", path]
+        if self.pf_anchor:
+            argv[1:1] = ["-a", self.pf_anchor]
+        return [argv]
+
+
+NFT_TABLE = "karamazov"
+NFT_SETS = {"ban": ("ban4", "ban6"), "feed": ("feed4", "feed6"), "custom": ("custom4", "custom6")}
+NFT_CHUNK = 1000
+
+
+class NftBackend:
+    """nftables sets in a table of Karamazov's own (OpenWrt firewall4).
+
+    The table "inet karamazov" hooks in before firewall4 (priority -100), so its drops win and a
+    firewall4 reload never flushes it. The enforcer still tracks expiry itself, as with pf.
+    """
+
+    name = "nft"
+    # conntrack may be missing, or report "0 entries deleted" as an error; the ban itself holds.
+    kill_best_effort = True
+
+    def __init__(self, table: str = NFT_TABLE, nft_bin: str = "nft", conntrack_bin: str = "conntrack") -> None:
+        if not _PF_IDENT_RE.match(table):
+            raise ValueError(f"Invalid nft table: {table!r}")
+        self.table = table
+        self.nft_bin = nft_bin
+        self.conntrack_bin = conntrack_bin
+
+    def _set_for(self, kind: str, net: IPNetwork) -> str:
+        v4, v6 = NFT_SETS[kind]
+        return v4 if net.version == 4 else v6
+
+    def add_cmds(self, target: str) -> list[list[str]]:
+        net = ipaddress.ip_network(target, strict=False)
+        return [[self.nft_bin, f"add element inet {self.table} {self._set_for('ban', net)} {{ {net} }}"]]
+
+    def delete_cmds(self, target: str) -> list[list[str]]:
+        net = ipaddress.ip_network(target, strict=False)
+        elem = f"inet {self.table} {self._set_for('ban', net)} {{ {net} }}"
+        # Add-then-delete in one transaction never fails on an element that is already gone,
+        # so an expired ban cannot get stuck in the enforcer's state.
+        return [[self.nft_bin, f"add element {elem}; delete element {elem}"]]
+
+    def kill_cmds(self, net: IPNetwork) -> list[list[str]]:
+        family = "ipv4" if net.version == 4 else "ipv6"
+        addr = str(net.network_address)
+        mask = str(net.netmask)
+        cmds = []
+        for addr_flag, mask_flag in (("-s", "--mask-src"), ("-d", "--mask-dst")):
+            argv = [self.conntrack_bin, "-D", "-f", family, addr_flag, addr]
+            if net.num_addresses > 1:
+                argv += [mask_flag, mask]
+            cmds.append(argv)
+        return cmds
+
+    def render_replace(self, kind: str, entries: list[str]) -> str:
+        """nft script that empties both sets of a kind and loads the given entries atomically."""
+        v4_set, v6_set = NFT_SETS[kind]
+        v4: list[str] = []
+        v6: list[str] = []
+        for raw in entries:
+            try:
+                net = ipaddress.ip_network(raw.strip(), strict=False)
+            except ValueError:
+                continue
+            (v4 if net.version == 4 else v6).append(str(net))
+        lines = [f"flush set inet {self.table} {v4_set}", f"flush set inet {self.table} {v6_set}"]
+        for set_name, nets in ((v4_set, v4), (v6_set, v6)):
+            for i in range(0, len(nets), NFT_CHUNK):
+                lines.append(f"add element inet {self.table} {set_name} {{ {', '.join(nets[i:i + NFT_CHUNK])} }}")
+        return "\n".join(lines) + "\n"
+
+    def replace_cmds(self, kind: str, path: str) -> list[list[str]]:
+        return [[self.nft_bin, "-f", path]]
+
+
+def detect_backend() -> str:
+    """pf on FreeBSD/OPNsense, nft where pfctl is absent and nft exists (OpenWrt)."""
+    forced = (os.environ.get("KARAMAZOV_FIREWALL") or "").strip().lower()
+    if forced in ("pf", "nft"):
+        return forced
+    import shutil  # noqa: PLC0415
+
+    if shutil.which("pfctl"):
+        return "pf"
+    if shutil.which("nft"):
+        return "nft"
+    return "pf"
+
+
 class KaramazovEnforcer:
     """Privilege-separated firewall state and table enforcer."""
 
@@ -304,13 +428,11 @@ class KaramazovEnforcer:
         pf_anchor: str = KARAMAZOV_PF_ANCHOR,
         ban_table: str = KARAMAZOV_BAN_TABLE,
         state_path: str | os.PathLike[str] | None = None,
+        backend: PfBackend | NftBackend | None = None,
     ) -> None:
         if max_active_bans < 1:
             raise ValueError("max_active_bans must be >= 1")
-        if pf_anchor and not _PF_IDENT_RE.match(pf_anchor):
-            raise ValueError(f"Invalid pf_anchor: {pf_anchor!r}")
-        if not _PF_IDENT_RE.match(ban_table):
-            raise ValueError(f"Invalid ban_table: {ban_table!r}")
+        self._backend = backend if backend is not None else PfBackend(pf_anchor, ban_table)
         self._site_protected_nets: frozenset[IPNetwork] = load_protected_nets(protected_nets_path)
         self._protected_nets: frozenset[IPNetwork] = (
             IMMUTABLE_BASE_PROTECTED_NETS | PUBLIC_RESOLVER_NETS | self._site_protected_nets
@@ -327,10 +449,55 @@ class KaramazovEnforcer:
         self._dirty = False
         self._last_save = 0.0
 
-    def _pf_table_cmd(self, subcmd: str, target: str) -> list[str]:
-        if self.pf_anchor:
-            return ["pfctl", "-a", self.pf_anchor, "-t", self.ban_table, "-T", subcmd, target]
-        return ["pfctl", "-t", self.ban_table, "-T", subcmd, target]
+    @property
+    def backend_name(self) -> str:
+        return self._backend.name
+
+    @property
+    def _fail_status(self) -> str:
+        return "pfctl_failed" if self._backend.name == "pf" else "nft_failed"
+
+    def _run_all(self, cmds: list[list[str]]) -> tuple[bool, str]:
+        for argv in cmds:
+            ok, err = self._run_cmd(argv)
+            if not ok:
+                return False, err
+        return True, ""
+
+    def _delete_target(self, target: str) -> tuple[bool, str]:
+        return self._run_all(self._backend.delete_cmds(target))
+
+    def _kill_states(self, net: IPNetwork) -> tuple[bool, str]:
+        for argv in self._backend.kill_cmds(net):
+            ok, err = self._run_cmd(argv)
+            if not ok:
+                if self._backend.kill_best_effort:
+                    LOGGER.info("State kill for %s skipped: %s", net, err)
+                    continue
+                return False, err
+        return True, ""
+
+    def _replace_from_file(self, kind: str, path: str) -> tuple[bool, str]:
+        if isinstance(self._backend, NftBackend):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    entries = [ln for ln in fh.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+            except FileNotFoundError:
+                entries = []
+            except OSError as exc:
+                return False, str(exc)
+            script = self._backend.render_replace(kind, entries)
+            fd, tmp = tempfile.mkstemp(prefix=".nft.", suffix=".nft")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(script)
+                return self._run_all(self._backend.replace_cmds(kind, tmp))
+            finally:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        return self._run_all(self._backend.replace_cmds(kind, path))
 
     @property
     def protected_nets(self) -> frozenset[IPNetwork]:
@@ -363,7 +530,7 @@ class KaramazovEnforcer:
             target for target, meta in self._active_bans.items() if meta["expires_at"] <= now
         ]
         for target in expired_keys:
-            ok_del, _ = self._run_cmd(self._pf_table_cmd("delete", target))
+            ok_del, _ = self._delete_target(target)
             if ok_del:
                 self._active_bans.pop(target, None)
                 self._dirty = True
@@ -376,7 +543,7 @@ class KaramazovEnforcer:
                 self._active_bans.items(),
                 key=lambda item: item[1]["expires_at"],
             )
-            ok_del, err_del = self._run_cmd(self._pf_table_cmd("delete", oldest_target))
+            ok_del, err_del = self._delete_target(oldest_target)
             if not ok_del:
                 return False, err_del
             self._active_bans.pop(oldest_target, None)
@@ -384,7 +551,7 @@ class KaramazovEnforcer:
         return True, ""
 
     def _rollback_pf_ban(self, target_str: str) -> None:
-        ok_rb, err_rb = self._run_cmd(self._pf_table_cmd("delete", target_str))
+        ok_rb, err_rb = self._delete_target(target_str)
         if not ok_rb:
             LOGGER.error("Failed to roll back pf ban for %s: %s", target_str, err_rb)
 
@@ -437,15 +604,14 @@ class KaramazovEnforcer:
                 repeat = self._next_level_locked(target_str, ts)
                 clamped_ttl = min(MAX_TTL_SEC, clamped_ttl * (ESCALATION_FACTOR ** repeat))
 
-            ok_add, err_add = self._run_cmd(self._pf_table_cmd("add", target_str))
+            ok_add, err_add = self._run_all(self._backend.add_cmds(target_str))
             if not ok_add:
                 return {"ok": False, "status": "command_failed", "error": err_add}
 
-            for kill_cmd in kill_state_commands(net):
-                ok_kill, err_kill = self._run_cmd(kill_cmd)
-                if not ok_kill:
-                    self._rollback_pf_ban(target_str)
-                    return {"ok": False, "status": "command_failed", "error": err_kill}
+            ok_kill, err_kill = self._kill_states(net)
+            if not ok_kill:
+                self._rollback_pf_ban(target_str)
+                return {"ok": False, "status": "command_failed", "error": err_kill}
 
             if crowdsec_sync:
                 cscli_flag = "--ip" if is_single_host else "--range"
@@ -642,10 +808,7 @@ class KaramazovEnforcer:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write("".join(f"{t}\n" for t in kept))
-            argv = ["pfctl", "-t", self.ban_table, "-T", "replace", "-f", tmp]
-            if self.pf_anchor:
-                argv[1:1] = ["-a", self.pf_anchor]
-            ok, err = self._run_cmd(argv)
+            ok, err = self._replace_from_file("ban", tmp)
         finally:
             try:
                 os.unlink(tmp)
@@ -653,7 +816,7 @@ class KaramazovEnforcer:
                 pass
         if not ok:
             LOGGER.error("Could not restore the ban table: %s", err)
-            return {"ok": False, "status": "pfctl_failed", "error": err}
+            return {"ok": False, "status": self._fail_status, "error": err}
 
         with self._lock:
             self._active_bans = kept
@@ -673,7 +836,7 @@ class KaramazovEnforcer:
 
         target_str = str(net)
         with self._lock:
-            ok_del, err_del = self._run_cmd(self._pf_table_cmd("delete", target_str))
+            ok_del, err_del = self._delete_target(target_str)
             if not ok_del:
                 return {"ok": False, "status": "command_failed", "error": err_del}
             self._active_bans.pop(target_str, None)
@@ -700,10 +863,9 @@ class KaramazovEnforcer:
             return {"ok": False, "status": block_reason, "target": str(net)}
 
         with self._lock:
-            for kill_cmd in kill_state_commands(net):
-                ok_kill, err_kill = self._run_cmd(kill_cmd)
-                if not ok_kill:
-                    return {"ok": False, "status": "command_failed", "error": err_kill}
+            ok_kill, err_kill = self._kill_states(net)
+            if not ok_kill:
+                return {"ok": False, "status": "command_failed", "error": err_kill}
 
         return {"ok": True, "status": "state_killed", "target": str(net)}
 
@@ -716,7 +878,7 @@ class KaramazovEnforcer:
                 target for target, meta in self._active_bans.items() if meta["expires_at"] <= ts
             ]
             for target in due:
-                ok_del, _ = self._run_cmd(self._pf_table_cmd("delete", target))
+                ok_del, _ = self._delete_target(target)
                 if ok_del:
                     self._active_bans.pop(target, None)
                     self._dirty = True
@@ -728,22 +890,19 @@ class KaramazovEnforcer:
         with self._lock:
             return [dict(meta) for meta in self._active_bans.values()]
 
-    def _reload_table(self, table: str, path: str, status: str) -> dict[str, Any]:
-        argv = ["pfctl", "-t", table, "-T", "replace", "-f", path]
-        if self.pf_anchor:
-            argv[1:1] = ["-a", self.pf_anchor]
-        ok, err = self._run_cmd(argv)
+    def _reload_table(self, kind: str, path: str, status: str) -> dict[str, Any]:
+        ok, err = self._replace_from_file(kind, path)
         if not ok:
-            return {"ok": False, "status": "pfctl_failed", "error": err}
+            return {"ok": False, "status": self._fail_status, "error": err}
         return {"ok": True, "status": status}
 
     def reload_feed_table(self) -> dict[str, Any]:
         """Refresh <karamazov_feed_ban> from the swapped feed blocklist (persist-file tables load only once)."""
-        return self._reload_table(KARAMAZOV_FEED_BAN_TABLE, FEED_BLOCKLIST_PATH, "feed_table_reloaded")
+        return self._reload_table("feed", FEED_BLOCKLIST_PATH, "feed_table_reloaded")
 
     def reload_custom_table(self) -> dict[str, Any]:
         """Refresh <karamazov_custom_ban> from the admin's checked custom blocklist."""
-        return self._reload_table(KARAMAZOV_CUSTOM_BAN_TABLE, CUSTOM_BLOCKLIST_PATH, "custom_table_reloaded")
+        return self._reload_table("custom", CUSTOM_BLOCKLIST_PATH, "custom_table_reloaded")
 
     def handle_command(self, cmd: Any, now: float | None = None) -> dict[str, Any]:
         """Dispatch a parsed IPC command dictionary."""
@@ -881,7 +1040,7 @@ class KaramazovEnforcer:
             srv.bind(str(path))
             if grp is not None:
                 try:
-                    karamazov_gid = grp.getgrnam("_karamazov").gr_gid
+                    karamazov_gid = grp.getgrnam(os.environ.get("KARAMAZOV_GROUP") or "_karamazov").gr_gid
                     os.chown(path, -1, karamazov_gid)
                 except (KeyError, OSError):
                     pass
@@ -914,14 +1073,30 @@ class KaramazovEnforcer:
             self.flush_state(force=True)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    import argparse  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser(description="Karamazov enforcer")
+    parser.add_argument("--backend", choices=("auto", "pf", "nft"), default="auto")
+    parser.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
+    parser.add_argument("--state", default=str(DEFAULT_STATE_PATH))
+    parser.add_argument("--socket", default=str(DEFAULT_SOCKET_PATH))
+    args = parser.parse_args(argv)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
-    enforcer = KaramazovEnforcer(state_path=DEFAULT_STATE_PATH)
+    kind = detect_backend() if args.backend == "auto" else args.backend
+    backend = NftBackend() if kind == "nft" else PfBackend()
+    enforcer = KaramazovEnforcer(protected_nets_path=args.protected_nets, state_path=args.state, backend=backend)
+    LOGGER.info("Firewall backend: %s", enforcer.backend_name)
     enforcer.restore()
-    enforcer.serve_unix_socket()
+    if kind == "nft":
+        # pf loads its persist-file tables with the ruleset; nftables sets start empty.
+        for res in (enforcer.reload_feed_table(), enforcer.reload_custom_table()):
+            if not res.get("ok"):
+                LOGGER.warning("Initial list load failed: %s", res)
+    enforcer.serve_unix_socket(sock_path=args.socket)
 
 
 if __name__ == "__main__":

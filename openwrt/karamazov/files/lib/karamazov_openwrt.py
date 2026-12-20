@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""Karamazov on OpenWrt: UCI settings in, daemon configs and nftables table out, plus status.
+
+`karamazov render` reads /etc/config/karamazov (through `uci show`), looks up the router's
+own addresses, DNS servers and default gateways, and writes:
+
+  /var/etc/karamazov/heuristics.json   behaviour engine settings
+  /var/etc/karamazov/karamazov.json    feed and DNS blocking settings (OPNsense-compatible keys)
+  /var/etc/karamazov/protected-nets.conf  addresses that must never be blocked
+  /var/etc/karamazov/karamazov.nft     the "inet karamazov" table, loaded with nft -f
+
+The other subcommands print JSON for the LuCI app and the command line: status, threats, bans,
+unban, update-feeds, learn.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import shlex
+import socket
+import subprocess
+import sys
+from typing import Any, Callable, Optional
+
+LIB_DIR = Path(os.environ.get("KARAMAZOV_LIBEXEC_DIR") or "/usr/libexec/karamazov")
+RUN_ETC = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/var/etc/karamazov")
+STATE_DIR = Path("/etc/karamazov/state")
+MODEL_DIR = STATE_DIR / "models"
+DB_PATH = Path("/var/db/karamazov/karamazov.db")
+FEEDS_DIR = Path("/var/db/karamazov/feeds")
+CUSTOM_DIR = Path("/var/db/karamazov/custom")
+ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
+VERSION = "1.2.0"
+
+Runner = Callable[[list[str]], str]
+
+MODES = ("monitor", "enforce")
+DNS_MODES = ("off", "custom", "all")
+# Feed targets a router can use: IP lists (nftables) and domain lists (dnsmasq, heuristics).
+OPENWRT_FEED_TARGETS = "pf_blocklist,domain_list"
+
+DEFAULTS: dict[str, str] = {
+    "enabled": "0",
+    "mode": "monitor",
+    "dns_blocking": "off",
+    "dns_max_domains": "100000",
+    "flow_events": "1",
+    "dns_events": "0",
+    "dpi": "0",
+    "dpi_interface": "br-lan",
+    "ml_self_learning": "0",
+    "include_opt_in": "0",
+    "alert_threshold": "40",
+    "ban_short_threshold": "70",
+    "ban_long_threshold": "90",
+    "short_ban_ttl": "900",
+    "long_ban_ttl": "86400",
+    "allow_internal_ban": "0",
+    "syslog_server": "",
+    "syslog_port": "514",
+    "db_max_mb": "16",
+}
+
+
+def _run(argv: list[str]) -> str:
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+# ---------------------------------------------------------------- UCI
+
+def parse_uci_show(text: str, package: str = "karamazov") -> dict[str, Any]:
+    """`uci show <package>` output -> {"named": {name: {type, options}}, "typed": {type: [options...]}}.
+
+    Values are shell-quoted; list options hold several quoted words.
+    """
+    named: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith(package + ".") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        parts = key.split(".")
+        if len(parts) == 2:
+            sec = parts[1]
+            if sec not in named:
+                named[sec] = {"_type": value.strip("'\""), "_opts": {}}
+                order.append(sec)
+            else:
+                named[sec]["_type"] = value.strip("'\"")
+            continue
+        if len(parts) != 3:
+            continue
+        sec, opt = parts[1], parts[2]
+        try:
+            words = shlex.split(value)
+        except ValueError:
+            continue
+        entry = named.setdefault(sec, {"_type": "", "_opts": {}})
+        if sec not in order:
+            order.append(sec)
+        entry["_opts"][opt] = words if len(words) != 1 else words[0]
+    typed: dict[str, list[dict[str, Any]]] = {}
+    for sec in order:
+        typed.setdefault(named[sec]["_type"], []).append(named[sec]["_opts"])
+    return {"named": {k: v["_opts"] for k, v in named.items()}, "typed": typed}
+
+
+def _as_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, list):
+        return [str(v) for v in value]
+    return [str(value)] if str(value) else []
+
+
+def _int(opts: dict[str, Any], key: str, lo: int, hi: int) -> int:
+    try:
+        val = int(str(opts.get(key, DEFAULTS.get(key, lo))))
+    except ValueError:
+        val = int(DEFAULTS.get(key, lo))
+    return max(lo, min(hi, val))
+
+
+def _bool(opts: dict[str, Any], key: str) -> bool:
+    return str(opts.get(key, DEFAULTS.get(key, "0"))).strip().lower() in ("1", "yes", "on", "true", "enabled")
+
+
+def main_options(uci: dict[str, Any]) -> dict[str, Any]:
+    opts = dict(uci["named"].get("main", {}))
+    for key, val in DEFAULTS.items():
+        opts.setdefault(key, val)
+    if str(opts["mode"]) not in MODES:
+        opts["mode"] = "monitor"
+    if str(opts["dns_blocking"]) not in DNS_MODES:
+        opts["dns_blocking"] = "off"
+    return opts
+
+
+# ---------------------------------------------------------------- system facts
+
+def interface_dump(run: Runner = _run) -> list[dict[str, Any]]:
+    """netifd's view of every interface (`ubus call network.interface dump`): no ip-full needed."""
+    try:
+        data = json.loads(run(["ubus", "call", "network.interface", "dump"]) or "{}")
+    except ValueError:
+        return []
+    ifaces = data.get("interface") if isinstance(data, dict) else None
+    return [i for i in ifaces if isinstance(i, dict)] if isinstance(ifaces, list) else []
+
+
+def _ip(raw: Any) -> str:
+    try:
+        return str(ipaddress.ip_address(str(raw).split("%")[0]))
+    except ValueError:
+        return ""
+
+
+def router_addresses(ifaces: list[dict[str, Any]]) -> list[str]:
+    """Every address netifd has configured on the router."""
+    out: set[str] = set()
+    for iface in ifaces:
+        for key in ("ipv4-address", "ipv6-address", "ipv6-prefix-assignment"):
+            for entry in iface.get(key, []) or []:
+                if not isinstance(entry, dict):
+                    continue
+                addr = _ip(entry.get("address", ""))
+                local = entry.get("local-address")
+                if isinstance(local, dict):
+                    local_ip = _ip(local.get("address", ""))
+                    if local_ip:
+                        out.add(local_ip)
+                if addr and key != "ipv6-prefix-assignment":
+                    out.add(addr)
+    return sorted(out)
+
+
+def default_gateways(ifaces: list[dict[str, Any]]) -> list[str]:
+    gws: set[str] = set()
+    for iface in ifaces:
+        for route in iface.get("route", []) or []:
+            if isinstance(route, dict) and route.get("mask") == 0 and route.get("target") in ("0.0.0.0", "::"):
+                gw = _ip(route.get("nexthop", ""))
+                if gw and gw not in ("0.0.0.0", "::"):
+                    gws.add(gw)
+    return sorted(gws)
+
+
+def interface_dns(ifaces: list[dict[str, Any]]) -> list[str]:
+    servers: set[str] = set()
+    for iface in ifaces:
+        for raw in iface.get("dns-server", []) or []:
+            ip = _ip(raw)
+            if ip:
+                servers.add(ip)
+    return sorted(servers)
+
+
+def upstream_dns(paths: tuple[str, ...] = ("/tmp/resolv.conf.d/resolv.conf.auto", "/tmp/resolv.conf.auto")) -> list[str]:
+    """The DNS servers the router itself forwards to (from the WAN lease or static config)."""
+    servers: set[str] = set()
+    for path in paths:
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            bits = line.split()
+            if len(bits) >= 2 and bits[0] == "nameserver":
+                try:
+                    servers.add(str(ipaddress.ip_address(bits[1].split("%")[0])))
+                except ValueError:
+                    pass
+    return sorted(servers)
+
+
+def lan_dns_ip(addresses: list[str]) -> str:
+    """The router's first private IPv4 address: where LAN clients are told to send DNS."""
+    for addr in addresses:
+        ip = ipaddress.ip_address(addr)
+        if ip.version == 4 and ip.is_private and not ip.is_loopback:
+            return addr
+    return ""
+
+
+# ---------------------------------------------------------------- renderers
+
+def protected_networks(opts: dict[str, Any], facts: dict[str, list[str]]) -> list[str]:
+    nets: set[str] = set()
+    for raw in _as_list(opts.get("protected_net")) + facts.get("addresses", []) + \
+            facts.get("dns", []) + facts.get("gateways", []):
+        try:
+            nets.add(str(ipaddress.ip_network(raw.strip(), strict=False)))
+        except ValueError:
+            continue
+    return sorted(nets, key=lambda n: (ipaddress.ip_network(n).version, n))
+
+
+def render_protected_nets(nets: list[str]) -> str:
+    return "# Generated by karamazov render from /etc/config/karamazov and the router's addresses.\n" + \
+        "".join(f"{n}\n" for n in nets)
+
+
+def render_nft(protected: list[str]) -> str:
+    """The "inet karamazov" table.
+
+    Priority -100 runs before firewall4's filter chains (priority 0), so a drop here wins, and
+    `fw4 reload` only rebuilds "inet fw4", never this table. Protected addresses (the router,
+    its DNS servers and gateways, your own list) are let through before any block rule, so a bad
+    feed entry cannot cut the router off. Inbound traffic from a listed address is dropped;
+    traffic towards one is rejected, so a client fails fast instead of timing out.
+    """
+    v4 = [n for n in protected if ipaddress.ip_network(n).version == 4]
+    v6 = [n for n in protected if ipaddress.ip_network(n).version == 6]
+
+    def _set(name: str, typ: str, merge: bool, elems: Optional[list[str]] = None) -> str:
+        body = f"\t\ttype {typ}\n\t\tflags interval\n"
+        if merge:
+            body += "\t\tauto-merge\n"
+        if elems:
+            body += "\t\telements = { " + ", ".join(elems) + " }\n"
+        return f"\tset {name} {{\n{body}\t}}\n"
+
+    sets = "".join([
+        _set("protect4", "ipv4_addr", True, v4),
+        _set("protect6", "ipv6_addr", True, v6),
+        # Bans are added and removed one by one, so no auto-merge (it would merge neighbours
+        # and make single deletes fail).
+        _set("ban4", "ipv4_addr", False), _set("ban6", "ipv6_addr", False),
+        _set("feed4", "ipv4_addr", True), _set("feed6", "ipv6_addr", True),
+        _set("custom4", "ipv4_addr", True), _set("custom6", "ipv6_addr", True),
+    ])
+    lists = ("ban", "custom", "feed")
+    # One rule per set: nftables 1.0.2 (OpenWrt 22.03) cannot combine sets in one match.
+    drop_from = "".join(f"\t\tip saddr @{n}4 counter drop\n\t\tip6 saddr @{n}6 counter drop\n" for n in lists)
+    reject_to = "".join(
+        f"\t\tip daddr @{n}4 counter reject with icmpx type admin-prohibited\n"
+        f"\t\tip6 daddr @{n}6 counter reject with icmpx type admin-prohibited\n" for n in lists)
+    skip_src = "\t\tip saddr @protect4 return\n\t\tip6 saddr @protect6 return\n"
+    skip_dst = "\t\tip daddr @protect4 return\n\t\tip6 daddr @protect6 return\n"
+    return (
+        "# Generated by karamazov render. Loaded with nft -f; replaces the whole table.\n"
+        "table inet karamazov\n"
+        "delete table inet karamazov\n"
+        "table inet karamazov {\n"
+        f"{sets}"
+        "\tchain input {\n\t\ttype filter hook input priority -100; policy accept;\n"
+        "\t\tiifname \"lo\" return\n" + skip_src + drop_from + "\t}\n"
+        "\tchain forward {\n\t\ttype filter hook forward priority -100; policy accept;\n"
+        + skip_src + skip_dst + drop_from + reject_to + "\t}\n"
+        "\tchain output {\n\t\ttype filter hook output priority -100; policy accept;\n"
+        "\t\toifname \"lo\" return\n" + skip_dst + reject_to + "\t}\n"
+        "}\n"
+    )
+
+
+def render_protect_update(protected: list[str]) -> str:
+    """Refresh only the never-block sets of a loaded table, keeping bans and feeds in place."""
+    v4 = [n for n in protected if ipaddress.ip_network(n).version == 4]
+    v6 = [n for n in protected if ipaddress.ip_network(n).version == 6]
+    lines = ["flush set inet karamazov protect4", "flush set inet karamazov protect6"]
+    if v4:
+        lines.append("add element inet karamazov protect4 { " + ", ".join(v4) + " }")
+    if v6:
+        lines.append("add element inet karamazov protect6 { " + ", ".join(v6) + " }")
+    return "\n".join(lines) + "\n"
+
+
+def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str], list[str]]:
+    """Your own block lists from UCI: (networks, domains). Protected networks are dropped."""
+    prot = [ipaddress.ip_network(n) for n in protected]
+    nets: list[str] = []
+    for raw in _as_list(opts.get("block_ip")):
+        try:
+            net = ipaddress.ip_network(raw.strip(), strict=False)
+        except ValueError:
+            continue
+        # Public addresses only: private, CGNAT (the ISP's own gateways), documentation,
+        # link-local and multicast ranges are never yours to block from a router list.
+        if not net.is_global or net.is_multicast:
+            continue
+        if any(net.overlaps(p) for p in prot if p.version == net.version):
+            continue
+        nets.append(str(net))
+    domains = []
+    for raw in _as_list(opts.get("block_domain")):
+        name = raw.strip().lower().rstrip(".")
+        if name and all(c.isalnum() or c in "-._" for c in name) and "." in name:
+            domains.append(name)
+    return sorted(set(nets)), sorted(set(domains))
+
+
+def render_heuristics(uci: dict[str, Any], facts: dict[str, list[str]]) -> dict[str, Any]:
+    opts = main_options(uci)
+    alert = _int(opts, "alert_threshold", 1, 100)
+    ban_short = max(alert, _int(opts, "ban_short_threshold", 1, 100))
+    ban_long = max(ban_short, _int(opts, "ban_long_threshold", 1, 100))
+    zones = []
+    for z in uci["typed"].get("zone", []):
+        name = str(z.get("name", "")).strip()
+        if not name:
+            continue
+        zones.append({"name": name, "mode": str(z.get("mode", "monitor")),
+                      "networks": _as_list(z.get("network")), "devices": _as_list(z.get("device"))})
+    cfg: dict[str, Any] = {
+        "mode": opts["mode"] if _bool(opts, "enabled") else "monitor",
+        "thresholds": {"alert": alert, "ban_short": ban_short, "ban_long": ban_long},
+        "short_ban_ttl": _int(opts, "short_ban_ttl", 60, 86400),
+        "long_ban_ttl": _int(opts, "long_ban_ttl", 3600, 30 * 86400),
+        "allow_internal_ban": _bool(opts, "allow_internal_ban"),
+        # No CrowdSec on a stock router: a failed cscli call would roll every ban back.
+        "crowdsec_push": False,
+        "enforcer_sock": ENFORCER_SOCK,
+        "syslog_server_ip": str(opts.get("syslog_server", "")),
+        "syslog_port": _int(opts, "syslog_port", 1, 65535),
+        "db_path": str(DB_PATH),
+        # /var is RAM on OpenWrt: keep the findings database small.
+        "max_db_bytes": _int(opts, "db_max_mb", 1, 256) * 1024 * 1024,
+        "eve_sock": "/var/run/karamazov/eve.sock",
+        "eve_json": "/var/run/karamazov/no-suricata.json",
+        "dpi_sock": "/var/run/karamazov/dpi.sock",
+        "zones": zones,
+        # Traffic outside any zone follows the global mode unless default_zone_mode says
+        # otherwise; the global mode stays the ceiling (monitor never blocks).
+        "default_zone_mode": str(opts.get("default_zone_mode") or opts["mode"])
+        if str(opts.get("default_zone_mode") or opts["mode"]) in MODES else "monitor",
+        "dns_resolver_ip": lan_dns_ip(facts.get("addresses", [])),
+        "dns_allowlist": " ".join(_as_list(opts.get("dns_allowlist"))),
+        "ml": {
+            "enabled": True,
+            "model_path": str(MODEL_DIR / "active.karamazovml"),
+            "self_learning": _bool(opts, "ml_self_learning"),
+            # Flash storage: save the learning sample hourly, not every 10 minutes.
+            "reservoir_save_sec": 3600,
+        },
+    }
+    return cfg
+
+
+def render_karamazov_json(uci: dict[str, Any]) -> dict[str, Any]:
+    opts = main_options(uci)
+    custom = []
+    for f in uci["typed"].get("feed", []):
+        if not _bool({"x": f.get("enabled", "1")}, "x"):
+            continue
+        custom.append({"name": str(f.get("name", "")), "url": str(f.get("url", "")), "type": str(f.get("type", "ip"))})
+    return {
+        "general": {"enabled": _bool(opts, "enabled"), "mode": opts["mode"]},
+        "dns": {
+            "blocking": opts["dns_blocking"],
+            "allowlist": " ".join(_as_list(opts.get("dns_allowlist"))),
+            "maxDomains": _int(opts, "dns_max_domains", 1000, 1_000_000),
+        },
+        "feeds": {
+            "includeOptIn": _bool(opts, "include_opt_in"),
+            "disabledFeeds": _as_list(opts.get("disabled_feed")),
+            "custom": custom,
+        },
+    }
+
+
+def gather_facts(run: Runner = _run) -> dict[str, list[str]]:
+    ifaces = interface_dump(run)
+    return {
+        "addresses": router_addresses(ifaces),
+        "dns": sorted(set(interface_dns(ifaces)) | set(upstream_dns())),
+        "gateways": default_gateways(ifaces),
+    }
+
+
+def _write(path: Path, content: str, mode: int = 0o640) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name("." + path.name + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def cmd_render(run: Runner = _run, out_dir: Path = RUN_ETC, custom_dir: Path = CUSTOM_DIR) -> dict[str, Any]:
+    uci = parse_uci_show(run(["uci", "-q", "show", "karamazov"]))
+    opts = main_options(uci)
+    facts = gather_facts(run)
+    protected = protected_networks(opts, facts)
+    # Read by the unprivileged engine (the directory itself is karamazov-only, 0750).
+    _write(out_dir / "heuristics.json", json.dumps(render_heuristics(uci, facts), indent=2) + "\n", 0o644)
+    _write(out_dir / "karamazov.json", json.dumps(render_karamazov_json(uci), indent=2) + "\n", 0o644)
+    _write(out_dir / "protected-nets.conf", render_protected_nets(protected), 0o644)
+    _write(out_dir / "karamazov.nft", render_nft(protected), 0o600)
+    _write(out_dir / "protect-update.nft", render_protect_update(protected), 0o600)
+    nets, domains = custom_lists(opts, protected)
+    _write(custom_dir / "blocklist.txt", "".join(f"{n}\n" for n in nets), 0o644)
+    _write(custom_dir / "domains.txt", "".join(f"{d}\n" for d in domains), 0o644)
+    return {"ok": True, "protected": len(protected), "custom_ips": len(nets), "custom_domains": len(domains),
+            "dir": str(out_dir)}
+
+
+# ---------------------------------------------------------------- runtime queries
+
+def enforcer_call(payload: dict[str, Any], sock_path: str = ENFORCER_SOCK, timeout: float = 5.0) -> dict[str, Any]:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(sock_path)
+            s.sendall((json.dumps(payload) + "\n").encode())
+            buf = b""
+            while not buf.endswith(b"\n") and len(buf) < 4 * 1024 * 1024:
+                chunk = s.recv(65536)
+                if not chunk:
+                    break
+                buf += chunk
+        return json.loads(buf.decode() or "{}")
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "status": "enforcer_unreachable", "error": str(exc)[:200]}
+
+
+def _import(name: str) -> Any:
+    for d in (LIB_DIR / "scripts", LIB_DIR / "karamazov-ml", LIB_DIR):
+        if d.is_dir() and str(d) not in sys.path:
+            sys.path.insert(0, str(d))
+    return __import__(name)
+
+
+def service_running(name: str, run: Runner = _run) -> bool:
+    try:
+        data = json.loads(run(["ubus", "call", "service", "list", json.dumps({"name": "karamazov"})]) or "{}")
+    except ValueError:
+        return False
+    inst = data.get("karamazov", {}).get("instances", {}) if isinstance(data, dict) else {}
+    return bool(isinstance(inst, dict) and inst.get(name, {}).get("running"))
+
+
+def cmd_status(run: Runner = _run) -> dict[str, Any]:
+    uci = parse_uci_show(run(["uci", "-q", "show", "karamazov"]))
+    opts = main_options(uci)
+    out: dict[str, Any] = {
+        "version": VERSION,
+        "enabled": _bool(opts, "enabled"),
+        "mode": opts["mode"],
+        "dns_blocking": opts["dns_blocking"],
+        "services": {n: service_running(n, run) for n in ("enforcer", "heuristics", "collect", "dpid")},
+    }
+    try:
+        qdb = _import("query_db")
+        out["summary"] = qdb.query_summary(DB_PATH, FEEDS_DIR)
+        out["feeds"] = qdb.query_feeds(FEEDS_DIR)
+    except Exception as exc:  # noqa: BLE001
+        out["summary_error"] = str(exc)[:200]
+    bans = enforcer_call({"action": "list"})
+    out["active_bans"] = len(bans.get("bans", [])) if isinstance(bans.get("bans"), list) else None
+    try:
+        lm = _import("live_model")
+        out["self_learning"] = lm.self_learning_status(MODEL_DIR)
+        out["self_learning"]["enabled"] = _bool(opts, "ml_self_learning")
+    except Exception as exc:  # noqa: BLE001
+        out["self_learning_error"] = str(exc)[:200]
+    nft = run(["nft", "list", "table", "inet", "karamazov"])
+    out["firewall_table_loaded"] = "table inet karamazov" in nft
+    return out
+
+
+def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
+    qdb = _import("query_db")
+    return qdb.query_events(DB_PATH, limit=limit, offset=0, search=search)
+
+
+def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run) -> dict[str, Any]:
+    script = LIB_DIR / "scripts" / "update_feeds.py"
+    argv = [sys.executable, str(script),
+            "--manifest", str(LIB_DIR / "scripts" / "feeds_manifest.json"),
+            "--feeds-dir", str(FEEDS_DIR), "--staging-root", "/var/db/karamazov/staging",
+            "--rules-dir", "/var/db/karamazov/unused-rules", "--clamav-dir", "/var/db/karamazov/unused-clamav",
+            "--protected-nets", str(RUN_ETC / "protected-nets.conf"), "--custom-yara", "",
+            "--config", str(RUN_ETC / "karamazov.json"),
+            "--firewall", "nft", "--targets", OPENWRT_FEED_TARGETS,
+            "--ca-bundle", "/etc/ssl/certs/ca-certificates.crt", "--dns-backend", "dnsmasq"]
+    proc = run_cmd(argv, capture_output=True, text=True, timeout=1800, check=False)
+    try:
+        return json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"ok": False, "error": (proc.stderr or "")[-500:]}
+
+
+def cmd_learn() -> dict[str, Any]:
+    lm = _import("live_model")
+    try:
+        return lm.self_learn(MODEL_DIR)
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "reason": str(exc)[:200]}
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="karamazov", description="Karamazov for OpenWrt")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("render", help="write daemon configs and the nftables table from UCI")
+    sub.add_parser("status", help="services, counts, feeds and learning state as JSON")
+    p_th = sub.add_parser("threats", help="recent findings as JSON")
+    p_th.add_argument("--limit", type=int, default=50)
+    p_th.add_argument("--search", default="")
+    sub.add_parser("bans", help="active bans as JSON")
+    p_un = sub.add_parser("unban", help="lift a ban")
+    p_un.add_argument("target")
+    sub.add_parser("update-feeds", help="download feeds now and refresh the firewall and DNS lists")
+    sub.add_parser("learn", help="one self-learning attempt (normally run daily by cron)")
+    args = parser.parse_args(argv)
+
+    if args.cmd == "render":
+        res: dict[str, Any] = cmd_render()
+    elif args.cmd == "status":
+        res = cmd_status()
+    elif args.cmd == "threats":
+        res = cmd_threats(max(1, min(args.limit, 500)), args.search[:128])
+    elif args.cmd == "bans":
+        res = enforcer_call({"action": "list"})
+    elif args.cmd == "unban":
+        res = enforcer_call({"action": "unban", "ip": args.target})
+    elif args.cmd == "update-feeds":
+        res = cmd_update_feeds()
+    else:
+        res = cmd_learn()
+    print(json.dumps(res, default=str))
+    return 0 if res.get("ok", True) is not False else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -26,8 +26,13 @@ jobs:
   tests:
     uses: ./.github/workflows/tests.yml
 
-  build-and-release:
+  # OpenWrt packages from the OpenWrt SDK containers, attached to the same release.
+  openwrt:
     needs: [ tests ]
+    uses: ./.github/workflows/openwrt.yml
+
+  build-and-release:
+    needs: [ tests, openwrt ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -101,6 +106,32 @@ jobs:
             bash deploy/build_pkg.sh --cpu=generic --without=dpi,av --variant=lite
             ls -l dist
 
+      - name: Download OpenWrt packages
+        # v4.3.0, pinned to a full commit.
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: openwrt-*
+          path: dist/openwrt
+          merge-multiple: true
+
+      - name: Check OpenWrt packages
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist/openwrt
+          ls -l
+          # The package Makefiles carry the version, so a tag must match it. Release numbering is
+          # -1 up to 23.05 and -r1 from 24.10; 25.12 builds .apk packages.
+          for line in 22.03 23.05 24.10; do
+            ls "openwrt-${line}_karamazov_${VERSION}"-*_all.ipk "openwrt-${line}_luci-app-karamazov_${VERSION}"-*_all.ipk
+          done
+          ls "openwrt-25.12_karamazov-${VERSION}"-r*.apk "openwrt-25.12_luci-app-karamazov-${VERSION}"-r*.apk
+          for line in 23.05 24.10 25.12; do
+            [ "$(ls "openwrt-${line}"_*_karamazov-dpid* | wc -l)" -ge 1 ]
+          done
+          sha256sum -- * > ../SHA256SUMS-openwrt
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -112,10 +143,12 @@ jobs:
           test -f "os-karamazov-${VERSION}-lite.tar.gz"
           test -f SHA256SUMS
           sha256sum -c SHA256SUMS
+          (cd openwrt && sha256sum -c ../SHA256SUMS-openwrt)
           if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber os-karamazov-"${VERSION}"* SHA256SUMS
+            gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber os-karamazov-"${VERSION}"* SHA256SUMS \
+              SHA256SUMS-openwrt openwrt/*
             exit 0
           fi
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "os-karamazov ${VERSION}" \
-            --notes "Install on OPNsense as root: see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. Verify downloads with SHA256SUMS." \
-            os-karamazov-"${VERSION}"* SHA256SUMS
+            --notes "OPNsense: install as root, see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. OpenWrt 22.03 and later: files starting openwrt-<release>_ (karamazov and luci-app-karamazov for every router; karamazov-dpid per CPU type, 23.05 and later). Verify downloads with SHA256SUMS and SHA256SUMS-openwrt." \
+            os-karamazov-"${VERSION}"* SHA256SUMS SHA256SUMS-openwrt openwrt/*

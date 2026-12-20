@@ -1,0 +1,675 @@
+"""OpenWrt port: nftables backend, UCI renderers, dnsmasq blocking, log sources and package files.
+
+Everything here runs without a router: commands are captured by fake runners, nft scripts are
+checked for structure (and with `nft -c` where nft is installed), and the package files are
+checked for the conventions the OpenWrt SDK and LuCI expect.
+"""
+
+from __future__ import annotations
+
+import ast
+import ipaddress
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+OPENWRT = REPO_ROOT / "openwrt"
+PKG = OPENWRT / "karamazov"
+LUCI = OPENWRT / "luci-app-karamazov"
+DPID_PKG = OPENWRT / "karamazov-dpid"
+SCRIPTS = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "OPNsense" / "Karamazov"
+for _p in (REPO_ROOT / "daemon" / "karamazov-enforcer", REPO_ROOT / "daemon" / "karamazov-heuristics",
+           PKG / "files" / "lib", SCRIPTS):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
+
+import dnsmasq_blocklist  # noqa: E402
+import karamazov_enforcer as ke  # noqa: E402
+import karamazov_openwrt as kow  # noqa: E402
+import sources  # noqa: E402
+
+
+class FakeResult:
+    def __init__(self, returncode: int = 0, stdout: str = "", stderr: str = "") -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+UCI_SHOW = """karamazov.main=karamazov
+karamazov.main.enabled='1'
+karamazov.main.mode='enforce'
+karamazov.main.dns_blocking='all'
+karamazov.main.alert_threshold='50'
+karamazov.main.ban_short_threshold='30'
+karamazov.main.ban_long_threshold='95'
+karamazov.main.ml_self_learning='1'
+karamazov.main.protected_net='203.0.113.10/32' '2001:db8:1::/48'
+karamazov.main.block_ip='198.51.100.0/24' '203.0.113.0/24' '10.0.0.0/8' 'nonsense'
+karamazov.main.block_domain='Bad.Example.' 'evil..example' 'nodot' 'ok-host.example'
+karamazov.main.dns_allowlist='good.example'
+karamazov.main.disabled_feed='spamhaus_drop'
+karamazov.@zone[0]=zone
+karamazov.@zone[0].name='guests'
+karamazov.@zone[0].mode='enforce'
+karamazov.@zone[0].network='192.168.2.0/24'
+karamazov.@feed[0]=feed
+karamazov.@feed[0].name='mine'
+karamazov.@feed[0].url='https://example.com/list.txt'
+karamazov.@feed[0].type='ip'
+karamazov.@feed[1]=feed
+karamazov.@feed[1].name='off'
+karamazov.@feed[1].url='https://example.com/off.txt'
+karamazov.@feed[1].enabled='0'
+"""
+
+IFACE_DUMP = {
+    "interface": [
+        {
+            "interface": "lan",
+            "ipv4-address": [{"address": "192.168.1.1", "mask": 24}],
+            "ipv6-prefix-assignment": [{"address": "2001:db8:5::", "mask": 64,
+                                        "local-address": {"address": "2001:db8:5::1", "mask": 64}}],
+            "route": [],
+            "dns-server": [],
+        },
+        {
+            "interface": "wan",
+            "ipv4-address": [{"address": "198.51.100.20", "mask": 24}],
+            "route": [{"target": "0.0.0.0", "mask": 0, "nexthop": "198.51.100.1"}],
+            "dns-server": ["198.51.100.53"],
+        },
+        {
+            "interface": "wan6",
+            "ipv6-address": [{"address": "2001:db8:ffff::2", "mask": 64}],
+            "route": [{"target": "::", "mask": 0, "nexthop": "fe80::1%eth1"}],
+            "dns-server": ["2001:db8:ffff::53"],
+        },
+    ]
+}
+
+
+class TestNftBackend(unittest.TestCase):
+    def setUp(self) -> None:
+        self.b = ke.NftBackend()
+
+    def test_add_uses_family_set(self) -> None:
+        self.assertEqual(self.b.add_cmds("198.51.100.7"),
+                         [["nft", "add element inet karamazov ban4 { 198.51.100.7/32 }"]])
+        self.assertEqual(self.b.add_cmds("2001:db8::/64"),
+                         [["nft", "add element inet karamazov ban6 { 2001:db8::/64 }"]])
+
+    def test_delete_never_fails_on_missing_element(self) -> None:
+        cmd = self.b.delete_cmds("198.51.100.7")[0][1]
+        self.assertTrue(cmd.startswith("add element inet karamazov ban4"))
+        self.assertIn("; delete element inet karamazov ban4 { 198.51.100.7/32 }", cmd)
+
+    def test_kill_states_both_directions_with_mask(self) -> None:
+        cmds = self.b.kill_cmds(ipaddress.ip_network("198.51.100.0/24"))
+        self.assertEqual(cmds[0], ["conntrack", "-D", "-f", "ipv4", "-s", "198.51.100.0",
+                                   "--mask-src", "255.255.255.0"])
+        self.assertEqual(cmds[1][4:6], ["-d", "198.51.100.0"])
+        single = self.b.kill_cmds(ipaddress.ip_network("2001:db8::1/128"))
+        self.assertEqual(single[0], ["conntrack", "-D", "-f", "ipv6", "-s", "2001:db8::1"])
+
+    def test_every_argument_is_a_list_no_shell(self) -> None:
+        for cmds in (self.b.add_cmds("192.0.2.1"), self.b.delete_cmds("192.0.2.1"),
+                     self.b.replace_cmds("feed", "/tmp/x.nft")):
+            for argv in cmds:
+                self.assertIsInstance(argv, list)
+                self.assertTrue(all(isinstance(a, str) for a in argv))
+
+    def test_render_replace_splits_families_chunks_and_drops_junk(self) -> None:
+        entries = [f"10.{i // 256}.{i % 256}.0/24" for i in range(2500)] + ["2001:db8::/32", "junk", ""]
+        script = self.b.render_replace("feed", entries)
+        lines = script.splitlines()
+        self.assertEqual(lines[:2], ["flush set inet karamazov feed4", "flush set inet karamazov feed6"])
+        v4_lines = [ln for ln in lines if ln.startswith("add element inet karamazov feed4")]
+        self.assertEqual(len(v4_lines), 3)  # 1000 + 1000 + 500
+        self.assertIn("add element inet karamazov feed6 { 2001:db8::/32 }", lines)
+        self.assertNotIn("junk", script)
+
+    def test_render_replace_empty_only_flushes(self) -> None:
+        self.assertEqual(self.b.render_replace("custom", []),
+                         "flush set inet karamazov custom4\nflush set inet karamazov custom6\n")
+
+    def test_bad_table_name_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            ke.NftBackend(table="karamazov; flush ruleset")
+
+    def test_enforcer_with_nft_backend_bans_and_unbans(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(argv: list[str]) -> FakeResult:
+            calls.append(list(argv))
+            return FakeResult()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            prot = Path(tmp) / "protected-nets.conf"
+            prot.write_text("192.0.2.0/30\n", encoding="utf-8")
+            enf = ke.KaramazovEnforcer(protected_nets_path=prot, cmd_runner=runner,
+                                       time_fn=lambda: 1000.0, backend=ke.NftBackend())
+            res = enf.handle_line(json.dumps({"action": "ban", "ip": "198.51.100.9", "ttl": 900,
+                                              "reason": "test"}), now=1000.0)
+            self.assertTrue(res["ok"], res)
+            self.assertIn(["nft", "add element inet karamazov ban4 { 198.51.100.9/32 }"], calls)
+            # A protected address is refused before any command runs.
+            n = len(calls)
+            res = enf.handle_line(json.dumps({"action": "ban", "ip": "192.0.2.1", "ttl": 900,
+                                              "reason": "test"}), now=1000.0)
+            self.assertFalse(res["ok"])
+            self.assertEqual(len(calls), n)
+            res = enf.handle_line(json.dumps({"action": "unban", "ip": "198.51.100.9"}), now=1001.0)
+            self.assertTrue(res["ok"], res)
+            self.assertTrue(any("delete element inet karamazov ban4" in " ".join(c) for c in calls))
+            self.assertEqual(enf.backend_name, "nft")
+
+    def test_detect_backend_env_override(self) -> None:
+        import os
+        old = os.environ.get("KARAMAZOV_FIREWALL")
+        try:
+            os.environ["KARAMAZOV_FIREWALL"] = "nft"
+            self.assertEqual(ke.detect_backend(), "nft")
+            os.environ["KARAMAZOV_FIREWALL"] = "pf"
+            self.assertEqual(ke.detect_backend(), "pf")
+        finally:
+            if old is None:
+                os.environ.pop("KARAMAZOV_FIREWALL", None)
+            else:
+                os.environ["KARAMAZOV_FIREWALL"] = old
+
+
+class TestUciAndRenderers(unittest.TestCase):
+    def setUp(self) -> None:
+        self.uci = kow.parse_uci_show(UCI_SHOW)
+        ifaces = IFACE_DUMP["interface"]
+        self.facts = {
+            "addresses": kow.router_addresses(ifaces),
+            "dns": kow.interface_dns(ifaces),
+            "gateways": kow.default_gateways(ifaces),
+        }
+
+    def test_parse_lists_and_anonymous_sections(self) -> None:
+        main = self.uci["named"]["main"]
+        self.assertEqual(main["protected_net"], ["203.0.113.10/32", "2001:db8:1::/48"])
+        self.assertEqual(main["mode"], "enforce")
+        self.assertEqual(len(self.uci["typed"]["feed"]), 2)
+        self.assertEqual(self.uci["typed"]["zone"][0]["name"], "guests")
+
+    def test_parse_ignores_other_packages_and_bad_quotes(self) -> None:
+        uci = kow.parse_uci_show("network.lan=interface\nkaramazov.main=karamazov\n"
+                                 "karamazov.main.mode='unterminated\n")
+        self.assertEqual(uci["named"]["main"], {})
+        self.assertEqual(kow.main_options(uci)["mode"], "monitor")
+
+    def test_bad_values_fall_back_to_safe_defaults(self) -> None:
+        uci = kow.parse_uci_show("karamazov.main=karamazov\nkaramazov.main.mode='destroy'\n"
+                                 "karamazov.main.dns_blocking='everything'\n")
+        opts = kow.main_options(uci)
+        self.assertEqual(opts["mode"], "monitor")
+        self.assertEqual(opts["dns_blocking"], "off")
+        self.assertFalse(kow._bool(opts, "enabled"))
+
+    def test_facts_from_netifd(self) -> None:
+        self.assertIn("192.168.1.1", self.facts["addresses"])
+        self.assertIn("2001:db8:5::1", self.facts["addresses"])
+        self.assertNotIn("2001:db8:5::", self.facts["addresses"])
+        self.assertEqual(self.facts["gateways"], ["198.51.100.1", "fe80::1"])
+        self.assertEqual(self.facts["dns"], ["198.51.100.53", "2001:db8:ffff::53"])
+        self.assertEqual(kow.lan_dns_ip(self.facts["addresses"]), "192.168.1.1")
+
+    def test_protected_includes_router_dns_gateways_and_list(self) -> None:
+        prot = kow.protected_networks(kow.main_options(self.uci), self.facts)
+        for net in ("192.168.1.1/32", "198.51.100.1/32", "198.51.100.53/32", "203.0.113.10/32",
+                    "2001:db8:1::/48", "fe80::1/128"):
+            self.assertIn(net, prot)
+        # IPv4 sorts before IPv6.
+        versions = [ipaddress.ip_network(n).version for n in prot]
+        self.assertEqual(versions, sorted(versions))
+
+    def test_custom_lists_skip_private_protected_and_junk(self) -> None:
+        opts = kow.main_options(self.uci)
+        prot = kow.protected_networks(opts, self.facts)
+        nets, domains = kow.custom_lists(opts, prot)
+        # Python counts the RFC 5737 documentation ranges as private, so none of these survive.
+        self.assertEqual(nets, [])
+        # 203.0.113.0/24 overlaps the protected 203.0.113.10; 10/8 is private; nonsense is dropped.
+        self.assertNotIn("203.0.113.0/24", nets)
+        self.assertNotIn("10.0.0.0/8", nets)
+        self.assertIn("bad.example", domains)
+        self.assertIn("ok-host.example", domains)
+        self.assertNotIn("nodot", domains)
+
+    def test_custom_list_public_ranges_and_protection(self) -> None:
+        opts = {"block_ip": ["11.22.33.0/24", "11.22.34.0/24", "192.168.0.0/16", "100.64.0.0/10"]}
+        nets, _ = kow.custom_lists(opts, ["11.22.34.1/32"])
+        # Public and not protected: kept. Overlapping a protected address, private or CGNAT: dropped.
+        self.assertEqual(nets, ["11.22.33.0/24"])
+
+    def test_heuristics_config(self) -> None:
+        cfg = kow.render_heuristics(self.uci, self.facts)
+        self.assertEqual(cfg["mode"], "enforce")
+        # Thresholds are forced into order: alert <= short <= long.
+        self.assertEqual(cfg["thresholds"], {"alert": 50, "ban_short": 50, "ban_long": 95})
+        self.assertFalse(cfg["crowdsec_push"])
+        self.assertEqual(cfg["dns_resolver_ip"], "192.168.1.1")
+        self.assertTrue(cfg["ml"]["self_learning"])
+        self.assertEqual(cfg["ml"]["reservoir_save_sec"], 3600)
+        self.assertEqual(cfg["zones"][0]["networks"], ["192.168.2.0/24"])
+        self.assertEqual(cfg["dpi_sock"], "/var/run/karamazov/dpi.sock")
+        self.assertLessEqual(cfg["max_db_bytes"], 256 * 1024 * 1024)
+
+    def test_disabled_means_monitor(self) -> None:
+        uci = kow.parse_uci_show(UCI_SHOW.replace("enabled='1'", "enabled='0'"))
+        self.assertEqual(kow.render_heuristics(uci, self.facts)["mode"], "monitor")
+        self.assertFalse(kow.render_karamazov_json(uci)["general"]["enabled"])
+
+    def test_karamazov_json_feeds(self) -> None:
+        cfg = kow.render_karamazov_json(self.uci)
+        self.assertEqual(cfg["dns"]["blocking"], "all")
+        self.assertEqual(cfg["feeds"]["disabledFeeds"], ["spamhaus_drop"])
+        self.assertEqual([f["name"] for f in cfg["feeds"]["custom"]], ["mine"])
+
+    def test_nft_table_structure(self) -> None:
+        prot = kow.protected_networks(kow.main_options(self.uci), self.facts)
+        text = kow.render_nft(prot)
+        self.assertIn("table inet karamazov {", text)
+        self.assertEqual(text.count("priority -100;"), 3)
+        for s in ("protect4", "protect6", "ban4", "ban6", "feed4", "feed6", "custom4", "custom6"):
+            self.assertIn(f"set {s} {{", text)
+        # Bans must not auto-merge (single deletes would fail on merged neighbours).
+        ban4 = text.split("set ban4 {", 1)[1].split("}", 1)[0]
+        self.assertNotIn("auto-merge", ban4)
+        # In every chain the protected skip comes before the first drop or reject.
+        for chain in ("input", "forward", "output"):
+            body = text.split(f"chain {chain} {{", 1)[1].split("\n\t}", 1)[0]
+            first_block = min(i for i in (body.find("drop"), body.find("reject")) if i >= 0)
+            self.assertLess(body.find("@protect"), first_block, chain)
+        self.assertNotIn("policy drop", text)
+
+    def test_nft_table_loads_with_nft_check(self) -> None:
+        nft = shutil.which("nft")
+        prot = kow.protected_networks(kow.main_options(self.uci), self.facts)
+        if nft is None:
+            # No nft in this environment: check the grammar we rely on instead.
+            text = kow.render_nft(prot)
+            self.assertRegex(text, r"ip saddr @ban4 counter drop")
+            self.assertRegex(text, r"reject with icmpx type admin-prohibited")
+            return
+        with tempfile.NamedTemporaryFile("w", suffix=".nft", delete=False) as fh:
+            fh.write(kow.render_nft(prot))
+            path = fh.name
+        try:
+            proc = subprocess.run([nft, "-c", "-f", path], capture_output=True, text=True, check=False)
+            if proc.returncode != 0 and "Operation not permitted" in proc.stderr:
+                self.assertIn("table inet karamazov", Path(path).read_text(encoding="utf-8"))
+            else:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+        finally:
+            Path(path).unlink()
+
+    def test_protect_update_only_touches_protect_sets(self) -> None:
+        text = kow.render_protect_update(["192.0.2.1/32", "2001:db8::1/128"])
+        for line in text.splitlines():
+            self.assertRegex(line, r"inet karamazov protect[46]\b")
+
+    def test_render_writes_files_with_modes(self) -> None:
+        def run(argv: list[str]) -> str:
+            if argv[:2] == ["uci", "-q"]:
+                return UCI_SHOW
+            if argv[:3] == ["ubus", "call", "network.interface"]:
+                return json.dumps(IFACE_DUMP)
+            return ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out, custom = Path(tmp) / "etc", Path(tmp) / "custom"
+            res = kow.cmd_render(run=run, out_dir=out, custom_dir=custom)
+            self.assertTrue(res["ok"])
+            for name, mode in (("heuristics.json", 0o644), ("karamazov.json", 0o644),
+                               ("protected-nets.conf", 0o644), ("karamazov.nft", 0o600),
+                               ("protect-update.nft", 0o600)):
+                self.assertEqual((out / name).stat().st_mode & 0o777, mode, name)
+            json.loads((out / "heuristics.json").read_text(encoding="utf-8"))
+            self.assertIn("bad.example", (custom / "domains.txt").read_text(encoding="utf-8"))
+
+    def test_status_reports_services_and_learning_switch(self) -> None:
+        svc = {"karamazov": {"instances": {"enforcer": {"running": True}, "heuristics": {"running": False}}}}
+
+        def run(argv: list[str]) -> str:
+            if argv[:2] == ["uci", "-q"]:
+                return UCI_SHOW
+            if argv[:3] == ["ubus", "call", "service"]:
+                return json.dumps(svc)
+            if argv[:1] == ["nft"]:
+                return "table inet karamazov {\n}\n"
+            return ""
+
+        st = kow.cmd_status(run=run)
+        self.assertTrue(st["services"]["enforcer"])
+        self.assertFalse(st["services"]["heuristics"])
+        self.assertTrue(st["firewall_table_loaded"])
+        self.assertEqual(st["mode"], "enforce")
+        self.assertIsNone(st["active_bans"])  # no enforcer socket here
+
+    def test_update_feeds_argv_targets_router_lists_only(self) -> None:
+        seen: list[list[str]] = []
+
+        def run_cmd(argv: list[str], **_kw: object) -> FakeResult:
+            seen.append(argv)
+            return FakeResult(stdout='{"ok": true}\n')
+
+        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd), {"ok": True})
+        argv = seen[0]
+        self.assertEqual(argv[argv.index("--firewall") + 1], "nft")
+        self.assertEqual(argv[argv.index("--dns-backend") + 1], "dnsmasq")
+        self.assertEqual(argv[argv.index("--targets") + 1], "pf_blocklist,domain_list")
+
+
+class TestDnsmasqBlocklist(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.custom = self.dir / "custom.txt"
+        self.feed = self.dir / "feed.txt"
+        self.out = self.dir / "dnsmasq.d" / dnsmasq_blocklist.FILE_NAME
+        self.custom.write_text("mine.example\n", encoding="utf-8")
+        self.feed.write_text("".join(f"host{i}.bad.example\n" for i in range(300)) +
+                             "bad.example\nads.good.example\ngood.example\n", encoding="utf-8")
+        self.cfg = {"general": {"enabled": True, "mode": "enforce"},
+                    "dns": {"blocking": "all", "allowlist": "ads.good.example", "maxDomains": 100000}}
+        self.calls: list[list[str]] = []
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def runner(self, argv: list[str]) -> FakeResult:
+        self.calls.append(argv)
+        return FakeResult()
+
+    def _apply(self, cfg: dict | None = None, runner=None) -> dict:
+        return dnsmasq_blocklist.apply(cfg or self.cfg, feed_path=self.feed, custom_path=self.custom,
+                                       out_path=self.out, runner=runner or self.runner)
+
+    def test_writes_tests_and_restarts_once(self) -> None:
+        res = self._apply()
+        self.assertTrue(res["ok"], res)
+        self.assertTrue(res["changed"])
+        text = self.out.read_text(encoding="utf-8")
+        self.assertIn("/mine.example/", text)
+        self.assertIn("/bad.example/", text)
+        # Children of a blocked parent are collapsed into it.
+        self.assertNotIn("host7.bad.example", text)
+        self.assertEqual(self.calls[0][:2], ["dnsmasq", "--test"])
+        self.assertEqual(self.calls[-1], dnsmasq_blocklist.RESTART_CMD)
+        for line in text.splitlines():
+            self.assertLessEqual(len(line), dnsmasq_blocklist.MAX_LINE + 254)
+
+    def test_unchanged_list_does_not_restart(self) -> None:
+        self._apply()
+        self.calls.clear()
+        res = self._apply()
+        self.assertFalse(res["changed"])
+        self.assertEqual(self.calls, [])
+
+    def test_failed_check_keeps_previous_file(self) -> None:
+        self._apply()
+        before = self.out.read_text(encoding="utf-8")
+        self.custom.write_text("other.example\n", encoding="utf-8")
+        res = self._apply(runner=lambda argv: FakeResult(returncode=1, stderr="bad option"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.out.read_text(encoding="utf-8"), before)
+
+    def test_monitor_mode_removes_the_file(self) -> None:
+        self._apply()
+        res = self._apply(cfg={**self.cfg, "general": {"enabled": True, "mode": "monitor"}})
+        self.assertEqual(res["mode"], "off")
+        self.assertFalse(self.out.exists())
+
+    def test_refuses_symlink(self) -> None:
+        self.out.parent.mkdir(parents=True)
+        self.out.symlink_to(self.dir / "elsewhere")
+        self.assertFalse(self._apply()["ok"])
+
+    def test_packing_and_allowlist_render(self) -> None:
+        from dns_blocklist import BuildResult
+        names = [f"n{i:04d}.example" for i in range(500)]
+        text = dnsmasq_blocklist.render(BuildResult(blocked=names, transparent=["ok.example"]))
+        lines = [ln for ln in text.splitlines() if ln.startswith("local=/")]
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(all(len(ln) <= dnsmasq_blocklist.MAX_LINE for ln in lines))
+        self.assertEqual(sum(ln.count("/") - 1 for ln in lines), 500)
+        self.assertIn("server=/ok.example/#", text)
+
+    def test_find_confdir_reads_generated_config(self) -> None:
+        var_etc = self.dir / "var_etc"
+        var_etc.mkdir()
+        (var_etc / "dnsmasq.conf.cfg01411c").write_text("domain=lan\nconf-dir=/tmp/dnsmasq.cfg01411c.d\n",
+                                                        encoding="utf-8")
+        self.assertEqual(dnsmasq_blocklist.find_confdir(str(var_etc)), Path("/tmp/dnsmasq.cfg01411c.d"))
+        self.assertEqual(dnsmasq_blocklist.find_confdir(str(self.dir / "missing")), Path("/tmp/dnsmasq.d"))
+
+
+class TestSources(unittest.TestCase):
+    def test_conntrack_destroy_line(self) -> None:
+        line = ("[1766220000.123456]\t[DESTROY] tcp      6 src=192.168.1.20 dst=203.0.113.5 sport=51000 "
+                "dport=443 packets=12 bytes=3400 src=203.0.113.5 dst=198.51.100.20 sport=443 dport=51000 "
+                "packets=10 bytes=88000 [ASSURED] mark=0 delta-time=42 use=1")
+        ev = sources.parse_conntrack_line(line)
+        self.assertEqual(ev["event_type"], "flow")
+        self.assertEqual(ev["timestamp"], 1766220000.123456)
+        self.assertEqual((ev["src_ip"], ev["dest_ip"], ev["dest_port"]), ("192.168.1.20", "203.0.113.5", 443))
+        self.assertEqual(ev["flow"]["bytes_toserver"], 3400)
+        self.assertEqual(ev["flow"]["bytes_toclient"], 88000)
+        self.assertEqual(ev["flow"]["age"], 42)
+
+    def test_conntrack_ignores_other_events_and_loopback(self) -> None:
+        self.assertIsNone(sources.parse_conntrack_line("[NEW] tcp 6 src=1.2.3.4 dst=5.6.7.8"))
+        self.assertIsNone(sources.parse_conntrack_line(
+            "[DESTROY] udp 17 src=127.0.0.1 dst=127.0.0.1 sport=1 dport=2 src=127.0.0.1 dst=127.0.0.1"))
+        self.assertIsNone(sources.parse_conntrack_line("[DESTROY] gre 47 garbage"))
+        self.assertIsNone(sources.parse_conntrack_line(""))
+
+    def test_dnsmasq_query_and_nxdomain(self) -> None:
+        clock = [1000.0]
+        p = sources.DnsmasqLogParser(now=lambda: clock[0])
+        q = p.parse("Sun Dec 20 10:00:00 2026 daemon.info dnsmasq[1234]: 17 192.168.1.30/41000 "
+                    "query[A] Xk3j9q.Example.com from 192.168.1.30")
+        self.assertEqual(q["dns"]["rrname"], "xk3j9q.example.com")
+        self.assertEqual(q["src_ip"], "192.168.1.30")
+        a = p.parse("daemon.info dnsmasq[1234]: reply xk3j9q.example.com is NXDOMAIN")
+        self.assertEqual(a["dns"]["rcode"], "NXDOMAIN")
+        self.assertEqual(a["src_ip"], "192.168.1.30")
+        # An answer nobody asked about, or one too late, is dropped.
+        self.assertIsNone(p.parse("dnsmasq[1]: reply other.example is NXDOMAIN"))
+        p.parse("dnsmasq[1]: query[AAAA] late.example from 192.168.1.31")
+        clock[0] += 60
+        self.assertIsNone(p.parse("dnsmasq[1]: reply late.example is NXDOMAIN"))
+
+    def test_dnsmasq_rejects_odd_names_and_clients(self) -> None:
+        p = sources.DnsmasqLogParser()
+        self.assertIsNone(p.parse("dnsmasq[1]: query[A] bad;name from 192.168.1.2"))
+        self.assertIsNone(p.parse("dnsmasq[1]: query[A] ok.example from not-an-ip"))
+        self.assertIsNone(p.parse("kernel: something else"))
+
+    def test_dpid_event_normalised(self) -> None:
+        ev = sources.normalize_dpid_event({"src_ip": "192.168.1.5", "dst_ip": "203.0.113.9", "proto": 6,
+                                           "src_port": 50000, "dst_port": 443, "app": "TLS",
+                                           "risk_score": 5000, "sni": "x.example", "ja4": "t13d1516h2_x",
+                                           "vlan": 10, "rule_id": 3})
+        self.assertEqual(ev["proto"], "TCP")
+        self.assertEqual(ev["ndpi_risk_score"], 1000.0)
+        self.assertEqual(ev["tls"]["sni"], "x.example")
+        self.assertEqual(ev["vlan"], [10])
+        self.assertIsNone(sources.normalize_dpid_event({"src_ip": "nope", "dst_ip": "203.0.113.9"}))
+        self.assertIsNone(sources.normalize_dpid_event(["not", "a", "dict"]))
+
+
+class TestEngineReader(unittest.TestCase):
+    def test_build_reader_adds_dpi_socket_unless_disabled(self) -> None:
+        import engine
+        with tempfile.TemporaryDirectory() as tmp:
+            base = {"eve_sock": str(Path(tmp) / "eve.sock"), "eve_json": str(Path(tmp) / "eve.json")}
+            reader = engine.build_reader({**base, "dpi_sock": str(Path(tmp) / "dpi.sock")})
+            try:
+                self.assertIsInstance(reader, engine.CombinedReader)
+                self.assertTrue((Path(tmp) / "dpi.sock").exists())
+            finally:
+                close = getattr(reader, "close", None)
+                if callable(close):
+                    close()
+            plain = engine.build_reader({**base, "eve_sock": str(Path(tmp) / "eve2.sock"), "dpi_sock": ""})
+            try:
+                self.assertNotIsInstance(plain, engine.CombinedReader)
+            finally:
+                close = getattr(plain, "close", None)
+                if callable(close):
+                    close()
+
+
+def _make_var(text: str, name: str) -> str:
+    m = re.search(rf"^{re.escape(name)}\s*:?=\s*(.+)$", text, re.M)
+    return m.group(1).strip() if m else ""
+
+
+class TestPackageFiles(unittest.TestCase):
+    def test_makefiles_follow_sdk_conventions(self) -> None:
+        versions = set()
+        for mk in (PKG / "Makefile", DPID_PKG / "Makefile", LUCI / "Makefile"):
+            text = mk.read_text(encoding="utf-8")
+            self.assertIn("include $(TOPDIR)/rules.mk", text, mk)
+            version = _make_var(text, "PKG_VERSION")
+            self.assertRegex(version, r"^\d+\.\d+\.\d+$", mk)  # apk (25.12+) needs a plain version
+            self.assertRegex(_make_var(text, "PKG_RELEASE"), r"^\d+$", mk)
+            self.assertEqual(_make_var(text, "PKG_LICENSE"), "BSD-2-Clause", mk)
+            self.assertIn("BuildPackage", text, mk)  # the feed scanner looks for it
+            versions.add(version)
+        self.assertEqual(versions, {kow.VERSION})
+        core = (PKG / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("PKGARCH:=all", core)
+        for dep in ("python3-light", "python3-sqlite3", "python3-openssl", "firewall4", "conntrack"):
+            self.assertIn(f"+{dep}", core)
+        self.assertIn("/etc/config/karamazov", core.split("conffiles", 1)[1])
+        self.assertIn("LUCI_PKGARCH:=all", (LUCI / "Makefile").read_text(encoding="utf-8"))
+        self.assertIn("+libndpi", (DPID_PKG / "Makefile").read_text(encoding="utf-8"))
+
+    def test_installed_sources_exist(self) -> None:
+        core = (PKG / "Makefile").read_text(encoding="utf-8")
+        groups = {
+            "HEURISTICS_MODULES": REPO_ROOT / "daemon" / "karamazov-heuristics",
+            "ML_MODULES": REPO_ROOT / "daemon" / "karamazov-ml",
+            "SCRIPT_MODULES": SCRIPTS,
+            "SCRIPT_DATA": SCRIPTS,
+        }
+        for var, base in groups.items():
+            names = _make_var(core, var).split()
+            self.assertTrue(names, var)
+            for name in names:
+                self.assertTrue((base / name).is_file(), f"{var}: {name}")
+        # Every module the heuristics engine imports from its own directory is packaged.
+        local = {p.stem for p in (REPO_ROOT / "daemon" / "karamazov-heuristics").glob("*.py")}
+        tree = ast.parse((REPO_ROOT / "daemon" / "karamazov-heuristics" / "engine.py").read_text(encoding="utf-8"))
+        imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+        imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        packaged = {Path(n).stem for n in _make_var(core, "HEURISTICS_MODULES").split()}
+        self.assertEqual((imported & local) - packaged, set())
+
+    def test_shell_scripts_parse(self) -> None:
+        sh = shutil.which("sh")
+        self.assertIsNotNone(sh)
+        scripts = [PKG / "files" / "etc" / "init.d" / "karamazov", PKG / "files" / "usr" / "sbin" / "karamazov",
+                   PKG / "files" / "etc" / "uci-defaults" / "90-karamazov",
+                   LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov",
+                   LUCI / "root" / "etc" / "uci-defaults" / "95-luci-app-karamazov"]
+        for script in scripts:
+            proc = subprocess.run([sh, "-n", str(script)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, f"{script}: {proc.stderr}")
+            self.assertTrue(script.read_text(encoding="utf-8").startswith("#!/bin/sh"), script)
+
+    def test_init_script_is_procd_and_drops_privileges(self) -> None:
+        text = (PKG / "files" / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+        self.assertIn("USE_PROCD=1", text)
+        heur = text.split("procd_open_instance heuristics", 1)[1].split("procd_close_instance", 1)[0]
+        self.assertIn('procd_set_param user "$SVC_USER"', heur)
+        self.assertIn("SVC_USER=karamazov", text)
+        self.assertIn("no_new_privs", text)
+
+    def test_rpcd_plugin_validates_inputs(self) -> None:
+        text = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")
+        self.assertIn("*[!0-9A-Fa-f.:/]*", text)  # unban target
+        self.assertIn("*[!A-Za-z0-9._:-]*", text)  # search text
+        self.assertNotIn("eval ", text)
+        # Each method the ACL grants exists in the plugin, and nothing more is exposed.
+        acl = json.loads((LUCI / "root" / "usr" / "share" / "rpcd" / "acl.d" /
+                          "luci-app-karamazov.json").read_text(encoding="utf-8"))["luci-app-karamazov"]
+        read = set(acl["read"]["ubus"]["luci.karamazov"])
+        write = set(acl["write"]["ubus"]["luci.karamazov"])
+        self.assertEqual(read, {"status", "threats", "bans"})
+        self.assertEqual(write, {"unban", "update_feeds"})
+        self.assertNotIn("file", acl["read"])
+        self.assertNotIn("file", acl["write"])
+        for method in read | write:
+            self.assertRegex(text, rf"\n\t\t\t{method}\)")
+
+    def test_luci_views_and_menu(self) -> None:
+        menu = json.loads((LUCI / "root" / "usr" / "share" / "luci" / "menu.d" /
+                           "luci-app-karamazov.json").read_text(encoding="utf-8"))
+        views = LUCI / "htdocs" / "luci-static" / "resources" / "view"
+        for entry in menu.values():
+            action = entry["action"]
+            if action["type"] == "view":
+                self.assertTrue((views / f"{action['path']}.js").is_file(), action["path"])
+        for js in views.rglob("*.js"):
+            text = js.read_text(encoding="utf-8")
+            self.assertTrue(text.startswith("'use strict';"), js)
+            for bad in ("innerHTML", "eval(", "document.write"):
+                self.assertNotIn(bad, text, js)
+
+    def test_luci_js_syntax(self) -> None:
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "Node.js is needed to check the LuCI views")
+        views = LUCI / "htdocs" / "luci-static" / "resources" / "view"
+        for js in views.rglob("*.js"):
+            # LuCI views are function bodies ending in `return view.extend(...)`: wrap to check them.
+            src = "(function(){\n" + js.read_text(encoding="utf-8") + "\n});\n"
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as fh:
+                fh.write(src)
+                path = fh.name
+            try:
+                proc = subprocess.run([node, "--check", path], capture_output=True, text=True, check=False)
+                self.assertEqual(proc.returncode, 0, f"{js}: {proc.stderr}")
+            finally:
+                Path(path).unlink()
+
+    def test_uci_defaults_config_parses(self) -> None:
+        text = (PKG / "files" / "etc" / "config" / "karamazov").read_text(encoding="utf-8")
+        self.assertIn("config karamazov 'main'", text)
+        self.assertRegex(text, r"option enabled '0'")
+        self.assertRegex(text, r"option mode 'monitor'")
+        self.assertRegex(text, r"option ml_self_learning '0'")
+
+    def test_python_sources_parse_as_python_310(self) -> None:
+        files = list((PKG / "files" / "lib").glob("*.py")) + [
+            REPO_ROOT / "daemon" / "karamazov-heuristics" / "sources.py",
+            REPO_ROOT / "daemon" / "karamazov-heuristics" / "engine.py",
+            REPO_ROOT / "daemon" / "karamazov-enforcer" / "karamazov_enforcer.py",
+        ]
+        for f in files:
+            ast.parse(f.read_text(encoding="utf-8"), filename=str(f), feature_version=(3, 10))
+
+    def test_workflow_builds_every_release_line(self) -> None:
+        wf = (REPO_ROOT / ".github" / "workflows" / "openwrt.yml").read_text(encoding="utf-8")
+        for rel in ("22.03", "23.05", "24.10", "25.12"):
+            self.assertIn(f"'{rel}.", wf)
+        for line in wf.splitlines():
+            if "uses:" in line and "./" not in line:
+                self.assertRegex(line, r"@[0-9a-f]{40}\b", line)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1342,6 +1342,7 @@ class FeedUpdater:
         yarac_bin: str = "yarac",
         pfctl_bin: str = "pfctl",
         reload_cmd: list[str] | None = None,
+        firewall: str = "pf",
     ) -> None:
         self.manifest_path = Path(manifest_path)
         self.feeds_dir = Path(feeds_dir)
@@ -1364,6 +1365,11 @@ class FeedUpdater:
         self.yarac_bin = yarac_bin
         self.pfctl_bin = pfctl_bin
         self.reload_cmd = reload_cmd or ["configctl", "ids", "reload"]
+        # "nft" on OpenWrt: the enforcer loads the list into nftables sets, so there is no
+        # pfctl to preflight with; every entry has already been parsed as an IP network.
+        if firewall not in ("pf", "nft"):
+            raise ValueError(f"Unknown firewall: {firewall!r}")
+        self.firewall = firewall
 
     def load_manifest(self) -> list[dict[str, Any]]:
         data = json.loads(self.manifest_path.read_text(encoding="utf-8"))
@@ -1434,7 +1440,7 @@ class FeedUpdater:
         has_suri: bool,
         has_yara: bool,
     ) -> None:
-        if has_pf:
+        if has_pf and self.firewall == "pf":
             pf_preflight = stage_dir / "karamazov-pf-blocklist.preflight.conf"
             proc = self.cmd_runner([self.pfctl_bin, "-nf", str(pf_preflight)])
             if getattr(proc, "returncode", 1) != 0:
@@ -1516,6 +1522,7 @@ class FeedUpdater:
         disabled_feeds: set[str] | None = None,
         reload_suricata: bool = False,
         custom_feeds: list[dict[str, Any]] | None = None,
+        targets: set[str] | None = None,
     ) -> FeedUpdateResult:
         """Download, verify, stage, validate, and atomically swap threat feeds."""
         result = FeedUpdateResult(ok=False)
@@ -1539,6 +1546,9 @@ class FeedUpdater:
             for feed in manifest_feeds:
                 fid = str(feed.get("id", ""))
                 if fid in disabled_set:
+                    continue
+                # A system without Suricata, YARA or ClamAV skips the feeds only they can use.
+                if targets is not None and str(feed.get("target", "")) not in targets:
                     continue
                 if feed_ids is not None:
                     if fid not in feed_ids:
@@ -1912,6 +1922,27 @@ def _refresh_dns_blocking(config_path: Path, feeds_dir: Path) -> dict[str, Any]:
     return dns_blocklist.apply(cfg, feed_path=feeds_dir / "karamazov-domains.txt")
 
 
+def _refresh_dnsmasq_blocking(config_path: Path, feeds_dir: Path, out: str = "") -> dict[str, Any]:
+    """OpenWrt: rebuild the dnsmasq block list (dnsmasq_blocklist.py ships with the OpenWrt package)."""
+    try:
+        import dnsmasq_blocklist  # noqa: PLC0415
+    except ImportError as exc:
+        return {"ok": False, "error": f"dnsmasq_blocklist unavailable: {exc}"}
+    cfg = dns_blocklist_config(config_path)
+    kwargs: dict[str, Any] = {"feed_path": feeds_dir / "karamazov-domains.txt"}
+    if out:
+        kwargs["out_path"] = Path(out)
+    return dnsmasq_blocklist.apply(cfg, **kwargs)
+
+
+def dns_blocklist_config(config_path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Karamazov NGFW threat feed updater")
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -1925,7 +1956,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-opt-in", action="store_true")
     parser.add_argument("--reload", action="store_true")
     parser.add_argument("--rollback", action="store_true")
+    parser.add_argument("--firewall", choices=("pf", "nft"), default="pf")
+    parser.add_argument("--targets", default="", help="comma separated feed targets to keep (default: all)")
+    parser.add_argument("--ca-bundle", default=str(DEFAULT_CA_BUNDLE))
+    parser.add_argument("--dns-backend", choices=("unbound", "dnsmasq"), default="unbound")
+    parser.add_argument("--dns-out", default="", help="dnsmasq: file to write (default: its conf-dir)")
     args = parser.parse_args(argv)
+    targets = {t.strip() for t in args.targets.split(",") if t.strip()} or None
 
     updater = FeedUpdater(
         manifest_path=args.manifest,
@@ -1935,12 +1972,20 @@ def main(argv: list[str] | None = None) -> int:
         suricata_rules_dir=args.rules_dir,
         protected_nets_path=args.protected_nets,
         custom_yara_path=args.custom_yara,
+        ca_bundle=args.ca_bundle,
+        firewall=args.firewall,
     )
+
+    def _dns() -> dict[str, Any]:
+        if args.dns_backend == "dnsmasq":
+            return _refresh_dnsmasq_blocking(Path(args.config), Path(args.feeds_dir), args.dns_out)
+        return _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir))
+
     if args.rollback:
         restored = updater.rollback_feeds()
         out: dict[str, Any] = {"ok": bool(restored), "restored": restored}
         if restored and args.config:
-            out["dns"] = _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir))
+            out["dns"] = _dns()
         print(json.dumps(out))
         return 0 if restored else 1
 
@@ -1950,8 +1995,9 @@ def main(argv: list[str] | None = None) -> int:
         disabled_feeds=disabled_feeds,
         reload_suricata=args.reload,
         custom_feeds=load_custom_feeds(Path(args.config)) if args.config else [],
+        targets=targets,
     )
-    dns_res = _refresh_dns_blocking(Path(args.config), Path(args.feeds_dir)) if args.config and res.ok else None
+    dns_res = _dns() if args.config and res.ok else None
     print(
         json.dumps(
             {
