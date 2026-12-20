@@ -35,6 +35,7 @@ DEFAULT_PATHS = {
     "dpi_stats": "/var/run/karamazov/dpi-stats.json",
     "dns_pending": "/var/db/karamazov/dns-reload.pending",
     "ndpi_glob": "/usr/local/lib/libndpi.so*",
+    "model_dir": "/var/db/karamazov/models",
 }
 
 BASE_PROTECTED = {"127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"}
@@ -340,7 +341,38 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
                         "The enforcer's socket exists but it is not answering, so bans cannot be applied.",
                         "Dashboard: Restart karamazov_enforcer, then check System > Log Files.")
 
-    # 10. Memory. The budget is a sizing estimate, not an enforced limit: compare it with the RAM
+    # 10. Anomaly model: which one is live, is it calibrated for this network, is it learning.
+    model_file = p["model_dir"] / "active.karamazovml"
+    try:
+        with model_file.open("rb") as fh:
+            header = fh.read(80)
+        sha = header[48:80].hex() if len(header) == 80 and header[:4] == b"AGML" else ""
+    except OSError:
+        sha = ""
+    learning = general.get("mlSelfLearning") is True
+    if not sha:
+        rep.add("ml", "Anomaly model", "warn", "No valid model is installed, so unusual traffic and files are not scored.",
+                "Settings: Machine learning, Roll back to factory default.")
+    else:
+        calibrated = sha in _load_json(p["model_dir"] / "calibration.json")
+        state = _load_json(p["model_dir"] / "self-learn.json")
+        last = state.get("last_result", {}) if isinstance(state.get("last_result"), dict) else {}
+        reservoir = _load_json(p["model_dir"] / "flow-reservoir.json")
+        samples = len(reservoir.get("vectors", [])) if isinstance(reservoir.get("vectors"), list) else 0
+        if calibrated:
+            detail = "Learned from this network's traffic; unusual flows are judged against it."
+        else:
+            detail = "Factory model: it scores files, and only very unusual flows (it has not seen this network)."
+        if learning:
+            if last.get("status") == "rejected":
+                detail += " The last learning attempt was not used: " + str(last.get("reason", ""))[:120]
+            elif not calibrated:
+                detail += f" Self-learning is collecting: {samples} of about 2000 flows so far, over at least a day."
+        status = "ok" if (calibrated or not learning) else "info"
+        rep.add("ml", "Anomaly model", status, detail,
+                "" if learning else "Optional: Settings, Machine learning, turn on self-learning.")
+
+    # 11. Memory. The budget is a sizing estimate, not an enforced limit: compare it with the RAM
     # and with what the daemons really use.
     total = physical_mb()
     budget = int(general.get("memoryCapMb", 4096))

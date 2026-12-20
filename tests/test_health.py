@@ -52,7 +52,10 @@ class TestHealth(unittest.TestCase):
             "dpi_stats": str(r / "dpi-stats.json"),
             "dns_pending": str(r / "dns-reload.pending"),
             "ndpi_glob": str(r / "libndpi.so*"),
+            "model_dir": str(r / "models"),
         }
+        (r / "models").mkdir()
+        (r / "models" / "active.karamazovml").write_bytes(b"AGML" + bytes(44) + bytes(range(32)))
         self.root = r
         self.ping_reply: dict = {"ok": True, "status": "pong", "active_bans": 3}
         self.rss: int | None = 300
@@ -226,6 +229,40 @@ class TestAuditStatusFixes(TestHealth):
         cfg = _cfg()
         (self.root / "karamazov.json").write_text(json.dumps(cfg), encoding="utf-8")
         self.assertIn("local ClamAV", self._run(ram=16384)["memory"]["detail"])
+
+
+class TestAnomalyModelLine(TestHealth):
+    """The setup check says which model is live and whether self-learning is doing anything."""
+
+    def _ml(self, **general: object) -> dict:
+        if not (self.root / "feeds").exists():
+            self._healthy()
+        cfg = json.loads(Path(self.paths["config"]).read_text(encoding="utf-8"))
+        cfg["general"].update(general)
+        Path(self.paths["config"]).write_text(json.dumps(cfg), encoding="utf-8")
+        return self._run()["ml"]
+
+    def test_factory_model_without_learning_is_fine(self) -> None:
+        line = self._ml()
+        self.assertEqual(line["status"], "ok")
+        self.assertIn("Factory model", line["detail"])
+
+    def test_learning_reports_progress_then_calibration(self) -> None:
+        models = Path(self.paths["model_dir"])
+        (models / "flow-reservoir.json").write_text(json.dumps({"vectors": [[0.1] * 16] * 37}), encoding="utf-8")
+        line = self._ml(mlSelfLearning=True)
+        self.assertEqual(line["status"], "info")
+        self.assertIn("37 of about 2000", line["detail"])
+        sha = bytes(range(32)).hex()
+        (models / "calibration.json").write_text(json.dumps({sha: {"flow_cutoff": 0.3}}), encoding="utf-8")
+        line = self._ml(mlSelfLearning=True)
+        self.assertEqual(line["status"], "ok")
+        self.assertIn("Learned from this network", line["detail"])
+
+    def test_missing_model_is_a_warning(self) -> None:
+        (Path(self.paths["model_dir"]) / "active.karamazovml").unlink()
+        self.assertEqual(self._ml()["status"], "warn")
+
 
 if __name__ == "__main__":
     unittest.main()

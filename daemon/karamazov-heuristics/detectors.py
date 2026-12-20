@@ -415,6 +415,9 @@ class Finding:
         )
 
 
+ML_UNCALIBRATED_CUTOFF = 0.78
+
+
 def load_karamazovml_iforest_scorer(model_path: str) -> Callable[[Sequence[float]], float]:
     """Load a verified .karamazovml file and return an iForest flow scoring callback."""
     from train_karamazov_ml import load_and_verify_karamazovml, score_iforest
@@ -436,7 +439,8 @@ class HeuristicDetectors:
         suspicious_ja4x: Sequence[str] | set[str] | None = None,
         browser_ja4s: Sequence[str] | set[str] | None = None,
         non_browser_ja4s: Sequence[str] | set[str] | None = None,
-        ml_scorer: Callable[[Sequence[float]], float] | None = None,
+        ml_scorer: Callable[[Sequence[float]], Any] | None = None,
+        ml_sample_sink: Callable[[Sequence[float], str], Any] | None = None,
         exfil_threshold_bytes: int = 10 * 1024 * 1024,
         nod_novelty_window_sec: float = 3600.0,
         max_tracked_flows: int = 16384,
@@ -486,6 +490,7 @@ class HeuristicDetectors:
         self.browser_ja4s: frozenset[str] = frozenset(browser_ja4s or ())
         self.non_browser_ja4s: frozenset[str] = frozenset(non_browser_ja4s or ())
         self.ml_scorer = ml_scorer
+        self.ml_sample_sink = ml_sample_sink
         self.exfil_threshold_bytes = int(exfil_threshold_bytes)
         self.nod_novelty_window_sec = max(0.0, float(nod_novelty_window_sec))
 
@@ -1272,8 +1277,40 @@ class HeuristicDetectors:
         ]
 
     def _detect_ml_fusion(self, f: dict[str, Any]) -> Finding | None:
-        if self.ml_scorer is None:
+        vec = self._ml_vector(f)
+        f["_ml_vector"] = vec  # offered to self-learning if no detector flags this event
+        if self.ml_scorer is None or vec is None:
             return None
+        try:
+            raw = self.ml_scorer(vec)
+            # A live model returns (score, cut-off calibrated for that model); a bare float uses
+            # the conservative fixed cut-off.
+            if isinstance(raw, tuple):
+                ml_score, cutoff = float(raw[0]), float(raw[1])
+            elif raw is None:
+                return None
+            else:
+                ml_score, cutoff = float(raw), ML_UNCALIBRATED_CUTOFF
+        except Exception:  # noqa: BLE001
+            return None
+
+        if not (math.isfinite(ml_score) and math.isfinite(cutoff)) or ml_score <= cutoff:
+            return None
+
+        # How far past the cut-off, mapped to 50-65: enough to alert, and the responder never
+        # bans on an ml_ finding alone.
+        excess = (ml_score - cutoff) / max(1e-6, 1.0 - cutoff)
+        score = min(65, max(50, int(round(50 + 15 * excess))))
+        return self._mk_finding(
+            f,
+            detector="ml_zeroday_flow",
+            mitre_id="T1071",
+            score=score,
+            summary=f"Unusual flow for this network (anomaly score {ml_score:.3f}, cut-off {cutoff:.3f})",
+            evidence={"ml_iforest_score": round(ml_score, 4), "ml_cutoff": round(cutoff, 4)},
+        )
+
+    def _ml_vector(self, f: dict[str, Any]) -> list[float] | None:
         raw_vec = f["ml_features"]
         try:
             if (
@@ -1282,28 +1319,10 @@ class HeuristicDetectors:
                 and len(raw_vec) == 16
             ):
                 vec = [float(x) for x in raw_vec]
-                if not all(math.isfinite(v) for v in vec):
-                    return None
-            else:
-                vec = self._build_default_ml_vector(f)
-            ml_score = float(self.ml_scorer(vec))
-        except (ValueError, TypeError):
+                return vec if all(math.isfinite(v) for v in vec) else None
+            return self._build_default_ml_vector(f)
+        except (ValueError, TypeError, KeyError):
             return None
-        except Exception:  # noqa: BLE001
-            return None
-
-        if not math.isfinite(ml_score) or ml_score <= 0.78:
-            return None
-
-        score = min(85, max(72, int(round(ml_score * 85.0))))
-        return self._mk_finding(
-            f,
-            detector="ml_zeroday_flow",
-            mitre_id="T1071",
-            score=score,
-            summary=f"karamazov-ml iForest flow anomaly (ml_score={ml_score:.3f})",
-            evidence={"ml_iforest_score": round(ml_score, 4)},
-        )
 
     def process_event(self, event: dict[str, Any]) -> list[Finding]:
         """Evaluate a single EVE or karamazov-dpid telemetry event across all detectors."""
@@ -1331,4 +1350,11 @@ class HeuristicDetectors:
             for name, detect in pipeline
             if _DETECTOR_TO_GROUP.get(name) not in self.disabled_groups
         ]
-        return [finding for finding in candidates if finding is not None]
+        findings = [finding for finding in candidates if finding is not None]
+        # Self-learning only ever sees flows that nothing flagged.
+        if not findings and self.ml_sample_sink is not None and f.get("_ml_vector") is not None and f.get("src_ip"):
+            try:
+                self.ml_sample_sink(f["_ml_vector"], str(f["src_ip"]))
+            except Exception:  # noqa: BLE001 - learning must never break detection
+                pass
+        return findings

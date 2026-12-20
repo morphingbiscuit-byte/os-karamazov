@@ -18,6 +18,7 @@ import socket
 import stat
 import threading
 import time
+import sys
 from typing import Any, Callable, Iterable
 
 from clamd_client import ClamAVClient
@@ -35,6 +36,7 @@ except ImportError:
     _yara_ext = None
 
 LOGGER = logging.getLogger("karamazov-avd.scanner")
+ML_CORROBORATION_SCORE = 40
 
 DEFAULT_FILESTORE_DIR = "/var/spool/karamazov/filestore"
 DEFAULT_ENFORCER_SOCK = Path("/var/run/karamazov/enforcer.sock")
@@ -412,10 +414,16 @@ class PipelineScanner:
             ml_prob = max(0.0, min(1.0, float(self.ml_gbdt_scorer(features))))
             details["ml_gbdt_prob"] = round(ml_prob, 4)
             ml_score = int(round(ml_prob * 100.0))
+            # The model can push a file over the line only when the static checks already found
+            # something; on its own it can make a file suspicious, never block it.
+            ml_cap = 100 if report.score >= ML_CORROBORATION_SCORE else self.block_score - 1
+            before = score
             if ml_prob >= 0.85:
-                score = min(100, max(score, ml_score))
+                score = max(score, min(ml_cap, ml_score))
             elif ml_prob >= 0.70:
-                score = min(100, max(score, int(round(0.45 * score + 0.55 * ml_score))))
+                score = max(score, min(ml_cap, int(round(0.45 * score + 0.55 * ml_score))))
+            if score > before and ml_cap < 100:
+                details["ml_needs_corroboration"] = True
 
         # Gray-zone (50..block_score-1) hash-only VT enrichment: passes ONLY sha256_hex, never raw bytes.
         if 50 <= score < self.block_score and self.vt_hash_lookup is not None:
@@ -816,6 +824,28 @@ def _load_hash_file(path: Path) -> frozenset[str]:
         return frozenset()
 
 
+DEFAULT_MODEL_PATH = Path("/var/db/karamazov/models/active.karamazovml")
+_ML_MODULE_DIRS = (
+    Path("/usr/local/libexec/karamazov/karamazov-ml"),
+    Path(__file__).resolve().parent.parent / "karamazov-ml",
+)
+
+
+def _build_file_model_scorer(cfg: dict[str, Any]) -> Callable[[list[float]], float] | None:
+    """The active model's file classifier, re-read after a rollback or promotion; None if absent."""
+    if cfg.get("ml_enabled", True) is False:
+        return None
+    for candidate in _ML_MODULE_DIRS:
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+    try:
+        import live_model  # noqa: PLC0415
+    except ImportError as exc:
+        LOGGER.warning("File model unavailable (%s); scanning without it", exc)
+        return None
+    return live_model.LiveModel(Path(str(cfg.get("ml_model_path") or DEFAULT_MODEL_PATH))).file_probability
+
+
 def build_scanner_from_config(cfg: dict[str, Any]) -> PipelineScanner:
     """Build a PipelineScanner configured from avd.json fields."""
     max_scan_bytes = int(cfg.get("max_scan_bytes", DEFAULT_MAX_SCAN_BYTES))
@@ -843,6 +873,7 @@ def build_scanner_from_config(cfg: dict[str, Any]) -> PipelineScanner:
             )
 
     return PipelineScanner(
+        ml_gbdt_scorer=_build_file_model_scorer(cfg),
         yara_rules_path=yara_path,
         clamd_client=clamd_client,
         max_scan_bytes=max_scan_bytes,

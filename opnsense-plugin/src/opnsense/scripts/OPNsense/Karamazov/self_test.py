@@ -241,6 +241,24 @@ def check_false_alarms(config_path: Path, db_path: Path, model_dir: Path) -> dic
         return {"checked": False, "reason": str(exc)}
 
 
+def check_self_learning(config_path: Path, model_dir: Path) -> dict[str, Any]:
+    """When self-learning is on, try at most once a day to fit and promote a model for this network."""
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "off", "reason": "settings unreadable"}
+    general = cfg.get("general", cfg) if isinstance(cfg, dict) else {}
+    if not isinstance(general, dict) or general.get("mlSelfLearning") is not True:
+        return {"status": "off"}
+    import live_model  # noqa: PLC0415
+
+    try:
+        return live_model.self_learn(Path(model_dir))
+    except (OSError, ValueError) as exc:
+        LOGGER.error("Self-learning failed: %s", exc)
+        return {"status": "error", "reason": str(exc)[:200]}
+
+
 def run_watchdog_once(
     *,
     config_path: Path = DEFAULT_CONFIG_PATH,
@@ -257,6 +275,7 @@ def run_watchdog_once(
     """Run one watchdog cycle: verify integrity, log failures, and roll back ML on breach."""
     memory = check_memory_estimate(config_path, rss_mb)
     false_alarm_check = check_false_alarms(config_path, db_path, model_dir)
+    self_learning = check_self_learning(config_path, model_dir)
     report = run_self_test(
         config_path=config_path,
         protected_nets_path=protected_nets_path,
@@ -275,6 +294,7 @@ def run_watchdog_once(
             "ml_rollback_triggered": False,
             "memory": memory,
             "false_alarms": false_alarm_check,
+            "self_learning": self_learning,
             "report": report,
         }
 
@@ -307,6 +327,7 @@ def run_watchdog_once(
         "ml_rollback_triggered": ml_rollback_triggered,
         "memory": memory,
         "false_alarms": false_alarm_check,
+        "self_learning": self_learning,
         "report": report,
     }
 

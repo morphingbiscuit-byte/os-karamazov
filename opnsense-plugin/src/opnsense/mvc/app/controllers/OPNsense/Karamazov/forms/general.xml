@@ -87,7 +87,7 @@
         <id>karamazov.general.mlThreshold</id>
         <label>Zero-day model threshold</label>
         <type>text</type>
-        <help>Score (0 to 100) at which the local machine-learning model reports an unknown threat. Lower catches more but raises more false alerts. Default 75.</help>
+        <help>Score (0 to 100) at which the file model reports an unknown malicious file. Lower catches more but raises more false alerts. Default 75. Unusual network flows use a cut-off measured on your own traffic instead (see self-learning below).</help>
         <hint>75</hint>
     </field>
     <field>
@@ -95,6 +95,12 @@
         <label>Roll back a noisy model automatically</label>
         <type>checkbox</type>
         <help>Mark wrong findings with the False alarm button on the Threats page. When at least three of the machine-learning findings in a zone are marked and their share is more than three times normal, or the model floods a zone with alerts, Karamazov switches back to the previous model. Checked whenever you mark a finding and on every watchdog cycle, at most once an hour. Recommended: on.</help>
+    </field>
+    <field>
+        <id>karamazov.general.mlSelfLearning</id>
+        <label>Learn what normal traffic looks like here</label>
+        <type>checkbox</type>
+        <help>Off by default. When on, Karamazov keeps a small sample of flows that no check flagged (no addresses stored, and no single device can fill more than 2% of it). Once it has about 2,000 flows covering a day, it fits a new anomaly model to your network once a day. The new model goes live only if it raises under 5% false alarms on traffic it has not seen and still catches at least 80% of test anomalies; otherwise the current model stays. Unusual-flow findings only ever alert, they never block by themselves. The False alarm button and automatic rollback still apply. Leave it off if the network may already be compromised, because whatever is normal during learning is treated as normal.</help>
     </field>
     <field>
         <type>header</type>

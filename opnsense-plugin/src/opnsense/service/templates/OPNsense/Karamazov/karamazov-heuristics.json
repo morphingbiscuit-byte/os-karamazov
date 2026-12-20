@@ -17,6 +17,11 @@
   "short_ban_ttl": {{ (OPNsense.Karamazov.heuristics.shortBanMinutes|default('15')|int) * 60 }},
   "long_ban_ttl": {{ (OPNsense.Karamazov.heuristics.longBanHours|default('24')|int) * 3600 }},
   "allow_internal_ban": {{ (OPNsense.Karamazov.zones.internalIsolationOptIn|default('0') == '1')|lower }},
+  "ml": {
+    "enabled": true,
+    "model_path": "/var/db/karamazov/models/active.karamazovml",
+    "self_learning": {{ (OPNsense.Karamazov.general.mlSelfLearning|default('0') == '1')|lower }}
+  },
   "tuning": {
     "beacon_min_callbacks": {{ OPNsense.Karamazov.heuristics.beaconMinCallbacks|default('10')|int }},
     "nxdomain_burst": {{ OPNsense.Karamazov.heuristics.dnsNxdomainBurst|default('25')|int }},

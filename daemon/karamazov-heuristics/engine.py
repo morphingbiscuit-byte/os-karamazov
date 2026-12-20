@@ -38,6 +38,7 @@ DEFAULT_EVE_SOCK = Path("/var/run/karamazov/eve.sock")
 DEFAULT_EVE_JSON = Path("/var/log/suricata/eve.json")
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
 DEFAULT_MAX_DB_BYTES = 250 * 1024 * 1024
+RESERVOIR_SAVE_INTERVAL_SEC = 600.0
 MAX_EVE_LINE_BYTES = 65536
 MAX_UNIX_CLIENTS = 16
 
@@ -586,6 +587,17 @@ class HeuristicEngine:
         self.maintenance_interval = max(1.0, float(maintenance_interval))
         self._clock = clock
         self._last_batch_size = 0
+        self._next_reservoir_save = clock() + RESERVOIR_SAVE_INTERVAL_SEC
+
+    def save_ml_reservoir(self) -> None:
+        """Persist the self-learning sample, if learning is on and it changed."""
+        reservoir = getattr(self.detectors, "ml_reservoir", None)
+        if reservoir is None or not reservoir.dirty:
+            return
+        try:
+            reservoir.save()
+        except OSError as exc:
+            LOGGER.warning("Could not save the self-learning sample: %s", exc)
 
     def process_event(self, event: dict[str, Any]) -> list[Finding]:
         """Score one telemetry event, dispatch graduated responses, and persist findings."""
@@ -633,12 +645,47 @@ class HeuristicEngine:
             if self.db is not None and now >= next_maintenance:
                 next_maintenance = now + self.maintenance_interval
                 self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+            if now >= self._next_reservoir_save:
+                self._next_reservoir_save = now + RESERVOIR_SAVE_INTERVAL_SEC
+                self.save_ml_reservoir()
             # Sleep only when the reader had nothing; a busy batch with no findings is not idle.
             if self._last_batch_size == 0:
                 time.sleep(poll_interval)
 
 
 DEFAULT_HEURISTICS_CONFIG = Path("/usr/local/etc/karamazov/heuristics.json")
+DEFAULT_MODEL_PATH = Path("/var/db/karamazov/models/active.karamazovml")
+_ML_MODULE_DIRS = (
+    Path("/usr/local/libexec/karamazov/karamazov-ml"),
+    Path(__file__).resolve().parent.parent / "karamazov-ml",
+)
+
+
+def _import_live_model() -> Any:
+    for candidate in _ML_MODULE_DIRS:
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.insert(0, str(candidate))
+    import live_model  # noqa: PLC0415
+
+    return live_model
+
+
+def build_ml_hooks(cfg: dict[str, Any]) -> tuple[Any, Any]:
+    """(flow scorer, self-learning reservoir or None) from heuristics.json "ml"."""
+    ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
+    if ml_cfg.get("enabled", True) is False:
+        return None, None
+    model_path = Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH))
+    try:
+        live_model = _import_live_model()
+    except ImportError as exc:
+        LOGGER.warning("Anomaly model unavailable (%s); behaviour checks run without it", exc)
+        return None, None
+    model = live_model.LiveModel(model_path)
+    reservoir = None
+    if ml_cfg.get("self_learning", False) is True:
+        reservoir = live_model.FlowReservoir(model_path.parent / live_model.RESERVOIR_FILE)
+    return model.flow_score, reservoir
 
 
 def _load_heuristics_config(config_path: Path) -> dict[str, Any]:
@@ -712,7 +759,12 @@ def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
     kwargs["zone_map"] = ZoneMap.from_config(cfg)
     # Threat feed domains plus the Rules page list; both files are optional and re-read on change.
     kwargs["domain_intel"] = DomainIntel()
-    return HeuristicDetectors(**kwargs)
+    scorer, reservoir = build_ml_hooks(cfg)
+    kwargs["ml_scorer"] = scorer
+    kwargs["ml_sample_sink"] = reservoir.add if reservoir is not None else None
+    detectors = HeuristicDetectors(**kwargs)
+    detectors.ml_reservoir = reservoir  # type: ignore[attr-defined]
+    return detectors
 
 
 def build_responder_from_config(cfg: dict[str, Any]) -> GraduatedResponder:
@@ -782,6 +834,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             engine.run_loop(stop_event=stop_event)
     finally:
+        engine.save_ml_reservoir()
         reader.close()
         db.close()
     return 0
