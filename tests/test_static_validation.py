@@ -308,7 +308,8 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
 
         clamd_tpl = (TEMPLATES_DIR / "karamazov-clamd.conf").read_text(encoding="utf-8")
         for directive in (
-            "OLE2BlockMacros yes",
+            "AlertOLE2Macros yes",
+            "ConcurrentDatabaseReload no",
             "StreamMaxLength 25M",
             "HeuristicScanPrecedence yes",
             "AlertBrokenExecutables yes",

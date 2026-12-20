@@ -860,6 +860,13 @@
                     node.textContent = String(Number(mapping[id]) || 0);
                 }
             });
+            // In Monitor mode nothing is blocked; show what Enforce mode would have blocked.
+            var would = document.getElementById("stat-would-block");
+            if (would) {
+                var n = Number(data && data.would_block) || 0;
+                would.textContent = n ? (String(n) + " would have been blocked in Enforce mode") : "";
+                would.classList.toggle("hidden", !n);
+            }
         }
 
         function refreshDashboard() {

@@ -47,7 +47,9 @@ LOGGER = logging.getLogger("karamazov-feeds")
 
 DEFAULT_MANIFEST_PATH = Path(__file__).resolve().with_name("feeds_manifest.json")
 DEFAULT_FEEDS_DIR = Path("/var/db/karamazov/feeds")
-DEFAULT_CLAMAV_DIR = Path("/var/db/karamazov/clamav")
+# clamd's own DatabaseDirectory (see karamazov-clamd.conf): extra signatures only count if clamd
+# reads them, and it picks up changes there on its periodic self-check.
+DEFAULT_CLAMAV_DIR = Path("/var/db/clamav")
 DEFAULT_STAGING_ROOT = Path("/var/db/karamazov/staging")
 DEFAULT_SURICATA_RULES_DIR = Path("/usr/local/etc/suricata/rules.d")
 # Rulesets installed by the OPNsense IDS (Services > Intrusion Detection > Download).
@@ -1057,8 +1059,12 @@ def parse_misp_json(raw_text: str) -> tuple[list[str], list[str], list[str]]:
     return ips, domains, hashes
 
 
-def validate_clamav_payload(payload: bytes, fmt: str) -> tuple[str, bytes]:
-    """Validate ClamAV CVD header or .hdb/.ndb signature lines."""
+def validate_clamav_payload(payload: bytes, fmt: str) -> list[tuple[str, bytes]]:
+    """Validate a ClamAV CVD or signature lines; return (file name, bytes) per ClamAV database type.
+
+    ClamAV chooses the parser from the extension: MD5 hashes belong in .hdb, SHA-1 and SHA-256 in
+    .hsb, body signatures in .ndb. A file of SHA-256 lines named .hdb would not load.
+    """
     if not payload:
         raise FeedValidationError("ClamAV signature payload is empty")
     if payload.startswith(b"ClamAV-VDB:"):
@@ -1067,21 +1073,28 @@ def validate_clamav_payload(payload: bytes, fmt: str) -> tuple[str, bytes]:
         header_line = payload[:512].split(b"\x00", 1)[0].decode("ascii", errors="replace")
         if header_line.count(":") < 4:
             raise FeedValidationError("Malformed ClamAV-VDB header fields")
-        return "karamazov-daily.cvd", payload
+        return [("karamazov-daily.cvd", payload)]
 
     text = payload.decode("utf-8", errors="replace")
     _check_not_html_or_empty(text, "ClamAV signatures")
-    valid_lines: list[str] = []
+    groups: dict[str, list[str]] = {"karamazov-clamav.hdb": [], "karamazov-clamav.hsb": [], "karamazov-clamav.ndb": []}
     for line_no, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if not (_CLAMAV_HDB_RE.match(line) or _CLAMAV_NDB_RE.match(line)):
+        if _CLAMAV_HDB_RE.match(line):
+            digest_len = len(line.split(":", 1)[0])
+            if digest_len not in (32, 40, 64):
+                raise FeedValidationError(f"ClamAV hash on line {line_no} is not MD5, SHA-1 or SHA-256")
+            groups["karamazov-clamav.hdb" if digest_len == 32 else "karamazov-clamav.hsb"].append(line)
+        elif _CLAMAV_NDB_RE.match(line):
+            groups["karamazov-clamav.ndb"].append(line)
+        else:
             raise FeedValidationError(f"Malformed ClamAV signature line {line_no}")
-        valid_lines.append(line)
-    if not valid_lines:
+    out = [(name, ("\n".join(lines) + "\n").encode("utf-8")) for name, lines in groups.items() if lines]
+    if not out:
         raise FeedValidationError("ClamAV signature feed contained zero active signatures")
-    return "karamazov-clamav.hdb", ("\n".join(valid_lines) + "\n").encode("utf-8")
+    return out
 
 
 def _validate_archive_member_name(name: str) -> None:
@@ -1485,6 +1498,8 @@ class FeedUpdater:
             "karamazov-feeds.rules": self.suricata_rules_dir / "karamazov-feeds.rules",
             "karamazov-daily.cvd": self.clamav_dir / "karamazov-daily.cvd",
             "karamazov-clamav.hdb": self.clamav_dir / "karamazov-clamav.hdb",
+            "karamazov-clamav.hsb": self.clamav_dir / "karamazov-clamav.hsb",
+            "karamazov-clamav.ndb": self.clamav_dir / "karamazov-clamav.ndb",
         }
         for fname, dst in target_map.items():
             src = prev_dir / fname
@@ -1621,8 +1636,9 @@ class FeedUpdater:
                         domains.extend(doms)
                         sha256_hashes.extend(hlist)
                     elif target == "clamav_db":
-                        clam_name, clam_bytes = validate_clamav_payload(payload, fmt)
-                        clamav_artifacts[clam_name] = clam_bytes
+                        for clam_name, clam_bytes in validate_clamav_payload(payload, fmt):
+                            # Several feeds may produce the same database type: append, do not overwrite.
+                            clamav_artifacts[clam_name] = clamav_artifacts.get(clam_name, b"") + clam_bytes
 
                     feed_records[fid] = {
                         "status": "updated",

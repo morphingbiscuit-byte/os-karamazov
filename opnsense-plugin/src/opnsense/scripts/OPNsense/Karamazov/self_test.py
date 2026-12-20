@@ -94,8 +94,9 @@ def _check_config_files(
         errors.append(f"Missing clamd.conf: {clamd_conf_path}")
     else:
         clam_txt = clamd_conf_path.read_text(encoding="utf-8")
-        if "OLE2BlockMacros yes" not in clam_txt:
-            errors.append("clamd.conf missing 'OLE2BlockMacros yes'")
+        # AlertOLE2Macros is the current name; OLE2BlockMacros is the deprecated alias older configs use.
+        if "AlertOLE2Macros yes" not in clam_txt and "OLE2BlockMacros yes" not in clam_txt:
+            errors.append("clamd.conf missing 'AlertOLE2Macros yes'")
         if "AlertMacros" in clam_txt:
             errors.append("clamd.conf contains forbidden 'AlertMacros'")
 

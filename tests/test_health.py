@@ -278,5 +278,21 @@ class TestFeedStateLine(TestHealth):
         self.assertIn("not available: data_shield_standard", line["detail"])
 
 
+
+class TestCaptureDrops(TestHealth):
+    def test_kernel_drops_are_reported(self) -> None:
+        self._healthy()
+        stats_path = Path(self.paths["dpi_stats"])
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        stats.update(packets_total=9000, kernel_dropped=1000)
+        stats_path.write_text(json.dumps(stats), encoding="utf-8")
+        line = self._run()["dpi"]
+        self.assertEqual(line["status"], "warn")
+        self.assertIn("10.0% of packets were dropped", line["detail"])
+        stats.update(kernel_dropped=5)
+        stats_path.write_text(json.dumps(stats), encoding="utf-8")
+        self.assertEqual(self._run()["dpi"]["status"], "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

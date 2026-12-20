@@ -99,6 +99,7 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
         "blocked_actions": 0,
         "failed_blocks": 0,
         "false_alarms": 0,
+        "would_block": 0,
         "by_zone": {},
         "top_detectors": [],
         "feeds": query_feeds(feeds_dir),
@@ -138,7 +139,8 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
                 COALESCE(SUM(CASE WHEN score >= ? AND score < ? THEN 1 ELSE 0 END), 0) AS med_cnt,
                 {blocked_sql} AS blk_cnt,
                 {failed_sql} AS failed_cnt,
-                {false_sql} AS false_cnt
+                {false_sql} AS false_cnt,
+                COALESCE(SUM(CASE WHEN action LIKE 'monitor_would_ban%' THEN 1 ELSE 0 END), 0) AS would_cnt
             FROM findings;
             """,
             (70, 40, 70, *DIRECT_BLOCK_ACTIONS),
@@ -151,6 +153,7 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
             counts["blocked_actions"] = int(row["blk_cnt"])
             counts["failed_blocks"] = int(row["failed_cnt"])
             counts["false_alarms"] = int(row["false_cnt"])
+            counts["would_block"] = int(row["would_cnt"])
 
         zone_rows = conn.execute(
             "SELECT vlan_zone, COUNT(*) AS cnt FROM findings GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",

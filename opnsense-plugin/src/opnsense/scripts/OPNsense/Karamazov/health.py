@@ -43,6 +43,8 @@ FEED_STALE_SEC = 48 * 3600
 EVE_STALE_SEC = 15 * 60
 # karamazov-dpid rewrites dpi-stats.json every 5 seconds while it runs.
 DPI_HEARTBEAT_STALE_SEC = 60
+# Share of packets the kernel dropped before dpid read them that is worth telling the user about.
+DPI_DROP_WARN_SHARE = 0.01
 LOCAL_CLAMAV_MB = 1400
 SURICATA_MB = 1800
 
@@ -329,7 +331,16 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
                         "Install the full release package, which is built with nDPI.")
             else:
                 packets = int(stats.get("packets_total", 0) or 0)
-                rep.add("dpi", "Application detection", "ok", f"Watching {iface}; {packets} packets seen.")
+                dropped = int(stats.get("kernel_dropped", 0) or 0)
+                share = dropped / float(packets + dropped) if packets + dropped else 0.0
+                if share > DPI_DROP_WARN_SHARE:
+                    rep.add("dpi", "Application detection", "warn",
+                            f"Watching {iface}, but {share:.1%} of packets were dropped before inspection "
+                            f"({dropped} of {packets + dropped}).",
+                            "The firewall is too busy for full inspection on this interface: narrow the zones that "
+                            "use application detection, or move it to a less busy interface.")
+                else:
+                    rep.add("dpi", "Application detection", "ok", f"Watching {iface}; {packets} packets seen.")
 
     # 9. Enforcer: the socket must exist, be a socket, and answer a ping.
     if enabled:

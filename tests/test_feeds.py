@@ -1443,5 +1443,22 @@ class TestFeedGuards(unittest.TestCase):
         self.assertEqual(len(self._ips()), 300)
 
 
+class TestClamavSignatureFiles(unittest.TestCase):
+    def test_hashes_go_to_the_file_type_clamav_parses_them_from(self) -> None:
+        import update_feeds  # noqa: E402
+
+        payload = (f"{'a' * 32}:68:Md5.Sample\n{'b' * 64}:1024:Sha256.Sample\n{'c' * 40}:*:Sha1.Sample\n"
+                   "Body.Sample:0:*:4d5a90\n").encode()
+        files = dict(update_feeds.validate_clamav_payload(payload, "clamav_hdb"))
+        self.assertEqual(set(files), {"karamazov-clamav.hdb", "karamazov-clamav.hsb", "karamazov-clamav.ndb"})
+        self.assertIn(b"Md5.Sample", files["karamazov-clamav.hdb"])
+        self.assertIn(b"Sha256.Sample", files["karamazov-clamav.hsb"])
+        self.assertIn(b"Sha1.Sample", files["karamazov-clamav.hsb"])
+        self.assertNotIn(b"Sha256", files["karamazov-clamav.hdb"])
+        self.assertEqual(update_feeds.DEFAULT_CLAMAV_DIR, Path("/var/db/clamav"), "where clamd reads databases")
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.validate_clamav_payload(f"{'d' * 48}:1:Odd.Length\n".encode(), "clamav_hdb")
+
+
 if __name__ == "__main__":
     unittest.main()

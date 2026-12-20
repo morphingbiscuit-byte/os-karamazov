@@ -79,6 +79,15 @@ IMMUTABLE_BASE_PROTECTED_NETS: frozenset[IPNetwork] = frozenset(
 
 # RFC 5737 / RFC 3849 documentation prefixes are marked is_private=True in
 # Python 3.12+ IANA special-purpose tables; exclude them from the generic
+# Public resolvers: a detection that names one (a DoH check, say) must not cut every client
+# off from DNS. Remove them from this list only by editing the code, deliberately.
+PUBLIC_RESOLVER_NETS: frozenset[IPNetwork] = frozenset(ipaddress.ip_network(n) for n in (
+    "1.1.1.1/32", "1.0.0.1/32", "8.8.8.8/32", "8.8.4.4/32", "9.9.9.9/32", "149.112.112.112/32",
+    "208.67.222.222/32", "208.67.220.220/32", "94.140.14.14/32", "94.140.15.15/32",
+    "2606:4700:4700::1111/128", "2606:4700:4700::1001/128",
+    "2001:4860:4860::8888/128", "2001:4860:4860::8844/128", "2620:fe::fe/128", "2620:fe::9/128",
+))
+
 # RFC 1918 auto-ban filter unless explicitly listed in site protected nets.
 _DOC_TEST_NETS: frozenset[IPNetwork] = frozenset(
     (
@@ -213,7 +222,7 @@ def classify_target_block(
     site_protected_nets: frozenset[IPNetwork] = frozenset(),
 ) -> str | None:
     """Return block reason ('blocked_protected' or 'blocked_internal_default') or None."""
-    protected = IMMUTABLE_BASE_PROTECTED_NETS | site_protected_nets
+    protected = IMMUTABLE_BASE_PROTECTED_NETS | PUBLIC_RESOLVER_NETS | site_protected_nets
     mapped_v4 = _extract_v4_mapped(net)
 
     if net.version == 6 and net.overlaps(_V4_MAPPED_V6_NET) and net.prefixlen < 120:
@@ -304,7 +313,7 @@ class KaramazovEnforcer:
             raise ValueError(f"Invalid ban_table: {ban_table!r}")
         self._site_protected_nets: frozenset[IPNetwork] = load_protected_nets(protected_nets_path)
         self._protected_nets: frozenset[IPNetwork] = (
-            IMMUTABLE_BASE_PROTECTED_NETS | self._site_protected_nets
+            IMMUTABLE_BASE_PROTECTED_NETS | PUBLIC_RESOLVER_NETS | self._site_protected_nets
         )
         self._cmd_runner: CmdRunner = cmd_runner or default_cmd_runner
         self._time_fn = time_fn

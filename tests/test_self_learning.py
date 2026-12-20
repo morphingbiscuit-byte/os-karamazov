@@ -293,5 +293,35 @@ class TestWiring(unittest.TestCase):
         self.assertEqual(self_test.check_self_learning(cfg, self.dir)["status"], "collecting")
 
 
+
+class TestMonitorModeRecordsWouldBeBlocks(unittest.TestCase):
+    def _finding(self, detector: str, score: int) -> Finding:
+        return Finding(detector=detector, mitre_id="T1071", score=score, src_ip="203.0.113.9", dst_ip="192.0.2.10",
+                       dst_port=443, proto="TCP", vlan_zone="LAN", sni="", ja4="", summary="x", ts=time.time())
+
+    def test_monitor_mode_says_what_enforce_would_have_done(self) -> None:
+        r = GraduatedResponder(default_mode="monitor", global_mode="monitor", syslog_sender=lambda *a, **k: None,
+                               enforcer_sender=lambda *a, **k: self.fail("monitor mode must not ban"))
+        self.assertEqual(r.handle_finding(self._finding("c2_beacon", 75))["action"], "monitor_would_ban_short")
+        self.assertEqual(r.handle_finding(self._finding("c2_beacon", 95))["action"], "monitor_would_ban_long")
+        self.assertEqual(r.handle_finding(self._finding("c2_beacon", 50))["action"], "monitor_alert")
+        self.assertEqual(r.handle_finding(self._finding("ml_zeroday_flow", 99))["action"], "monitor_alert")
+
+    def test_summary_counts_them(self) -> None:
+        from engine import TelemetryDB
+        import query_db
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "k.db"
+            db = TelemetryDB(db_path=db_path)
+            db.insert_finding(self._finding("c2_beacon", 75), action="monitor_would_ban_short")
+            db.insert_finding(self._finding("c2_beacon", 95), action="monitor_would_ban_long")
+            db.insert_finding(self._finding("c2_beacon", 50), action="monitor_alert")
+            db.close()
+            out = query_db.query_summary(db_path, Path(tmp) / "feeds")
+        self.assertEqual(out["would_block"], 2)
+        self.assertEqual(out["blocked_actions"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

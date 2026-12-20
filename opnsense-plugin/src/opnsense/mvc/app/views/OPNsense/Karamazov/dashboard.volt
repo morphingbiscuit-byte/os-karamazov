@@ -49,6 +49,7 @@
                 <div class="karamazov-stat">
                     <div class="karamazov-stat-label">{{ lang._('Blocked actions') }}</div>
                     <div class="karamazov-stat-value" id="stat-blocked-actions">...</div>
+                    <div class="karamazov-stat-label hidden" id="stat-would-block"></div>
                 </div>
                 <div class="karamazov-stat">
                     <div class="karamazov-stat-label">{{ lang._('Active feeds') }}</div>

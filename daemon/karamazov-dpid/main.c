@@ -54,6 +54,8 @@
 #define KARAMAZOV_DEFAULT_USER "_karamazov"
 
 #define KARAMAZOV_FLOW_TABLE_CAPACITY 65536u
+/* BPF buffer: the default (a few hundred KiB) overflows during short bursts on a busy link. */
+#define KARAMAZOV_PCAP_BUFFER_BYTES (8 * 1024 * 1024)
 #define KARAMAZOV_FLOW_IDLE_MS 120000ULL
 #define KARAMAZOV_STATS_INTERVAL_MS 5000ULL
 
@@ -73,6 +75,10 @@ typedef struct dpid_stats {
     uint64_t alerts_total;
     uint64_t rst_sent_total;
     uint64_t bans_sent_total;
+    /* From pcap_stats(): packets the kernel dropped because dpid fell behind (buffer full),
+     * and packets the interface itself dropped. Non-zero kernel drops mean missed inspection. */
+    uint64_t kernel_dropped;
+    uint64_t iface_dropped;
 } dpid_stats_t;
 
 static void handle_signal(int sig) {
@@ -126,7 +132,8 @@ static void write_stats_json(int run_dir_fd,
                  "\"packets_total\":%llu,\"packets_parsed\":%llu,"
                  "\"packets_dropped\":%llu,\"alerts_total\":%llu,"
                  "\"rst_sent_total\":%llu,\"bans_sent_total\":%llu,"
-                 "\"capture\":%s}\n",
+                 "\"kernel_dropped\":%llu,\"iface_dropped\":%llu,"
+                 "\"flow_capacity\":%u,\"capture\":%s}\n",
                  flow_table_count(ft),
                  (unsigned long long)flow_table_evictions(ft),
                  (unsigned long long)st->packets_total,
@@ -135,6 +142,9 @@ static void write_stats_json(int run_dir_fd,
                  (unsigned long long)st->alerts_total,
                  (unsigned long long)st->rst_sent_total,
                  (unsigned long long)st->bans_sent_total,
+                 (unsigned long long)st->kernel_dropped,
+                 (unsigned long long)st->iface_dropped,
+                 (unsigned)KARAMAZOV_FLOW_TABLE_CAPACITY,
                  KARAMAZOV_HAS_CAPTURE ? "true" : "false");
     if (n <= 0 || (size_t)n >= sizeof(buf)) {
         return;
@@ -484,11 +494,29 @@ int main(int argc, char **argv) {
      */
 #ifdef HAVE_PCAP
     memset(pcap_err, 0, sizeof(pcap_err));
-    pcap = pcap_open_live(iface, 65535, 1, 10, pcap_err);
+    pcap = pcap_create(iface, pcap_err);
     if (pcap == NULL) {
-        fprintf(stderr, "karamazov-dpid: pcap_open_live(%s) failed: %s\n",
+        fprintf(stderr, "karamazov-dpid: pcap_create(%s) failed: %s\n",
                 iface, pcap_err);
         goto cleanup;
+    }
+    (void)pcap_set_snaplen(pcap, 65535);
+    (void)pcap_set_promisc(pcap, 1);
+    (void)pcap_set_timeout(pcap, 10);
+    if (pcap_set_buffer_size(pcap, KARAMAZOV_PCAP_BUFFER_BYTES) != 0) {
+        fprintf(stderr, "karamazov-dpid: could not set an 8 MiB capture buffer; using the default\n");
+    }
+    {
+        int act = pcap_activate(pcap);
+        if (act < 0) {
+            fprintf(stderr, "karamazov-dpid: pcap_activate(%s) failed: %s\n",
+                    iface, pcap_geterr(pcap));
+            goto cleanup;
+        }
+        if (act > 0) {
+            fprintf(stderr, "karamazov-dpid: pcap_activate(%s) warning: %s\n",
+                    iface, pcap_geterr(pcap));
+        }
     }
     pcap_fd = pcap_fileno(pcap);
     raw_fd = open_raw_ipv4_socket();
@@ -577,6 +605,11 @@ int main(int argc, char **argv) {
             last_sweep_ms = now_ms;
         }
         if (now_ms >= last_stats_ms + KARAMAZOV_STATS_INTERVAL_MS) {
+            struct pcap_stat ps;
+            if (pcap_stats(pcap, &ps) == 0) {
+                stats.kernel_dropped = (uint64_t)ps.ps_drop;
+                stats.iface_dropped = (uint64_t)ps.ps_ifdrop;
+            }
             write_stats_json(run_dir_fd, ft, &stats);
             last_stats_ms = now_ms;
         }

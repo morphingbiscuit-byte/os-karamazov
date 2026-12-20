@@ -303,7 +303,13 @@ class GraduatedResponder:
             }
 
         if mode == "monitor":
-            action = "monitor_alert"
+            # Record what Enforce mode would have done, so the switch can be judged on evidence.
+            would_ban = (finding.score >= self.short_ban_threshold
+                         and not str(finding.detector).startswith(ALERT_ONLY_DETECTOR_PREFIX))
+            if would_ban:
+                action = "monitor_would_ban_long" if finding.score >= self.long_ban_threshold else "monitor_would_ban_short"
+            else:
+                action = "monitor_alert"
             self._ship_syslog(finding, action, mode, False)
             return {
                 "action": action,

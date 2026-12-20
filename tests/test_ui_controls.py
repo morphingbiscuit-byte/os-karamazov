@@ -108,7 +108,7 @@ class TestHeuristicsConfigIsHonoured(unittest.TestCase):
             detector="beacon", mitre_id="T1071", score=80, src_ip="10.0.0.5", dst_ip="203.0.113.9",
             dst_port=443, proto="tcp", vlan_zone="LAB", sni="", ja4="", summary="x", ts=0.0,
         )
-        self.assertEqual(resp.handle_finding(finding)["action"], "monitor_alert")
+        self.assertEqual(resp.handle_finding(finding)["action"], "monitor_would_ban_short")
         self.assertEqual(sent, [])
         resp.syslog_host = "198.51.100.10"
         resp.handle_finding(finding)
