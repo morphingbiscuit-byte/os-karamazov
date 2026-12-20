@@ -226,7 +226,19 @@ else
       if [[ -z "${NDPI_INC}" ]]; then
         NDPI_INC="-I/usr/local/include/ndpi -I/usr/include/ndpi"
       fi
-      EXTRA_DPID_CFLAGS="-DHAVE_NDPI -DHAVE_PCAP ${NDPI_INC}"
+      # The nDPI API differs between releases. Probe the installed headers, as the dpid
+      # Makefile does: 6.x adds a licence argument to ndpi_init_detection_module() and
+      # splits struct ndpi_flow_struct into core and metadata parts.
+      ndpi_probe() {
+        # shellcheck disable=SC2086
+        printf '#include <ndpi_api.h>\nint main(void){%s return 0;}\n' "$1" \
+          | "${CC_BIN}" ${NDPI_INC} -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0
+      }
+      NDPI_LICENSE_ARG="$(ndpi_probe '(void)ndpi_init_detection_module(0, NDPI_LICENSE_NOT_FOR_PROFIT_LGPL);')"
+      NDPI_FLOW_SPLIT="$(ndpi_probe '(void)sizeof(((struct ndpi_flow_struct *)0)->core.risk);')"
+      echo "nDPI API: licence argument ${NDPI_LICENSE_ARG}, split flow struct ${NDPI_FLOW_SPLIT}"
+      # _DEFAULT_SOURCE: nDPI's headers use u_int8_t..u_int64_t, hidden by glibc/musl under -std=c11.
+      EXTRA_DPID_CFLAGS="-D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=${NDPI_LICENSE_ARG} -DKARAMAZOV_NDPI_FLOW_SPLIT=${NDPI_FLOW_SPLIT} ${NDPI_INC}"
       NDPI_LIBS=""
       if command -v pkg-config >/dev/null 2>&1; then
         NDPI_LIBS="$(pkg-config --libs libndpi 2>/dev/null || true)"
