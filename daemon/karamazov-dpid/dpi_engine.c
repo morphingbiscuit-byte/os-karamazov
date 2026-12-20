@@ -31,6 +31,20 @@
 #define KZ_MASTER_PROTO(p) ((p).master_protocol)
 #define KZ_APP_PROTO(p) ((p).app_protocol)
 #endif
+
+/* nDPI 6 splits the flow into a core part (risk, host name) and a metadata part (TLS/QUIC
+ * fingerprints). The build probes the installed headers for this (KARAMAZOV_NDPI_FLOW_SPLIT). */
+#if defined(KARAMAZOV_NDPI_FLOW_SPLIT) && KARAMAZOV_NDPI_FLOW_SPLIT
+#define KZ_FLOW_CORE(f) (&(f)->core)
+#define KZ_FLOW_META(f) (&(f)->metadata)
+#else
+#define KZ_FLOW_CORE(f) (f)
+#define KZ_FLOW_META(f) (f)
+#endif
+
+/* The host name is a fixed array in older nDPI and a heap string in newer releases; read it
+ * through a pointer and stop at the first NUL or this many bytes, whichever comes first. */
+#define KZ_HOST_SCAN_MAX 256u
 #endif
 
 /*
@@ -252,6 +266,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     ndpi_protocol proto;
     const char *pname;
     const char *cname;
+    const char *host;
     uint16_t cli_score = 0u;
     uint16_t srv_score = 0u;
 
@@ -297,22 +312,21 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     copy_sanitized_str(out->category, sizeof(out->category), cname,
                        cname != NULL ? strlen(cname) : 0u);
 
-    if (nflow->host_server_name[0] != '\0') {
-        copy_sanitized_str(out->sni, sizeof(out->sni),
-                           (const char *)nflow->host_server_name,
-                           sizeof(nflow->host_server_name));
+    host = (const char *)KZ_FLOW_CORE(nflow)->host_server_name;
+    if (host != NULL && host[0] != '\0') {
+        copy_sanitized_str(out->sni, sizeof(out->sni), host, KZ_HOST_SCAN_MAX);
     }
 
 #if KARAMAZOV_NDPI_V5
-    if (nflow->protos.tls_quic.ja4_client[0] != '\0') {
+    if (KZ_FLOW_META(nflow)->protos.tls_quic.ja4_client[0] != '\0') {
         copy_sanitized_str(out->ja4, sizeof(out->ja4),
-                           nflow->protos.tls_quic.ja4_client,
-                           sizeof(nflow->protos.tls_quic.ja4_client));
+                           KZ_FLOW_META(nflow)->protos.tls_quic.ja4_client,
+                           sizeof(KZ_FLOW_META(nflow)->protos.tls_quic.ja4_client));
     }
 #endif
 
-    out->risk_bitmap = (uint64_t)nflow->risk;
-    out->risk_score = ndpi_risk2score(nflow->risk, &cli_score, &srv_score);
+    out->risk_bitmap = (uint64_t)KZ_FLOW_CORE(nflow)->risk;
+    out->risk_score = ndpi_risk2score(KZ_FLOW_CORE(nflow)->risk, &cli_score, &srv_score);
     out->detection_done = (out->app_proto != 0u || out->master_proto != 0u) ? 1u : 0u;
 
     flow->master_proto = out->master_proto;
