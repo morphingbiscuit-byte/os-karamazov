@@ -344,18 +344,50 @@ def query_stream_once(db_path: Path, since_id: int = 0, limit: int = 100) -> dic
         conn.close()
 
 
-def query_feeds(feeds_dir: Path) -> dict[str, Any]:
-    """Read feeds_metadata.json safely."""
-    meta_path = feeds_dir / "feeds_metadata.json"
-    if not meta_path.is_file():
-        return {"ok": True, "active_feed_count": 0, "suricata_rule_count": 0, "feeds": {}}
+FEEDS_MANIFEST_PATH = Path(__file__).resolve().with_name("feeds_manifest.json")
+_CATALOG_TEXT_FIELDS = ("id", "name", "license", "homepage", "description")
+
+
+def feed_catalog(records: dict[str, Any], manifest_path: Path = FEEDS_MANIFEST_PATH) -> list[dict[str, Any]]:
+    """Every shipped feed with its licence and how the last update went for it."""
     try:
-        data = json.loads(meta_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {"ok": True, **data}
-    except (OSError, json.JSONDecodeError) as exc:
-        return {"ok": False, "error": str(exc)}
-    return {"ok": True, "active_feed_count": 0, "feeds": {}}
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        feeds = manifest.get("feeds", []) if isinstance(manifest, dict) else []
+    except (OSError, json.JSONDecodeError):
+        feeds = []
+    out: list[dict[str, Any]] = []
+    for feed in feeds:
+        if not isinstance(feed, dict) or not feed.get("id"):
+            continue
+        rec = records.get(str(feed["id"]), {}) if isinstance(records, dict) else {}
+        rec = rec if isinstance(rec, dict) else {}
+        item = {k: _strip_surrogates(feed.get(k, ""))[:300] for k in _CATALOG_TEXT_FIELDS}
+        item["enabled"] = feed.get("enabled") is True
+        item["opt_in"] = feed.get("opt_in") is True
+        item["status"] = _strip_surrogates(rec.get("status", "not_used"))[:32]
+        for key in ("entries", "fetched_at", "age_sec"):
+            if isinstance(rec.get(key), int):
+                item[key] = rec[key]
+        if rec.get("error"):
+            item["error"] = _strip_surrogates(rec["error"])[:200]
+        out.append(item)
+    return out
+
+
+def query_feeds(feeds_dir: Path) -> dict[str, Any]:
+    """Read feeds_metadata.json safely, plus the catalogue with licences and per-feed state."""
+    meta_path = feeds_dir / "feeds_metadata.json"
+    data: dict[str, Any] = {}
+    if meta_path.is_file():
+        try:
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            data = loaded if isinstance(loaded, dict) else {}
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"ok": False, "error": str(exc), "catalog": feed_catalog({})}
+    base = {"active_feed_count": 0, "suricata_rule_count": 0, "feeds": {}}
+    merged = {"ok": True, **base, **data}
+    merged["catalog"] = feed_catalog(merged.get("feeds", {}))
+    return merged
 
 
 def main(argv: list[str] | None = None) -> int:

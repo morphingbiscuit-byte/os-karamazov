@@ -22,8 +22,10 @@ import socket
 import ssl
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 from typing import Any, Callable, Iterable, Union
 import urllib.error
 import urllib.parse
@@ -35,6 +37,11 @@ DnsResolver = Callable[[str], list[str]]
 Fetcher = Callable[..., bytes]
 CmdRunner = Callable[[list[str]], Any]
 SignatureVerifier = Callable[[bytes, bytes, dict[str, Any]], bool]
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+import feed_guard  # noqa: E402
 
 LOGGER = logging.getLogger("karamazov-feeds")
 
@@ -158,6 +165,7 @@ class FeedUpdateResult:
     failed_feeds: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     stripped_protected_cidrs: int = 0
+    guarded_domains: int = 0
     rolled_back: bool = False
     reloaded_suricata: bool = False
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -1286,6 +1294,14 @@ def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_s
     return parsed if isinstance(parsed, dict) else {"ok": False, "error": "invalid enforcer reply"}
 
 
+# Targets whose parsed entries are merged into one list and kept per feed as a last good copy.
+CACHED_TARGETS: dict[str, Callable[[list[str], list[str], list[str]], list[str]]] = {
+    "pf_blocklist": lambda ips, _doms, _hashes: ips,
+    "domain_list": lambda _ips, doms, _hashes: doms,
+    "av_hashes": lambda _ips, _doms, hashes: hashes,
+}
+
+
 class FeedUpdater:
     """Stage, verify, atomically swap, and rollback Karamazov NGFW threat feeds."""
 
@@ -1498,7 +1514,10 @@ class FeedUpdater:
 
         try:
             manifest_feeds = self.load_manifest() + list(custom_feeds or [])
-            protected_nets = load_protected_nets(self.protected_nets_path)
+            protected_nets = load_protected_nets(self.protected_nets_path) | frozenset(feed_guard.guard_networks())
+            guard_domains = feed_guard.load_guard_domains()
+            cache = feed_guard.FeedCache(self.feeds_dir / "cache")
+            pending_cache: dict[str, tuple[list[str], str]] = {}
             disabled_set = {f.strip() for f in (disabled_feeds or set()) if f.strip()}
 
             selected = []
@@ -1553,11 +1572,28 @@ class FeedUpdater:
                     payload = self._download(url, max_bytes, headers=headers)
                     payload_sha = self._verify_integrity(feed, payload, stage_dir)
 
-                    if target == "pf_blocklist":
+                    if target in CACHED_TARGETS:
                         text = payload.decode("utf-8", errors="replace")
-                        cidrs, stripped = parse_and_filter_ip_blocklist(text, protected_nets, fmt=fmt)
-                        ip_entries.extend(cidrs)
-                        result.stripped_protected_cidrs += stripped
+                        if feed.get("allow_empty") and not text.strip():
+                            entries = []  # a list its publisher has emptied, not a broken download
+                        elif target == "pf_blocklist":
+                            entries, stripped = parse_and_filter_ip_blocklist(text, protected_nets, fmt=fmt)
+                            result.stripped_protected_cidrs += stripped
+                        elif target == "domain_list":
+                            raw_domains = parse_phishtank_csv(text) if fmt == "csv" else parse_domain_list(text)
+                            entries, dropped = feed_guard.filter_domains(raw_domains, guard_domains)
+                            result.guarded_domains += len(dropped)
+                        else:
+                            entries = parse_sha256_hashes(text, fmt=fmt)
+                        previous = cache.load(fid)
+                        problem = feed_guard.shrink_problem(
+                            len(entries), int(previous.get("count", 0)) if previous else 0,
+                            allow_empty=bool(feed.get("allow_empty")),
+                        )
+                        if problem:
+                            raise FeedValidationError(problem)
+                        CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(entries)
+                        pending_cache[fid] = (entries, target)
                     elif target == "suricata_rules":
                         if fmt in ("suricata_tar_gz", "suricata_rules_targz") or str(feed["url"]).endswith(".tar.gz"):
                             text = _extract_from_tar_gz(payload, (".rules",))
@@ -1570,15 +1606,6 @@ class FeedUpdater:
                         else:
                             text = payload.decode("utf-8", errors="replace")
                         yara_blocks.append(validate_yara_source_syntax(text))
-                    elif target == "av_hashes":
-                        text = payload.decode("utf-8", errors="replace")
-                        sha256_hashes.extend(parse_sha256_hashes(text, fmt=fmt))
-                    elif target == "domain_list":
-                        text = payload.decode("utf-8", errors="replace")
-                        if fmt == "csv":
-                            domains.extend(parse_phishtank_csv(text))
-                        else:
-                            domains.extend(parse_domain_list(text))
                     elif target == "ioc_feed":
                         text = payload.decode("utf-8", errors="replace")
                         if fmt == "otx_json":
@@ -1602,7 +1629,10 @@ class FeedUpdater:
                         "sha256": payload_sha,
                         "bytes": len(payload),
                         "target": target,
+                        "fetched_at": int(time.time()),
                     }
+                    if fid in pending_cache:
+                        feed_records[fid]["entries"] = len(pending_cache[fid][0])
                 except FeedUpdateError as exc:
                     # One unreachable or invalid feed must not block the others (database.clamav.net,
                     # for example, answers 403 to anything that is not freshclam). Its artifacts stay out
@@ -1611,7 +1641,16 @@ class FeedUpdater:
                     LOGGER.warning("Feed %s skipped: %s", fid, msg)
                     result.failed_feeds.append(fid)
                     result.errors.append(f"{fid}: {msg}")
-                    feed_records[fid] = {"status": "failed", "target": target, "error": msg[:200]}
+                    kept = cache.fresh(feed) if target in CACHED_TARGETS else None
+                    if kept is not None:
+                        # The merged lists are rebuilt every run; without this the feed's entries
+                        # would vanish until it recovers.
+                        CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(kept["entries"])
+                        feed_records[fid] = {"status": "stale_cached", "target": target, "error": msg[:200],
+                                             "entries": len(kept["entries"]), "age_sec": kept["age_sec"],
+                                             "fetched_at": int(kept.get("fetched_at", 0) or 0)}
+                    else:
+                        feed_records[fid] = {"status": "failed", "target": target, "error": msg[:200]}
                     continue
 
             if result.failed_feeds and not any(r.get("status") == "updated" for r in feed_records.values()):
@@ -1697,6 +1736,7 @@ class FeedUpdater:
                 "updated_at_utc": datetime.now(timezone.utc).isoformat(),
                 "active_feed_count": active_updated,
                 "stripped_protected_cidrs": result.stripped_protected_cidrs,
+                "guarded_domains": result.guarded_domains,
                 "ip_cidr_count": len(set(ip_entries)),
                 "suricata_rule_count": len(suricata_rules),
                 "sha256_hash_count": len(set(sha256_hashes)),
@@ -1732,6 +1772,11 @@ class FeedUpdater:
             if has_pf:
                 # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
                 metadata["feed_table_reload"] = self.enforcer_notifier()
+            for cached_id, (entries, kind) in pending_cache.items():
+                try:
+                    cache.store(cached_id, entries, kind)
+                except OSError as exc:
+                    LOGGER.warning("Could not keep a last good copy of %s: %s", cached_id, exc)
             result.ok = True
             result.updated_feeds = active_updated
             result.metadata = metadata

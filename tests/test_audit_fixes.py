@@ -485,5 +485,25 @@ class TestUiBehaviourAndAccessibility(unittest.TestCase):
             self.assertGreaterEqual(self._contrast_on_white(col), 4.5, f"{col} is below 4.5:1 on white")
 
 
+class TestFeedCatalogInTheApi(unittest.TestCase):
+    def test_catalog_lists_every_feed_with_its_licence_and_last_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            feeds_dir = Path(tmp)
+            (feeds_dir / "feeds_metadata.json").write_text(json.dumps({"active_feed_count": 1, "feeds": {
+                "cins_army": {"status": "stale_cached", "entries": 15000, "fetched_at": 1797000000, "error": "timed out"},
+            }}), encoding="utf-8")
+            out = query_db.query_feeds(feeds_dir)
+        manifest = json.loads((SCRIPTS_DIR / "feeds_manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(out["catalog"]), len(manifest["feeds"]))
+        cins = next(c for c in out["catalog"] if c["id"] == "cins_army")
+        self.assertEqual((cins["status"], cins["entries"], cins["error"]), ("stale_cached", 15000, "timed out"))
+        self.assertTrue(cins["license"])
+        certpl = next(c for c in out["catalog"] if c["id"] == "cert_polska_warning_list")
+        self.assertEqual(certpl["status"], "not_used")
+        self.assertTrue(certpl["homepage"].startswith("https://"))
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(len(query_db.query_feeds(Path(tmp))["catalog"]), len(manifest["feeds"]))
+
+
 if __name__ == "__main__":
     unittest.main()

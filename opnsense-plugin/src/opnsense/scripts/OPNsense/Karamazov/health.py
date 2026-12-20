@@ -236,8 +236,21 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         rep.add("feeds", "Threat feeds", "warn", f"Feeds were last updated {_hours(age)} ago.",
                 "Policy & Rollback: choose Update now and check that automatic updates are on.")
     else:
-        rep.add("feeds", "Threat feeds", "ok",
-                f"{_count_lines(blocklist)} blocked addresses, updated {_hours(age)} ago.")
+        records = _load_json(p["feeds_dir"] / "feeds_metadata.json").get("feeds", {})
+        records = records if isinstance(records, dict) else {}
+        stale = sorted(k for k, v in records.items() if isinstance(v, dict) and v.get("status") == "stale_cached")
+        failed = sorted(k for k, v in records.items() if isinstance(v, dict) and v.get("status") == "failed")
+        base = f"{_count_lines(blocklist)} blocked addresses, updated {_hours(age)} ago."
+        if stale or failed:
+            parts = []
+            if stale:
+                parts.append("using the last good copy of " + ", ".join(stale[:6]))
+            if failed:
+                parts.append("not available: " + ", ".join(failed[:6]))
+            rep.add("feeds", "Threat feeds", "warn", base + " Some feeds did not update: " + "; ".join(parts) + ".",
+                    "Policy & Rollback, Feed status: hover a state for the reason. A feed that keeps failing can be turned off.")
+        else:
+            rep.add("feeds", "Threat feeds", "ok", base)
 
     # 6. DNS blocking.
     dns = cfg.get("dns", {}) if isinstance(cfg.get("dns"), dict) else {}

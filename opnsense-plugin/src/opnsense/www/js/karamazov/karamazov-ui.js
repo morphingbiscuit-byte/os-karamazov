@@ -1488,6 +1488,63 @@
         loadSnapshots();
     }
 
+    var FEED_STATES = {
+        updated: ["label label-success", "Updated"],
+        stale_cached: ["label label-warning", "Last good copy"],
+        failed: ["label label-danger", "Failed"],
+        provided_by_opnsense_ids: ["label label-default", "Loaded by OPNsense IDS"],
+        skipped_enrichment_api: ["label label-default", "Looked up per file"],
+        not_used: ["label label-default", "Not used"]
+    };
+
+    function renderFeedStatus(catalog) {
+        var tbody = document.getElementById("karamazov-feed-status");
+        if (!tbody) {
+            return;
+        }
+        var rows = [];
+        if (!catalog || !catalog.length) {
+            var empty = document.createElement("tr");
+            empty.className = "karamazov-empty-row";
+            var cell = el("td", "text-muted", catalog ? "No feed information yet. Choose Update now." : "Could not load feed status.");
+            cell.colSpan = 5;
+            empty.appendChild(cell);
+            rows.push(empty);
+        }
+        (catalog || []).forEach(function (f) {
+            var tr = document.createElement("tr");
+            var nameTd = el("td", "", String(f.name || f.id || ""));
+            if (!f.enabled) {
+                nameTd.appendChild(el("span", "text-muted small", f.opt_in ? " (optional)" : " (off)"));
+            }
+            tr.appendChild(nameTd);
+            var state = FEED_STATES[f.status] || ["label label-default", String(f.status || "")];
+            var stateTd = document.createElement("td");
+            var badge = el("span", state[0], state[1]);
+            if (f.error) {
+                badge.title = String(f.error);
+            }
+            stateTd.appendChild(badge);
+            tr.appendChild(stateTd);
+            tr.appendChild(el("td", "karamazov-num", typeof f.entries === "number" ? String(f.entries) : "-"));
+            tr.appendChild(el("td", "text-muted", typeof f.fetched_at === "number" && f.fetched_at > 0 ? formatUtcTimestamp(f.fetched_at) : "-"));
+            var licTd = document.createElement("td");
+            var lic = String(f.license || "");
+            if (typeof f.homepage === "string" && /^https:\/\//.test(f.homepage)) {
+                var a = el("a", "", lic || "Terms");
+                a.href = f.homepage;
+                a.target = "_blank";
+                a.rel = "noopener noreferrer";
+                licTd.appendChild(a);
+            } else {
+                licTd.textContent = lic;
+            }
+            tr.appendChild(licTd);
+            rows.push(tr);
+        });
+        tbody.replaceChildren.apply(tbody, rows);
+    }
+
     function initPolicyPage() {
         initSnapshots();
         apiGet("/api/karamazov/threats/summary").then(function (res) {
@@ -1500,7 +1557,10 @@
             if (rCount) {
                 rCount.textContent = String(Number(feeds.suricata_rule_count) || 0);
             }
-        }).catch(function () {});
+            renderFeedStatus(Array.isArray(feeds.catalog) ? feeds.catalog : []);
+        }).catch(function () {
+            renderFeedStatus(null);
+        });
 
         function runMlRollback(target) {
             apiPost("/api/karamazov/policy/mlRollback", { target: target }).then(function (res) {

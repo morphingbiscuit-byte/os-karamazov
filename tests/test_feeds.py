@@ -7,6 +7,7 @@ import re
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -22,7 +23,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 
 class TestFeedManifestAndStaticRules(unittest.TestCase):
-    def test_manifest_has_29_https_feeds_18_default_10_optional(self) -> None:
+    def test_manifest_has_34_https_feeds_20_default_13_optional(self) -> None:
         self.assertTrue(MANIFEST_PATH.is_file(), f"Missing manifest: {MANIFEST_PATH}")
         raw_text = MANIFEST_PATH.read_text(encoding="utf-8")
         self.assertNotIn("\u2014", raw_text)
@@ -34,13 +35,13 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
         self.assertIsInstance(data, dict)
         feeds = data.get("feeds")
         self.assertIsInstance(feeds, list)
-        self.assertEqual(len(feeds), 29)
+        self.assertEqual(len(feeds), 34)
 
         default_enabled = [f for f in feeds if f.get("enabled") is True]
         opt_in = [f for f in feeds if f.get("enabled") is False and f.get("opt_in") is True]
         # 2026-12-18: ClamAV CVD superseded by freshclam; MalwareBazaar now needs an abuse.ch Auth-Key (opt-in).
-        self.assertEqual(len(default_enabled), 18)
-        self.assertEqual(len(opt_in), 10)
+        self.assertEqual(len(default_enabled), 20)
+        self.assertEqual(len(opt_in), 13)
 
         seen_ids: set[str] = set()
         valid_categories = {
@@ -87,6 +88,12 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
         for feed in default_enabled:
             self.assertFalse(feed.get("opt_in", False))
             self.assertFalse(feed.get("requires_api_key", False))
+
+        # Every feed says under what terms it may be used, shown next to it in the UI.
+        for feed in feeds:
+            self.assertTrue(str(feed.get("license", "")).strip(), feed["id"])
+            self.assertIn("homepage", feed, feed["id"])
+            self.assertTrue(feed["homepage"] == "" or feed["homepage"].startswith("https://"), feed["id"])
 
     def test_suricata_custom_rules_syntax_sids_and_coverage(self) -> None:
         self.assertTrue(RULES_SURI_PATH.is_file(), f"Missing rules file: {RULES_SURI_PATH}")
@@ -520,6 +527,14 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
             self.assertFalse(feed.get("requires_api_key"), f"{fid}: keyed feeds must be opt-in, not default")
             self.assertNotIn("checksum_url", feed, fid) if "emergingthreats" in url else None
         self.assertIn("/suricata-8.0/", feeds["et_open_suricata"]["url"])
+        # 2026-12-20 liveness audit: FireHOL dropped its CINS and Binary Defense mirrors, HaGeZi moved
+        # its NRD lists to hagezi/nrd, and FireHOL level2 duplicated feeds already shipped.
+        all_urls = " ".join(f["url"] for f in manifest["feeds"])
+        for gone in ("ci_badguys.ipset", "bds_atif.ipset", "dns-blocklists/main/wildcard/nrd", "firehol_level2"):
+            self.assertNotIn(gone, all_urls)
+        self.assertNotIn("firehol_level2", feeds)
+        self.assertEqual(feeds["binary_defense_banlist"]["url"], "https://binarydefense.com/banlist.txt")
+        self.assertTrue(feeds["abusech_feodo_ip"].get("allow_empty"), "Feodo is empty since Operation Endgame")
 
     def test_one_unreachable_feed_does_not_block_the_others(self) -> None:
         import update_feeds  # noqa: E402
@@ -1324,6 +1339,108 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         self.assertFalse(rel_res.ok)
         self.assertTrue(rel_res.rolled_back)
         self.assertEqual((self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"), prior_rule)
+
+
+class TestFeedGuards(unittest.TestCase):
+    """Last good copies, sudden-shrink rejection, and entries no feed may block."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.feeds_dir = self.root / "feeds"
+        self.manifest = self.root / "manifest.json"
+        self.manifest.write_text(json.dumps({"version": 1, "feeds": [
+            {"id": "ips", "target": "pf_blocklist", "format": "cidr_txt", "enabled": True,
+             "url": "https://feeds.example.org/ips.txt", "max_bytes": 1048576, "update_interval_hours": 12},
+            {"id": "doms", "target": "domain_list", "format": "domain_txt", "enabled": True,
+             "url": "https://feeds.example.org/doms.txt", "max_bytes": 1048576},
+            {"id": "maybe_empty", "target": "pf_blocklist", "format": "cidr_txt", "enabled": True, "allow_empty": True,
+             "url": "https://feeds.example.org/empty.txt", "max_bytes": 1048576},
+        ]}), encoding="utf-8")
+        self.payloads: dict[str, bytes] = {}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, **kw: object):
+        import update_feeds  # noqa: E402
+
+        def fetcher(url: str, max_bytes: int, **_kw: object) -> bytes:
+            if url not in self.payloads:
+                raise update_feeds.FeedDownloadError(f"HTTPS download failed for {url}: timed out")
+            return self.payloads[url]
+
+        def runner(argv: list[str]) -> object:
+            return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        return update_feeds.FeedUpdater(
+            manifest_path=self.manifest, feeds_dir=self.feeds_dir, staging_root=self.root / "staging",
+            suricata_rules_dir=self.root / "rules", protected_nets_path=self.root / "none.conf",
+            custom_yara_path=None, base_yara_path=None, fetcher=fetcher, cmd_runner=runner,
+            enforcer_notifier=lambda: {"ok": True}, dns_resolver=lambda host: ["203.0.113.10"],
+        ).run(**kw)
+
+    def _ips(self) -> set[str]:
+        return set((self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8").split())
+
+    def _big_ip_list(self, n: int) -> bytes:
+        return "".join(f"45.{i // 250}.{i % 250}.1\n" for i in range(n)).encode()
+
+    def test_resolvers_bogons_and_critical_domains_never_get_through(self) -> None:
+        self.payloads = {
+            "https://feeds.example.org/ips.txt": b"1.1.1.1\n8.8.8.8\n9.9.9.9\n240.0.0.5\n198.18.0.1\n45.1.2.3\n",
+            "https://feeds.example.org/doms.txt": b"docs.google.com\ngoogle.com\ncom\nevil.blogspot.com\nbad-login.example\n",
+            "https://feeds.example.org/empty.txt": b"",
+        }
+        res = self._run()
+        self.assertTrue(res.ok, res.errors)
+        self.assertEqual(self._ips(), {"45.1.2.3/32"})
+        doms = set((self.feeds_dir / "karamazov-domains.txt").read_text(encoding="utf-8").split())
+        self.assertIn("evil.blogspot.com", doms)
+        self.assertIn("bad-login.example", doms)
+        for guarded in ("docs.google.com", "google.com"):
+            self.assertNotIn(guarded, doms)
+        self.assertGreaterEqual(res.metadata["guarded_domains"], 2)
+        self.assertEqual(res.metadata["feeds"]["maybe_empty"]["status"], "updated", "allow_empty feeds may be empty")
+
+    def test_a_failed_feed_keeps_its_last_good_entries(self) -> None:
+        self.payloads = {"https://feeds.example.org/ips.txt": b"45.1.2.3\n45.1.2.4\n",
+                         "https://feeds.example.org/doms.txt": b"bad-login.example\n"}
+        self.assertTrue(self._run().ok)
+        self.assertTrue((self.feeds_dir / "cache" / "ips.json").is_file())
+        del self.payloads["https://feeds.example.org/ips.txt"]  # the IP feed is down this time
+        res = self._run()
+        self.assertTrue(res.ok, res.errors)
+        self.assertEqual(self._ips(), {"45.1.2.3/32", "45.1.2.4/32"})
+        rec = res.metadata["feeds"]["ips"]
+        self.assertEqual(rec["status"], "stale_cached")
+        self.assertEqual(rec["entries"], 2)
+        self.assertIn("timed out", rec["error"])
+
+    def test_a_stale_copy_is_eventually_dropped(self) -> None:
+        import feed_guard  # noqa: E402
+
+        cache = feed_guard.FeedCache(self.feeds_dir / "cache")
+        cache.store("ips", ["45.9.9.9/32"], "pf_blocklist", now=time.time() - 10 * 86400)
+        self.payloads = {"https://feeds.example.org/doms.txt": b"bad-login.example\n"}
+        res = self._run()
+        self.assertEqual(res.metadata["feeds"]["ips"]["status"], "failed")
+        self.assertFalse((self.feeds_dir / "karamazov-blocklist.txt").exists())
+
+    def test_a_sudden_shrink_is_treated_as_a_broken_download(self) -> None:
+        self.payloads = {"https://feeds.example.org/ips.txt": self._big_ip_list(400),
+                         "https://feeds.example.org/doms.txt": b"bad-login.example\n"}
+        self.assertTrue(self._run().ok)
+        self.payloads["https://feeds.example.org/ips.txt"] = self._big_ip_list(20)
+        res = self._run()
+        rec = res.metadata["feeds"]["ips"]
+        self.assertEqual(rec["status"], "stale_cached")
+        self.assertIn("shrank from 400 to 20", rec["error"])
+        self.assertEqual(len(self._ips()), 400)
+        # Normal churn is accepted.
+        self.payloads["https://feeds.example.org/ips.txt"] = self._big_ip_list(300)
+        self.assertEqual(self._run().metadata["feeds"]["ips"]["status"], "updated")
+        self.assertEqual(len(self._ips()), 300)
 
 
 if __name__ == "__main__":

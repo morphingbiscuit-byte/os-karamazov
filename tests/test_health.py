@@ -264,5 +264,19 @@ class TestAnomalyModelLine(TestHealth):
         self.assertEqual(self._ml()["status"], "warn")
 
 
+
+class TestFeedStateLine(TestHealth):
+    def test_feeds_on_a_last_good_copy_are_reported(self) -> None:
+        self._healthy()
+        meta = {"feeds": {"cins_army": {"status": "stale_cached", "error": "timed out"},
+                          "data_shield_standard": {"status": "failed"},
+                          "spamhaus_drop_edrop": {"status": "updated"}}}
+        (self.root / "feeds" / "feeds_metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+        line = self._run()["feeds"]
+        self.assertEqual(line["status"], "warn")
+        self.assertIn("last good copy of cins_army", line["detail"])
+        self.assertIn("not available: data_shield_standard", line["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
