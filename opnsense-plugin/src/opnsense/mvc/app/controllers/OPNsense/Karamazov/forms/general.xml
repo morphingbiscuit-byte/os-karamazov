@@ -67,9 +67,9 @@
     </field>
     <field>
         <id>karamazov.general.memoryCapMb</id>
-        <label>Memory budget (MiB)</label>
+        <label>Memory estimate (MiB)</label>
         <type>text</type>
-        <help>Upper limit for all Karamazov daemons together. The watchdog restarts a daemon that pushes the total past this. 4096 suits an 8 GiB firewall; lower it on smaller VMs.</help>
+        <help>How much memory you expect Karamazov's daemons to need together. It is a sizing estimate, not an enforced limit: the Setup check compares it with your RAM, and the watchdog logs a warning when the daemons use more. 4096 suits an 8 GiB firewall; lower it on smaller VMs.</help>
         <hint>4096</hint>
     </field>
     <field>

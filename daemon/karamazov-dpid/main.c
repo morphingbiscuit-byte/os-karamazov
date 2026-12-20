@@ -57,6 +57,13 @@
 #define KARAMAZOV_FLOW_IDLE_MS 120000ULL
 #define KARAMAZOV_STATS_INTERVAL_MS 5000ULL
 
+/* Reported in dpi-stats.json so the setup check can tell an idle, capture-less build apart. */
+#ifdef HAVE_PCAP
+#define KARAMAZOV_HAS_CAPTURE 1
+#else
+#define KARAMAZOV_HAS_CAPTURE 0
+#endif
+
 static volatile sig_atomic_t g_running = 1;
 
 typedef struct dpid_stats {
@@ -118,7 +125,8 @@ static void write_stats_json(int run_dir_fd,
                  "{\"active_flows\":%zu,\"evictions\":%llu,"
                  "\"packets_total\":%llu,\"packets_parsed\":%llu,"
                  "\"packets_dropped\":%llu,\"alerts_total\":%llu,"
-                 "\"rst_sent_total\":%llu,\"bans_sent_total\":%llu}\n",
+                 "\"rst_sent_total\":%llu,\"bans_sent_total\":%llu,"
+                 "\"capture\":%s}\n",
                  flow_table_count(ft),
                  (unsigned long long)flow_table_evictions(ft),
                  (unsigned long long)st->packets_total,
@@ -126,7 +134,8 @@ static void write_stats_json(int run_dir_fd,
                  (unsigned long long)st->packets_dropped,
                  (unsigned long long)st->alerts_total,
                  (unsigned long long)st->rst_sent_total,
-                 (unsigned long long)st->bans_sent_total);
+                 (unsigned long long)st->bans_sent_total,
+                 KARAMAZOV_HAS_CAPTURE ? "true" : "false");
     if (n <= 0 || (size_t)n >= sizeof(buf)) {
         return;
     }

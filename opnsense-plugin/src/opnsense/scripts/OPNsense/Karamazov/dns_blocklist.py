@@ -31,6 +31,9 @@ DEFAULT_UNBOUND_CONF = Path("/usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.c
 UNBOUND_MAIN_CONF = Path("/var/unbound/unbound.conf")
 UNBOUND_CHECKCONF = Path("/usr/local/sbin/unbound-checkconf")
 RELOAD_CMD = ["/usr/local/sbin/configctl", "unbound", "restart"]
+# Present while the file on disk may not be what Unbound is serving (the last reload failed), so the
+# next apply reloads even when the list itself did not change.
+DEFAULT_PENDING_MARKER = Path("/var/db/karamazov/dns-reload.pending")
 
 MODES = ("off", "custom", "all")
 DEFAULT_MAX_DOMAINS = 200_000
@@ -209,8 +212,13 @@ def apply(
     main_conf: Path = UNBOUND_MAIN_CONF,
     runner: Runner | None = None,
     reload: bool = True,
+    pending_marker: Path | None = None,
 ) -> dict[str, Any]:
-    """Write (or remove) the Unbound include for the current settings and reload when it changed."""
+    """Write (or remove) the Unbound include for the current settings and reload when it changed.
+
+    A reload that fails is a failure (ok False): the previous file is put back and a pending
+    marker makes the next apply retry the reload even if the list is unchanged.
+    """
     run = runner or _default_runner
     mode = effective_mode(cfg)
     dns = cfg.get("dns") if isinstance(cfg.get("dns"), dict) else {}
@@ -259,13 +267,49 @@ def apply(
                     return {**out, "ok": False, "changed": False,
                             "error": f"unbound-checkconf rejected the list; previous file kept: {detail}"}
 
-    if out["changed"] and reload:
+    if pending_marker is None:
+        # The real include gets its marker under /var/db; any other output path (a test, a custom
+        # --out) keeps it beside the file so nothing is written outside that directory.
+        pending_marker = (DEFAULT_PENDING_MARKER if out_path == DEFAULT_UNBOUND_CONF
+                          else out_path.with_name(out_path.name + ".pending"))
+    pending = pending_marker.is_file()
+    if reload and (out["changed"] or pending):
+        detail = ""
         try:
             proc = run(list(RELOAD_CMD))
-            out["reload"] = {"returncode": _rc(proc)}
+            rc = _rc(proc)
+            detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or "").strip()[:500]
         except (OSError, subprocess.SubprocessError) as exc:
-            out["reload"] = {"returncode": -1, "error": str(exc)}
+            rc, detail = -1, str(exc)
+        out["reload"] = {"returncode": rc, "retry": pending and not out["changed"]}
+        if rc != 0:
+            # Put the last good file back so the disk matches what Unbound served before, and
+            # remember that a reload is owed. The next apply sees a difference and tries again.
+            if out["changed"]:
+                try:
+                    if old is None:
+                        out_path.unlink(missing_ok=True)
+                    else:
+                        _atomic_write(out_path, old)
+                except OSError:
+                    pass
+            _mark_pending(pending_marker, True)
+            return {**out, "ok": False, "changed": False,
+                    "error": f"Unbound did not reload (exit {rc}); previous list kept, will retry on next apply"
+                             + (f": {detail}" if detail else "")}
+        _mark_pending(pending_marker, False)
     return out
+
+
+def _mark_pending(marker: Path, on: bool) -> None:
+    try:
+        if on:
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text("reload owed\n", encoding="utf-8")
+        else:
+            marker.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def load_config(path: Path) -> dict[str, Any]:

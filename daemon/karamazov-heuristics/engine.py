@@ -387,6 +387,17 @@ class TelemetryDB:
             self._conn.execute(
                 "ALTER TABLE findings ADD COLUMN evidence_hash TEXT NOT NULL DEFAULT '';"
             )
+        # Result of a ban attempt: 1 the enforcer acknowledged it, 0 it was attempted and failed,
+        # -1 no ban was attempted (or the row predates this column).
+        if "enforced" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE findings ADD COLUMN enforced INTEGER NOT NULL DEFAULT -1;"
+            )
+        # Set by the admin from the Threats page ("Mark as false alarm"); feeds model rollback.
+        if "false_alarm" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE findings ADD COLUMN false_alarm INTEGER NOT NULL DEFAULT 0;"
+            )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_ts ON findings(ts);")
         # Threat-page filters and dashboard group-bys read these; without them each is a full scan.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_zone ON findings(vlan_zone, id);")
@@ -404,8 +415,12 @@ class TelemetryDB:
                     pass
         return total
 
-    def insert_finding(self, finding: Finding, action: str = "alert") -> int:
-        """Insert a sanitized Finding using parameterized SQL."""
+    def insert_finding(self, finding: Finding, action: str = "alert", enforced: bool | None = None) -> int:
+        """Insert a sanitized Finding using parameterized SQL.
+
+        enforced is the outcome of a ban attempt (True acknowledged, False failed); None when
+        the decision did not try to ban.
+        """
         clean_evidence = sanitize_evidence(finding.evidence)
         evidence_json = json.dumps(clean_evidence, separators=(",", ":"), ensure_ascii=True)
         row = (
@@ -425,6 +440,7 @@ class TelemetryDB:
             evidence_json,
             sanitize_telemetry_text(finding.evidence_snippet, max_len=256),
             sanitize_telemetry_text(finding.evidence_hash, max_len=64),
+            -1 if enforced is None else (1 if enforced else 0),
         )
         with self._lock:
             cur = self._conn.execute(
@@ -432,8 +448,8 @@ class TelemetryDB:
                 INSERT INTO findings (
                     ts, detector, mitre_id, score, src_ip, dst_ip, dst_port,
                     proto, vlan_zone, sni, ja4, summary, action, evidence_json,
-                    evidence_snippet, evidence_hash
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    evidence_snippet, evidence_hash, enforced
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 row,
             )
@@ -577,7 +593,15 @@ class HeuristicEngine:
         for finding in findings:
             decision = self.responder.handle_finding(finding)
             if self.db is not None:
-                self.db.insert_finding(finding, action=decision["action"])
+                action = str(decision.get("action", "alert"))
+                # Only ban decisions carry an outcome worth counting; alerts and monitor-mode
+                # decisions are not block attempts.
+                attempted = action.startswith("kill_ban")
+                self.db.insert_finding(
+                    finding,
+                    action=action,
+                    enforced=(decision.get("enforced") is True) if attempted else None,
+                )
                 self._inserts_since_prune += 1
                 if self._inserts_since_prune >= self.prune_interval:
                     self._inserts_since_prune = 0

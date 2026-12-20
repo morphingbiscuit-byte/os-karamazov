@@ -571,6 +571,40 @@ def installed_components(build_info: Path = DEFAULT_BUILD_INFO) -> frozenset[str
     return frozenset(str(c) for c in comps) & ALL_COMPONENTS
 
 
+def build_has_capture(build_info: Path = DEFAULT_BUILD_INFO) -> bool:
+    """Whether karamazov-dpid was compiled with packet capture (libpcap, only built with nDPI).
+
+    Newer build.json files say so in "capture"; older ones only have "ndpi", which implied it.
+    With no build profile at all (a developer checkout) we cannot tell, so assume it is there.
+    """
+    try:
+        data = json.loads(build_info.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    if not isinstance(data, dict):
+        return True
+    if isinstance(data.get("capture"), bool):
+        return data["capture"]
+    if isinstance(data.get("ndpi"), bool):
+        return data["ndpi"]
+    return True
+
+
+def local_clamav_wanted(cfg_data: dict[str, Any], avd_wanted: bool) -> bool:
+    """Run the plugin-managed clamd/freshclam only when the ClamAV stage will actually use them.
+
+    Shared by Apply and the setup check's memory estimate: file scanning on, ClamAV stage on,
+    and clamd in local mode (a remote clamd is somebody else's service).
+    """
+    inspection = cfg_data.get("inspection", {}) if isinstance(cfg_data.get("inspection"), dict) else {}
+    antivirus = cfg_data.get("antivirus", {}) if isinstance(cfg_data.get("antivirus"), dict) else {}
+    return (
+        bool(avd_wanted)
+        and antivirus.get("clamavEnabled", True) is not False
+        and str(inspection.get("clamdMode", "local")) == "local"
+    )
+
+
 def wanted_services(
     cfg_data: dict[str, Any], dpid_conf: Path, build_info: Path = DEFAULT_BUILD_INFO
 ) -> dict[str, tuple[bool, str]]:
@@ -596,6 +630,8 @@ def wanted_services(
     }
     if not module_on("dpi"):
         wanted["karamazov_dpid"] = (False, off_reason("dpi", "application detection (DPI) is turned off"))
+    elif not build_has_capture(build_info):
+        wanted["karamazov_dpid"] = (False, "this build has no packet capture (it was built without nDPI)")
     elif not dpid_iface_configured(dpid_conf):
         wanted["karamazov_dpid"] = (False, "no DPI interface configured (Services > Karamazov > Inspection)")
     else:
@@ -996,10 +1032,7 @@ def main(argv: list[str] | None = None) -> int:
             r["returncode"] == 0 or (r["action"] == "stop" and r["returncode"] == 1)
             for r in results
         )
-        clamav_local = (
-            wanted["karamazov_avd"][0]
-            and str(cfg_data.get("inspection", {}).get("clamdMode", "local")) == "local"
-        )
+        clamav_local = local_clamav_wanted(cfg_data, wanted["karamazov_avd"][0])
         # Reported, not gating: karamazov-avd keeps its own heuristics if clamd is down.
         clamav_results = _manage_local_clamav(rc_conf_dir, clamav_local)
         # After the services loop, so the enforcer that refreshes the pf table is already running.
@@ -1019,9 +1052,16 @@ def main(argv: list[str] | None = None) -> int:
             custom_path=Path(args.custom_out) / "domains.txt",
             out_path=Path(args.dns_conf),
         )
+        # Parts that did not take effect. They do not undo the apply, but Apply must not say
+        # "done" while they are outstanding.
+        warnings: list[str] = []
+        if isinstance(dns_results, dict) and dns_results.get("ok") is False:
+            warnings.append("DNS blocking: " + str(dns_results.get("error") or "not applied"))
         _print_json(
             {
                 "ok": ok,
+                "partial": bool(ok and warnings),
+                "warnings": warnings,
                 "stage": "reload",
                 "snapshot_id": snapshot_id,
                 "results": results,

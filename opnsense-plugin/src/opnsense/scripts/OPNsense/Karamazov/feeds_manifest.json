@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Karamazov NGFW 23 curated threat intelligence feeds (18 zero-key default, 5 optional opt-in)",
+  "description": "Karamazov NGFW curated threat intelligence feeds. Totals are computed from the feeds list; each entry says whether it is on by default, opt-in or off.",
   "feeds": [
     {
       "id": "spamhaus_drop_edrop",

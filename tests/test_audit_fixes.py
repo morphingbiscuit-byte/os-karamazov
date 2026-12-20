@@ -1,0 +1,257 @@
+"""Regression tests for the 2026-12-20 production-readiness audit (F-006, F-007, F-009, F-013, F-014, F-015).
+
+Offline only: temporary files, stub runners, in-process SQLite. No services, no traffic.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SCRIPTS_DIR = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "OPNsense" / "Karamazov"
+HEURISTICS_DIR = REPO_ROOT / "daemon" / "karamazov-heuristics"
+for _d in (SCRIPTS_DIR, HEURISTICS_DIR):
+    if str(_d) not in sys.path:
+        sys.path.insert(0, str(_d))
+
+import dns_blocklist  # noqa: E402
+import karamazovctl  # noqa: E402
+import query_db  # noqa: E402
+import self_test  # noqa: E402
+from detectors import Finding  # noqa: E402
+from engine import HeuristicEngine, TelemetryDB  # noqa: E402
+
+
+class _Runner:
+    """Stub for subprocess.run: unbound-checkconf passes, the reload returns the scripted codes."""
+
+    def __init__(self, reload_codes: list[int]) -> None:
+        self.reload_codes = list(reload_codes)
+        self.reloads = 0
+
+    def __call__(self, argv: list[str]) -> SimpleNamespace:
+        if argv == dns_blocklist.RELOAD_CMD:
+            self.reloads += 1
+            rc = self.reload_codes.pop(0) if self.reload_codes else 0
+            return SimpleNamespace(returncode=rc, stdout="", stderr="unbound failed to start" if rc else "")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+
+class TestDnsReloadFailureIsVisibleAndRetried(unittest.TestCase):
+    """F-006: a failed reload must not be reported as success, and must be retried."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        r = Path(self.tmp.name)
+        self.custom = r / "domains.txt"
+        self.custom.write_text("bad.example\n", encoding="utf-8")
+        self.out = r / "karamazov-dnsbl.conf"
+        self.marker = r / "dns-reload.pending"
+        self.checkconf = r / "unbound-checkconf"
+        self.checkconf.write_text("", encoding="utf-8")
+        self.main_conf = r / "unbound.conf"
+        self.main_conf.write_text("", encoding="utf-8")
+        self.cfg = {"general": {"enabled": True, "mode": "enforce"}, "dns": {"blocking": "custom"}}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _apply(self, runner: _Runner) -> dict:
+        return dns_blocklist.apply(self.cfg, feed_path=self.custom, custom_path=self.custom, out_path=self.out,
+                                   checkconf=self.checkconf, main_conf=self.main_conf, runner=runner,
+                                   pending_marker=self.marker)
+
+    def test_failed_reload_fails_restores_and_retries(self) -> None:
+        self.out.write_text("server:\n", encoding="utf-8")  # the list Unbound was serving before
+        runner = _Runner([1, 0])
+        first = self._apply(runner)
+        self.assertFalse(first["ok"])
+        self.assertIn("did not reload", first["error"])
+        self.assertEqual(self.out.read_text(encoding="utf-8"), "server:\n", "previous list must be put back")
+        self.assertTrue(self.marker.is_file())
+
+        second = self._apply(runner)  # identical input
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(runner.reloads, 2, "the identical second apply must retry the reload")
+        self.assertIn("bad.example", self.out.read_text(encoding="utf-8"))
+        self.assertFalse(self.marker.exists())
+
+    def test_marker_forces_reload_even_when_nothing_changed(self) -> None:
+        self._apply(_Runner([0]))
+        self.marker.write_text("reload owed\n", encoding="utf-8")
+        runner = _Runner([0])
+        res = self._apply(runner)
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["changed"])
+        self.assertEqual(runner.reloads, 1)
+        self.assertTrue(res["reload"]["retry"])
+        self.assertFalse(self.marker.exists())
+
+    def test_unchanged_list_without_marker_does_not_reload(self) -> None:
+        self._apply(_Runner([0]))
+        runner = _Runner([])
+        self.assertTrue(self._apply(runner)["ok"])
+        self.assertEqual(runner.reloads, 0)
+
+    def test_default_marker_stays_beside_a_custom_output(self) -> None:
+        runner = _Runner([1])
+        res = dns_blocklist.apply(self.cfg, feed_path=self.custom, custom_path=self.custom, out_path=self.out,
+                                  checkconf=self.checkconf, main_conf=self.main_conf, runner=runner)
+        self.assertFalse(res["ok"])
+        self.assertTrue((self.out.parent / (self.out.name + ".pending")).is_file())
+
+
+class TestServiceSelection(unittest.TestCase):
+    """F-007 and F-014: what Apply starts matches what the build and settings can use."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        r = Path(self.tmp.name)
+        self.dpid_conf = r / "dpid.conf"
+        self.dpid_conf.write_text("iface=igb1\n", encoding="utf-8")
+        self.build = r / "build.json"
+        self.cfg = {"general": {"enabled": True, "modules": {"dpi": True, "heuristics": True, "antivirus": True}},
+                    "inspection": {"clamdMode": "local"}, "antivirus": {"clamavEnabled": True}}
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_dpid_is_not_started_on_a_build_without_capture(self) -> None:
+        self.build.write_text(json.dumps({"components": ["dpi", "heuristics", "av"], "capture": False}),
+                              encoding="utf-8")
+        on, why = karamazovctl.wanted_services(self.cfg, self.dpid_conf, self.build)["karamazov_dpid"]
+        self.assertFalse(on)
+        self.assertIn("no packet capture", why)
+
+    def test_dpid_runs_with_capture(self) -> None:
+        self.build.write_text(json.dumps({"components": ["dpi", "heuristics", "av"], "ndpi": True, "capture": True}),
+                              encoding="utf-8")
+        self.assertTrue(karamazovctl.wanted_services(self.cfg, self.dpid_conf, self.build)["karamazov_dpid"][0])
+
+    def test_local_clamav_follows_the_stage_switch(self) -> None:
+        self.assertTrue(karamazovctl.local_clamav_wanted(self.cfg, True))
+        self.cfg["antivirus"]["clamavEnabled"] = False
+        self.assertFalse(karamazovctl.local_clamav_wanted(self.cfg, True))
+        self.cfg["antivirus"]["clamavEnabled"] = True
+        self.cfg["inspection"]["clamdMode"] = "remote"
+        self.assertFalse(karamazovctl.local_clamav_wanted(self.cfg, True))
+        self.cfg["inspection"]["clamdMode"] = "local"
+        self.assertFalse(karamazovctl.local_clamav_wanted(self.cfg, False))
+
+
+def _finding(score: int = 95, zone: str = "LAN") -> Finding:
+    return Finding(detector="c2_beacon", mitre_id="T1071", score=score, src_ip="192.0.2.10",
+                   dst_ip="203.0.113.20", dst_port=443, proto="TCP", vlan_zone=zone,
+                   sni="example.invalid", ja4="", summary="audit fixture", ts=1.0)
+
+
+class _Responder:
+    def __init__(self, decisions: list[dict]) -> None:
+        self.decisions = list(decisions)
+
+    def handle_finding(self, _finding: Finding) -> dict:
+        return self.decisions.pop(0)
+
+
+class _Detectors:
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    def process_event(self, _event: dict) -> list[Finding]:
+        return [_finding() for _ in range(self.n)]
+
+
+class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
+    """F-009 and F-015: heuristic bans count when acknowledged; summaries are cached per generation."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "karamazov.db"
+        self.db = TelemetryDB(db_path=self.db_path)
+
+    def tearDown(self) -> None:
+        self.db.close() if hasattr(self.db, "close") else None
+        self.tmp.cleanup()
+
+    def _summary(self) -> dict:
+        return query_db.query_summary(self.db_path, Path(self.tmp.name) / "feeds")
+
+    def test_responder_outcomes_are_counted(self) -> None:
+        decisions = [
+            {"action": "kill_ban_short", "enforced": True},
+            {"action": "kill_ban_long", "enforced": True},
+            {"action": "kill_ban_short", "enforced": False},
+            {"action": "alert", "enforced": False},
+        ]
+        engine = HeuristicEngine(detectors=_Detectors(4), responder=_Responder(decisions), db=self.db)
+        engine.process_event({})
+        self.db.insert_finding(_finding(), action="drop_rst")  # a direct block from another stage
+        out = self._summary()
+        self.assertEqual(out["total_findings"], 5)
+        self.assertEqual(out["blocked_actions"], 3)
+        self.assertEqual(out["failed_blocks"], 1)
+
+    def test_summary_is_cached_until_the_table_changes(self) -> None:
+        self.db.insert_finding(_finding(), action="drop_rst")
+        first = self._summary()
+        self.assertNotIn("cached", first)
+        again = self._summary()
+        self.assertTrue(again.get("cached"))
+        self.assertEqual(again["total_findings"], 1)
+        self.db.insert_finding(_finding(), action="alert")
+        fresh = self._summary()
+        self.assertNotIn("cached", fresh)
+        self.assertEqual(fresh["total_findings"], 2)
+
+    def test_legacy_database_without_new_columns_still_summarises(self) -> None:
+        import sqlite3
+
+        legacy = Path(self.tmp.name) / "legacy.db"
+        conn = sqlite3.connect(legacy)
+        conn.execute("CREATE TABLE findings (id INTEGER PRIMARY KEY, score INTEGER, action TEXT, "
+                     "vlan_zone TEXT, detector TEXT)")
+        conn.executemany("INSERT INTO findings (score, action, vlan_zone, detector) VALUES (?, ?, 'LAN', 'x')",
+                         [(95, "ban"), (95, "kill_ban_short")])
+        conn.commit()
+        conn.close()
+        out = query_db.query_summary(legacy, Path(self.tmp.name) / "feeds")
+        self.assertEqual(out["total_findings"], 2)
+        self.assertEqual(out["blocked_actions"], 1)
+
+
+class TestMemoryEstimateWarning(unittest.TestCase):
+    """F-013: the watchdog compares real usage with the estimate and says so."""
+
+    def test_over_and_under_estimate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "karamazov.json"
+            cfg.write_text(json.dumps({"general": {"memoryCapMb": 1024}}), encoding="utf-8")
+            over = self_test.check_memory_estimate(cfg, lambda: 2048)
+            self.assertTrue(over["over_estimate"])
+            under = self_test.check_memory_estimate(cfg, lambda: 100)
+            self.assertFalse(under["over_estimate"])
+            self.assertFalse(self_test.check_memory_estimate(cfg, lambda: None)["checked"])
+            self.assertFalse(self_test.check_memory_estimate(Path(tmp) / "missing.json", lambda: 1)["checked"])
+
+
+class TestPartialApplyIsReported(unittest.TestCase):
+    """F-006: Apply must not say 'completed' while DNS blocking failed."""
+
+    def test_php_controller_returns_partial_status(self) -> None:
+        php = (REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "mvc" / "app" / "controllers" / "OPNsense"
+               / "Karamazov" / "Api" / "ServiceController.php").read_text(encoding="utf-8")
+        self.assertIn("'status' => 'partial'", php)
+        js = (REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "www" / "js" / "karamazov"
+              / "karamazov-ui.js").read_text(encoding="utf-8")
+        self.assertIn('res.status === "partial"', js)
+        ctl = (SCRIPTS_DIR / "karamazovctl.py").read_text(encoding="utf-8")
+        self.assertIn('"partial": bool(ok and warnings)', ctl)
+
+
+if __name__ == "__main__":
+    unittest.main()

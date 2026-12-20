@@ -28,6 +28,9 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
         self.assertNotIn("\u2014", raw_text)
 
         data = json.loads(raw_text)
+        # Hand-written totals drift from the list (the description once said 23 feeds, 5 opt-in);
+        # the description must not state counts at all.
+        self.assertIsNone(re.search(r"\d", data.get("description", "")), data.get("description"))
         self.assertIsInstance(data, dict)
         feeds = data.get("feeds")
         self.assertIsInstance(feeds, list)

@@ -161,7 +161,7 @@ class _CountingDB:
         self.size_checks = 0
         self.inserts = 0
 
-    def insert_finding(self, _finding, action: str = "alert") -> int:
+    def insert_finding(self, _finding, action: str = "alert", enforced: bool | None = None) -> int:
         self.inserts += 1
         return self.inserts
 

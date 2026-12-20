@@ -211,6 +211,21 @@ class ServiceController extends ApiMutableServiceControllerBase
 
         $backend->configdpRun('filter reload');
 
+        $warnings = (is_array($reconf['warnings'] ?? null))
+            ? array_values(array_map('strval', $reconf['warnings']))
+            : [];
+        if (!empty($warnings)) {
+            return [
+                'result' => 'partial',
+                'status' => 'partial',
+                'stage' => 'completed',
+                'warnings' => $warnings,
+                'message' => gettext('Applied, but not everything took effect: ') . implode('; ', $warnings),
+                'validated' => $validate,
+                'reconfigure' => $reconf,
+            ];
+        }
+
         return [
             'result' => 'ok',
             'status' => 'ok',

@@ -57,7 +57,7 @@ ESCALATION_FACTOR = 4
 MAX_ESCALATION_STEPS = 8
 MAX_OFFENDER_TARGETS = 65536
 
-ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table"})
+ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table", "ping"})
 
 TARGET_ALLOWLIST_RE = re.compile(r"^[0-9a-fA-F.:/]{2,49}\Z")
 REASON_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_.:-]")
@@ -763,6 +763,11 @@ class KaramazovEnforcer:
             return self.reload_feed_table()
         if action == "reload_custom_table":
             return self.reload_custom_table()
+        if action == "ping":
+            # Read-only liveness check for the setup page: proves the daemon is serving requests.
+            with self._lock:
+                active = len(self._active_bans)
+            return {"ok": True, "status": "pong", "active_bans": active}
         if action == "list":
             bans = self.list_bans()
             return {"ok": True, "status": "ok", "count": len(bans), "bans": bans}

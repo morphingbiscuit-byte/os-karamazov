@@ -40,14 +40,65 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+BAN_ACTIONS = ("kill_ban_short", "kill_ban_long")
+# Actions recorded by stages that block by construction (an inline drop or a pf table entry).
+DIRECT_BLOCK_ACTIONS = ("ban", "drop_rst")
+
+
+def _columns(conn: sqlite3.Connection) -> set[str]:
+    return {str(r[1]) for r in conn.execute("PRAGMA table_info(findings);").fetchall()}
+
+
+def _generation(conn: sqlite3.Connection) -> list[int]:
+    """Cheap change key for the findings table: inserts move MAX(id), pruning moves MIN(id).
+
+    Both are primary-key lookups, so checking it costs nothing next to the full-table summary.
+    """
+    row = conn.execute("SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) FROM findings;").fetchone()
+    return [int(row[0]), int(row[1])] if row else [0, 0]
+
+
+def _summary_cache_path(db_path: Path) -> Path:
+    return db_path.with_name(db_path.name + ".summary.json")
+
+
+def _read_cache(path: Path, generation: list[int]) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("generation") != generation:
+        return None
+    counts = data.get("counts")
+    return counts if isinstance(counts, dict) else None
+
+
+def _write_cache(path: Path, generation: list[int], counts: dict[str, Any]) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps({"generation": generation, "counts": counts}), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
-    """Return high-level threat and feed summary counts using parameterized queries."""
+    """Return high-level threat and feed summary counts using parameterized queries.
+
+    The table-wide counts are cached beside the database and reused until a finding is added
+    or pruned, so several open dashboards polling every few seconds do not each rescan history.
+    """
     summary: dict[str, Any] = {
         "ok": True,
         "total_findings": 0,
         "high_severity": 0,
         "medium_severity": 0,
         "blocked_actions": 0,
+        "failed_blocks": 0,
+        "false_alarms": 0,
         "by_zone": {},
         "top_detectors": [],
         "feeds": query_feeds(feeds_dir),
@@ -56,38 +107,66 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
     if conn is None:
         return summary
     try:
-        # One read transaction so totals and breakdowns come from the same snapshot.
+        # One read transaction so the generation, totals and breakdowns share a snapshot.
         conn.execute("BEGIN")
+        generation = _generation(conn)
+        cache_path = _summary_cache_path(db_path)
+        cached = _read_cache(cache_path, generation)
+        if cached is not None:
+            summary.update(cached)
+            summary["cached"] = True
+            return summary
+
+        cols = _columns(conn)
+        if "enforced" in cols:
+            # A block counts once the enforcer acknowledged it. Older rows (enforced = -1) only
+            # count when their action was a block by construction.
+            blocked_sql = (
+                "COALESCE(SUM(CASE WHEN enforced = 1 OR (enforced = -1 AND action IN (?, ?)) "
+                "THEN 1 ELSE 0 END), 0)"
+            )
+            failed_sql = "COALESCE(SUM(CASE WHEN enforced = 0 THEN 1 ELSE 0 END), 0)"
+        else:
+            blocked_sql = "COALESCE(SUM(CASE WHEN action IN (?, ?) THEN 1 ELSE 0 END), 0)"
+            failed_sql = "0"
+        false_sql = "COALESCE(SUM(false_alarm), 0)" if "false_alarm" in cols else "0"
         row = conn.execute(
-            """
+            f"""
             SELECT
                 COUNT(*) AS total_cnt,
                 COALESCE(SUM(CASE WHEN score >= ? THEN 1 ELSE 0 END), 0) AS high_cnt,
                 COALESCE(SUM(CASE WHEN score >= ? AND score < ? THEN 1 ELSE 0 END), 0) AS med_cnt,
-                COALESCE(SUM(CASE WHEN action IN (?, ?) THEN 1 ELSE 0 END), 0) AS blk_cnt
+                {blocked_sql} AS blk_cnt,
+                {failed_sql} AS failed_cnt,
+                {false_sql} AS false_cnt
             FROM findings;
             """,
-            (70, 40, 70, "ban", "drop_rst"),
+            (70, 40, 70, *DIRECT_BLOCK_ACTIONS),
         ).fetchone()
+        counts: dict[str, Any] = {}
         if row is not None:
-            summary["total_findings"] = int(row["total_cnt"])
-            summary["high_severity"] = int(row["high_cnt"])
-            summary["medium_severity"] = int(row["med_cnt"])
-            summary["blocked_actions"] = int(row["blk_cnt"])
+            counts["total_findings"] = int(row["total_cnt"])
+            counts["high_severity"] = int(row["high_cnt"])
+            counts["medium_severity"] = int(row["med_cnt"])
+            counts["blocked_actions"] = int(row["blk_cnt"])
+            counts["failed_blocks"] = int(row["failed_cnt"])
+            counts["false_alarms"] = int(row["false_cnt"])
 
         zone_rows = conn.execute(
             "SELECT vlan_zone, COUNT(*) AS cnt FROM findings GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",
             (20,),
         ).fetchall()
-        summary["by_zone"] = {str(r["vlan_zone"]): int(r["cnt"]) for r in zone_rows}
+        counts["by_zone"] = {str(r["vlan_zone"]): int(r["cnt"]) for r in zone_rows}
 
         det_rows = conn.execute(
             "SELECT detector, COUNT(*) AS cnt FROM findings GROUP BY detector ORDER BY cnt DESC LIMIT ?;",
             (10,),
         ).fetchall()
-        summary["top_detectors"] = [
+        counts["top_detectors"] = [
             {"detector": str(r["detector"]), "count": int(r["cnt"])} for r in det_rows
         ]
+        summary.update(counts)
+        _write_cache(cache_path, generation, counts)
         return summary
     finally:
         conn.close()

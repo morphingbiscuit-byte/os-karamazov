@@ -13,6 +13,7 @@ import signal
 import sqlite3
 import sys
 import time
+from collections.abc import Callable
 from typing import Any
 
 _HERE = Path(__file__).resolve()
@@ -202,6 +203,27 @@ def run_self_test(
     }
 
 
+def check_memory_estimate(config_path: Path, rss_mb: Callable[[], int | None] | None = None) -> dict[str, Any]:
+    """Compare what the daemons really use with the memory estimate, and log when it is exceeded.
+
+    The estimate (general.memoryCapMb) is for sizing; nothing is restarted for going over it.
+    """
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        budget = int(cfg.get("general", {}).get("memoryCapMb", 4096))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"checked": False}
+    if rss_mb is None:
+        from health import _karamazov_rss_mb as rss_mb  # noqa: PLC0415
+    used = rss_mb()
+    if used is None:
+        return {"checked": False, "estimate_mb": budget}
+    over = used > budget
+    if over:
+        LOGGER.warning("Karamazov daemons use %d MiB, above the %d MiB memory estimate", used, budget)
+    return {"checked": True, "used_mb": used, "estimate_mb": budget, "over_estimate": over}
+
+
 def run_watchdog_once(
     *,
     config_path: Path = DEFAULT_CONFIG_PATH,
@@ -213,8 +235,10 @@ def run_watchdog_once(
     db_path: Path = DEFAULT_DB_PATH,
     consecutive_failures: int = 0,
     rollback_threshold: int = 3,
+    rss_mb: Callable[[], int | None] | None = None,
 ) -> dict[str, Any]:
     """Run one watchdog cycle: verify integrity, log failures, and roll back ML on breach."""
+    memory = check_memory_estimate(config_path, rss_mb)
     report = run_self_test(
         config_path=config_path,
         protected_nets_path=protected_nets_path,
@@ -231,6 +255,7 @@ def run_watchdog_once(
             "consecutive_failures": 0,
             "alert_triggered": False,
             "ml_rollback_triggered": False,
+            "memory": memory,
             "report": report,
         }
 
@@ -261,6 +286,7 @@ def run_watchdog_once(
         "consecutive_failures": failures,
         "alert_triggered": alert_triggered,
         "ml_rollback_triggered": ml_rollback_triggered,
+        "memory": memory,
         "report": report,
     }
 

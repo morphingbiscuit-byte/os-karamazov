@@ -349,6 +349,8 @@
         return apiPost("/api/karamazov/service/reconfigure", {}).then(function (res) {
             if (res && (res.result === "ok" || res.status === "ok")) {
                 showBanner("success", "Karamazov preflight validation passed and services reloaded.");
+            } else if (res && res.status === "partial") {
+                showBanner("warning", String(res.message || "Applied, but not everything took effect."));
             } else {
                 var detail = (res && Array.isArray(res.errors) && res.errors.length > 0)
                     ? res.errors.join("; ")
