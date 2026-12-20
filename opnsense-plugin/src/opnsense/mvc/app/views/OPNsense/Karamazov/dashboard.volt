@@ -19,6 +19,7 @@
                 </div>
                 <div class="karamazov-head-tools">
                     <span class="text-muted small" id="karamazov-last-updated">{{ lang._('Loading...') }}</span>
+                    <button type="button" class="btn btn-default btn-sm" id="btn-dashboard-pause" aria-pressed="false">{{ lang._('Pause updates') }}</button>
                     <div class="btn-group" role="group" aria-label="{{ lang._('Service Controls') }}">
                         <button type="button" class="btn btn-default btn-sm" id="btn-svc-start" data-karamazov-svc-action="start">
                             <span class="fa fa-play text-success"></span> {{ lang._('Start All') }}

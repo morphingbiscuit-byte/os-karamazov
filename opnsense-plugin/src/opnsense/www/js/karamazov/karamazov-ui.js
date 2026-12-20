@@ -700,73 +700,114 @@
             healthBtn.addEventListener("click", loadHealth);
         }
 
+        // One row per daemon, created once and updated in place, so a poll never
+        // destroys the button the user is focused on or about to click.
+        var serviceRows = {};
+
+        function serviceState(info) {
+            if (info.running) {
+                return "running";
+            }
+            // enabled === false: switched off in settings, so "not running" is expected, not a fault.
+            return info.enabled === false ? "disabled" : "stopped";
+        }
+
+        function runServiceAction(svcName, act) {
+            var ep = SERVICE_ENDPOINTS[act];
+            if (!ep) {
+                return;
+            }
+            if (act === "stop" && !root.confirm("Stop " + svcName + "? It stays stopped until you start it or click Apply.")) {
+                return;
+            }
+            apiPost(ep, { service: svcName }).then(function (res) {
+                showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? (svcName + " " + act + ": ok") : formatApiError(res, svcName + " " + act + " failed."));
+                refreshDashboard();
+            }).catch(function (err) {
+                showBanner("danger", err && err.message ? err.message : (svcName + " " + act + " failed."));
+            });
+        }
+
+        function buildServiceActions(actTd, name, state) {
+            var actions = state === "running"
+                ? [["restart", "Restart", "btn-default"], ["stop", "Stop", "btn-default karamazov-stop"]]
+                : (state === "disabled" ? [] : [["start", "Start", "btn-primary"]]);
+            var nodes = [];
+            if (!actions.length) {
+                nodes.push(el("span", "text-muted small", "Enable it in settings"));
+            }
+            actions.forEach(function (pair) {
+                var btn = el("button", "btn btn-sm " + pair[2], pair[1]);
+                btn.type = "button";
+                btn.setAttribute("data-karamazov-row-action", pair[0]);
+                btn.setAttribute("aria-label", pair[1] + " " + name);
+                btn.addEventListener("click", function () {
+                    runServiceAction(name, pair[0]);
+                });
+                nodes.push(btn);
+            });
+            actTd.replaceChildren.apply(actTd, nodes);
+        }
+
         function renderServices(data) {
             var tbody = document.getElementById("karamazov-service-cards");
             if (!tbody) {
                 return;
             }
             var services = (data && data.services) || {};
-            var rows = [];
+            var placeholder = tbody.querySelector("tr:not([data-karamazov-service])");
+            if (placeholder) {
+                tbody.removeChild(placeholder);
+            }
             for (var i = 0; i < DAEMON_ORDER.length; i += 1) {
                 var name = DAEMON_ORDER[i];
                 var info = services[name] || {};
-                var running = Boolean(info.running);
-                // enabled === false: switched off in settings, so "not running" is expected, not a fault.
-                var disabled = info.enabled === false;
-                var tr = document.createElement("tr");
-                tr.appendChild(el("td", "", name));
-                tr.appendChild(el("td", "text-muted", DAEMON_ROLES[name] || ""));
-
-                var stateTd = document.createElement("td");
-                stateTd.appendChild(el(
-                    "span",
-                    running ? "label label-success" : (disabled ? "label label-default" : "label label-danger"),
-                    running ? "Running" : (disabled ? "Off (disabled)" : "Stopped")
-                ));
-                tr.appendChild(stateTd);
-                tr.appendChild(el("td", "", info.pid ? String(info.pid) : "-"));
-
-                var actTd = document.createElement("td");
-                actTd.className = "karamazov-actions";
-                var actions = running
-                    ? [["restart", "Restart", "btn-default"], ["stop", "Stop", "btn-default karamazov-stop"]]
-                    : (disabled ? [] : [["start", "Start", "btn-primary"]]);
-                if (!actions.length) {
-                    actTd.appendChild(el("span", "text-muted small", "Enable it in settings"));
+                var state = serviceState(info);
+                var row = serviceRows[name];
+                if (!row) {
+                    var tr = document.createElement("tr");
+                    tr.setAttribute("data-karamazov-service", name);
+                    tr.appendChild(el("td", "", name));
+                    tr.appendChild(el("td", "text-muted", DAEMON_ROLES[name] || ""));
+                    var stateTd = document.createElement("td");
+                    var label = el("span", "label label-default", "");
+                    stateTd.appendChild(label);
+                    tr.appendChild(stateTd);
+                    var pidTd = el("td", "", "-");
+                    tr.appendChild(pidTd);
+                    var actTd = document.createElement("td");
+                    actTd.className = "karamazov-actions";
+                    tr.appendChild(actTd);
+                    tbody.appendChild(tr);
+                    row = serviceRows[name] = { tr: tr, label: label, pid: pidTd, actions: actTd, state: null };
                 }
-                actions.forEach(function (pair) {
-                    var btn = el("button", "btn btn-sm " + pair[2], pair[1]);
-                    btn.type = "button";
-                    (function (svcName, act) {
-                        btn.addEventListener("click", function () {
-                            var ep = SERVICE_ENDPOINTS[act];
-                            if (!ep) {
-                                return;
-                            }
-                            if (act === "stop" && !root.confirm("Stop " + svcName + "? It stays stopped until you start it or click Apply.")) {
-                                return;
-                            }
-                            apiPost(ep, { service: svcName }).then(function (res) {
-                                showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? (svcName + " " + act + ": ok") : formatApiError(res, svcName + " " + act + " failed."));
-                                refreshDashboard();
-                            }).catch(function (err) {
-                                showBanner("danger", err && err.message ? err.message : (svcName + " " + act + " failed."));
-                            });
-                        });
-                    }(name, pair[0]));
-                    actTd.appendChild(btn);
-                });
-                tr.appendChild(actTd);
-                rows.push(tr);
+                var pidText = info.pid ? String(info.pid) : "-";
+                if (row.pid.textContent !== pidText) {
+                    row.pid.textContent = pidText;
+                }
+                if (row.state !== state) {
+                    // Only a real change rebuilds the buttons. If focus was inside this
+                    // cell, keep it in the cell (first new button) instead of losing it to <body>.
+                    var hadFocus = row.actions.contains(document.activeElement);
+                    row.label.className = state === "running" ? "label label-success" : (state === "disabled" ? "label label-default" : "label label-danger");
+                    row.label.textContent = state === "running" ? "Running" : (state === "disabled" ? "Off (disabled)" : "Stopped");
+                    buildServiceActions(row.actions, name, state);
+                    row.state = state;
+                    if (hadFocus) {
+                        var next = row.actions.querySelector("button");
+                        if (next) {
+                            next.focus();
+                        }
+                    }
+                }
             }
-            tbody.replaceChildren.apply(tbody, rows);
             markUpdated();
         }
 
         function markUpdated() {
             var node = document.getElementById("karamazov-last-updated");
             if (node) {
-                node.textContent = "Updated " + new Date().toLocaleTimeString();
+                node.textContent = "Updated " + new Date().toLocaleTimeString() + (updatesPaused ? " (updates paused)" : "");
             }
         }
 
@@ -837,8 +878,34 @@
         apiGet("/api/karamazov/settings/searchZones", { rowCount: "-1", current: "1" }).then(renderZones).catch(function () {});
 
         var pollTimer = root.setInterval(refreshDashboard, POLL_INTERVAL_MS);
+        var updatesPaused = false;
+        var pauseBtn = document.getElementById("btn-dashboard-pause");
+        if (pauseBtn) {
+            pauseBtn.addEventListener("click", function () {
+                updatesPaused = !updatesPaused;
+                pauseBtn.setAttribute("aria-pressed", updatesPaused ? "true" : "false");
+                pauseBtn.textContent = updatesPaused ? "Resume updates" : "Pause updates";
+                if (updatesPaused) {
+                    root.clearInterval(pollTimer);
+                    pollTimer = null;
+                    if (stream) {
+                        stream.pause();
+                    }
+                    var stamp = document.getElementById("karamazov-last-updated");
+                    if (stamp) {
+                        stamp.textContent = "Updates paused";
+                    }
+                } else {
+                    refreshDashboard();
+                    pollTimer = root.setInterval(refreshDashboard, POLL_INTERVAL_MS);
+                    if (stream) {
+                        stream.resume();
+                    }
+                }
+            });
+        }
         document.addEventListener("visibilitychange", function () {
-            if (document.visibilityState === "visible") {
+            if (document.visibilityState === "visible" && !updatesPaused) {
                 refreshDashboard();
             }
         });
@@ -878,16 +945,42 @@
             });
         }
 
+        // Show the most recent findings straight away, then stream only what is newer.
+        // Starting the stream at 0 would replay the whole history row by row.
         var streamBody = document.getElementById("karamazov-dashboard-stream-body");
-        var stream = createThreatStream({
-            sinceId: 0,
-            onItem: function (item) {
-                prependCappedRow(streamBody, buildThreatRow(item, false), DASHBOARD_PREVIEW_ROWS);
+        var stream = null;
+        var unloading = false;
+        function startDashboardStream(fromId) {
+            if (stream || unloading) {
+                return;
             }
+            stream = createThreatStream({
+                sinceId: fromId,
+                onItem: function (item) {
+                    prependCappedRow(streamBody, buildThreatRow(item, false), DASHBOARD_PREVIEW_ROWS);
+                }
+            });
+            if (updatesPaused) {
+                stream.pause();
+            }
+        }
+        apiGet("/api/karamazov/threats/query", { limit: String(DASHBOARD_PREVIEW_ROWS), offset: "0" }).then(function (res) {
+            var items = (res && Array.isArray(res.items)) ? res.items : [];
+            // The query returns newest first; prepend oldest first so the newest ends on top.
+            for (var i = Math.min(items.length, DASHBOARD_PREVIEW_ROWS) - 1; i >= 0; i -= 1) {
+                prependCappedRow(streamBody, buildThreatRow(items[i], false), DASHBOARD_PREVIEW_ROWS);
+            }
+            startDashboardStream(Number(res && res.max_id) || 0);
+        }).catch(function () {
+            // No preview; the stream still starts at the newest record (server side, since_id=0).
+            startDashboardStream(0);
         });
         root.addEventListener("beforeunload", function () {
+            unloading = true;
             root.clearInterval(pollTimer);
-            stream.close();
+            if (stream) {
+                stream.close();
+            }
         });
     }
 
@@ -916,7 +1009,15 @@
         var currentOffset = 0;
         var tbody = document.getElementById("karamazov-threats-tbody");
         var pageInfo = document.getElementById("threat-page-info");
+        var newNote = document.getElementById("threat-new-note");
         var seenIds = new Set();
+        // Each query gets a number; a reply that is not for the latest query is dropped, so a
+        // slow earlier search can never replace the results of a newer one.
+        var querySeq = 0;
+        // What the table shows: the filters and offset of the query that filled it.
+        var shown = { filtered: false, offset: 0, count: 0, total: null };
+        var pendingNew = 0;
+        var stream = null;
 
         function readFilters() {
             var zone = (document.getElementById("filter-zone") || {}).value || "";
@@ -932,9 +1033,40 @@
             };
         }
 
+        function renderPageInfo() {
+            if (!pageInfo) {
+                return;
+            }
+            if (!shown.count) {
+                pageInfo.textContent = "No results";
+                return;
+            }
+            var range = "Showing " + String(shown.offset + 1) + " to " + String(shown.offset + shown.count);
+            pageInfo.textContent = shown.total === null ? range : (range + " of " + String(shown.total));
+        }
+
+        function renderNewNote() {
+            if (!newNote) {
+                return;
+            }
+            if (pendingNew > 0) {
+                newNote.textContent = String(pendingNew) + (pendingNew === 1 ? " new finding" : " new findings") + " since this view. Search again to include them.";
+                newNote.classList.remove("hidden");
+            } else {
+                newNote.textContent = "";
+                newNote.classList.add("hidden");
+            }
+        }
+
         function runQuery() {
             var params = readFilters();
+            var seq = ++querySeq;
+            var offsetAtRequest = currentOffset;
+            var filtered = Boolean(params.zone || params.detector || params.search);
             apiGet("/api/karamazov/threats/query", params).then(function (res) {
+                if (seq !== querySeq) {
+                    return;  // a newer query was started; its reply decides what is shown
+                }
                 if (!res || res.ok === false) {
                     showBanner("danger", formatApiError(res, "Threat query failed."));
                     return;
@@ -959,14 +1091,66 @@
                 if (tbody) {
                     tbody.replaceChildren.apply(tbody, rows);
                 }
-                if (pageInfo) {
-                    var total = Number(res.total) || 0;
-                    var shown = Math.min(items.length, MAX_STREAM_ROWS);
-                    pageInfo.textContent = shown ? ("Showing " + String(currentOffset + 1) + " to " + String(currentOffset + shown) + " of " + String(total)) : "No results";
+                shown = {
+                    filtered: filtered,
+                    offset: offsetAtRequest,
+                    count: Math.min(items.length, MAX_STREAM_ROWS),
+                    total: (res.total === null || res.total === undefined) ? null : (Number(res.total) || 0)
+                };
+                pendingNew = 0;
+                renderPageInfo();
+                renderNewNote();
+                var nextBtn = document.getElementById("btn-threat-next");
+                if (nextBtn) {
+                    nextBtn.disabled = res.has_more === false;
+                }
+                var prevBtn = document.getElementById("btn-threat-prev");
+                if (prevBtn) {
+                    prevBtn.disabled = offsetAtRequest <= 0;
+                }
+                if (!stream) {
+                    startStream(Number(res.max_id) || 0);
                 }
             }).catch(function (err) {
-                showBanner("danger", err.message || "Threat query error.");
+                if (seq === querySeq) {
+                    showBanner("danger", err.message || "Threat query error.");
+                }
             });
+        }
+
+        function onLiveItem(item) {
+            if (item.id !== undefined && trackSeenId(seenIds, item.id, MAX_SEEN_IDS)) {
+                return;
+            }
+            // Live rows only go straight into the unfiltered first page. Under a filter or on a
+            // later page they would not match what the count says, so they are counted instead.
+            if (shown.filtered || shown.offset > 0) {
+                pendingNew += 1;
+                renderNewNote();
+                return;
+            }
+            prependCappedRow(tbody, buildThreatRow(item, true), MAX_STREAM_ROWS);
+            shown.count = Math.min(shown.count + 1, MAX_STREAM_ROWS);
+            if (shown.total !== null) {
+                shown.total += 1;
+            }
+            renderPageInfo();
+        }
+
+        function startStream(fromId) {
+            stream = createThreatStream({ sinceId: fromId, onItem: onLiveItem });
+            var toggleBtn = document.getElementById("btn-sse-toggle");
+            if (toggleBtn) {
+                toggleBtn.addEventListener("click", function () {
+                    if (stream.isPaused()) {
+                        stream.resume();
+                        toggleBtn.textContent = "Pause Stream";
+                    } else {
+                        stream.pause();
+                        toggleBtn.textContent = "Resume Stream";
+                    }
+                });
+            }
         }
 
         runQuery();
@@ -1012,31 +1196,10 @@
             });
         }
 
-        var stream = createThreatStream({
-            sinceId: 0,
-            onItem: function (item) {
-                if (item.id !== undefined && trackSeenId(seenIds, item.id, MAX_SEEN_IDS)) {
-                    return;
-                }
-                prependCappedRow(tbody, buildThreatRow(item, true), MAX_STREAM_ROWS);
-            }
-        });
-
-        var toggleBtn = document.getElementById("btn-sse-toggle");
-        if (toggleBtn) {
-            toggleBtn.addEventListener("click", function () {
-                if (stream.isPaused()) {
-                    stream.resume();
-                    toggleBtn.textContent = "Pause Stream";
-                } else {
-                    stream.pause();
-                    toggleBtn.textContent = "Resume Stream";
-                }
-            });
-        }
-
         root.addEventListener("beforeunload", function () {
-            stream.close();
+            if (stream) {
+                stream.close();
+            }
         });
     }
 

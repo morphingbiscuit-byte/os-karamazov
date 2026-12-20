@@ -241,7 +241,12 @@ def query_events(
     min_score: int | str = 0,
     search: str = "",
 ) -> dict[str, Any]:
-    """Query findings with strictly parameterized SQL filters."""
+    """Query findings with strictly parameterized SQL filters.
+
+    Returns max_id, the newest finding id in the table, so a live view can load this page and
+    then stream from that id without a gap. With a text search the exact total is skipped (a
+    miss would scan history twice); one extra row tells whether a next page exists.
+    """
     safe_limit = max(1, min(MAX_LIMIT, _parse_int_arg(limit, 100)))
     safe_offset = max(0, min(MAX_OFFSET, _parse_int_arg(offset, 0)))
     safe_min_score = max(0, min(100, _parse_int_arg(min_score, 0)))
@@ -251,7 +256,8 @@ def query_events(
 
     conn = _open_readonly_db(db_path)
     if conn is None:
-        return {"ok": True, "total": 0, "limit": safe_limit, "offset": safe_offset, "items": []}
+        return {"ok": True, "total": 0, "total_exact": True, "has_more": False, "max_id": 0,
+                "limit": safe_limit, "offset": safe_offset, "items": []}
 
     clauses: list[str] = ["score >= ?"]
     params: list[Any] = [safe_min_score]
@@ -278,15 +284,42 @@ def query_events(
             "SELECT " + select_cols + " "
             "FROM findings WHERE " + where_sql + " ORDER BY id DESC LIMIT ? OFFSET ?;"
         )
-        total = int(conn.execute(count_sql, tuple(params)).fetchone()["cnt"])
-        rows = conn.execute(data_sql, tuple(params + [safe_limit, safe_offset])).fetchall()
+        max_row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM findings;").fetchone()
+        max_id = int(max_row["m"]) if max_row else 0
+        rows = conn.execute(data_sql, tuple(params + [safe_limit + 1, safe_offset])).fetchall()
+        has_more = len(rows) > safe_limit
+        rows = rows[:safe_limit]
+        if search_clean:
+            total: int | None = None
+        else:
+            total = int(conn.execute(count_sql, tuple(params)).fetchone()["cnt"])
         return {
             "ok": True,
             "total": total,
+            "total_exact": total is not None,
+            "has_more": has_more,
+            "max_id": max_id,
             "limit": safe_limit,
             "offset": safe_offset,
             "items": [_row_to_dict(r) for r in rows],
         }
+    finally:
+        conn.close()
+
+
+STREAM_BATCH = 100
+
+
+def latest_id(db_path: Path) -> int:
+    """Newest finding id, or 0 for an empty or missing database (a primary-key lookup)."""
+    conn = _open_readonly_db(db_path)
+    if conn is None:
+        return 0
+    try:
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM findings;").fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return 0
     finally:
         conn.close()
 
@@ -385,20 +418,25 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "stream":
         cursor = max(0, _parse_int_arg(args.since_id, 0))
+        if cursor == 0:
+            # A fresh live view: start at the newest finding instead of replaying all history
+            # through the rate-limited stream. Pages load history with the events query.
+            cursor = latest_id(Path(args.db))
         deadline = time.monotonic() + max(1, min(60, int(args.duration)))
         # An SSE comment first: EventSource only reports "open" once a byte arrives,
         # so an idle stream would otherwise look stuck on "connecting".
         print(": stream open\n", flush=True)
         next_keepalive = time.monotonic() + 15.0
         while time.monotonic() < deadline:
-            batch = query_stream_once(Path(args.db), since_id=cursor, limit=100)
+            batch = query_stream_once(Path(args.db), since_id=cursor, limit=STREAM_BATCH)
             for item in batch["items"]:
                 cursor = max(cursor, int(item["id"]))
                 print(f"data: {json.dumps(item, separators=(',', ':'))}\n", flush=True)
             if time.monotonic() >= next_keepalive:
                 print(": keepalive\n", flush=True)
                 next_keepalive = time.monotonic() + 15.0
-            time.sleep(1.0)
+            if len(batch["items"]) < STREAM_BATCH:
+                time.sleep(1.0)  # caught up; a full batch means more is waiting
         return 0
 
     if args.command == "feeds":

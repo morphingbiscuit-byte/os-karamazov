@@ -380,5 +380,110 @@ class TestFalseAlarmRollback(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("positive integer", buf.getvalue())
 
+
+class TestLiveViewQueries(unittest.TestCase):
+    """F-012 and F-016: pages load history by query, the stream starts at the newest record."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "karamazov.db"
+        self.db = TelemetryDB(db_path=self.db_path)
+        for _ in range(5):
+            self.db.insert_finding(_finding(), action="alert")
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_page_reports_newest_id_and_whether_more_exists(self) -> None:
+        first = query_db.query_events(self.db_path, limit=2)
+        self.assertEqual(first["max_id"], 5)
+        self.assertTrue(first["has_more"])
+        self.assertTrue(first["total_exact"])
+        self.assertEqual(first["total"], 5)
+        self.assertEqual([r["id"] for r in first["items"]], [5, 4])
+        last = query_db.query_events(self.db_path, limit=2, offset=4)
+        self.assertFalse(last["has_more"])
+        self.assertEqual(len(last["items"]), 1)
+
+    def test_text_search_skips_the_exact_count(self) -> None:
+        out = query_db.query_events(self.db_path, limit=2, search="203.0.113")
+        self.assertIsNone(out["total"])
+        self.assertFalse(out["total_exact"])
+        self.assertIn("has_more", out)
+
+    def test_missing_database_is_an_empty_page(self) -> None:
+        out = query_db.query_events(Path(self.tmp.name) / "absent.db")
+        self.assertEqual((out["max_id"], out["has_more"], out["items"]), (0, False, []))
+        self.assertEqual(query_db.latest_id(Path(self.tmp.name) / "absent.db"), 0)
+
+    def _stream(self, since: str) -> list[dict]:
+        import contextlib
+        import io
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = query_db.main(["stream", "--db", str(self.db_path), "--since-id", since, "--duration", "1"])
+        self.assertEqual(rc, 0)
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(lines[0], ": stream open")
+        return [json.loads(line[len("data: "):]) for line in lines if line.startswith("data: ")]
+
+    def test_fresh_stream_starts_at_newest_instead_of_replaying_history(self) -> None:
+        self.assertEqual(query_db.latest_id(self.db_path), 5)
+        self.assertEqual(self._stream("0"), [])
+
+    def test_stream_resumes_after_a_given_id(self) -> None:
+        self.assertEqual([item["id"] for item in self._stream("3")], [4, 5])
+
+
+class TestUiBehaviourAndAccessibility(unittest.TestCase):
+    """F-017..F-021: browser-side behaviour on a fake DOM, live-region markup and text contrast."""
+
+    VIEWS = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "mvc" / "app" / "views" / "OPNsense" / "Karamazov"
+
+    def test_ui_behaviour_scenarios_pass(self) -> None:
+        import shutil
+        import subprocess
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed (the strict gate requires it)")
+        ui_js = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "www" / "js" / "karamazov" / "karamazov-ui.js"
+        proc = subprocess.run([node, str(REPO_ROOT / "tests" / "ui_behaviour.js"), str(ui_js)],
+                              capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertRegex(proc.stdout, r"UI_BEHAVIOUR_OK [1-9]")
+
+    def test_page_info_is_a_polite_status_region(self) -> None:
+        threats = (self.VIEWS / "threats.volt").read_text(encoding="utf-8")
+        self.assertRegex(threats, r'id="threat-page-info"[^>]*role="status"[^>]*aria-live="polite"')
+        self.assertIn('id="threat-new-note"', threats)
+        dashboard = (self.VIEWS / "dashboard.volt").read_text(encoding="utf-8")
+        self.assertRegex(dashboard, r'id="btn-dashboard-pause"[^>]*aria-pressed="false"')
+
+    @staticmethod
+    def _contrast_on_white(hex_color: str) -> float:
+        def channel(c: int) -> float:
+            v = c / 255.0
+            return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+        h = hex_color.lstrip("#")
+        if len(h) == 3:
+            h = "".join(ch * 2 for ch in h)
+        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+        lum = 0.2126 * channel(r) + 0.7152 * channel(g) + 0.0722 * channel(b)
+        return 1.05 / (lum + 0.05)
+
+    def test_grey_text_meets_wcag_aa_on_white(self) -> None:
+        import re
+
+        css = (self.VIEWS / "karamazov_styles.volt").read_text(encoding="utf-8")
+        greys = set(re.findall(r"(?<![-\w])color:\s*(#[0-9a-fA-F]{3,6})\b", css))
+        self.assertTrue(greys, "no text colours found")
+        for col in greys:
+            self.assertGreaterEqual(self._contrast_on_white(col), 4.5, f"{col} is below 4.5:1 on white")
+
+
 if __name__ == "__main__":
     unittest.main()
