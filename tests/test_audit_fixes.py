@@ -175,7 +175,7 @@ class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
         self.db = TelemetryDB(db_path=self.db_path)
 
     def tearDown(self) -> None:
-        self.db.close() if hasattr(self.db, "close") else None
+        self.db.close()
         self.tmp.cleanup()
 
     def _summary(self) -> dict:
@@ -252,6 +252,133 @@ class TestPartialApplyIsReported(unittest.TestCase):
         ctl = (SCRIPTS_DIR / "karamazovctl.py").read_text(encoding="utf-8")
         self.assertIn('"partial": bool(ok and warnings)', ctl)
 
+
+
+ML_DIR = REPO_ROOT / "daemon" / "karamazov-ml"
+if str(ML_DIR) not in sys.path:
+    sys.path.insert(0, str(ML_DIR))
+
+
+class TestFalseAlarmRollback(unittest.TestCase):
+    """F-010: admin false-alarm marks reach the model rollback through a shipped code path."""
+
+    def setUp(self) -> None:
+        import false_alarms
+
+        self.fa = false_alarms
+        self.tmp = tempfile.TemporaryDirectory()
+        r = Path(self.tmp.name)
+        self.db_path = r / "karamazov.db"
+        self.model_dir = r / "models"
+        self.db = TelemetryDB(db_path=self.db_path)
+        self.cfg = {"general": {"mlAutoRollback": True}}
+        self.now = 2_000_000_000.0
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _ml_findings(self, n: int, zone: str = "LAN", detector: str = "ml_zeroday_flow") -> list[int]:
+        ids = []
+        for i in range(n):
+            f = Finding(detector=detector, mitre_id="T1071", score=80, src_ip="192.0.2.10",
+                        dst_ip="203.0.113.20", dst_port=443, proto="TCP", vlan_zone=zone, sni="",
+                        ja4="", summary="ml fixture", ts=self.now - 600 + i)
+            ids.append(self.db.insert_finding(f, action="alert"))
+        return ids
+
+    def _model_dir_older_than_findings(self) -> None:
+        import os
+        from model_manager import ModelManager
+
+        ModelManager(self.model_dir)  # creates factory-default and active models
+        old = self.now - 7200
+        for p in self.model_dir.iterdir():
+            os.utime(p, (old, old))
+
+    def test_cli_marks_and_rolls_back_end_to_end(self) -> None:
+        self._model_dir_older_than_findings()
+        ids = self._ml_findings(10)
+        for fid in ids[:2]:
+            self.assertTrue(self.fa.mark(self.db_path, fid)["ok"])
+        # Two marks are below the minimum: nothing happens yet.
+        self.assertIsNone(self.fa.evaluate(self.cfg, db_path=self.db_path, model_dir=self.model_dir,
+                                           now=self.now)["rollback"])
+        self.assertTrue(self.fa.mark(self.db_path, ids[2])["ok"])
+        res = self.fa.evaluate(self.cfg, db_path=self.db_path, model_dir=self.model_dir, now=self.now)
+        self.assertTrue(res["rollback"]["rollback_triggered"], res)
+        self.assertEqual(res["rollback"]["zone"], "LAN")
+        self.assertTrue((self.model_dir / self.fa.STATE_FILE).is_file())
+        # Cool-down: a second evaluation in the same hour does not roll back again.
+        again = self.fa.evaluate(self.cfg, db_path=self.db_path, model_dir=self.model_dir, now=self.now + 60)
+        self.assertFalse(again["checked"])
+
+    def test_non_ml_findings_and_switch_off_are_ignored(self) -> None:
+        self._model_dir_older_than_findings()
+        ids = self._ml_findings(10, detector="c2_beacon")
+        for fid in ids[:5]:
+            self.fa.mark(self.db_path, fid)
+        self.assertEqual(self.fa.evaluate(self.cfg, db_path=self.db_path, model_dir=self.model_dir,
+                                          now=self.now)["windows"], [])
+        off = self.fa.evaluate({"general": {"mlAutoRollback": False}}, db_path=self.db_path,
+                               model_dir=self.model_dir, now=self.now)
+        self.assertFalse(off["checked"])
+
+    def test_findings_from_before_the_model_was_installed_do_not_count(self) -> None:
+        ids = self._ml_findings(10)
+        for fid in ids[:5]:
+            self.fa.mark(self.db_path, fid)
+        from model_manager import ModelManager
+
+        ModelManager(self.model_dir)  # installed "now", after the findings
+        import os
+        for p in self.model_dir.iterdir():
+            os.utime(p, (self.now, self.now))
+        res = self.fa.evaluate(self.cfg, db_path=self.db_path, model_dir=self.model_dir, now=self.now)
+        self.assertIsNone(res["rollback"])
+
+    def test_mark_validation_and_clearing(self) -> None:
+        fid = self._ml_findings(1)[0]
+        self.assertFalse(self.fa.mark(self.db_path, 0)["ok"])
+        self.assertFalse(self.fa.mark(self.db_path, 999999)["ok"])
+        self.assertTrue(self.fa.mark(self.db_path, fid, True)["ok"])
+        item = query_db.query_events(self.db_path)["items"][0]
+        self.assertTrue(item["false_alarm"])
+        self.assertTrue(self.fa.mark(self.db_path, fid, False)["ok"])
+        self.assertFalse(query_db.query_events(self.db_path)["items"][0]["false_alarm"])
+
+    def test_mark_invalidates_the_summary_cache(self) -> None:
+        fid = self._ml_findings(1)[0]
+        feeds = Path(self.tmp.name) / "feeds"
+        self.assertEqual(query_db.query_summary(self.db_path, feeds)["false_alarms"], 0)
+        self.fa.mark(self.db_path, fid)
+        self.assertEqual(query_db.query_summary(self.db_path, feeds)["false_alarms"], 1)
+
+    def test_watchdog_runs_the_check(self) -> None:
+        self._model_dir_older_than_findings()
+        ids = self._ml_findings(10)
+        for fid in ids[:4]:
+            self.fa.mark(self.db_path, fid)
+        cfg_path = Path(self.tmp.name) / "karamazov.json"
+        cfg_path.write_text(json.dumps(self.cfg), encoding="utf-8")
+        import time as _time
+        real = _time.time
+        _time.time = lambda: self.now
+        try:
+            out = self_test.check_false_alarms(cfg_path, self.db_path, self.model_dir)
+        finally:
+            _time.time = real
+        self.assertTrue(out["rollback"]["rollback_triggered"], out)
+
+    def test_cli_rejects_bad_ids(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = karamazovctl.main(["false-alarm", "--id", "1;rm", "--db", str(self.db_path)])
+        self.assertEqual(rc, 1)
+        self.assertIn("positive integer", buf.getvalue())
 
 if __name__ == "__main__":
     unittest.main()

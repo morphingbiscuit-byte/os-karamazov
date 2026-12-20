@@ -55,6 +55,7 @@ from custom_lists import (  # noqa: E402
     build_custom_lists,
 )
 import dns_blocklist  # noqa: E402
+import false_alarms  # noqa: E402
 from update_feeds import (  # noqa: E402
     FeedValidationError,
     strip_yara_comments,
@@ -874,6 +875,13 @@ def main(argv: list[str] | None = None) -> int:
     p_ml.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
     p_ml.add_argument("--target", default="previous", choices=["previous", "factory-default"])
 
+    p_fa = sub.add_parser("false-alarm")
+    p_fa.add_argument("--id", required=True)
+    p_fa.add_argument("--set", default="yes", choices=["yes", "no"])
+    p_fa.add_argument("--db", default=str(false_alarms.DEFAULT_DB_PATH))
+    p_fa.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
+    p_fa.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
+
     p_ql = sub.add_parser("quarantine-list")
     p_ql.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
 
@@ -1084,6 +1092,23 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print_json(payload)
         return rc
+
+    if args.command == "false-alarm":
+        raw_id = str(args.id).strip()
+        if not raw_id.isdigit() or len(raw_id) > 18:
+            _print_json({"ok": False, "error": "Finding id must be a positive integer"})
+            return 1
+        res = false_alarms.mark(Path(args.db), int(raw_id), args.set == "yes")
+        if res.get("ok") and args.set == "yes":
+            # A new mark may tip a zone over the false-alarm limit: check now, not at the next cycle.
+            cfg_data = _load_cfg_or_none(Path(args.config)) or {}
+            try:
+                res["rollback_check"] = false_alarms.evaluate(cfg_data, db_path=Path(args.db),
+                                                              model_dir=Path(args.model_dir))
+            except (OSError, ValueError) as exc:
+                res["rollback_check"] = {"checked": False, "reason": str(exc)}
+        _print_json(res)
+        return 0 if res.get("ok") else 1
 
     if args.command == "ml-rollback":
         try:

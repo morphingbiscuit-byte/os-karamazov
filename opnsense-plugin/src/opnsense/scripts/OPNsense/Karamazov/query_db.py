@@ -177,10 +177,12 @@ def _findings_select_columns(conn: sqlite3.Connection) -> str:
     cols = {row[1] for row in conn.execute("PRAGMA table_info(findings);").fetchall()}
     snippet_expr = "evidence_snippet" if "evidence_snippet" in cols else "'' AS evidence_snippet"
     hash_expr = "evidence_hash" if "evidence_hash" in cols else "'' AS evidence_hash"
+    false_expr = "false_alarm" if "false_alarm" in cols else "0 AS false_alarm"
+    enforced_expr = "enforced" if "enforced" in cols else "-1 AS enforced"
     return (
         "id, ts, detector, mitre_id, score, src_ip, dst_ip, dst_port, "
         "proto, vlan_zone, sni, ja4, summary, action, evidence_json, "
-        f"{snippet_expr}, {hash_expr}"
+        f"{snippet_expr}, {hash_expr}, {false_expr}, {enforced_expr}"
     )
 
 
@@ -204,6 +206,8 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "evidence_json": _strip_surrogates(row["evidence_json"]),
         "evidence_snippet": _strip_surrogates(row.get("evidence_snippet", "")),
         "evidence_hash": _strip_surrogates(row.get("evidence_hash", "")),
+        "false_alarm": bool(row.get("false_alarm", 0)),
+        "enforced": int(row.get("enforced", -1)),
     }
 
 

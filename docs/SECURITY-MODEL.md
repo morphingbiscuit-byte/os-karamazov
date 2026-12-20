@@ -7,7 +7,7 @@
 | Boundary | Untrusted Input | Primary Defense |
 |---|---|---|
 | 1. Raw L2/L3/L4 Packets (`karamazov-dpid`) | Malformed Ethernet/VLAN/IPv6 chains, flood traffic | Strict bounds checks, `ext_depth <= 8`, fixed 65,536-slot LRU table, `_karamazov` user + FreeBSD Capsicum (`cap_enter(2)`) |
-| 2. Local ML Weights (`karamazov-ml`) | Corrupted/tampered `.karamazovml` files, adversarial drift | Embedded pure-C11 SHA-256 verification before load; clean-only (`score < 20`) Welford updates; `< 1s` auto-rollback |
+| 2. Local ML Weights (`karamazov-ml`) | Corrupted/tampered `.karamazovml` files, adversarial drift | Embedded pure-C11 SHA-256 verification before load; clean-only (`score < 20`) Welford updates; auto-rollback driven by admin false-alarm marks |
 | 3. Suricata Filestore (`karamazov-avd`) | Malicious executables, macro docs, ZIP bombs, symlinks | `256 MiB` `tmpfs` (`noexec,nosuid,nodev`), `O_NOFOLLOW`, 25 MiB cap, zero disk extraction, `0600` `.karamazovq` vault |
 | 4. Squid HTTP Streams (`karamazov-icapd`) | Slowloris, chunk smuggling, `0; ieof` desync, exploit payloads | Strict RFC 3507 parser, connection/request deadlines, exact `Encapsulated` offsets, per-zone opt-in |
 | 5. Threat Intelligence Feeds (`update_feeds.py`) | Compromised HTTP mirrors, SSRF redirects, HTML error pages, broken rules | HTTPS-only (`ca-root-nss.crt`), DNS pinning, redirect header stripping, staged `suricata -T` / `yarac` / `pfctl -nf` before atomic swap |
@@ -71,7 +71,7 @@
 - Every `.karamazovml` file embeds a SHA-256 digest over `header[0:48] + payload`. Both C11 (`karamazov_ml.c`) and Python (`train_karamazov_ml.py`) verify this digest before loading weights.
 - `ModelManager.promote_candidate()` requires passing shadow-canary false-positive and recall gates before atomically updating `previous.karamazovml` and `active.karamazovml`.
 - Welford drift tracking updates running statistics exclusively on low-score clean samples (`score < 20`), preventing attackers from poisoning anomaly baselines.
-- False-positive spikes (`> 3x` baseline or `> 50/min` in any zone, or only in the zones passed as `protected_zones`) trigger automatic `< 1s` rollback to `previous.karamazovml` or `factory-default.karamazovml`.
+- Admins mark wrong findings on the Threats page (`karamazovctl false-alarm`). Per zone, machine-learning findings raised since the active model was installed (last hour at most) are measured: when at least 3 are marked and their share is more than 3x the baseline, or ML alerts exceed 50 a minute, the model is rolled back to `previous.karamazovml` (or `factory-default.karamazovml`). The check runs on each mark and each watchdog cycle, with a one-hour cool-down after a rollback. Tested in software; not yet exercised on an appliance.
 
 ## 9. Web UI, API & Secret Hygiene
 

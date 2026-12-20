@@ -224,6 +224,23 @@ def check_memory_estimate(config_path: Path, rss_mb: Callable[[], int | None] | 
     return {"checked": True, "used_mb": used, "estimate_mb": budget, "over_estimate": over}
 
 
+def check_false_alarms(config_path: Path, db_path: Path, model_dir: Path) -> dict[str, Any]:
+    """Each cycle, roll the ML model back if a zone's false alarms or alert rate breach the limits."""
+    try:
+        cfg = json.loads(Path(config_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"checked": False, "reason": "settings unreadable"}
+    if not isinstance(cfg, dict):
+        return {"checked": False, "reason": "settings unreadable"}
+    import false_alarms  # noqa: PLC0415
+
+    try:
+        return false_alarms.evaluate(cfg, db_path=Path(db_path), model_dir=Path(model_dir))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        LOGGER.error("False-alarm rollback check failed: %s", exc)
+        return {"checked": False, "reason": str(exc)}
+
+
 def run_watchdog_once(
     *,
     config_path: Path = DEFAULT_CONFIG_PATH,
@@ -239,6 +256,7 @@ def run_watchdog_once(
 ) -> dict[str, Any]:
     """Run one watchdog cycle: verify integrity, log failures, and roll back ML on breach."""
     memory = check_memory_estimate(config_path, rss_mb)
+    false_alarm_check = check_false_alarms(config_path, db_path, model_dir)
     report = run_self_test(
         config_path=config_path,
         protected_nets_path=protected_nets_path,
@@ -256,6 +274,7 @@ def run_watchdog_once(
             "alert_triggered": False,
             "ml_rollback_triggered": False,
             "memory": memory,
+            "false_alarms": false_alarm_check,
             "report": report,
         }
 
@@ -287,6 +306,7 @@ def run_watchdog_once(
         "alert_triggered": alert_triggered,
         "ml_rollback_triggered": ml_rollback_triggered,
         "memory": memory,
+        "false_alarms": false_alarm_check,
         "report": report,
     }
 

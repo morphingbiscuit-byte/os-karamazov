@@ -94,7 +94,7 @@
         <id>karamazov.general.mlAutoRollback</id>
         <label>Roll back a noisy model automatically</label>
         <type>checkbox</type>
-        <help>If a new model suddenly triples the false alerts, Karamazov switches back to the previous model within a second. Recommended: on.</help>
+        <help>Mark wrong findings with the False alarm button on the Threats page. When at least three of the machine-learning findings in a zone are marked and their share is more than three times normal, or the model floods a zone with alerts, Karamazov switches back to the previous model. Checked whenever you mark a finding and on every watchdog cycle, at most once an hour. Recommended: on.</help>
     </field>
     <field>
         <type>header</type>

@@ -19,7 +19,7 @@ It works on **OPNsense 26.7** (amd64) and lives under **Services > Karamazov NGF
 | Unwanted applications | Recognises apps such as Tor, BitTorrent or remote-desktop tools even on unusual ports, and can log, reset or ban them per rule. |
 | Devices dodging your DNS | Reports devices that use their own encrypted DNS (DoH, DoT) instead of yours. |
 | Attackers who keep coming back | Bans grow each time the same address returns: 15 minutes, then 1 hour, 4 hours, 16 hours, and up to 30 days. |
-| Threats nobody has listed yet | A small machine-learning model on the firewall scores unusual traffic and files. It rolls itself back if a new model starts raising false alerts. |
+| Threats nobody has listed yet | A small machine-learning model on the firewall scores unusual traffic and files. Mark its wrong findings as false alarms and it switches back to the previous model once they pile up. |
 
 ## How it works
 

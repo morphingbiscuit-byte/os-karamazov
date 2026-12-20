@@ -73,6 +73,9 @@
     .karamazov-page td.karamazov-actions { white-space: nowrap; text-align: right; height: 41px; }
     .karamazov-page td.karamazov-actions .btn + .btn { margin-left: 4px; }
     .karamazov-page td.karamazov-actions .btn.karamazov-stop { color: #a94442; }
+    /* Findings the admin marked as false alarms: muted text (still 5.7:1 on white), struck summary. */
+    .karamazov-page tr.karamazov-false-alarm-row td { color: #666; }
+    .karamazov-page tr.karamazov-false-alarm-row td.karamazov-summary { text-decoration: line-through; }
     .karamazov-page .karamazov-zone-select { min-width: 130px; }
 
     /* OPNsense settings forms (base_form): wider labels, help text shown under each field. */

@@ -538,12 +538,55 @@
                 });
                 ctrlTd.appendChild(banBtn);
                 ctrlTd.appendChild(unbanBtn);
-            } else {
+            }
+            if (item.id !== undefined) {
+                var marked = item.false_alarm === true;
+                var faBtn = el("button", "btn btn-default btn-xs karamazov-false-alarm",
+                    marked ? "Not a false alarm" : "False alarm");
+                faBtn.type = "button";
+                faBtn.setAttribute("aria-pressed", marked ? "true" : "false");
+                faBtn.title = "Tell Karamazov this finding was wrong. Enough of these on machine-learning findings roll back a noisy model.";
+                faBtn.addEventListener("click", function () {
+                    markFalseAlarm(item, !marked).then(function (res) {
+                        if (res && res.ok) {
+                            item.false_alarm = !marked;
+                            tr.parentNode && tr.parentNode.replaceChild(buildThreatRow(item, true), tr);
+                        }
+                    });
+                });
+                ctrlTd.appendChild(faBtn);
+            }
+            if (!ctrlTd.firstChild) {
                 ctrlTd.textContent = "-";
             }
             tr.appendChild(ctrlTd);
         }
+        if (item.false_alarm === true) {
+            tr.classList.add("karamazov-false-alarm-row");
+        }
         return tr;
+    }
+
+    function markFalseAlarm(item, value) {
+        var id = Number(item.id);
+        if (!Number.isInteger(id) || id <= 0) {
+            return Promise.resolve(null);
+        }
+        return apiPost("/api/karamazov/threats/falseAlarm", { id: String(id), value: value ? "1" : "0" }).then(function (res) {
+            if (res && res.ok) {
+                var rb = res.rollback_check && res.rollback_check.rollback;
+                if (rb && rb.rollback_triggered) {
+                    showBanner("warning", "Marked. Zone " + String(rb.zone || "") + " passed the false-alarm limit, so the previous machine-learning model is active again.");
+                } else {
+                    showBanner("success", value ? "Marked finding " + String(id) + " as a false alarm." : "Cleared the false-alarm mark on finding " + String(id) + ".");
+                }
+            } else {
+                showBanner("danger", formatApiError(res, "Could not update the finding."));
+            }
+            return res;
+        }).catch(function (err) {
+            showBanner("danger", err.message || "False-alarm request failed.");
+        });
     }
 
     function executeBanAction(ip, ttl, reason) {
