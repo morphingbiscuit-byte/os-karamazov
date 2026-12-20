@@ -1,7 +1,7 @@
 name: Release
 
 # Push a tag such as v1.0.0 to build the package on FreeBSD and publish it as a GitHub release.
-# deploy/install.sh downloads os-karamazov-<version>.tar.gz and SHA256SUMS from that release.
+# deploy/install.sh downloads os-karamazov-<version>[-lite].tar.gz and SHA256SUMS from that release.
 on:
   push:
     tags: [ 'v*' ]
@@ -58,8 +58,12 @@ jobs:
             pkg install -y bash python3 ndpi pkgconf
           run: |
             set -eu
-            # Generic x86-64 flags so the binaries run on any amd64 firewall, not only newer CPUs.
-            HAVE_NDPI=1 OPT_FLAGS=-O2 bash deploy/build_pkg.sh
+            # Generic x86-64 code so the binaries run on any amd64 firewall, not only newer CPUs.
+            # full: every component, Active DPI built against nDPI.
+            bash deploy/build_pkg.sh --cpu=generic --with-ndpi
+            # lite: firewall core, feeds, your lists and behaviour checks; no DPI or file scanning,
+            # so no nDPI, ClamAV or YARA dependencies. For small boxes.
+            bash deploy/build_pkg.sh --cpu=generic --without=dpi,av --variant=lite
             ls -l dist
 
       - name: Publish release
@@ -70,8 +74,9 @@ jobs:
         run: |
           cd dist
           test -f "os-karamazov-${VERSION}.tar.gz"
+          test -f "os-karamazov-${VERSION}-lite.tar.gz"
           test -f SHA256SUMS
           sha256sum -c SHA256SUMS
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "os-karamazov ${VERSION}" \
-            --notes "Install on OPNsense as root: see the README. Verify downloads with SHA256SUMS." \
+            --notes "Install on OPNsense as root: see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. Verify downloads with SHA256SUMS." \
             os-karamazov-"${VERSION}"* SHA256SUMS

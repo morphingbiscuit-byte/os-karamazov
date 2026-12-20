@@ -69,6 +69,7 @@ DEFAULT_MODEL_DIR = Path("/var/db/karamazov/models")
 DEFAULT_RUN_DIR = Path("/var/run/karamazov")
 DEFAULT_RC_CONF_DIR = Path("/etc/rc.conf.d")
 DEFAULT_DPID_CONF = DEFAULT_CONFIG_DIR / "dpid.conf"
+DEFAULT_BUILD_INFO = Path("/usr/local/share/karamazov/build.json")
 
 SNAPSHOT_FILES = (
     "karamazov.json",
@@ -553,31 +554,53 @@ def dpid_iface_configured(dpid_conf: Path) -> bool:
     return False
 
 
-def wanted_services(cfg_data: dict[str, Any], dpid_conf: Path) -> dict[str, tuple[bool, str]]:
-    """Which daemons should run, and why not, from karamazov.json and the rendered dpid.conf."""
+ALL_COMPONENTS = frozenset({"dpi", "heuristics", "av"})
+_MODULE_COMPONENT = {"dpi": "dpi", "heuristics": "heuristics", "antivirus": "av"}
+
+
+def installed_components(build_info: Path = DEFAULT_BUILD_INFO) -> frozenset[str]:
+    """Components this package was built with (build.json from build_pkg.sh); all when unknown."""
+    try:
+        data = json.loads(build_info.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ALL_COMPONENTS
+    comps = data.get("components") if isinstance(data, dict) else None
+    if not isinstance(comps, list):
+        return ALL_COMPONENTS
+    return frozenset(str(c) for c in comps) & ALL_COMPONENTS
+
+
+def wanted_services(
+    cfg_data: dict[str, Any], dpid_conf: Path, build_info: Path = DEFAULT_BUILD_INFO
+) -> dict[str, tuple[bool, str]]:
+    """Which daemons should run, and why not, from karamazov.json, dpid.conf and the build profile."""
     general = cfg_data.get("general", {}) if isinstance(cfg_data.get("general"), dict) else {}
     modules = general.get("modules", {}) if isinstance(general.get("modules"), dict) else {}
     inspection = cfg_data.get("inspection", {}) if isinstance(cfg_data.get("inspection"), dict) else {}
+    installed = installed_components(build_info)
 
     def module_on(key: str) -> bool:
-        return modules.get(key, True) is not False
+        return modules.get(key, True) is not False and _MODULE_COMPONENT[key] in installed
+
+    def off_reason(key: str, turned_off: str) -> str:
+        return "not included in this build" if _MODULE_COMPONENT[key] not in installed else turned_off
 
     if general.get("enabled", False) is not True:
         return {svc: (False, "Karamazov is disabled") for svc in ALLOWED_SERVICES}
     wanted: dict[str, tuple[bool, str]] = {
         "karamazov_enforcer": (True, ""),
         "karamazov_watchdog": (True, ""),
-        "karamazov_heuristics": (module_on("heuristics"), "behaviour checks are turned off"),
-        "karamazov_avd": (module_on("antivirus"), "file scanning is turned off"),
+        "karamazov_heuristics": (module_on("heuristics"), off_reason("heuristics", "behaviour checks are turned off")),
+        "karamazov_avd": (module_on("antivirus"), off_reason("antivirus", "file scanning is turned off")),
     }
     if not module_on("dpi"):
-        wanted["karamazov_dpid"] = (False, "application detection (DPI) is turned off")
+        wanted["karamazov_dpid"] = (False, off_reason("dpi", "application detection (DPI) is turned off"))
     elif not dpid_iface_configured(dpid_conf):
         wanted["karamazov_dpid"] = (False, "no DPI interface configured (Services > Karamazov > Inspection)")
     else:
         wanted["karamazov_dpid"] = (True, "")
     if not module_on("antivirus"):
-        wanted["karamazov_icapd"] = (False, "file scanning is turned off")
+        wanted["karamazov_icapd"] = (False, off_reason("antivirus", "file scanning is turned off"))
     elif inspection.get("enableIcap", False) is not True:
         wanted["karamazov_icapd"] = (False, "web proxy scanning is turned off")
     else:

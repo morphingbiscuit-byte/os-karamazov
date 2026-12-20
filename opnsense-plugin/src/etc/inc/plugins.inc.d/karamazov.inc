@@ -54,6 +54,17 @@ function karamazov_enabled()
  */
 function karamazov_module_enabled($field)
 {
+    // A component left out of this package (build_pkg.sh --without) counts as off.
+    static $built = null;
+    if ($built === null) {
+        $info = @json_decode((string)@file_get_contents('/usr/local/share/karamazov/build.json'), true);
+        $built = (is_array($info) && isset($info['components']) && is_array($info['components']))
+            ? $info['components'] : ['dpi', 'heuristics', 'av'];
+    }
+    $component = ['dpiEnabled' => 'dpi', 'heuristicsEnabled' => 'heuristics', 'antivirusEnabled' => 'av'][$field] ?? null;
+    if ($component !== null && !in_array($component, $built, true)) {
+        return false;
+    }
     $node = karamazov_get_config_node();
     if ($node === null || !isset($node->general->$field)) {
         return true;

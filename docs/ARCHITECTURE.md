@@ -6,7 +6,8 @@ This document describes the runtime architecture, packet/file dataflows, C11 and
 
 - **Firewall:** OPNsense 26.7 (FreeBSD 15, amd64) with `pf`, `configd`, Phalcon MVC and Volt.
 - **Interfaces:** any mix of physical, VLAN or VirtIO interfaces. You group interfaces into zones you name yourself under Services > Karamazov NGFW > Inspection; events are placed by Suricata's capture interface (`in_iface`), then by the zone interfaces' networks, else `UNZONED`; Active DPI listens on one interface you choose (typically a LAN trunk or a SPAN/mirror port).
-- **CPU:** any amd64 CPU. Release builds use a baseline `-O2`; an optional `x86-64-v3` profile (AVX2/FMA) is available when you build from source.
+- **CPU:** any amd64 CPU. Release builds use a baseline `-O2` (`--cpu=generic`); `--cpu=v2`, `--cpu=v3` (AVX2/FMA) and `--cpu=native` are available when you build from source.
+- **Packages:** releases ship `os-karamazov` (every component) and `os-karamazov-lite` (no Active DPI or file scanning, so no nDPI, ClamAV or YARA). Build your own mix with `--components`/`--without`.
 - **Memory:** see [section 6](#6-memory-budget).
 
 ## 2. Two-Path Hybrid Packet & File Pipeline

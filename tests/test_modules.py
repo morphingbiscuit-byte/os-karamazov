@@ -65,6 +65,17 @@ class TestWantedServices(unittest.TestCase):
     def test_antivirus_off_also_stops_icap(self) -> None:
         self.assertNotIn("karamazov_icapd", self.on(_cfg(antivirus=False, icap=True)))
 
+    def test_components_left_out_of_the_build_stay_off(self) -> None:
+        info = Path(self.tmp.name) / "build.json"
+        info.write_text('{"components": ["heuristics"]}', encoding="utf-8")
+        wanted = self.ctl.wanted_services(_cfg(icap=True), self.dpid, info)
+        on = {svc for svc, (yes, _) in wanted.items() if yes}
+        self.assertEqual(on, {"karamazov_enforcer", "karamazov_watchdog", "karamazov_heuristics"})
+        for svc in ("karamazov_dpid", "karamazov_avd", "karamazov_icapd"):
+            self.assertEqual(wanted[svc][1], "not included in this build")
+        info.write_text("not json", encoding="utf-8")
+        self.assertEqual(self.ctl.installed_components(info), self.ctl.ALL_COMPONENTS)
+
     def test_dpi_needs_an_interface(self) -> None:
         self.dpid.write_text("iface=\n", encoding="utf-8")
         wanted = self.ctl.wanted_services(_cfg(), self.dpid)

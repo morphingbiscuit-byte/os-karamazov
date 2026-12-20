@@ -82,8 +82,11 @@ sh -n deploy/install.sh deploy/uninstall.sh && bash -n deploy/build_pkg.sh
 ### Packaging
 
 ```sh
-HAVE_NDPI=1 OPT_FLAGS=-O2 bash deploy/build_pkg.sh   # FreeBSD 15 host: native build + tarball
-bash deploy/build_pkg.sh --skip-c-build              # any host: stage the Python/PHP parts only
+bash deploy/build_pkg.sh --with-ndpi                 # FreeBSD 15 host: full package + tarball
+bash deploy/build_pkg.sh --without=dpi,av --variant=lite   # small package: core, feeds, lists, behaviour checks
+bash deploy/build_pkg.sh --cpu=v3 --with-ndpi        # faster code for AVX2 CPUs (2015+); not for Atom/Celeron J
+bash deploy/build_pkg.sh --skip-c-build --stage-only # any host: stage the Python/PHP parts only
+bash deploy/build_pkg.sh --help                      # every option
 ```
 
 Releases are built by `.github/workflows/release.yml` on FreeBSD 15 when a `v*` tag is pushed; the tarball and `SHA256SUMS` are attached to the GitHub release that `install.sh` downloads from.
@@ -95,3 +98,16 @@ Releases are built by `.github/workflows/release.yml` on FreeBSD 15 when a `v*` 
 ```sh
 cd /usr/local/opnsense/mvc && php /path/to/karamazov_api_scenarios.php
 ```
+
+### Build options
+
+| Option | What it does |
+| --- | --- |
+| `--components=dpi,heuristics,av` | Pick components. The firewall core (enforcer, pf tables, feeds, your lists) is always in. |
+| `--without=LIST` | Leave components out. Left-out services are hidden and never started. |
+| `--cpu=generic\|v2\|v3\|native` | Code generation. `generic` (default) runs on any amd64 CPU. |
+| `--with-ndpi` | Build Active DPI against nDPI (adds the ndpi dependency). |
+| `--variant=NAME` | Suffix for the output files, e.g. `lite`. |
+
+The package records its choices in `/usr/local/share/karamazov/build.json`.
+

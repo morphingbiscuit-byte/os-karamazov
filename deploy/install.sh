@@ -5,6 +5,7 @@
 #   fetch -o /tmp/karamazov-install.sh https://raw.githubusercontent.com/morphingbiscuit-byte/os-karamazov/main/deploy/install.sh
 #   sh /tmp/karamazov-install.sh                 # latest release
 #   sh /tmp/karamazov-install.sh --version 1.0.0 # a specific release
+#   sh /tmp/karamazov-install.sh --lite          # smaller package: no Active DPI or file scanning
 #   sh /tmp/karamazov-install.sh --file /tmp/os-karamazov-1.0.0.tar.gz   # a local build (SHA256SUMS beside it)
 #
 # The plugin is installed DISABLED. Enable it under Services > Karamazov NGFW once interfaces
@@ -16,11 +17,14 @@ VERSION=""
 TARBALL=""
 INSTALL_DEPS=1
 WORKDIR=""
+VARIANT_SUFFIX=""
 
 usage() {
   cat <<USAGE
-Usage: sh install.sh [--version X.Y.Z] [--file PATH] [--no-deps] [--help]
+Usage: sh install.sh [--version X.Y.Z] [--lite] [--file PATH] [--no-deps] [--help]
   --version X.Y.Z  Install this release instead of the latest one.
+  --lite           Install the lite package: firewall core, feeds, your lists and behaviour
+                   checks, without Active DPI and file scanning (fewer dependencies).
   --file PATH      Install a local os-karamazov tarball; SHA256SUMS must sit next to it.
   --no-deps        Do not run pkg install for dependencies.
 USAGE
@@ -35,6 +39,7 @@ while [ $# -gt 0 ]; do
     --version) [ $# -ge 2 ] || { usage >&2; exit 2; }; VERSION="$2"; shift 2 ;;
     --file) [ $# -ge 2 ] || { usage >&2; exit 2; }; TARBALL="$2"; shift 2 ;;
     --no-deps) INSTALL_DEPS=0; shift ;;
+    --lite) VARIANT_SUFFIX="-lite"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -63,10 +68,11 @@ if [ -z "${TARBALL}" ]; then
     [ -n "${VERSION}" ] || die "no release found for ${REPO}."
   fi
   BASE="https://github.com/${REPO}/releases/download/v${VERSION}"
-  note "Downloading os-karamazov ${VERSION}"
-  fetch -q -o "${WORKDIR}/os-karamazov-${VERSION}.tar.gz" "${BASE}/os-karamazov-${VERSION}.tar.gz"
+  PKG_FILE="os-karamazov-${VERSION}${VARIANT_SUFFIX}.tar.gz"
+  note "Downloading ${PKG_FILE}"
+  fetch -q -o "${WORKDIR}/${PKG_FILE}" "${BASE}/${PKG_FILE}"
   fetch -q -o "${WORKDIR}/SHA256SUMS" "${BASE}/SHA256SUMS"
-  TARBALL="${WORKDIR}/os-karamazov-${VERSION}.tar.gz"
+  TARBALL="${WORKDIR}/${PKG_FILE}"
   SUMS="${WORKDIR}/SHA256SUMS"
 else
   [ -f "${TARBALL}" ] || die "file not found: ${TARBALL}"
@@ -88,7 +94,12 @@ fi
 if [ "${INSTALL_DEPS}" -eq 1 ]; then
   note "Installing dependencies"
   pkg install -y suricata py313-sqlite3 || die "required packages suricata and py313-sqlite3 could not be installed."
-  for opt in ndpi clamav py313-yara; do
+  # The lite package has no Active DPI or file scanning, so it needs none of the optional packages.
+  case "$(basename "${TARBALL}")" in
+    *-lite.tar.gz) OPTIONAL_PKGS="" ;;
+    *) OPTIONAL_PKGS="ndpi clamav py313-yara" ;;
+  esac
+  for opt in ${OPTIONAL_PKGS}; do
     pkg install -y "${opt}" >/dev/null 2>&1 || warn "optional package ${opt} is not available; the matching feature stays off."
   done
 fi
