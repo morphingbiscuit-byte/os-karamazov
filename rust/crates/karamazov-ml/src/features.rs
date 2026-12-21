@@ -94,8 +94,8 @@ impl FlowRecord {
     /// Neutral stand-ins for unmeasured fields follow the Python default vector, so a flow with
     /// little telemetry scores as ordinary instead of unusual.
     pub fn features(&self, n: &Norms) -> [f32; NUM_FEATURES] {
-        let pkts = (self.pkts_out + self.pkts_in) as f32;
-        let bytes = (self.bytes_out + self.bytes_in) as f32;
+        let pkts = self.pkts_out as f32 + self.pkts_in as f32;
+        let bytes = self.bytes_out as f32 + self.bytes_in as f32;
         let secs = (self.duration_ms.max(1)) as f32 / 1000.0;
         [
             ratio(pkts / secs, n.pkts_per_sec),
@@ -125,6 +125,20 @@ impl FlowRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn huge_counters_saturate_instead_of_wrapping() {
+        let r = FlowRecord {
+            pkts_out: u64::MAX,
+            pkts_in: 1,
+            bytes_out: u64::MAX,
+            bytes_in: 1,
+            ..FlowRecord::default()
+        };
+        let f = r.features(&Norms::default());
+        assert!(f.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert_eq!(f[0], 1.0);
+    }
 
     #[test]
     fn empty_record_is_neutral_and_in_range() {

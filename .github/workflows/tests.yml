@@ -130,13 +130,19 @@ jobs:
           persist-credentials: false
 
       - name: Test mips (big endian) and mipsel under QEMU in a Debian 11 container
-        # Ubuntu runners no longer package MIPS cross compilers, Debian 11 still does, from the archive because it is end of life.
+        # Ubuntu runners no longer package MIPS cross compilers, Debian 11 still does, from the archive
+        # because it is end of life. The image is pinned by digest, rustup-init by checksum and the
+        # nightly by date, so the job only changes when this file does. Move the nightly date forward
+        # on purpose, from a run that passed.
         run: |
-          docker run --rm -v "$PWD:/src" -w /src/rust debian:bullseye bash -euxo pipefail -c '
+          docker run --rm -v "$PWD:/src" -w /src/rust debian:bullseye@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9 bash -euxo pipefail -c '
             sed -i "s|deb.debian.org|archive.debian.org|; /security.debian.org/d; /-updates/d" /etc/apt/sources.list
             apt-get -o Acquire::Check-Valid-Until=false update
             apt-get install -y curl ca-certificates gcc gcc-mips-linux-gnu gcc-mipsel-linux-gnu qemu-user
-            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly -c rust-src
+            curl -sSfo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+            echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  /tmp/rustup-init" | sha256sum -c -
+            chmod +x /tmp/rustup-init
+            /tmp/rustup-init -y --profile minimal --default-toolchain nightly-2026-12-20 -c rust-src
             . "$HOME/.cargo/env"
             # The workspace release profile aborts on panic, which cannot be mixed with a rebuilt test std.
             export CARGO_PROFILE_RELEASE_PANIC=unwind
@@ -145,6 +151,23 @@ jobs:
               env_name=$(echo "$target" | tr "a-z-" "A-Z_")
               export "CARGO_TARGET_${env_name}_LINKER=${triple}-gcc"
               export "CARGO_TARGET_${env_name}_RUNNER=${qemu}"
-              QEMU_LD_PREFIX=/usr/${triple} cargo test --release -Zbuild-std=std,panic_unwind \
+              QEMU_LD_PREFIX=/usr/${triple} cargo test --locked --release -Zbuild-std=std,panic_unwind \
                 --target "$target" -p karamazov-ml --lib --test golden
             done'
+
+  rust-deny:
+    # Advisories, yanked crates, licences and sources, from rust/deny.toml.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: cargo-deny check
+        # v2.1.5, pinned to a full commit.
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa
+        with:
+          manifest-path: rust/Cargo.toml
+          command: check

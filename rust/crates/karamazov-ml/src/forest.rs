@@ -356,11 +356,12 @@ pub struct StreamingIForest {
 impl StreamingIForest {
     pub fn new(window: usize, n_trees: usize, subsample: usize, depth: usize, seed: u64) -> Self {
         let subsample = subsample.clamp(4, 256);
+        let window = window.clamp(subsample * 2, 65_536);
         StreamingIForest {
             trees: Vec::new(),
             buf: Vec::with_capacity(window),
             scratch: Vec::with_capacity(subsample),
-            window: window.max(subsample * 2),
+            window,
             n_trees: n_trees.clamp(1, 64),
             subsample,
             depth: depth.clamp(1, 12),
@@ -466,6 +467,11 @@ impl OTree {
             };
             let thr = lo + rng.unit() * (hi - lo);
             let (l, r): (Vec<Vec16>, Vec<Vec16>) = pts.into_iter().partition(|p| p[f] <= thr);
+            if l.is_empty() || r.is_empty() {
+                // A threshold that rounds onto an edge would only add an empty leaf.
+                self.nodes[i].pts = l.into_iter().chain(r).collect();
+                return;
+            }
             let (li, ri) = (self.nodes.len() as u32, self.nodes.len() as u32 + 1);
             let leaf = |p: Vec<Vec16>| ONode {
                 feat: -1,
@@ -637,7 +643,11 @@ impl DiscIForest {
                 counts[i] += 1;
             }
             if d >= self.depth {
-                return d as f64;
+                return if learn {
+                    d as f64
+                } else {
+                    d as f64 + c_factor(t.reference[i] as f64)
+                };
             }
             if !learn {
                 let mass = t.reference[i];
@@ -707,6 +717,12 @@ impl StreamDetector for DiscIForest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streaming_window_is_capped() {
+        let d = StreamingIForest::new(usize::MAX, 8, 64, 8, 1);
+        assert!(d.window <= 65_536);
+    }
 
     fn normal(r: &mut Rng) -> Vec16 {
         std::array::from_fn(|i| (0.2 + 0.02 * i as f32 + 0.05 * r.bell()).clamp(0.0, 1.0))

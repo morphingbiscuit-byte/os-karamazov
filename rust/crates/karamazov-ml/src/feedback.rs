@@ -57,10 +57,38 @@ pub struct Feedback {
 
 impl Feedback {
     pub fn new(cfg: FeedbackConfig) -> Self {
+        // A non-finite value would make `f32::clamp` panic later, so each one gets a safe default.
+        let floor = if cfg.floor.is_finite() {
+            cfg.floor.clamp(0.0, 1.0)
+        } else {
+            0.60
+        };
+        let ceiling = if cfg.ceiling.is_finite() {
+            cfg.ceiling.clamp(floor, 1.0)
+        } else {
+            1.0
+        };
+        let step = if cfg.step.is_finite() {
+            cfg.step.clamp(0.0, 0.05)
+        } else {
+            0.01
+        };
+        let hard_alert = if cfg.hard_alert.is_finite() {
+            cfg.hard_alert.clamp(floor, ceiling)
+        } else {
+            ceiling
+        };
+        let initial_cutoff = if cfg.initial_cutoff.is_finite() {
+            cfg.initial_cutoff
+        } else {
+            ceiling
+        };
         let cfg = FeedbackConfig {
-            floor: cfg.floor.clamp(0.0, 1.0),
-            ceiling: cfg.ceiling.clamp(cfg.floor.clamp(0.0, 1.0), 1.0),
-            step: cfg.step.clamp(0.0, 0.05),
+            floor,
+            ceiling,
+            step,
+            hard_alert,
+            initial_cutoff,
             ring: cfg.ring.max(1),
             suppress_slots: cfg.suppress_slots.max(1),
             ..cfg
@@ -131,6 +159,22 @@ impl Feedback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_config_values_do_not_panic() {
+        let nan = f32::NAN;
+        let mut f = Feedback::new(FeedbackConfig {
+            floor: nan,
+            ceiling: nan,
+            step: nan,
+            hard_alert: nan,
+            initial_cutoff: nan,
+            ..FeedbackConfig::default()
+        });
+        f.record(b"a", 0.9, Label::FalsePositive);
+        f.record(b"a", 0.9, Label::Confirmed);
+        assert!(f.cutoff().is_finite());
+    }
 
     #[test]
     fn cutoff_moves_in_small_steps_and_stays_in_bounds() {

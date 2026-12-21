@@ -24,9 +24,10 @@ list of what was not verified.
 
 ## What did not change
 
-- The default backend is still Python. Set `KARAMAZOV_ML_BACKEND=rust` (or `auto`) to try the Rust
-  scorer. If the library is missing, has a different ABI version or rejects the model, the Python
-  scorer is used and nothing stops.
+- The default backend is still Python. `KARAMAZOV_ML_BACKEND=rust` (or `auto`) affects only
+  `detectors.load_karamazovml_iforest_scorer`, which the daemon does not call yet: it scores through
+  `live_model.py`, so the variable changes nothing in a running daemon. If the library is missing,
+  has a different ABI version or rejects the model, the Python scorer is used and a warning is logged.
 - The Python loader always verifies the model file first, whichever backend scores it.
 - No daemon, enforcer, plugin or package was rewritten. The C scorer remains in place.
 - Model files, configuration, modes and packaging are unchanged.

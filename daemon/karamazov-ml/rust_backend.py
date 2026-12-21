@@ -35,11 +35,20 @@ def _library_names() -> list[str]:
 def _candidate_paths() -> list[Path]:
     explicit = os.environ.get(ENV_LIB)
     if explicit:
-        return [Path(explicit)]
+        # A relative name would be resolved against the working directory or the loader search path.
+        return [Path(explicit)] if Path(explicit).is_absolute() else []
     here = Path(__file__).resolve().parent
     dirs = [here, here / "lib", Path("/usr/lib"), Path("/usr/local/lib"),
             _REPO_RUST_TARGET / "release"]
     return [d / n for d in dirs for n in _library_names()]
+
+
+def _trusted(p: Path) -> bool:
+    """On POSIX, refuse a library that a group or other user can write, or that a stranger owns."""
+    if sys.platform.startswith("win"):
+        return True
+    st = p.stat()
+    return not st.st_mode & 0o022 and st.st_uid in (0, os.geteuid())
 
 
 _lib_cache: tuple[bool, ctypes.CDLL | None] = (False, None)
@@ -54,6 +63,9 @@ def load_library(path: str | os.PathLike[str] | None = None) -> ctypes.CDLL | No
     lib = None
     for p in paths:
         if not p.is_file():
+            continue
+        if path is None and not _trusted(p):
+            _log.warning("ignoring %s: writable by others or owned by another user", p)
             continue
         try:
             cand = ctypes.CDLL(str(p))

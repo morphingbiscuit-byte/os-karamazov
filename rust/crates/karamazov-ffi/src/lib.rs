@@ -2,12 +2,15 @@
 //!
 //! Contract: handles are opaque and owned by the caller until `karamazov_rs_model_free`. A null
 //! handle or null pointer argument never crashes; scorers return a negative value on misuse so
-//! callers can tell it from a valid score in [0, 1]. Nothing here panics across the boundary
-//! (the release profile aborts, and these functions do not allocate on the scoring path).
+//! callers can tell it from a valid score in [0, 1]. A panic never unwinds across the boundary: the
+//! release profile aborts, and the entry points that can reach model code also catch unwinds, so a
+//! build with `panic = "unwind"` returns an error value instead of undefined behaviour.
 
+use karamazov_ml::model::MAX_FILE_BYTES;
 use karamazov_ml::{Model, NUM_FEATURES};
 use std::ffi::{c_char, CStr};
 use std::os::raw::c_int;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::slice;
 
 pub const ABI_VERSION: u32 = 1;
@@ -26,13 +29,15 @@ pub extern "C" fn karamazov_rs_abi_version() -> u32 {
 /// `buf` must point to `len` readable bytes (or be null with `len == 0`).
 #[no_mangle]
 pub unsafe extern "C" fn karamazov_rs_model_load_buffer(buf: *const u8, len: usize) -> *mut KaramazovRsModel {
-    if buf.is_null() {
+    // A model file is at most MAX_FILE_BYTES, and a larger length would also risk an invalid slice.
+    if buf.is_null() || len > MAX_FILE_BYTES {
         return std::ptr::null_mut();
     }
     let bytes = slice::from_raw_parts(buf, len);
-    match Model::from_bytes(bytes) {
-        Ok(m) => Box::into_raw(Box::new(KaramazovRsModel(m))),
-        Err(_) => std::ptr::null_mut(),
+    let loaded = catch_unwind(AssertUnwindSafe(|| Model::from_bytes(bytes)));
+    match loaded {
+        Ok(Ok(m)) => Box::into_raw(Box::new(KaramazovRsModel(m))),
+        _ => std::ptr::null_mut(),
     }
 }
 
@@ -48,9 +53,10 @@ pub unsafe extern "C" fn karamazov_rs_model_load_file(path: *const c_char) -> *m
     let Ok(p) = CStr::from_ptr(path).to_str() else {
         return std::ptr::null_mut();
     };
-    match Model::from_file(p) {
-        Ok(m) => Box::into_raw(Box::new(KaramazovRsModel(m))),
-        Err(_) => std::ptr::null_mut(),
+    let loaded = catch_unwind(AssertUnwindSafe(|| Model::from_file(p)));
+    match loaded {
+        Ok(Ok(m)) => Box::into_raw(Box::new(KaramazovRsModel(m))),
+        _ => std::ptr::null_mut(),
     }
 }
 
@@ -70,7 +76,11 @@ pub unsafe extern "C" fn karamazov_rs_model_free(m: *mut KaramazovRsModel) {
 #[no_mangle]
 pub unsafe extern "C" fn karamazov_rs_score_iforest(m: *const KaramazovRsModel, features: *const f32) -> f32 {
     match (m.as_ref(), features.is_null()) {
-        (Some(h), false) => h.0.score_iforest(&*(features as *const [f32; NUM_FEATURES])),
+        (Some(h), false) => {
+            // Copy the features out: the caller's array need not be 4-byte aligned.
+            let x = std::ptr::read_unaligned(features as *const [f32; NUM_FEATURES]);
+            catch_unwind(AssertUnwindSafe(|| h.0.score_iforest(&x))).unwrap_or(-1.0)
+        }
         _ => -1.0,
     }
 }
@@ -82,7 +92,11 @@ pub unsafe extern "C" fn karamazov_rs_score_iforest(m: *const KaramazovRsModel, 
 #[no_mangle]
 pub unsafe extern "C" fn karamazov_rs_score_gbdt(m: *const KaramazovRsModel, features: *const f32) -> f32 {
     match (m.as_ref(), features.is_null()) {
-        (Some(h), false) => h.0.score_gbdt(&*(features as *const [f32; NUM_FEATURES])),
+        (Some(h), false) => {
+            // Copy the features out: the caller's array need not be 4-byte aligned.
+            let x = std::ptr::read_unaligned(features as *const [f32; NUM_FEATURES]);
+            catch_unwind(AssertUnwindSafe(|| h.0.score_gbdt(&x))).unwrap_or(-1.0)
+        }
         _ => -1.0,
     }
 }

@@ -92,6 +92,14 @@ class TestRustBackend(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rust.score_iforest(vectors[0][0])
 
+    def test_loader_returns_the_rust_scorer_when_the_library_is_built(self) -> None:
+        if rust_backend.load_library() is None:
+            self.assertIsNone(rust_backend.RustModel.from_file(GOLDEN / "factory.karamazovml"))
+            return
+        with patch.dict(os.environ, {rust_backend.ENV_BACKEND: "rust"}):
+            scorer = load_karamazovml_iforest_scorer(str(GOLDEN / "factory.karamazovml"))
+        self.assertEqual(scorer.__name__, "rust_scorer")
+
     def test_rust_rejects_a_corrupt_model_when_the_library_is_built(self) -> None:
         lib = rust_backend.load_library()
         if lib is None:

@@ -57,7 +57,7 @@ failed loads return null, and scorers return `-1.0` for null arguments.
 
 | Check | Result |
 |-------|--------|
-| `cargo test --workspace` | 12 tests pass (4 FFI, 4 unit, 4 golden) |
+| `cargo test --workspace` | 41 tests pass (4 FFI, 32 unit, 1 comparison, 4 golden) |
 | Golden score parity against the Python trainer's scorers | 1002 vectors over three models (factory default, 1 tree, 64 trees at maximum depth): worst error 0 ulps. The test tolerance is 4 ulps. |
 | Boundary inputs | Values exactly at each sampled split threshold and one float32 step either side, plus NaN, infinities, signed zero, `f32::MAX` and subnormals |
 | Rejection set | 27 tampered variants of the maximum-size model, each required to fail with one specific error. The generator also checks that the Python verifier rejects every one. |
@@ -77,7 +77,7 @@ bounded in memory.
 
 | Module | Purpose |
 |--------|---------|
-| `features.rs` | `FlowRecord` to the 16 model features. Every output is clamped to a finite value in `[0, 1]`. Missing inputs map to the same neutral defaults as the Python default vector. |
+| `features.rs` | `FlowRecord` to the 16 model features. Every output is clamped to a finite value in `[0, 1]`. Missing optional inputs and the average packet size use neutral values like the Python default vector. An empty record still scores 0 for packet rate, SYN, RST/FIN, port novelty and unique ports and addresses, where Python uses small non-zero defaults. |
 | `sketch.rs` | Count-Min sketch (never undercounts) and an 8-bit HyperLogLog. |
 | `drift.rs` | EWMA mean and variance per feature, and a one-sided Page-Hinkley test. |
 | `forest.rs` | `StreamDetector` trait and four detectors: `Aif` (primary), `OnlineIForest`, `DiscIForest`, `StreamingIForest`. |
@@ -123,7 +123,7 @@ traffic still has to be made.
 
 ### Tests added
 
-`cargo test --workspace --locked`: 32 tests pass (4 FFI, 23 unit, 1 comparison, 4 golden). The
+`cargo test --workspace --locked`: 41 tests pass (4 FFI, 32 unit, 1 comparison, 4 golden). The
 unit tests cover bounded memory over 24 000 updates for every detector, non-finite input, planted
 anomaly separation, drift detection, feedback bounds, controller hysteresis and per-tier memory
 ceilings. `tests/test_rust_backend.py` adds 5 Python tests: default backend, fallback when the
@@ -182,6 +182,44 @@ Limits of these results:
   profile sets `panic = "abort"`.
 - The OpenWrt LuCI and `karamazov-dpid` package jobs were still queued when this was written. They build the
   existing C and Lua packages and do not build the Rust crates.
+
+## Audit results
+
+Two read-only audits ran on this branch: one of the Rust crates, the FFI and the Python bridge, and
+one of the CI pipeline and supply chain. A fuzz run of 20,000 mutated model files, each resealed
+with a valid SHA-256, produced no panic and no out-of-range score.
+
+Fixed on this branch:
+
+- `FlowRecord::features` no longer wraps on huge packet or byte counters, and `Feedback::new`
+  tolerates non-finite settings and clamps `hard_alert`. `StreamingIForest` caps its window, the
+  discretized forest scores a maximum-depth leaf like the other detectors, and the online forest
+  skips a split that would leave one side empty. Each has a regression test.
+- The FFI rejects a buffer longer than the 2 MiB model limit, copies the features so alignment does
+  not matter, and catches unwinds in the load and score entry points.
+- The Python bridge accepts only an absolute `KARAMAZOV_ML_RS_LIB` and, on POSIX, ignores a library
+  that others can write or that another user owns. Fallbacks to the Python scorer now log a warning.
+- The `rust-mips` job pins its container image by digest, `rustup-init` by checksum and the nightly
+  by date, and builds with `--locked`.
+- Added `.github/dependabot.yml`, `.github/workflows/codeql.yml` (Python, JavaScript and C/C++
+  without a build), `rust/deny.toml` with a `rust-deny` job, and a release gate that refuses a tag
+  whose commit is not on `main`. The release workflow now attests build provenance for the tarballs
+  and OpenWrt packages.
+
+Not fixed or not verified:
+
+- The new CodeQL, `rust-deny` and attestation steps have not run yet; their first runs on this pull
+  request are the check.
+- The Python loader verifies a model and the Rust loader then reads the file again, so a file swapped
+  between the two reads could pair different models. Passing the verified bytes to the buffer loader
+  would close it.
+- `rust_backend.py` is not packaged by `build_pkg.sh` or the OpenWrt Makefile, and the daemon does not
+  call the bridge, so the Rust scorer is not reachable in a packaged install.
+- The static checks in `tests/test_static_validation.py` for `shell=True` and `innerHTML` do not
+  cover `daemon/` or `rust/tools`.
+- Miri and `cargo-fuzz` were not run.
+- Repository settings need the owner: private vulnerability reporting is off, the only ruleset has an
+  empty include list and an unsuitable name, `main` has no required checks, and tags are unprotected.
 
 ## Decisions
 

@@ -22,7 +22,8 @@ KaramazovRsModel *karamazov_rs_model_load_file(const char *path);
 void karamazov_rs_model_free(KaramazovRsModel *m);
 
 /* Scores are in [0, 1]. Both return -1.0f if an argument is NULL.
- * features points to KARAMAZOV_RS_NUM_FEATURES floats. */
+ * features points to KARAMAZOV_RS_NUM_FEATURES floats; any alignment is accepted. A buffer longer than
+ * 2 MiB is rejected by karamazov_rs_model_load_buffer. */
 float karamazov_rs_score_iforest(const KaramazovRsModel *m, const float *features);
 float karamazov_rs_score_gbdt(const KaramazovRsModel *m, const float *features);
 

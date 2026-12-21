@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 import hashlib
 import ipaddress
+import logging
 import math
 import re
 import statistics
@@ -417,6 +418,8 @@ class Finding:
 
 ML_UNCALIBRATED_CUTOFF = 0.78
 
+_rust_log = logging.getLogger("karamazov.ml.rust")
+
 
 def load_karamazovml_iforest_scorer(model_path: str) -> Callable[[Sequence[float]], float]:
     """Load a verified .karamazovml file and return an iForest flow scoring callback."""
@@ -436,14 +439,22 @@ def load_karamazovml_iforest_scorer(model_path: str) -> Callable[[Sequence[float
             return python_scorer
         rust_model = RustModel.from_file(model_path)
     except Exception:
+        _rust_log.warning("Rust backend requested but could not start; using the Python scorer", exc_info=True)
         return python_scorer
     if rust_model is None:
+        _rust_log.warning("Rust backend requested but the library or model was not usable; using the Python scorer")
         return python_scorer
 
+    warned = False
+
     def rust_scorer(features_16: Sequence[float]) -> float:
+        nonlocal warned
         try:
             return rust_model.score_iforest(features_16)
         except Exception:
+            if not warned:
+                warned = True
+                _rust_log.warning("Rust scorer failed; using the Python scorer", exc_info=True)
             return python_scorer(features_16)
 
     return rust_scorer
