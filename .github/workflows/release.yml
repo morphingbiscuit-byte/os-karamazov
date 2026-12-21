@@ -36,12 +36,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - name: Check the tag is a version
         id: version
@@ -65,6 +68,14 @@ jobs:
           fi
           echo "version=${TAG#v}" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Release only commits that are on main
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" FETCH_HEAD; then
+            echo "${GITHUB_SHA} is not on main. Tag a commit that is on main." >&2
+            exit 1
+          fi
 
       - name: Refuse to rebuild a release from a different commit
         env:
@@ -131,6 +142,14 @@ jobs:
             [ "$(ls "openwrt-${line}"_*_karamazov-dpid* | wc -l)" -ge 1 ]
           done
           sha256sum -- * > ../SHA256SUMS-openwrt
+
+      - name: Attest build provenance
+        # v4.2.2, pinned to a full commit. Lets a downloader prove which workflow built a file.
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: |
+            dist/os-karamazov-*.tar.gz
+            dist/openwrt/*
 
       - name: Publish release
         env:

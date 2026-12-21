@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = ["crates/karamazov-ml", "crates/karamazov-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "BSD-2-Clause"
+repository = "https://github.com/morphingbiscuit-byte/os-karamazov"
+
+# Baseline codegen only: no target-cpu=native anywhere. Architecture-tuned builds are separate artifacts.
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

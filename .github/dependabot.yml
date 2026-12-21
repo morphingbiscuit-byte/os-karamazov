@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keeps the full-commit action pins from going stale. Each update arrives as a pull request
+  # that shows the new commit and the tag it belongs to.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: cargo
+    directory: /rust
+    schedule:
+      interval: weekly
