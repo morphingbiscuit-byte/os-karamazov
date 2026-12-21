@@ -423,7 +423,30 @@ def load_karamazovml_iforest_scorer(model_path: str) -> Callable[[Sequence[float
     from train_karamazov_ml import load_and_verify_karamazovml, score_iforest
 
     model = load_and_verify_karamazovml(model_path)
-    return lambda features_16: score_iforest(model, features_16)
+
+    def python_scorer(features_16: Sequence[float]) -> float:
+        return score_iforest(model, features_16)
+
+    # The Python loader above always verifies the file first. The Rust scorer is opt-in
+    # (KARAMAZOV_ML_BACKEND=rust|auto) and any failure keeps the Python scorer.
+    try:
+        from rust_backend import RustModel, requested_backend
+
+        if requested_backend() == "python":
+            return python_scorer
+        rust_model = RustModel.from_file(model_path)
+    except Exception:
+        return python_scorer
+    if rust_model is None:
+        return python_scorer
+
+    def rust_scorer(features_16: Sequence[float]) -> float:
+        try:
+            return rust_model.score_iforest(features_16)
+        except Exception:
+            return python_scorer(features_16)
+
+    return rust_scorer
 
 
 class HeuristicDetectors:
