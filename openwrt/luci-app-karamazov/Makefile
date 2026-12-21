@@ -10,11 +10,11 @@ LUCI_DESCRIPTION:=Overview of findings, blocks and self-learning state, and a se
 LUCI_DEPENDS:=+luci-base +karamazov
 LUCI_PKGARCH:=all
 
-PKG_VERSION:=1.2.0
+PKG_VERSION:=1.3.0
 PKG_RELEASE:=1
 PKG_LICENSE:=BSD-2-Clause
 # luci.mk takes the maintainer from LUCI_MAINTAINER and leaves the release number out of
-# LuCI package versions (luci-app-karamazov_1.2.0_all.ipk).
+# LuCI package versions (luci-app-karamazov_1.3.0_all.ipk).
 LUCI_MAINTAINER:=os-karamazov <226322058+morphingbiscuit-byte@users.noreply.github.com>
 
 include $(TOPDIR)/feeds/luci/luci.mk
