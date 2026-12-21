@@ -1,0 +1,13 @@
+[package]
+name = "karamazov-ml"
+description = "Karamazov .karamazovml v1 reader, verifier and scorer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Zero runtime dependencies: SHA-256 is in-tree and tested against NIST vectors.
+[dependencies]
+
+[dev-dependencies]
