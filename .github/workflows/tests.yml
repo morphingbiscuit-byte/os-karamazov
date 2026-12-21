@@ -143,6 +143,6 @@ jobs:
               env_name=$(echo "$target" | tr "a-z-" "A-Z_")
               export "CARGO_TARGET_${env_name}_LINKER=${triple}-gcc"
               export "CARGO_TARGET_${env_name}_RUNNER=${qemu}"
-              QEMU_LD_PREFIX=/usr/${triple} cargo test --release -Zbuild-std=std,panic_abort \
+              QEMU_LD_PREFIX=/usr/${triple} cargo test --release -Zbuild-std=std,panic_unwind \
                 --target "$target" -p karamazov-ml --lib --test golden
             done'
