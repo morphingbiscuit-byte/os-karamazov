@@ -52,3 +52,97 @@ jobs:
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo test --workspace --locked
+
+  rust-msrv:
+    # rust-version in rust/Cargo.toml says 1.70, so build and test with exactly that toolchain.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Test with Rust 1.70
+        working-directory: rust
+        run: |
+          rustup toolchain install 1.70 --profile minimal
+          cargo +1.70 test --workspace --locked
+
+  rust-emulated:
+    # Runs the golden-vector tests on other CPUs under QEMU user mode. These are glibc targets, not
+    # the musl targets OpenWrt uses, so they check endianness, word size and alignment, not libc.
+    # powerpc is the 32-bit big-endian stand-in for OpenWrt's mips_24kc.
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            gcc: gcc-aarch64-linux-gnu
+            linker: aarch64-linux-gnu-gcc
+            qemu: qemu-aarch64
+            prefix: /usr/aarch64-linux-gnu
+          - target: armv7-unknown-linux-gnueabihf
+            gcc: gcc-arm-linux-gnueabihf
+            linker: arm-linux-gnueabihf-gcc
+            qemu: qemu-arm
+            prefix: /usr/arm-linux-gnueabihf
+          - target: powerpc-unknown-linux-gnu
+            gcc: gcc-powerpc-linux-gnu
+            linker: powerpc-linux-gnu-gcc
+            qemu: qemu-ppc
+            prefix: /usr/powerpc-linux-gnu
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU and the cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user ${{ matrix.gcc }}
+          rustup target add ${{ matrix.target }}
+
+      - name: Test under QEMU
+        working-directory: rust
+        env:
+          RUSTFLAGS: -C linker=${{ matrix.linker }}
+          QEMU_LD_PREFIX: ${{ matrix.prefix }}
+        run: |
+          target_env=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
+          export "CARGO_TARGET_${target_env}_RUNNER=${{ matrix.qemu }}"
+          cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ffi --lib
+          cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ml --lib --test golden
+
+  rust-mips:
+    # Tier 3 targets need nightly and a rebuilt standard library, so this job is informational:
+    # it is allowed to fail and must not be read as a passing gate.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU and the cross linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user gcc-mips-linux-gnu gcc-mipsel-linux-gnu
+          rustup toolchain install nightly --profile minimal --component rust-src
+
+      - name: Test mips (big endian) and mipsel under QEMU
+        working-directory: rust
+        run: |
+          for pair in mips-unknown-linux-gnu:mips-linux-gnu:qemu-mips:mips mipsel-unknown-linux-gnu:mipsel-linux-gnu:qemu-mipsel:mipsel; do
+            IFS=: read -r target triple qemu _ <<< "$pair"
+            env_name=$(echo "$target" | tr 'a-z-' 'A-Z_')
+            export "CARGO_TARGET_${env_name}_LINKER=${triple}-gcc"
+            export "CARGO_TARGET_${env_name}_RUNNER=${qemu}"
+            QEMU_LD_PREFIX=/usr/${triple} cargo +nightly test --release -Zbuild-std=std,panic_abort \
+              --target "$target" -p karamazov-ml --lib --test golden
+          done
