@@ -10,7 +10,7 @@ golden.txt is line based so the Rust tests need no parser dependency:
 
     model <file>
     vec <16 feature float32 bit patterns> <iforest score bits> <gbdt score bits>
-    reject <name> <model file> <reseal 0|1> <offset:hexbytes,...>
+    reject <name> <model file> <reseal 0|1> <offset:hexbytes,...> <sha256 hex written at 48..80, or ->
 
 Floats are carried as hex IEEE-754 bit patterns, so NaN, infinities and -0.0 round trip exactly.
 """
@@ -211,7 +211,8 @@ def main() -> int:
         else:
             raise SystemExit(f"python accepted reject case {name}")
         enc = ",".join(f"{o}:{d.hex()}" for o, d in patches)
-        lines.append(f"reject {name} max.karamazovml {int(do_reseal)} {enc}")
+        digest = tampered[48:80].hex() if do_reseal else "-"
+        lines.append(f"reject {name} max.karamazovml {int(do_reseal)} {enc} {digest}")
     (OUT / "golden.txt").write_text("\n".join(lines) + "\n", encoding="ascii")
     print(f"wrote {len(lines)} lines; models: " + ", ".join(f"{k}={len(v)}B" for k, v in models.items()))
     return 0

@@ -24,7 +24,7 @@ workspace lives in `rust/` and is additive.
 |-------|-------|--------|
 | 0 | Baseline, platform feasibility, fixtures | Partly done. Baseline and golden fixtures recorded. Cross-target feasibility is untested (see below). |
 | 1 | Rust workspace and compatibility layer | Done for `karamazov-ml` and `karamazov-ffi`. No existing component is switched over yet. |
-| 2 | Port current ML (`.karamazovml` v1 reader, verifier, scorer) | Done and verified against the Python reference. C parity is pending CI. |
+| 2 | Port current ML (`.karamazovml` v1 reader, verifier, scorer) | Done and verified against the Python reference and the existing C implementation. |
 | 3 to 10 | Telemetry, adaptive trees, baselines, graph sketch, feedback learning, component migration, resource control, release material | Not started. |
 
 ## Phase 2 detail
@@ -53,7 +53,8 @@ failed loads return null, and scorers return `-1.0` for null arguments.
 | `cargo test --workspace` | 12 tests pass (4 FFI, 4 unit, 4 golden) |
 | Golden score parity against the Python trainer's scorers | 1002 vectors over three models (factory default, 1 tree, 64 trees at maximum depth): worst error 0 ulps. The test tolerance is 4 ulps. |
 | Boundary inputs | Values exactly at each sampled split threshold and one float32 step either side, plus NaN, infinities, signed zero, `f32::MAX` and subnormals |
-| Rejection set | 26 tampered variants of the maximum-size model, each required to fail with one specific error. The generator also checks that the Python verifier rejects every one. |
+| Rejection set | 27 tampered variants of the maximum-size model, each required to fail with one specific error. The generator also checks that the Python verifier rejects every one. |
+| C parity (`rust/tools/c_parity.c`) | `daemon/karamazov-ml/karamazov_ml.c` built with gcc 15.2 (MinGW, `-Wall -Wextra`, no warnings) scores the same 1002 vectors at 0 ulps and rejects all 27 tampered models. Run on Windows only; the CI step also runs it under clang with ASan and UBSan, which has not happened yet. |
 | Size limits | Truncated, extended, empty and over-2-MiB buffers; missing file |
 | `cargo clippy --workspace --all-targets -D warnings` | Clean |
 | `cargo fmt --all -- --check` | Clean (`rust/rustfmt.toml`, width 110) |
@@ -66,10 +67,7 @@ are stored as hexadecimal bit patterns so NaN and infinities survive the round t
 
 These items are open and must not be read as passing.
 
-1. **C versus Rust parity.** No C compiler exists on the development host, so the existing C
-   scorer was not run against the golden vectors. Rust agrees with Python, and Python is the
-   reference the existing C suite is tested against, but direct C parity is unproven. A clang
-   harness that scores `golden.txt` with `karamazov_ml.c` should be added and run in CI.
+1. ~~C versus Rust parity.~~ Resolved, see the C parity row above.
 2. **Other targets.** Only `x86_64-pc-windows-msvc` was built. FreeBSD 15 amd64 (OPNsense) and the
    OpenWrt architecture matrix (for example `mipsel`, `mips`, `armv7`, `aarch64`, `x86_64`) have not
    been attempted. Tier 2 or 3 status of the musl and FreeBSD targets, and whether the OpenWrt SDK
@@ -96,7 +94,7 @@ These items are open and must not be read as passing.
 
 ## Next steps
 
-1. Add the clang C-parity harness and run it in CI.
+1. Confirm the C-parity CI step passes under clang with sanitizers.
 2. Install cross targets and record real feasibility for FreeBSD and each OpenWrt architecture.
 3. Load the Rust library from `model_manager.py` behind a feature flag, with the Python scorer as
    fallback, and compare outputs in the test suite.

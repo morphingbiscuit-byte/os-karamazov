@@ -1003,30 +1003,30 @@ vec 3e581bf5 3f3f48b6 3e1c9170 3f5c2ffd 3f40e8cb 3f41a45c 3f36e7d4 3e046ac0 3ddb
 vec 3f3ef45e 3cd7bc67 3f1f540b 3ed1c61e 3eb23eb3 3f6410de 3f750123 3f68c834 3f65c0bc 3e6d030c 3f1a531b 3f73ebf4 3f04df35 3f0a46ac 3e4c6882 3f49053a 3f75241a 3f7f00cd
 vec 3eca0f57 3f1f74b8 3f2a8137 3f0828e9 3e8e2a8c 3de912c7 3e9a5fd9 3f750122 3ecc37c4 3f0e37ae 3f125b0d 3e04dd61 3f71b718 3f2b850d 3f10b697 3d9db3d9 3f7502f0 3b7f3348
 vec 3f38a045 3d98e868 3f1e6e31 3d3d2d12 3de37626 3e6a7c58 3ed14ded 3f5e504b 3d960fa4 3f09fa5a 3f750124 3f70ff7d 3e02cceb 3f385a50 3e8f4a6e 3ec1beb4 3f744cdb 3f7f00cd
-reject flip_payload_bit_no_reseal max.karamazovml 0 89:55
-reject flip_header_bit_no_reseal max.karamazovml 0 32:00008041
-reject bad_magic max.karamazovml 1 0:58474d4c
-reject version_2 max.karamazovml 1 4:02000000
-reject flags_1 max.karamazovml 1 8:01000000
-reject features_17 max.karamazovml 1 12:11000000
-reject iforest_trees_0 max.karamazovml 1 16:00000000
-reject iforest_trees_65 max.karamazovml 1 16:41000000
-reject iforest_nodes_510 max.karamazovml 1 20:fe010000
-reject gbdt_trees_0 max.karamazovml 1 24:00000000
-reject gbdt_nodes_64 max.karamazovml 1 28:40000000
-reject c_norm_zero max.karamazovml 1 32:00000000
-reject c_norm_nan max.karamazovml 1 32:0000c07f
-reject base_score_inf max.karamazovml 1 36:0000807f
-reject payload_size_plus_16 max.karamazovml 1 40:10f8080000000000
-reject reserved_nonzero max.karamazovml 1 102:0100
-reject threshold_nan max.karamazovml 1 88:0000c07f
-reject leaf_value_inf max.karamazovml 1 523372:0000807f
-reject iforest_negative_leaf max.karamazovml 1 108:000080bf
-reject feature_16 max.karamazovml 1 80:1000
-reject feature_minus_2 max.karamazovml 1 80:feff
-reject left_out_of_range max.karamazovml 1 82:ff01
-reject left_negative max.karamazovml 1 82:fdff
-reject child_self_loop max.karamazovml 1 82:0000
-reject children_equal max.karamazovml 1 84:0200
-reject cycle_to_root max.karamazovml 1 114:0000
-reject gbdt_leaf_with_children max.karamazovml 1 523362:0100
+reject flip_payload_bit_no_reseal max.karamazovml 0 89:55 -
+reject flip_header_bit_no_reseal max.karamazovml 0 32:00008041 -
+reject bad_magic max.karamazovml 1 0:58474d4c 94d8ebb87a9efc7f0833c519910596c1953bbaa946bb632e3e883623caab0cab
+reject version_2 max.karamazovml 1 4:02000000 ca359be967b98749f259b787292f7fd834cb4a12adf922c80560722199df0953
+reject flags_1 max.karamazovml 1 8:01000000 75a461e5b62b1547b82e1d158776c87171d94e406e84b2fed0949dbd4034b193
+reject features_17 max.karamazovml 1 12:11000000 4e36c9671bfe1b1a6cd2504605322ca551035b50a83ec67d4f9a2e4632022649
+reject iforest_trees_0 max.karamazovml 1 16:00000000 23d2654c5d49b19b4956f77bd913943ada70654f32739caaa680e7e2e746811c
+reject iforest_trees_65 max.karamazovml 1 16:41000000 baf9f342fed6587e3ab8495197106735805ad25cca489b03ea79177f74ff123a
+reject iforest_nodes_510 max.karamazovml 1 20:fe010000 3f1935e1932098f873c80bd795ad2bd6bd0cf8972f1b02cd42a81e1bae82de1b
+reject gbdt_trees_0 max.karamazovml 1 24:00000000 532d7b2b6614345efe928d9e133ef5aa037211653425753e1529e239d6b6485d
+reject gbdt_nodes_64 max.karamazovml 1 28:40000000 f67f286ad66510fb6ff8ef180aab8847232faec5b47a1d5c986f1ca0507f044f
+reject c_norm_zero max.karamazovml 1 32:00000000 562df6ef11cbaf97667f115c29800834af781bfc8e72e1a3ddccce6b7e66e7d7
+reject c_norm_nan max.karamazovml 1 32:0000c07f f53bdd37ede4262fb596da51266614d31a92b496a869f706862487c4b5d98005
+reject base_score_inf max.karamazovml 1 36:0000807f 6b15401cecb0d06bcceb731524296318bcc2f2f86a950ff5cdf6e36bca4fcfff
+reject payload_size_plus_16 max.karamazovml 1 40:10f8080000000000 99ac8acacf4f87f029381aa9be51e2ce1bda23d0cc42a82d96c67d5ffed50a44
+reject reserved_nonzero max.karamazovml 1 102:0100 4d2a3e4914a0d2da2f52adc30571374bf15d82e1aee45a0c18b075c340720dff
+reject threshold_nan max.karamazovml 1 88:0000c07f 9faff4fb6a229579281a34523fd5baa3af851c58e8687f243843c5545966900f
+reject leaf_value_inf max.karamazovml 1 523372:0000807f c13f0e9253e2c65b6427a4e62f83c27858074b0522689b646be54a53fc3a7d62
+reject iforest_negative_leaf max.karamazovml 1 108:000080bf 10741a7b598f41b8e6faf1e627c5cbe25d06b55c50aff99ece41881131fea45c
+reject feature_16 max.karamazovml 1 80:1000 55eb92694099e9e19c670ed09e8841c65c6e2a2aff2dfd9446a92e91e2339d5c
+reject feature_minus_2 max.karamazovml 1 80:feff 9ba4a240bea7c764c9df9f764c580d4cb184a8ba7db6c8b1f22f161843151325
+reject left_out_of_range max.karamazovml 1 82:ff01 dbbb4034e72ffa17c38b640ee9b56017fea740d781dac0859fc9ea3e3ef5e286
+reject left_negative max.karamazovml 1 82:fdff 0035c94ad48176a1e1060ca3a22fe6f3c601e97618c246b318959f0899e45d88
+reject child_self_loop max.karamazovml 1 82:0000 279bb8a91b2c2b87628a2eaf1513991750dff919fcb20674a31af32216729048
+reject children_equal max.karamazovml 1 84:0200 189ad98705f5241137cb950b20a99d2ba7fa4bd714630d69f9fefd3dc108af27
+reject cycle_to_root max.karamazovml 1 114:0000 0e955cda688c0a38cbaa7151b4377d75d32f5ad4f0fc8214368f94e6f61f8e23
+reject gbdt_leaf_with_children max.karamazovml 1 523362:0100 6c99360a0d35ff95ac101227a72f404cc8061e0af964dff5392fca258767ff56
