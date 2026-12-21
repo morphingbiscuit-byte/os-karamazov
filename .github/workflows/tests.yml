@@ -129,20 +129,19 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install QEMU and the cross linker
+      - name: Test mips (big endian) and mipsel under QEMU in a Debian 11 container
+        # Ubuntu runners no longer package MIPS cross compilers, Debian 11 still does.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user gcc-mips-linux-gnu gcc-mipsel-linux-gnu
-          rustup toolchain install nightly --profile minimal --component rust-src
-
-      - name: Test mips (big endian) and mipsel under QEMU
-        working-directory: rust
-        run: |
-          for pair in mips-unknown-linux-gnu:mips-linux-gnu:qemu-mips:mips mipsel-unknown-linux-gnu:mipsel-linux-gnu:qemu-mipsel:mipsel; do
-            IFS=: read -r target triple qemu _ <<< "$pair"
-            env_name=$(echo "$target" | tr 'a-z-' 'A-Z_')
-            export "CARGO_TARGET_${env_name}_LINKER=${triple}-gcc"
-            export "CARGO_TARGET_${env_name}_RUNNER=${qemu}"
-            QEMU_LD_PREFIX=/usr/${triple} cargo +nightly test --release -Zbuild-std=std,panic_abort \
-              --target "$target" -p karamazov-ml --lib --test golden
-          done
+          docker run --rm -v "$PWD:/src" -w /src/rust debian:bullseye bash -euxo pipefail -c '
+            apt-get update
+            apt-get install -y curl ca-certificates gcc gcc-mips-linux-gnu gcc-mipsel-linux-gnu qemu-user
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly -c rust-src
+            . "$HOME/.cargo/env"
+            for pair in mips-unknown-linux-gnu:mips-linux-gnu:qemu-mips mipsel-unknown-linux-gnu:mipsel-linux-gnu:qemu-mipsel; do
+              IFS=: read -r target triple qemu <<< "$pair"
+              env_name=$(echo "$target" | tr "a-z-" "A-Z_")
+              export "CARGO_TARGET_${env_name}_LINKER=${triple}-gcc"
+              export "CARGO_TARGET_${env_name}_RUNNER=${qemu}"
+              QEMU_LD_PREFIX=/usr/${triple} cargo test --release -Zbuild-std=std,panic_abort \
+                --target "$target" -p karamazov-ml --lib --test golden
+            done'
