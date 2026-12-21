@@ -138,6 +138,8 @@ jobs:
             apt-get install -y curl ca-certificates gcc gcc-mips-linux-gnu gcc-mipsel-linux-gnu qemu-user
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly -c rust-src
             . "$HOME/.cargo/env"
+            # The workspace release profile aborts on panic, which cannot be mixed with a rebuilt test std.
+            export CARGO_PROFILE_RELEASE_PANIC=unwind
             for pair in mips-unknown-linux-gnu:mips-linux-gnu:qemu-mips mipsel-unknown-linux-gnu:mipsel-linux-gnu:qemu-mipsel; do
               IFS=: read -r target triple qemu <<< "$pair"
               env_name=$(echo "$target" | tr "a-z-" "A-Z_")
