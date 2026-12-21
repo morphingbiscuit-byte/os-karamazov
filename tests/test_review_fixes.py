@@ -290,7 +290,7 @@ class TestC1C2WorkflowIsPinnedAndStrict(unittest.TestCase):
                 if ref.startswith("./.github/workflows/"):
                     self.assertTrue((REPO_ROOT / ref).is_file(), f"{name}: missing local workflow {ref}")
                     continue
-                self.assertRegex(ref, r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$", f"{name}: unpinned action {ref}")
+                self.assertRegex(ref, r"^[\w.-]+/[\w.-]+(?:/[\w.-]+)*@[0-9a-f]{40}$", f"{name}: unpinned action {ref}")
         self.assertTrue(seen)
 
     def test_checkout_does_not_persist_credentials(self) -> None:
