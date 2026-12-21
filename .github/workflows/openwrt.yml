@@ -68,7 +68,7 @@ jobs:
 
       - name: Upload packages
         # v4.6.2, pinned to a full commit.
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: openwrt-noarch-${{ matrix.release }}
           path: out/
@@ -126,7 +126,7 @@ jobs:
 
       - name: Upload package
         # v4.6.2, pinned to a full commit.
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: openwrt-dpid-${{ matrix.release }}-${{ matrix.arch }}
           path: out/
