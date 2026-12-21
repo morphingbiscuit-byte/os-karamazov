@@ -68,10 +68,13 @@ are stored as hexadecimal bit patterns so NaN and infinities survive the round t
 These items are open and must not be read as passing.
 
 1. ~~C versus Rust parity.~~ Resolved, see the C parity row above.
-2. **Other targets.** Only `x86_64-pc-windows-msvc` was built. FreeBSD 15 amd64 (OPNsense) and the
-   OpenWrt architecture matrix (for example `mipsel`, `mips`, `armv7`, `aarch64`, `x86_64`) have not
-   been attempted. Tier 2 or 3 status of the musl and FreeBSD targets, and whether the OpenWrt SDK
-   can drive them, are unconfirmed. The legacy C backend therefore stays the default everywhere.
+2. **Other targets, partly checked.** `karamazov-ml` and the `karamazov-ffi` staticlib compile in release mode for
+   `x86_64-unknown-freebsd` (OPNsense), `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+   `armv7-unknown-linux-musleabihf` and `i686-unknown-linux-musl` (OpenWrt families). That proves the code is
+   portable, not that it runs: nothing was linked or executed on those targets, and the OpenWrt SDK was not
+   used. `mips` and `mipsel` are tier 3 and need a nightly toolchain with `-Zbuild-std`; they were not
+   attempted. The legacy C backend stays the default everywhere until the Rust path is run on real targets.
+   On this host a Chocolatey `rustc` shadows rustup on PATH, so cross builds need `~/.cargo/bin` first.
 3. **Minimum Rust version.** 1.70 is declared but was not tested with a 1.70 toolchain.
 4. **Appliances.** No OPNsense or OpenWrt device, VM or SDK container was available. No packaging
    (`.pkg`, `.ipk`, `.apk`) was built or installed, and no forwarding-path latency was measured.
@@ -95,7 +98,7 @@ These items are open and must not be read as passing.
 ## Next steps
 
 1. Confirm the C-parity CI step passes under clang with sanitizers.
-2. Install cross targets and record real feasibility for FreeBSD and each OpenWrt architecture.
+2. Run the cross-built library under QEMU user mode (CI) and attempt `mips`/`mipsel` with nightly.
 3. Load the Rust library from `model_manager.py` behind a feature flag, with the Python scorer as
    fallback, and compare outputs in the test suite.
 4. Begin phase 3 (unified telemetry) and phase 4 (adaptive Isolation Forest with the alternatives
