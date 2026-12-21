@@ -130,10 +130,11 @@ jobs:
           persist-credentials: false
 
       - name: Test mips (big endian) and mipsel under QEMU in a Debian 11 container
-        # Ubuntu runners no longer package MIPS cross compilers, Debian 11 still does.
+        # Ubuntu runners no longer package MIPS cross compilers, Debian 11 still does, from the archive because it is end of life.
         run: |
           docker run --rm -v "$PWD:/src" -w /src/rust debian:bullseye bash -euxo pipefail -c '
-            apt-get update
+            sed -i "s|deb.debian.org|archive.debian.org|; /security.debian.org/d; /-updates/d" /etc/apt/sources.list
+            apt-get -o Acquire::Check-Valid-Until=false update
             apt-get install -y curl ca-certificates gcc gcc-mips-linux-gnu gcc-mipsel-linux-gnu qemu-user
             curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain nightly -c rust-src
             . "$HOME/.cargo/env"
