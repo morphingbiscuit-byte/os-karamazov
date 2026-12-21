@@ -12,7 +12,7 @@ completion: each item below names the evidence behind it.
 | Baseline commit | `2f15b122b7c76cd822956d4b470f01f001164449` (`main`, "README figure: plain technical flowchart (#4)") |
 | Working branch | `feat/rust-migration` |
 | Rust toolchain used | stable 1.93.0, host `x86_64-pc-windows-msvc` |
-| Minimum supported Rust | 1.70 (declared in `rust/Cargo.toml`; not yet built with that exact toolchain) |
+| Minimum supported Rust | 1.70 (declared in `rust/Cargo.toml`; the `rust-msrv` CI job tests the workspace with exactly that toolchain and passes) |
 | Python | 3.13.3 |
 
 Nothing in the existing C, Python, PHP or packaging code was modified in this stage. The Rust
@@ -61,7 +61,7 @@ failed loads return null, and scorers return `-1.0` for null arguments.
 | Golden score parity against the Python trainer's scorers | 1002 vectors over three models (factory default, 1 tree, 64 trees at maximum depth): worst error 0 ulps. The test tolerance is 4 ulps. |
 | Boundary inputs | Values exactly at each sampled split threshold and one float32 step either side, plus NaN, infinities, signed zero, `f32::MAX` and subnormals |
 | Rejection set | 27 tampered variants of the maximum-size model, each required to fail with one specific error. The generator also checks that the Python verifier rejects every one. |
-| C parity (`rust/tools/c_parity.c`) | `daemon/karamazov-ml/karamazov_ml.c` built with gcc 15.2 (MinGW, `-Wall -Wextra`, no warnings) scores the same 1002 vectors at 0 ulps and rejects all 27 tampered models. Run on Windows only; the CI step also runs it under clang with ASan and UBSan, which has not happened yet. |
+| C parity (`rust/tools/c_parity.c`) | `daemon/karamazov-ml/karamazov_ml.c` built with gcc 15.2 (MinGW, `-Wall -Wextra`, no warnings) scores the same 1002 vectors at 0 ulps and rejects all 27 tampered models. Run on Windows, and the CI step runs it under clang with ASan and UBSan on Ubuntu, where it passes. |
 | Size limits | Truncated, extended, empty and over-2-MiB buffers; missing file |
 | `cargo clippy --workspace --all-targets -D warnings` | Clean |
 | `cargo fmt --all -- --check` | Clean (`rust/rustfmt.toml`, width 110) |
@@ -139,11 +139,13 @@ These items are open and must not be read as passing.
 2. **Other targets, partly checked.** `karamazov-ml` and the `karamazov-ffi` staticlib compile in release mode for
    `x86_64-unknown-freebsd` (OPNsense), `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
    `armv7-unknown-linux-musleabihf` and `i686-unknown-linux-musl` (OpenWrt families). That proves the code is
-   portable, not that it runs: nothing was linked or executed on those targets, and the OpenWrt SDK was not
-   used. `mips` and `mipsel` are tier 3 and need a nightly toolchain with `-Zbuild-std`; they were not
-   attempted. The legacy C backend stays the default everywhere until the Rust path is run on real targets.
-   On this host a Chocolatey `rustc` shadows rustup on PATH, so cross builds need `~/.cargo/bin` first.
-3. **Minimum Rust version.** 1.70 is declared but was not tested with a 1.70 toolchain.
+   portable, not that it runs on an OpenWrt image: the OpenWrt SDK was not used and no musl binary was run.
+   CI does run the golden-vector tests under QEMU user mode on glibc builds for aarch64, armv7, big-endian
+   powerpc, mips and mipsel (see "CI results"). That checks endianness, word size and alignment, not the musl
+   libc, the OpenWrt toolchain or the real CPUs. The legacy C backend stays the default everywhere until the
+   Rust path is run on real targets. On this host a Chocolatey `rustc` shadows rustup on PATH, so cross builds
+   need `~/.cargo/bin` first.
+3. **Minimum Rust version.** Resolved: the `rust-msrv` CI job builds and tests with Rust 1.70 and passes.
 4. **Appliances.** No OPNsense or OpenWrt device, VM or SDK container was available. No packaging
    (`.pkg`, `.ipk`, `.apk`) was built or installed, and no forwarding-path latency was measured.
 5. **Python integration, partly done.** `detectors.load_karamazovml_iforest_scorer` can use the Rust
@@ -151,8 +153,35 @@ These items are open and must not be read as passing.
    the Python scorer, and the default is Python everywhere. The Rust library was only loaded on Windows.
 6. **Benchmarks, one machine.** The numbers below come from a single Windows desktop in a release build.
    Nothing was measured on an OPNsense or OpenWrt device, and no forwarding-path latency was measured.
-7. **Rust CI job.** The `rust` job added to `.github/workflows/tests.yml` has not run on GitHub.
+7. **Rust CI jobs.** Resolved, see "CI results".
 8. **Existing suites on this host.** `python tests/run_all.py` reports 12 failures and 41 errors on Windows, identical at the baseline commit and with this branch applied, so they are not caused by the migration. They come from missing POSIX tooling and the missing C compiler. Ubuntu CI is the authoritative run. The hygiene check passes.
+
+## CI results
+
+Run on pull request 5 with the workflow in `.github/workflows/tests.yml`. Every job below passed on the
+latest head that finished running.
+
+| Job | What it runs | Result |
+|---|---|---|
+| `tests / tests` | Hygiene, XML, PHP, shell, C11 with ASan and UBSan, JavaScript and Python suites with `--strict`, plus the C scorer against the Rust golden vectors under clang ASan and UBSan | pass |
+| `tests / rust` | `cargo fmt --check`, `clippy -D warnings`, `cargo test --workspace --locked` on stable | pass |
+| `tests / rust-msrv` | `cargo +1.70 test --workspace --locked` | pass |
+| `tests / rust-emulated` aarch64 | ffi and golden tests under `qemu-aarch64`, glibc | pass |
+| `tests / rust-emulated` armv7 | same under `qemu-arm`, hard float, glibc | pass |
+| `tests / rust-emulated` powerpc | same under `qemu-ppc`, 32-bit big endian, glibc | pass |
+| `tests / rust-mips` | 29 unit and 4 golden tests for `mips` (big endian) and `mipsel` under QEMU, nightly with `-Zbuild-std`, in a Debian 11 container | pass |
+
+Limits of these results:
+
+- The QEMU jobs use glibc targets. OpenWrt uses musl, and its `mips_24kc` target is soft float, so a pass
+  here does not prove the OpenWrt build.
+- `rust-mips` depends on a nightly toolchain and on `archive.debian.org`, so it is marked
+  `continue-on-error` and may start failing for reasons unrelated to the code. It needed three fixes to run:
+  Debian 11 as the base image because Ubuntu runners no longer ship mips cross compilers, the Debian archive
+  mirror because Debian 11 is end of life, and the unwinding panic strategy because the workspace release
+  profile sets `panic = "abort"`.
+- The OpenWrt LuCI and `karamazov-dpid` package jobs were still queued when this was written. They build the
+  existing C and Lua packages and do not build the Rust crates.
 
 ## Decisions
 
@@ -177,10 +206,9 @@ These items are open and must not be read as passing.
 
 ## Next steps
 
-1. Push the branch so the `rust` job and the sanitizer C-parity step run on GitHub, and fix what they report.
-2. Run the cross-built library under QEMU user mode and attempt `mips`/`mipsel` with nightly.
-3. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.
-4. Replay recorded traffic through the four detectors and make the primary-detector choice on that.
-5. Write a vector kernel for the iForest scorer if a measurement shows the scalar one is too slow.
-6. Feed `features.rs` from a real collector and call `feedback.rs` from the Web UI.
-7. Test with a Rust 1.70 toolchain.
+1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.
+2. Build the Rust library against musl for the OpenWrt targets and run it under QEMU or on a device.
+3. Replay recorded traffic through the four detectors and make the primary-detector choice on that.
+4. Write a vector kernel for the iForest scorer if a measurement shows the scalar one is too slow.
+5. Feed `features.rs` from a real collector and call `feedback.rs` from the Web UI.
+6. Decide whether `rust-mips` should become a required job once its toolchain dependencies are pinned.

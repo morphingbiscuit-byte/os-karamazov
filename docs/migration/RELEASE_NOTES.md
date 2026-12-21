@@ -36,9 +36,9 @@ list of what was not verified.
 - The detectors were compared on synthetic flows with one seed. The result does not say which one
   is best on real traffic, and the detectors are compact designs, not ports of the published code.
 - No SIMD kernel exists. The CPU probe runs, but the scalar path is always selected.
-- Nothing was run on OPNsense or OpenWrt. Cross builds were compiled for five targets and never
-  linked or executed. Forwarding latency is unmeasured.
-- The GitHub `rust` job and the sanitizer C-parity step have not run yet.
+- Nothing was run on OPNsense or OpenWrt, and no musl build was executed. CI runs the golden-vector tests under
+  QEMU on glibc builds for aarch64, armv7, powerpc, mips and mipsel, and on Rust 1.70. Forwarding latency is
+  unmeasured.
 
 ## Upgrade notes
 
