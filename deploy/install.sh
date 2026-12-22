@@ -112,6 +112,11 @@ note "Installing files"
 ROOT="${WORKDIR}/root"
 mkdir -p "${ROOT}"
 tar -xzf "${TARBALL}" --no-same-owner -C "${ROOT}"
+# Up to 2.0 the engine, the scanner and the ICAP server ran as root. The next start hands over what they wrote.
+if [ -f /usr/local/etc/rc.d/karamazov_heuristics ] && \
+   ! grep -q service-user.sh /usr/local/etc/rc.d/karamazov_heuristics; then
+  rm -f /usr/local/etc/karamazov/.karamazov_*-without-root
+fi
 # Program files are replaced; runtime data (feeds, models, blocklist) is only seeded when absent,
 # so an upgrade keeps the live ban list and the active ML model.
 cp -R "${ROOT}/usr/local/" /usr/local/
@@ -125,13 +130,15 @@ echo "${VERSION:-local}" > /usr/local/share/karamazov/VERSION
 # Root writes in the shared folders too. They belong to root and are sticky, so the service account
 # can add its own files but cannot swap one of root's for a link.
 install -d -m 1770 -o root -g _karamazov /var/run/karamazov /var/db/karamazov /var/db/karamazov/models
-install -d -m 0750 -o root -g _karamazov /var/db/karamazov/feeds /var/db/karamazov/snapshots
-install -d -m 0750 -o _karamazov -g _karamazov /var/spool/karamazov/filestore
-install -d -m 0700 -o _karamazov -g _karamazov /var/db/karamazov/quarantine
+install -d -m 0750 -o root -g _karamazov /usr/local/etc/karamazov /var/db/karamazov/feeds \
+  /var/db/karamazov/custom /var/db/karamazov/snapshots
+install -d -m 0750 -o root -g _karamazov /var/spool/karamazov/filestore
+if mkdir -m 0700 /var/db/karamazov/quarantine 2>/dev/null; then
+  chown -h _karamazov:_karamazov /var/db/karamazov/quarantine
+fi
 [ -e /var/db/karamazov/feeds/karamazov-blocklist.txt ] || touch /var/db/karamazov/feeds/karamazov-blocklist.txt
 chown -h root:_karamazov /var/db/karamazov/feeds/karamazov-blocklist.txt
 chmod 0640 /var/db/karamazov/feeds/karamazov-blocklist.txt
-install -d -m 0750 /var/db/karamazov/custom
 [ -e /var/db/karamazov/custom/blocklist.txt ] || touch /var/db/karamazov/custom/blocklist.txt
 
 note "Registering with OPNsense"

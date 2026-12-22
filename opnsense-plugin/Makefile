@@ -32,6 +32,9 @@ stage:
 		cp "$$rc" "${STAGE_DIR}${LOCALBASE}/etc/rc.d/"; \
 		chmod 0755 "${STAGE_DIR}${LOCALBASE}/etc/rc.d/$$(basename "$$rc")"; \
 	done
+	mkdir -p "${STAGE_DIR}${LOCALBASE}/libexec/karamazov"
+	cp src/libexec/karamazov/service-user.sh "${STAGE_DIR}${LOCALBASE}/libexec/karamazov/service-user.sh"
+	chmod 0644 "${STAGE_DIR}${LOCALBASE}/libexec/karamazov/service-user.sh"
 	cp -R src/opnsense/. "${STAGE_DIR}${LOCALBASE}/opnsense/"
 	find "${STAGE_DIR}${LOCALBASE}/opnsense" -type d -name "__pycache__" -exec rm -rf {} +
 	find "${STAGE_DIR}${LOCALBASE}/opnsense" -type f -name "*.pyc" -delete
@@ -42,7 +45,7 @@ install: stage
 	cp -R "${STAGE_DIR}${LOCALBASE}/." "${DESTDIR}${LOCALBASE}/"
 
 plist:
-	@cd src && find etc opnsense -type f | LC_ALL=C sort | sed 's|^|${LOCALBASE}/|'
+	@cd src && find etc libexec opnsense -type f | LC_ALL=C sort | sed 's|^|${LOCALBASE}/|'
 
 clean:
 	@echo "Use root gmake clean or remove ${STAGE_DIR}"
