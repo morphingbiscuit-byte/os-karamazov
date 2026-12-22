@@ -97,7 +97,8 @@ class Incidents:
         old = self.seen.get(key)
         if old is not None and -CLOCK_SLACK <= f.ts - old.last < REPEAT_SEC:
             self.seen.move_to_end(key)
-            old.blocks = old.blocks or not self._hold(f, target)
+            if not old.blocks and not self._hold(f, target):
+                old.blocks, old.written = True, 0.0  # act on it now, not at the next write
             return self._again(old, f, self._never(f, target) if old.blocks else "needs a second kind of evidence")
 
         group = _group(f, outside)
@@ -133,7 +134,7 @@ class Incidents:
     def restore(self, rows: Iterable[tuple[Any, int, int, str, bool, bool]]) -> None:
         """(finding, row, count, incident, blocks, outside) of the last days, oldest first."""
         for f, row, count, incident, blocks, outside in rows:
-            self.seen.put(finding_key(f), _Seen(f.ts, row, count, f.ts, blocks))
+            self.seen.put(finding_key(f), _Seen(f.ts, row, count, 0.0, blocks))  # the mode may have changed
             if incident:
                 group = _group(f, outside)
                 inc = self.open.get(group)

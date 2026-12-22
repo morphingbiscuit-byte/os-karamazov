@@ -17,6 +17,8 @@
   and the file quarantined.
 - The False alarm button silences one check for one device and one destination, and can be taken back. It is new
   in LuCI and as `karamazov false-alarm` on OpenWrt.
+- Fixed on OpenWrt: a changed mode, zone, threshold or protected network now takes effect when the settings are
+  saved. Before, the running services kept the old settings until they were restarted by hand.
 - New checks: an address that is called again and again and never answers, long contact on a port nothing else
   uses, new remote-administration targets, and connection floods.
 - The device model aims for one alert a day instead of two. The isolation forest is skipped while the device model

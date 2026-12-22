@@ -222,6 +222,18 @@ class TestIncidents(unittest.TestCase):
         self.assertIn("gateway", Incidents(is_protected=lambda ip: ip == BAD).judge(f).hold)
         self.assertTrue(Incidents().judge(finding("threat_intel_domain", "", source="feed")).hold)
 
+    def test_a_repeat_acts_at_once_when_it_is_confirmed_or_after_a_restart(self) -> None:
+        self.i.judge(finding("threat_intel_domain", ""))
+        self.assertFalse(self.i.judge(finding("threat_intel_domain", "", ts=NOW + 1)).write)
+        self.i.judge(finding(ts=NOW + 2))
+        v = self.i.judge(finding("threat_intel_domain", "", ts=NOW + 3))
+        self.assertEqual((v.hold, v.write), ("", True))
+        self.assertFalse(self.i.judge(finding("threat_intel_domain", "", ts=NOW + 4)).write)
+        again = Incidents()
+        again.restore([(finding(ts=NOW + 5), 7, 3, "x", True, False)])
+        v = again.judge(finding(ts=NOW + 6))
+        self.assertEqual((v.row, v.count, v.hold, v.write), (7, 4, "", True))
+
     def test_two_judgements_of_the_same_name_count_once(self) -> None:
         self.i.judge(finding("nrd_nod", ""))
         self.assertTrue(self.i.judge(finding("threat_intel_domain", "")).hold)

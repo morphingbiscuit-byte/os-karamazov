@@ -600,6 +600,8 @@ class TestPackageFiles(unittest.TestCase):
         self.assertIn("USE_PROCD=1", text)
         heur = text.split("procd_open_instance heuristics", 1)[1].split("procd_close_instance", 1)[0]
         self.assertIn('procd_set_param user "$SVC_USER"', heur)
+        # Without this procd keeps the old process when only the settings file changed.
+        self.assertIn('procd_set_param file "$RUN_ETC/heuristics.json" "$RUN_ETC/protected-nets.conf"', heur)
         self.assertIn("SVC_USER=karamazov", text)
         self.assertIn("no_new_privs", text)
         # Stopped or switched off means not blocking: firewall table and DNS list both go.
