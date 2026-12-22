@@ -318,13 +318,13 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - Four lines of work were merged and tested together: less delay, the packet reader in Rust, rules that follow new contacts, and
   generated test cases with the fixes they led to. The first-day checks, the rule of three devices, false alarm marks that
   end and the memory of confirmed attacks came on top.
-- 719 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- 720 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - All figures of `README.md` were measured again on simulated traffic: 65 attacks at home (seeds 11 to 13, 61, 62), 52 slower and quieter
   ones (seeds 61 to 64), 32 in a company of 200 devices (seeds 205, 206) and 31 in 13 months with 60 devices (seeds 301, 302).
   The last run gives 12% and 20% more false notices than 1.5.2.
 - The public recording CTU-13, capture 44, was replayed on 1.5.2 and 2.0.0.
 - A review before the release found six faults, among them that a device with a public address could be blocked in place of its
-  attacker, and a second code audit four more in the web proxy scan, a file rule and the FreeBSD resets. All ten are fixed, with
+  attacker, and a second code audit seven more in the web proxy scan, the file scanner, two sets of rules and the FreeBSD resets. All are fixed, with
   tests in `tests/test_own_addresses.py`, `tests/test_feeds.py`, `tests/test_scan_gaps.py` and `tests/test_rst_helper.c`.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
 
