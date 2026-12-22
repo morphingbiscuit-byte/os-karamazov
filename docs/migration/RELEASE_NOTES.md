@@ -2,6 +2,30 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.1.0
+
+No setting has to be changed for the upgrade.
+
+- **Fewer repeated notices.** What many devices do on the same day (more connections than usual, many unanswered ones) is told for
+  the first three devices and again when the 8th, 16th, 32nd and 64th follows. A regular contact, or a transfer that does not grow,
+  with a neighbouring address of one already told gives no second notice. Everything stays in the list of findings. On the public
+  recording of a university network (CTU-13, 67 hours) the three days gave 80, 98 and 60 notices instead of 71, 219 and 96, and the infected
+  computer was reported at the same hour (31).
+- **Quiet botnets are recognised more often:** slow password guessing, slow port scans, calls for a control server that is gone,
+  direct mail to many servers, new regular calls or very large uploads to a service that is already in use, and a connection back
+  after an unanswered packet from outside. These rules only report. In simulation 90.5% of 600 quiet attacks were reported (73.2%
+  with 2.0.0), and 70.0% of 200 cases from attack families that were not used for tuning (49.0%). Harmless look-alikes were reported
+  more often as well (56.7% instead of 45.0%), mostly a first large upload to a cloud service.
+- **Less processor time and memory.** The behaviour engine executes about 17 to 21% fewer instructions for each connection of a
+  simulated company or office and needs 49 MB instead of 60 MB with 69 devices, 89 MB instead of 116 MB with 211. The packet inspector takes about 0.2 instead of
+  1.2 microseconds for a packet of an unencrypted download. The OpenWrt package no longer needs `python3-decimal`.
+- Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
+- Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
+  Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
+
+Known limits: those of 2.0.0 below. In addition, one device that keeps contacting neighbours of an address it was reported for
+gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
+
 ## New in 2.0.0
 
 This version brings together the work since 1.5.0. The sections for 1.5.1 and 1.5.2 below hold the details of those steps.
