@@ -851,12 +851,12 @@ class TestOffensiveTechniquesAndEvasion(unittest.TestCase):
 
 
 class TestRound2Hardening(unittest.TestCase):
-    """Regression proofs for Round-2 upgrades (PR #15): AI recon, receipts, Zero-MITM, MPM, custom.yar, snapshots, docs."""
+    """Regression proofs for Round-2 upgrades (PR #15): automated recon, receipts, Zero-MITM, MPM, custom.yar, snapshots, docs."""
 
     TEMPLATES_DIR = SRC_ROOT / "opnsense" / "service" / "templates" / "OPNsense" / "Karamazov"
     ACTIONS_CONF = SRC_ROOT / "opnsense" / "service" / "conf" / "actions.d" / "actions_karamazov.conf"
 
-    def test_01_ai_agent_recon_multi_ja4_slow_scan_and_benign_control(self) -> None:
+    def test_01_automated_recon_multi_ja4_slow_scan_and_benign_control(self) -> None:
         from detectors import compute_evidence_hash
 
         det = HeuristicDetectors()
@@ -885,9 +885,9 @@ class TestRound2Hardening(unittest.TestCase):
                     }
                 )
             )
-        ai_multi = [f for f in multi_hits if f.detector == "ai_agent_recon"]
-        self.assertTrue(ai_multi, "Multi-JA4 + 403/404 recon was not detected")
-        finding = ai_multi[-1]
+        multi = [f for f in multi_hits if f.detector == "automated_recon"]
+        self.assertTrue(multi, "Multi-JA4 + 403/404 recon was not detected")
+        finding = multi[-1]
         self.assertEqual(finding.mitre_id, "T1595.002")
         self.assertGreaterEqual(finding.score, 84)
         self.assertTrue(finding.evidence_snippet)
@@ -925,9 +925,9 @@ class TestRound2Hardening(unittest.TestCase):
                     }
                 )
             )
-        ai_slow = [f for f in slow_hits if f.detector == "ai_agent_recon"]
-        self.assertTrue(ai_slow, "Slow/low 25-URI 404 scan over 15m was not detected")
-        self.assertGreaterEqual(ai_slow[-1].score, 78)
+        slow = [f for f in slow_hits if f.detector == "automated_recon"]
+        self.assertTrue(slow, "Slow/low 25-URI 404 scan over 15m was not detected")
+        self.assertGreaterEqual(slow[-1].score, 78)
 
         # Negative control: Benign single-JA4 browser hitting 6 distinct 404s stays clean
         benign_hits = []
@@ -948,7 +948,7 @@ class TestRound2Hardening(unittest.TestCase):
                     }
                 )
             )
-        self.assertFalse([f for f in benign_hits if f.detector == "ai_agent_recon"])
+        self.assertFalse([f for f in benign_hits if f.detector == "automated_recon"])
 
         # Regression: Benign TLS-only flood across >max_tracked_hosts must NOT evict tracked 404 attacker
         det_small = HeuristicDetectors(max_tracked_hosts=16)
@@ -981,7 +981,7 @@ class TestRound2Hardening(unittest.TestCase):
                     "ja4": ja4_stacks[0],
                 }
             )
-        # 25th 404 from attacker must still trigger ai_agent_recon (not evicted by TLS-only flood)
+        # 25th 404 from attacker must still trigger automated_recon (not evicted by TLS-only flood)
         final_hits = det_small.process_event(
             {
                 "ts": 10250.0,
@@ -995,9 +995,9 @@ class TestRound2Hardening(unittest.TestCase):
                 "http_uri": "/secret_24",
             }
         )
-        self.assertTrue(any(f.detector == "ai_agent_recon" for f in final_hits))
+        self.assertTrue(any(f.detector == "automated_recon" for f in final_hits))
         # Verify compact 8-byte URI keys and 64-entry per-host cap
-        uri_map = det_small._ai_agent_4xx_uri_windows[attacker_ip]
+        uri_map = det_small._automated_4xx_uri_windows[attacker_ip]
         self.assertTrue(all(isinstance(k, bytes) and len(k) == 8 for k in uri_map.keys()))
         for extra in range(80):
             det_small.process_event(
@@ -1013,7 +1013,7 @@ class TestRound2Hardening(unittest.TestCase):
                     "http_uri": f"/overflow_{extra}",
                 }
             )
-        self.assertLessEqual(len(det_small._ai_agent_4xx_uri_windows[attacker_ip]), 64)
+        self.assertLessEqual(len(det_small._automated_4xx_uri_windows[attacker_ip]), 64)
 
         # Regression: Lone UTF-16 surrogates in Finding / compute_evidence_hash must never raise UnicodeEncodeError
         from detectors import Finding, sanitize_telemetry_text
@@ -1021,7 +1021,7 @@ class TestRound2Hardening(unittest.TestCase):
         cleaned = sanitize_telemetry_text("bad\udce2text")
         self.assertEqual(cleaned, "badtext")
         surr_finding = Finding(
-            detector="ai_agent_recon\udce2",
+            detector="automated_recon\udce2",
             mitre_id="T1595.002",
             score=80,
             src_ip="172.16.20.99",
@@ -1094,7 +1094,7 @@ class TestRound2Hardening(unittest.TestCase):
             try:
                 finding = Finding(
                     ts=1700000050.0,
-                    detector="ai_agent_recon",
+                    detector="automated_recon",
                     mitre_id="T1595.002",
                     score=86,
                     src_ip="172.16.20.55",
@@ -1104,7 +1104,7 @@ class TestRound2Hardening(unittest.TestCase):
                     vlan_zone="LAB",
                     sni="target.example",
                     ja4="t13d1516h2_8daaf6152771_e5627efa2ab1",
-                    summary="Multi-stack AI recon",
+                    summary="Multi-stack automated recon",
                     evidence_snippet="TA0043/T1595.002 src=172.16.20.55 ja4_5m=3 uris_15m=9",
                 )
                 db.insert_finding(finding, action="ban_short")

@@ -137,7 +137,7 @@ DETECTOR_GROUPS: dict[str, tuple[str, ...]] = {
     "exfil": ("exfil_asymmetry",),
     "doh": ("rogue_doh_dot",),
     "deception": ("deception_canary",),
-    "recon": ("lateral_recon", "ai_agent_recon"),
+    "recon": ("lateral_recon", "automated_recon"),
 }
 # Sensitivity at which a group's scores stay exactly as designed (the Web UI defaults).
 DEFAULT_GROUP_SENSITIVITY: dict[str, int] = {
@@ -553,7 +553,7 @@ class HeuristicDetectors:
             ("port_proto_mismatch", self._detect_port_proto_mismatch),
             ("lateral_recon", self._detect_lateral_recon),
             ("rogue_doh_dot", self._detect_rogue_doh_dot),
-            ("ai_agent_recon", self._detect_ai_agent_recon),
+            ("automated_recon", self._detect_automated_recon),
             ("deception_canary", self._detect_deception_canary),
             ("ml_zeroday_flow", self._detect_ml_fusion),
             ("verdict", self._detect_verdict),
@@ -606,8 +606,8 @@ class HeuristicDetectors:
         self._ja4l_baselines: _BoundedLRU = _BoundedLRU(max_tracked_flows)
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._ai_agent_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._ai_agent_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._automated_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._automated_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
 
     def _extract_fields(self, event: dict[str, Any]) -> dict[str, Any]:
         """Every field the detectors read. Most events are plain connections, so the rest is filled only on demand."""
@@ -1147,8 +1147,8 @@ class HeuristicDetectors:
             },
         )
 
-    def _detect_ai_agent_recon(self, f: dict[str, Any]) -> Finding | None:
-        """Detect autonomous AI pentest agents via multi-JA4 egress switching or slow 403/404 scans."""
+    def _detect_automated_recon(self, f: dict[str, Any]) -> Finding | None:
+        """Detect automated scanning tools via multi-JA4 egress switching or slow 403/404 scans."""
         src_ip = f["src_ip"]
         if not src_ip:
             return None
@@ -1164,17 +1164,17 @@ class HeuristicDetectors:
 
         ja4_map: OrderedDict[str, float] | None
         if ja4:
-            ja4_map = self._ai_agent_ja4_windows.get_or_create(src_ip, OrderedDict)
+            ja4_map = self._automated_ja4_windows.get_or_create(src_ip, OrderedDict)
             ja4_map[ja4] = ts
             ja4_map.move_to_end(ja4)
             while len(ja4_map) > 64:
                 ja4_map.popitem(last=False)
         else:
-            ja4_map = self._ai_agent_ja4_windows.get(src_ip)
+            ja4_map = self._automated_ja4_windows.get(src_ip)
 
         uri_map: OrderedDict[bytes, float] | None
         if is_4xx and norm_uri:
-            uri_map = self._ai_agent_4xx_uri_windows.get_or_create(src_ip, OrderedDict)
+            uri_map = self._automated_4xx_uri_windows.get_or_create(src_ip, OrderedDict)
             uri_key = hashlib.blake2s(
                 norm_uri.encode("utf-8", errors="replace"),
                 digest_size=8,
@@ -1184,7 +1184,7 @@ class HeuristicDetectors:
             while len(uri_map) > 64:
                 uri_map.popitem(last=False)
         else:
-            uri_map = self._ai_agent_4xx_uri_windows.get(src_ip)
+            uri_map = self._automated_4xx_uri_windows.get(src_ip)
 
         # Prune expired entries (5-min JA4 window, 15-min 403/404 URI window)
         if ja4_map is not None:
@@ -1223,10 +1223,10 @@ class HeuristicDetectors:
         )
         return self._mk_finding(
             f,
-            detector="ai_agent_recon",
+            detector="automated_recon",
             mitre_id="T1595.002",
             score=score,
-            summary=f"Autonomous AI agent recon from {src_ip}: {', '.join(reasons)}",
+            summary=f"Automated recon from {src_ip}: {', '.join(reasons)}",
             evidence={
                 "mitre_tactic": "TA0043",
                 "mitre_technique": "T1595.002",

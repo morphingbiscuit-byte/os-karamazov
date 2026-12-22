@@ -20,7 +20,7 @@ CLOCK_SLACK = 3600.0       # events of different sources arrive slightly out of 
 # What a finding is based on. Rules and the model read the same connections, so they agree too easily to
 # confirm each other; the sources in CONFIRMING know something about the address or the file itself.
 SOURCES = {
-    "c2_beacon": "traffic", "lateral_recon": "traffic", "exfil_asymmetry": "traffic", "ai_agent_recon": "traffic",
+    "c2_beacon": "traffic", "lateral_recon": "traffic", "exfil_asymmetry": "traffic", "automated_recon": "traffic",
     "ml_adaptive_device": "traffic", "ml_zeroday_flow": "traffic",
     "threat_intel_domain": "threat list", "nrd_nod": "name", "dga_dns_tunnel": "name", "rogue_doh_dot": "name",
     "ja4_anomaly": "fingerprint", "ech_tls_downgrade": "fingerprint", "port_proto_mismatch": "fingerprint",
