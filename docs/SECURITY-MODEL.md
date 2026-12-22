@@ -91,7 +91,7 @@
 - **Safe `configd` Dispatch:** `actions_karamazov.conf` invokes fixed Python entrypoints without shell metacharacters. API controllers validate every parameter (`PolicyController` enforces `^[A-Za-z0-9_]` YARA checks and `previous`/`factory-default` allowlists; `ThreatsController` validates IP/CIDR and `^[a-f0-9]{64}$` hashes; `SettingsController` masks `vtApiKey`).
 - **Secret & IP Hygiene:** Tracked code, tests and docs contain no credentials or real addresses; examples use RFC 5737/3849 documentation ranges (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`). `tests/hygiene.py` enforces this in CI and can load extra local-only patterns from the gitignored `.hygiene-patterns.local`.
 
-- **Privileges on OPNsense.** `karamazov-dpid` drops to `_karamazov` after it opens the capture. The behaviour engine, the file scanner and the ICAP server still run as root there, unlike the behaviour engine on OpenWrt. A flaw in one of these parsers would therefore have the rights of root. Running them as `_karamazov` needs a test on an appliance first.
+- **Privileges on OPNsense.** `karamazov-dpid` drops to `_karamazov` after it opens the capture. Since 2.1 the behaviour engine, the file scanner and the ICAP server run as `_karamazov` from the start. They can read the settings, the feeds and your lists but not write them, and the feed keys stay with root. The enforcer, the watchdog and the jobs of the web UI still run as root. Known limit: Suricata runs as root and writes its file records into folders that the scanner owns, so a taken-over scanner could redirect such a record through a link.
 
 ## 10. OpenWrt
 

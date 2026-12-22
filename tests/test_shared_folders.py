@@ -31,6 +31,7 @@ import query_db  # noqa: E402
 import train_karamazov_ml as trainer  # noqa: E402
 
 INIT = (WRT / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+SERVICE_USER = SRC / "libexec" / "karamazov" / "service-user.sh"
 SHARED = ("/var/run/karamazov", "/var/db/karamazov", "$STATE/models")
 
 
@@ -115,7 +116,7 @@ class TestModelsStayReadableForTheEngine(unittest.TestCase):
 
 class TestServiceScripts(unittest.TestCase):
     def test_ownership_changes_never_follow_links(self) -> None:
-        files = [p for p in (*WRT.rglob("*"), *(SRC / "etc" / "rc.d").iterdir(), REPO_ROOT / "deploy" / "install.sh")
+        files = [p for p in (*WRT.rglob("*"), *(SRC / "etc" / "rc.d").iterdir(), SERVICE_USER, REPO_ROOT / "deploy" / "install.sh")
                  if p.is_file() and p.suffix != ".py"]
         self.assertGreater(len(files), 8)
         for path in files:
@@ -150,8 +151,38 @@ class TestServiceScripts(unittest.TestCase):
                 self.assertIn("install -d -m 1770 /var/run/karamazov /var/db/karamazov\n", text)
                 self.assertIn("chown -h root:_karamazov /var/run/karamazov /var/db/karamazov\n", text)
                 self.assertNotRegex(text, r"chown -h _karamazov:_karamazov /var/(run|db)/karamazov( |\n)")
-                self.assertIn('[ -L "${pidfile}" ]', text)
+                self.assertIn('    rm -f "${pidfile}"\n    (set -C; : > "${pidfile}") || return 1\n', text)
                 self.assertEqual(subprocess.run(["sh", "-n", str(path)], check=False).returncode, 0)
+
+    def test_a_pidfile_is_never_made_through_a_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target, link, hard = (Path(tmp) / n for n in ("target", "link", "hard"))
+            target.write_text("kept", encoding="utf-8")
+            link.symlink_to(target)
+            os.link(target, hard)
+            for path in (link, hard):
+                run = subprocess.run(["sh", "-c", '(set -C; : > "$1") || exit 1', "sh", str(path)],
+                                     check=False, capture_output=True)
+                self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+
+    def test_opnsense_parsers_do_not_run_as_root(self) -> None:
+        for name in ("karamazov_heuristics", "karamazov_avd", "karamazov_icapd"):
+            text = (SRC / "etc" / "rc.d" / name).read_text(encoding="utf-8")
+            with self.subTest(service=name):
+                self.assertIn(f': ${{{name}_runas:="_karamazov"}}', text)
+                self.assertIn(f'command_args="-f -p ${{pidfile}} -u ${{{name}_runas}} ', text)
+                self.assertNotIn(f"{name}_user", text)  # rc.subr would start daemon(8) as that user
+                self.assertIn("karamazov_service_user ${name} && ", text)
+        self.assertEqual(subprocess.run(["sh", "-n", str(SERVICE_USER)], check=False).returncode, 0)
+
+    def test_nothing_is_handed_over_recursively_or_by_a_hard_link(self) -> None:
+        text = SERVICE_USER.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"ch(own|mod) -h?R")
+        finds = re.findall(r"^\s*find .*$", text, flags=re.M)
+        self.assertEqual(len(finds), 4)
+        for line in finds:
+            self.assertIn("-type f -links 1", line)
 
 
 class TestWebPageText(unittest.TestCase):

@@ -10,15 +10,19 @@ name=karamazov_icapd
 rcvar=karamazov_icapd_enable
 
 load_rc_config $name
+. /usr/local/libexec/karamazov/service-user.sh
 
 : ${karamazov_icapd_enable:="NO"}
 : ${karamazov_icapd_python:="/usr/local/bin/python3"}
 : ${karamazov_icapd_script:="/usr/local/libexec/karamazov/karamazov-avd/icap_server.py"}
+# Never call this ${name}_user: rc.subr would then run daemon(8) itself as this user, and it could not
+# write its pidfile.
+: ${karamazov_icapd_runas:="_karamazov"}
 
 pidfile="/var/run/karamazov/karamazov_icapd.pid"
 procname="${karamazov_icapd_python}"
 command="/usr/sbin/daemon"
-command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_icapd_python} ${karamazov_icapd_script}"
+command_args="-f -p ${pidfile} -u ${karamazov_icapd_runas} -t ${name} -T ${name} ${karamazov_icapd_python} ${karamazov_icapd_script}"
 
 extra_commands="status"
 start_precmd="karamazov_icapd_prestart"
@@ -30,10 +34,11 @@ karamazov_icapd_prestart()
     if pw usershow _karamazov >/dev/null 2>&1; then
         chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
     fi
-    if [ -L "${pidfile}" ]; then
-        rm -f "${pidfile}"
-    fi
-    install -d -m 0700 /var/db/karamazov/quarantine
+    # daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens
+    # an existing one, and in the sticky folder nobody else can replace it.
+    rm -f "${pidfile}"
+    (set -C; : > "${pidfile}") || return 1
+    karamazov_service_user ${name} && karamazov_clamav || return 1
 }
 
 run_rc_command "$1"

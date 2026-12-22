@@ -306,6 +306,10 @@ for rc_file in "${REPO_ROOT}/opnsense-plugin/src/etc/rc.d"/karamazov_*; do
   chmod 0755 "${STAGE_DIR}/usr/local/etc/rc.d/${rc_base}"
 done
 
+cp "${REPO_ROOT}/opnsense-plugin/src/libexec/karamazov/service-user.sh" \
+  "${STAGE_DIR}/usr/local/libexec/karamazov/service-user.sh"
+chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/service-user.sh"
+
 cp -R "${REPO_ROOT}/opnsense-plugin/src/opnsense/." "${STAGE_DIR}/usr/local/opnsense/"
 find "${STAGE_DIR}/usr/local/opnsense" -type d -name "__pycache__" -exec rm -rf {} +
 find "${STAGE_DIR}/usr/local/opnsense" -type f -name "*.pyc" -delete
