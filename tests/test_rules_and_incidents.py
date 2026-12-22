@@ -556,6 +556,38 @@ class TestIncidents(unittest.TestCase):
         self.assertEqual([n for n in range(40, 50) if news(n, NOW + 5 * DAY, "repeated_login", port=80)], [40, 41, 42, 47])
         self.assertEqual(len([n for n in range(50, 60) if news(n, NOW + 9 * DAY, "repeated_login", port=22)]), 10)
 
+    def test_three_noisy_devices_do_not_hide_the_others_for_good(self) -> None:
+        def habit(n: int, hour: float, behaviour: str = "unanswered", dst: str = "", port: int = 0, **ev: object) -> Finding:
+            f = finding("ml_adaptive_device", behaviour, dst=dst, src=f"10.9.0.{n}", ts=NOW + hour * 3600, **ev)
+            f.dst_port = port
+            return f
+
+        told = {}
+        for hour in range(72):
+            for n in (1, 2, 3, *((9,) if hour >= 30 else ())):
+                if self.i.judge(habit(n, hour)).news not in ("", "repeat"):
+                    told.setdefault(n, []).append(hour)
+        self.assertEqual(told, {1: [0], 2: [0], 3: [0], 9: [30]}, "the day of the first three was over")
+        i = Incidents()
+        for n in (1, 2, 3, 9):
+            quiet = i.judge(habit(n, n))
+        self.assertEqual((quiet.news, i.judge(habit(9, 20)).news), ("", "repeat"))
+        again = Incidents()
+        again.restore([(habit(n, n), n, 1, f"i{n}", False, False, "", NOW + n * 3600) for n in (1, 2, 3, 9)])
+        for x in (i, again):
+            self.assertEqual(x.judge(habit(9, 34)).news, "incident", "it goes on after that day")
+            self.assertEqual(x.judge(habit(9, 35)).news, "repeat")
+
+    def test_guessing_a_password_inside_and_calls_to_an_attacker_are_no_habit(self) -> None:
+        def news(n: int, dst: str, port: int = 443) -> str:
+            f = finding("ml_adaptive_device", "repeated_login", dst=dst, src=f"10.9.0.{n}")
+            f.dst_port = port
+            return self.i.judge(f).news
+
+        self.i.use_attacks([finding(dst="198.51.100.1")])
+        self.assertEqual([news(n, "203.0.113.7") for n in (1, 2, 3, 4)], ["incident"] * 3 + [""])
+        self.assertEqual((news(5, "10.9.0.254", 8080), news(6, "198.51.100.1")), ("incident", "incident"))
+
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
                   finding("threat_intel_domain", "", src=NAS, dst="203.0.113.9")):
