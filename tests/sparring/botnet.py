@@ -22,7 +22,8 @@ from flow_rules import FlowRules, Capped  # noqa: E402
 from flow_sim import FlowSim, _flow, _rare_ip  # noqa: E402
 
 DAYS, RATE = 3, 600
-SHARED = ("network", "net_ports", "crossed", "transfers", "told_uploads", "outside", "beacons", "devices")
+SHARED = ("network", "crossed", "transfers", "told_uploads", "reported", "excused", "outside", "beacons", "devices")
+USERS = ("users", "port_users")
 
 
 def _value(v):
@@ -50,6 +51,8 @@ class World:
         self.hosts = [h["ip"] for h in self.sim.hosts]
         self.start = self.rules.last + 60
         self.kept = {name: list(getattr(self.rules, name).items()) for name in SHARED}
+        self.used = {name: [(k, dict(v)) for t in (getattr(self.rules, name).few, getattr(self.rules, name).several)
+                            for k, v in t.items()] for name in USERS}
         self.t, self.last, self.unproven = self.rules.t, self.rules.last, list(self.rules.unproven.items())
 
     def back(self, src):
@@ -60,6 +63,12 @@ class World:
             table = Capped(getattr(r, name).cap)
             table.update(items)
             setattr(r, name, table)
+        for name, items in self.used.items():
+            table = getattr(r, name)
+            table.few.clear()
+            table.several.clear()
+            for k, v in items:
+                table.put(k, dict(v))
         r.unproven.clear()
         r.unproven.update(self.unproven)
         key = r._id(src)

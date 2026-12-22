@@ -98,7 +98,7 @@ Every finding says what happened, how often, and why it was or was not blocked (
 
 - It installs switched off, and the first mode is Monitor, which blocks nothing. That includes the file scanner and the web proxy filter, which only record what they would have refused. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
 - The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
-- Addresses your network has used for more than a day without a report are not blocked automatically, and neither is anything during the first 24 hours of learning.
+- Addresses that three or more of your devices use, the first for more than a day, and none has reported are not blocked automatically, and neither is anything during the first 24 hours of learning.
 - Private addresses are not banned automatically unless you turn on internal isolation.
 - Each feed keeps a last good copy. If a download fails, does not parse, or suddenly shrinks, the last good copy stays in use and the feed list marks it "Last good copy", next to its licence and when it last updated.
 - Bans survive a restart. When the enforcer starts it rebuilds the ban list from what it saved, so no ban outlives its time.
@@ -139,7 +139,7 @@ The fixed rules (regular calls home, large uploads, scans, repeated logins) lear
 <summary><b>What it cannot see</b></summary>
 
 - A device that was already infected during the first 24 hours looks normal to it. What the rules find on that first day is listed in one "start-up" incident, so read that one.
-- A server that a device has used for a day counts as known to the rules, unless they reported it. An attacker who makes one harmless connection and waits a day can use this.
+- A server that three infected devices use counts as known to the rules after a day, unless they reported it. So does what an infected device already did during the first 24 hours.
 - An attacker who changes a device's behaviour slowly enough can stay under the alarm level. Limits on how far the model may drift each week make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
 - Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.

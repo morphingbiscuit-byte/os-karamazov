@@ -1,9 +1,9 @@
 """Behaviour rules that first learn what each device normally talks to.
 
-A (device, destination, port) seen for more than a day is ordinary and no longer judged, and so is a
-destination any device has used for a day when the question is a beacon or an upload. A destination that was
-reported does not become ordinary by getting older. Every table has a cap, so a hostile device can only push
-out its own history.
+An outside address is ordinary, and no longer judged, a day after its first use here, if several devices use it. Age
+alone is no excuse: a hostile device could visit its server once and wait. What a device already did during the
+learning day is not told later. A destination that was reported does not become ordinary by getting older. Every table
+has a cap.
 """
 
 from __future__ import annotations
@@ -49,6 +49,11 @@ UPLOAD_AGAIN, UPLOAD_MEMORY = 2.0, 90 * DAY
 # A destination told for more devices than REPORTED_MAX may become ordinary: it is more likely a new service, and the
 # administrator has heard of it often enough.
 REPORTED_MEMORY, REPORTED_MAX = 30 * DAY, 3
+# So many devices must have used an outside address, or a port, before it is ordinary here. One hostile device controls
+# all of its own history, but not that of the others. A source address that appeared after the learning day counts only
+# when it is a week old, since a hostile device can make up others.
+VOUCHERS, VOUCHER_AGE = 3, 7 * DAY
+LOGINS, LOGINS_SETTLED = 10, 30  # connections to one login service within ten minutes, to a new one and a familiar one
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
 BEACON_MIN, BEACON_SHARE = 5, 0.03
@@ -73,6 +78,28 @@ class Capped(OrderedDict):
         if len(self) > self.cap:
             self.popitem(last=False)
         return value
+
+
+class _Users:
+    """What was used -> {device: first use}. What several devices use has a table of its own, so a single device that
+    meets thousands of addresses, for file sharing or on purpose, cannot push it out."""
+
+    def __init__(self, cap: int) -> None:
+        self.few, self.several = Capped(cap), Capped(cap)
+
+    def get(self, key: Any) -> dict[str, float]:
+        return self.several.get(key) or self.few.get(key) or {}
+
+    def put(self, key: Any, users: dict[str, float]) -> None:
+        if len(users) >= VOUCHERS:
+            self.few.pop(key, None)
+            self.several.put(key, users)
+        else:
+            self.few.put(key, users)
+
+    def rows(self) -> list[list[Any]]:
+        return [[k, *(x for d, v in w.items() for x in (d, round(v)))]
+                for table in (self.few, self.several) for k, w in table.items()]
 
 
 class _Device:
@@ -148,7 +175,10 @@ class FlowRules:
         self.devices: Capped = Capped(max_devices)
         self.unproven: OrderedDict = OrderedDict()  # devices that nothing has answered yet -> last look
         self.network: Capped = Capped(8192)      # (destination, port) -> first seen by any device
-        self.net_ports: Capped = Capped(1024)    # port -> first seen with an answer from outside
+        self.users = _Users(4096)                # outside address -> {device: first answered use}, a few
+        self.port_users = _Users(1024)           # the same for ports
+        self.excused: Capped = Capped(8192)      # (device, (destination, port), behaviour) of the learning day
+        self.vouching_since = -DAY               # or since a state of 1.5 was loaded
         self.crossed: Capped = Capped(512)       # (zone, other zone, administration port) -> first use
         self.transfers: Capped = Capped(256)     # (device, day) -> its largest single upload to a new address
         self.told_uploads: Capped = Capped(512)  # address block -> [first told, last seen, size told, by which device and to where]
@@ -173,10 +203,45 @@ class FlowRules:
         return not self.learning and moved >= max(MOVED_MIN_DEVICES, len(active) / 2)
 
     def known_destination(self, dst: str) -> bool:
-        """True when some device has used this address for more than a day and it was not reported."""
+        """True when several devices use this address, the first for more than a day, and it was not reported."""
         return self._common(self._id(dst))
 
     def _common(self, key: str) -> bool:
+        if not self._aged(key):
+            return False
+        told = self.reported.get(key)  # here: marked as a false alarm, told often enough, or long ago
+        released = told is not None and self.t - told[0] < REPORTED_MEMORY
+        return released or key in self.cleared or self._vouched(self.users.get(key))
+
+    def _vouched(self, users: dict[str, float]) -> bool:
+        if len(users) < VOUCHERS or self.t - min(users.values()) < DAY:
+            return False
+        missing = VOUCHERS
+        for device in users:
+            missing -= self._may_vouch(device)
+            if not missing:
+                return True
+        return False
+
+    def _may_vouch(self, device: str) -> bool:
+        dev = self.devices.get(device)
+        return dev is not None and (dev.born < LEARN_SEC or self.t - dev.born >= VOUCHER_AGE)
+
+    def _used(self, table: _Users, key: Any, device: str) -> None:
+        popular = table.several.get(key)
+        if popular is not None and device in popular:  # by far the most frequent case
+            table.several.move_to_end(key)
+            return
+        users = popular or table.few.get(key) or {}
+        if device not in users:
+            if len(users) >= VOUCHERS + 2 and self._may_vouch(device):  # it takes the place of one that may not
+                users.pop(next((d for d in users if not self._may_vouch(d)), ""), None)
+            if len(users) < VOUCHERS + 2:
+                users[device] = self.t
+        table.put(key, users)
+
+    def _aged(self, key: str) -> bool:
+        """Some device used it a day ago or earlier, and it was not reported."""
         seen = self.network.get(key)
         return seen is not None and self.t - seen >= DAY and not self._reported(key)
 
@@ -322,32 +387,45 @@ class FlowRules:
             first = t
         if not failed:  # an address that never answers is not part of ordinary use
             dev.known.put(key, first)
-        shared = self.network.get(key[0])
-        common = self._common(key[0])
+        me = self._id(src)
         if not failed and not inside:
+            aged = self._aged(key[0])
+            self._used(self.users, key[0], me)
+            if port:
+                self._used(self.port_users, port, me)
+            self.network.put(key[0], min(first, self.network.get(key[0], t)))  # in use, so it is not forgotten
             dev.good.put(port, [ts, self._good(dev, port, ts) + 1])
             dev.answered += 1
-            dev.novel += 0.02 * ((not common) - dev.novel)
-        if t - first >= DAY and (inside or not self._reported(key[0])):
+            dev.novel += 0.02 * ((not aged) - dev.novel)
+        common = not inside and self._common(key[0])
+        settled = t - first >= DAY
+        if settled and (common or inside and port not in AUTH_PORTS):
             return []
         out: list[dict[str, Any]] = []
         here, there = f.get("vlan_zone") or self.zone_of(src), f.get("dst_vlan_zone") or self.zone_of(dst)
         crosses = inside and port in SENSITIVE_PORTS and self._crosses(here, there, port, bool(failed))
-        if not failed and not inside:
-            self.network.put(key[0], t if shared is None else shared)
-            if port:
-                usual = self.net_ports.get(port)
-                self.net_ports.put(port, t if usual is None else usual)
-        say = lambda *a, **kw: out.append(self._found(*a, f=f, **kw))  # noqa: E731
 
-        if crosses:
+        def always_did(behaviour: str) -> bool:
+            old = (me, key, behaviour)
+            if self.learning or settled and t - self.vouching_since < DAY:
+                self.excused.put(old, True)
+            if not settled or old not in self.excused or self._reported(key[0]):
+                return False
+            self.excused.move_to_end(old)
+            return True
+
+        def say(detector: str, mitre: str, score: int, behaviour: str, **kw: Any) -> None:
+            if not always_did(behaviour):
+                out.append(self._found(detector, mitre, score, behaviour, f=f, **kw))
+
+        if crosses and not settled:
             say("lateral_recon", "T1021", 86, "zone_crossing", summary=f"This device reached for port {port} in "
                 f"{there}, which nothing in {here or 'its network'} has used there before",
                 evidence={"zones": f"{here}->{there}"})
 
         # Peer-to-peer programs, calls and games try many high UDP ports of many addresses as a matter of course.
         chatter = f["proto"] == "UDP" and port >= 1024 and not inside
-        if port and failed is not False and not ntp and not chatter:
+        if port and failed is not False and not ntp and not chatter and not settled:
             ports = dev.ports.get(key[0]) or OrderedDict()
             dev.ports.put(key[0], ports)
             hosts = dev.hosts.get(port) or OrderedDict()
@@ -370,9 +448,10 @@ class FlowRules:
         if len(recent) > 64:
             del recent[0]
         if inside:
-            if port in AUTH_PORTS and len(recent) >= 10 and ts - recent[-10] < 600:
+            tries = LOGINS_SETTLED if settled else LOGINS
+            if port in AUTH_PORTS and len(recent) >= tries and ts - recent[-tries] < 600:
                 say("lateral_recon", "T1110", 78, "repeated_login", summary=f"This device opened port {port} of one "
-                    "local address ten times within ten minutes", evidence={"connections": len(recent)})
+                    f"local address {tries} times within ten minutes", evidence={"connections": len(recent)})
             if port in SENSITIVE_PORTS and fresh:
                 n = _distinct(dev.admin, key, ts, LATERAL_WINDOW)
                 if n >= 4:
@@ -396,8 +475,9 @@ class FlowRules:
                     f"{calls[2]} times and never got an answer", evidence={"tries": calls[2]})
         if failed or common or ntp:
             return out
-        if len(recent) >= self.beacon_min and ts - recent[0] > 1800:
-            times = sorted(recent)
+        times = [] if len(recent) < 4 else sorted(recent) if ts - recent[0] < DAY else sorted(
+            x for x in recent if ts - x < DAY)  # what comes once a day is an update or a backup
+        if len(times) >= self.beacon_min and ts - times[0] > 1800:
             gaps = [b - a for a, b in zip(times, times[1:])]
             mid = statistics.median(gaps)
             spread = statistics.median(abs(g - mid) for g in gaps)
@@ -405,11 +485,9 @@ class FlowRules:
                 steady = 1 - spread / mid
                 say("c2_beacon", "T1071", 70 + int(18 * steady), "beacon", summary=f"This device contacts a new "
                     f"address about every {mid:.0f} seconds", evidence={
-                        "callbacks": len(recent), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3)})
-        out += self._upload(dev, f, key[0])
-        port_since = self.net_ports.get(port, t)
-        # A port that came with a reported destination stays unusual there, or the report would end after a day.
-        if port and (t - port_since < DAY or (self._reported(key[0]) and self.network.get(key[0], t) - port_since < DAY)):
+                        "callbacks": len(times), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3)})
+        out += [x for x in self._upload(dev, f, key[0]) if not always_did("upload")]
+        if port and not self._vouched(self.port_users.get(port)):
             open_for = dev.sessions.get(key) or deque(maxlen=32)
             dev.sessions.put(key, open_for)
             open_for.append((ts, f.get("age") or 0, up + down))
@@ -418,12 +496,12 @@ class FlowRules:
             total = sum(x[1] for x in open_for)
             if total >= SESSION_MIN_AGE and sum(x[2] for x in open_for) / total < SESSION_MAX_RATE:
                 say("c2_beacon", "T1496", 60, "lasting_contact", summary=f"This device stays connected to a new "
-                    f"address on port {port}, which nothing else here uses", evidence={
+                    f"address on port {port}, which few others here use", evidence={
                         "minutes_connected": round(total / 60), "connections": len(open_for)})
         # Not when many devices do the same at once: then a service moved, and it should become ordinary.
         if any(x["evidence"]["behaviour"] in ("beacon", "upload", "lasting_contact") and "learning" not in x["evidence"]
                and "widespread" not in x["evidence"] for x in out):
-            self._report(key[0], self._id(src))
+            self._report(key[0], me)
         return out
 
     def _flood(self, f: dict[str, Any]) -> dict[str, Any]:
@@ -450,7 +528,9 @@ class FlowRules:
         while sent[0][0] < slot - 12:
             sent.popleft()
         sent[-1][1:] = sent[-1][1] + up, sent[-1][2] + down, sent[-1][3] + 1
-        total_up, total_down, count = (sum(x[i] for x in sent) for i in (1, 2, 3))
+        total_up = total_down = count = 0
+        for _, a, b, c in sent:
+            total_up, total_down, count = total_up + a, total_down + b, count + c
         if total_up > self.exfil_ratio * total_down and (
                 total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
             ratio = total_up / max(1.0, total_down)
@@ -531,7 +611,11 @@ class FlowRules:
         write(self.state_path, json.dumps({
             "version": STATE_VERSION, "t": round(self.t, 1), "salt": self.salt.hex(),
             "network": [[k, round(v)] for k, v in self.network.items()],
-            "ports": [[k, round(v)] for k, v in self.net_ports.items()],
+            "ports": [[k, min(when)] for k, *w in self.port_users.rows() if (when := w[1::2])],  # for 1.5, after a downgrade
+            "users": self.users.rows(),
+            "port_users": self.port_users.rows(),
+            "excused": [[d, *k, what] for d, k, what in self.excused],
+            "vouching_since": round(self.vouching_since),
             "crossed": [[*k, round(v)] for k, v in self.crossed.items()],
             "uploads": [[k, round(first), round(last), round(size), *who] for k, (first, last, size, who) in self.told_uploads.items()],
             "reported": [[k, round(last), *who] for k, (last, who) in self.reported.items()],
@@ -562,10 +646,15 @@ class FlowRules:
         self._id = lru_cache(maxsize=16384)(self._hash)
         for k, v in st["network"]:
             self.network.put(str(k), when(v))
-        for k, v in st["ports"]:
-            self.net_ports.put(int(k), when(v))
         for zone, a, p, v in st.get("crossed", ()):  # not in the state of 1.5.0
             self.crossed.put((str(zone), str(a), int(p)), when(v))
+        for name, table, kind in (("users", self.users, str), ("port_users", self.port_users, int)):
+            for k, *who in st.get(name, ()):  # not in the state of 1.5
+                table.put(kind(k), {str(d): when(v) for d, v in zip(who[:2 * VOUCHERS + 4:2], who[1::2], strict=False)})
+        for d, a, p, what in st.get("excused", ()):
+            self.excused.put((str(d), (str(a), int(p)), str(what)), True)
+        since = st.get("vouching_since", self.t)
+        self.vouching_since = -DAY if since == -DAY else when(since)
         for k, last, *who in st.get("reported", ()):  # not in the state of 1.5.1
             self.reported.put(str(k), [when(last), [str(x) for x in who[:REPORTED_MAX + 1]]])
         for k, day, v in st.get("transfers", ()):
@@ -584,3 +673,10 @@ class FlowRules:
             if not dev.known:
                 self.unproven[str(k)] = self.t
             self.devices.put(str(k), dev)
+            if "users" not in st:  # made by 1.5; only outside addresses are in network
+                for (a, p), v in dev.known.items():
+                    for table, what in ((self.users, a), (self.port_users, p)) if a in self.network else ():
+                        users = table.get(what)
+                        if str(k) in users or len(users) < VOUCHERS + 2:
+                            users[str(k)] = min(v, users.get(str(k), v))
+                            table.put(what, users)

@@ -28,7 +28,7 @@ from marks import Marks, finding_key  # noqa: E402
 from responder import GraduatedResponder  # noqa: E402
 from zones import ZoneMap  # noqa: E402
 
-PC, NAS, WEB, BAD = "10.9.0.5", "10.9.0.9", "198.51.100.7", "203.0.113.66"
+PC, NAS, TV, WEB, BAD = "10.9.0.5", "10.9.0.9", "10.9.0.11", "198.51.100.7", "203.0.113.66"
 NOW = time.time()
 
 
@@ -42,9 +42,10 @@ def rules(**kw) -> FlowRules:
 
 
 def learned(r: FlowRules, start: float = 1000.0) -> float:
-    """Two ordinary days of one device; returns the time after them."""
+    """Two ordinary days of three devices; returns the time after them."""
     for hour in range(49):
-        r.observe(flow(start + hour * 3600))
+        for src in (NAS, TV, PC):
+            r.observe(flow(start + hour * 3600, src=src))
     return start + 48 * 3600
 
 
@@ -65,7 +66,127 @@ class TestFlowRules(unittest.TestCase):
         self.assertEqual(self.see(*(flow(self.t + i * 300, dst=BAD) for i in range(30))), {"beacon"})
 
     def test_an_address_another_device_uses_is_no_beacon(self) -> None:
-        self.assertEqual(self.see(*(flow(self.t + i * 300, src=NAS) for i in range(30))), set())
+        self.assertEqual(self.see(*(flow(self.t + i * 300, src="10.9.0.12") for i in range(30))), set())
+
+    def wait(self, start: float, hours: int) -> None:
+        """Ordinary traffic: the clock of the rules advances an hour per event at most."""
+        self.assertEqual(self.see(*(flow(start + h * 3600) for h in range(1, hours + 1))), set())
+
+    def visit(self, at: float, *devices: str, dst: str = BAD) -> set[str]:
+        return self.see(*(flow(at, src=d, dst=dst) for d in devices))
+
+    def test_waiting_a_day_after_one_contact_is_no_excuse(self) -> None:
+        self.visit(self.t, PC)
+        self.wait(self.t, 29)
+        later = self.t + 30 * 3600
+        self.assertFalse(self.r.known_destination(BAD))
+        self.assertEqual(self.beacon(later, 3), {"beacon"})
+        big = 8 * 1024 * 1024
+        self.assertIn("upload", self.see(*(flow(later + 9 * 3600 + i, dst=BAD, up=big, down=9000) for i in range(4))))
+
+    def test_a_check_for_updates_once_a_day_is_no_beacon(self) -> None:
+        for day in range(20):
+            self.assertEqual(self.visit(self.t + day * DAY, PC), set())
+            self.wait(self.t + day * DAY, 23)
+
+    def test_two_devices_cannot_vouch_for_an_address_but_three_can(self) -> None:
+        self.visit(self.t, PC, NAS)
+        self.wait(self.t, 29)
+        self.assertEqual(self.beacon(self.t + 30 * 3600, 3), {"beacon"})
+        other = "203.0.113.67"
+        self.visit(self.t + 40 * 3600, PC, NAS, dst=other)
+        self.wait(self.t + 40 * 3600, 20)
+        self.visit(self.t + 60 * 3600, TV, dst=other)
+        self.assertFalse(self.r.known_destination(other))  # nobody has used it for a day yet
+        self.wait(self.t + 60 * 3600, 5)
+        self.assertTrue(self.r.known_destination(other))
+
+    def test_addresses_and_ports_in_use_are_not_forgotten(self) -> None:
+        for i in range(12_000):  # one device meets thousands of others, as file sharing does
+            self.r.observe(flow(self.t + i / 10, dst=f"203.{i // 250}.{i % 250}.7", port=10_000 + i % 6000))
+        self.assertLessEqual(len(self.r.users.few), 4096)
+        self.r.observe(flow(self.t + 1300, src=NAS))
+        self.assertTrue(self.r.known_destination(WEB))
+        self.assertTrue(self.r._vouched(self.r.port_users.get(443)))
+
+    def test_made_up_source_addresses_cannot_vouch(self) -> None:
+        self.visit(self.t, PC, *(f"10.9.0.{i}" for i in range(100, 110)))
+        self.wait(self.t, 29)
+        self.assertEqual(self.beacon(self.t + 30 * 3600, 3), {"beacon"})
+        clean = "203.0.113.67"
+        self.visit(self.t + 40 * 3600, *(f"10.9.0.{i}" for i in range(100, 110)), dst=clean)
+        self.visit(self.t + 40 * 3600, PC, NAS, TV, dst=clean)  # they do not keep the real devices out either
+        self.wait(self.t + 40 * 3600, 25)
+        self.assertTrue(self.r.known_destination(clean))
+
+    def test_a_device_that_joined_later_vouches_after_a_week(self) -> None:
+        new = ("10.9.0.50", "10.9.0.51", "10.9.0.52")
+        self.visit(self.t, *new)
+        for day in range(1, 8):
+            self.assertFalse(self.r.known_destination(BAD), day)
+            self.wait(self.t + (day - 1) * DAY, 24)
+        self.assertTrue(self.r.known_destination(BAD))
+
+    def test_what_a_device_did_on_the_learning_day_is_not_told_later(self) -> None:
+        self.r = rules()
+        self.assertEqual(self.beacon(1000.0, 23), {"beacon"})  # part of the start-up summary
+        self.beacon(1000.0 + 23 * 3600, 2)
+        later = 1000.0 + 50 * 3600
+        self.assertEqual(self.beacon(later, 6), set())
+        self.assertFalse(self.r.known_destination(BAD))  # but a threat list may still block it
+        big = 8 * 1024 * 1024  # and another behaviour is told
+        self.assertIn("upload", self.see(*(flow(later + 9 * 3600 + i, dst=BAD, up=big, down=9000) for i in range(4))))
+
+    def test_guessing_passwords_on_a_familiar_server(self) -> None:
+        self.see(*(flow(self.t + i * 3600, dst=NAS, port=22) for i in range(31)))
+        t = self.t + 31 * 3600
+        self.assertEqual(self.see(*(flow(t + i * 10, dst=NAS, port=22) for i in range(20))), set())
+        self.assertEqual(self.see(*(flow(t + 9000 + i * 10, dst=NAS, port=22) for i in range(40))), {"repeated_login"})
+
+    def test_an_unusual_port_stays_unusual_when_one_device_uses_it(self) -> None:
+        self.see(flow(self.t, dst=BAD, port=3333))
+        self.wait(self.t, 29)
+        t = self.t + 30 * 3600
+        self.assertIn("lasting_contact", self.see(*(
+            flow(t + i * 1800, dst=BAD, port=3333, up=90_000, down=90_000, age=1750) for i in range(1, 6))))
+
+    def test_state_of_1_5_is_taken_over_without_a_burst_of_notices(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            self.r = rules(state_path=path)
+            self.t = learned(self.r)
+            self.visit(self.t, PC)
+            self.wait(self.t, 30)
+            self.r.save(_atomic_write_text)
+            old = json.loads(path.read_text(encoding="utf-8"))
+            for name in ("users", "port_users", "excused", "vouching_since"):
+                del old[name]
+            path.write_text(json.dumps(old), encoding="utf-8")
+            self.r = rules(state_path=path)
+            self.assertTrue(self.r.known_destination(WEB))  # three devices had used it
+            self.assertFalse(self.r.known_destination(BAD))
+            t = self.t + 31 * 3600
+            self.assertEqual(self.beacon(t, 23), set())  # what it did before the update counts as learned
+            self.wait(t + 23 * 3600, 2)
+            self.r.save(_atomic_write_text)
+            self.r = rules(state_path=path)
+            self.assertEqual(self.beacon(t + 25 * 3600, 9), set())
+            big = 8 * 1024 * 1024
+            self.assertIn("upload", self.see(*(flow(t + 40 * 3600 + i, dst=BAD, up=big, down=9000) for i in range(4))))
+
+    def test_vouching_survives_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            self.r = rules(state_path=path)
+            learned(self.r)
+            self.assertTrue(self.r.excused)  # contact every hour is regular
+            self.r.save(_atomic_write_text)
+            again = rules(state_path=path)
+            self.assertEqual(list(again.excused), list(self.r.excused))
+            self.assertEqual(again.users.rows(), self.r.users.rows())
+            self.assertEqual(again.port_users.rows(), self.r.port_users.rows())
+            self.assertEqual(again.vouching_since, self.r.vouching_since)
+            self.assertTrue(again.known_destination(WEB))
 
     def beacon(self, start: float, hours: float, src: str = PC) -> set[str]:
         return self.see(*(flow(start + i * 300, src=src, dst=BAD) for i in range(int(hours * 12))))
@@ -103,7 +224,7 @@ class TestFlowRules(unittest.TestCase):
         self.r = rules()
         self.assertEqual(self.beacon(1000.0, 23), {"beacon"})
         self.beacon(1000.0 + 23 * 3600, 6)
-        self.assertTrue(self.r.known_destination(BAD))
+        self.assertFalse(self.r.reported)
 
     def test_reports_survive_a_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -202,6 +323,20 @@ class TestFlowRules(unittest.TestCase):
                 r.observe(flow(t + 60 + i, src=d, dst=BAD))
         self.assertTrue(r.network_moved)
 
+    def test_one_device_cannot_fake_a_network_change(self) -> None:
+        r = rules()
+        devices = [f"10.9.0.{i}" for i in range(10, 16)]
+        for hour in range(49):
+            for d in devices * 2:
+                r.observe(flow(1000.0 + hour * 3600, src=d))
+        t = 1000.0 + 48 * 3600
+        for i in range(9000):  # more addresses than the table of the whole network holds
+            r.observe(flow(t + i / 10, src=devices[0], dst=f"203.{i // 250}.{i % 250}.7"))
+        for i in range(60):
+            for d in devices[1:]:
+                r.observe(flow(t + 1000 + i, src=d))
+        self.assertFalse(r.network_moved)
+
     def test_a_clock_jump_does_not_end_learning(self) -> None:
         r = rules()
         r.observe(flow(1000.0))
@@ -220,7 +355,9 @@ class TestFlowRules(unittest.TestCase):
             self.assertTrue(rules(state_path=path).known_destination(WEB))
             good = json.loads(path.read_text(encoding="utf-8"))
             for bad in ("", "[]", '{"version":0}', json.dumps({**good, "t": "x"}), json.dumps({**good, "salt": "00"}),
-                        json.dumps({**good, "devices": [["a", 1, [["b", 443, float("inf")]]]]})):
+                        json.dumps({**good, "devices": [["a", 1, [["b", 443, float("inf")]]]]}),
+                        json.dumps({**good, "users": [["a", "b", -1]]}), json.dumps({**good, "port_users": [["x", "b", 1]]}),
+                        json.dumps({**good, "excused": [["a", "b"]]}), json.dumps({**good, "vouching_since": "x"})):
                 path.write_text(bad, encoding="utf-8")
                 fresh = rules(state_path=path)
                 self.assertTrue(fresh.learning and not fresh.devices, bad[:40])
