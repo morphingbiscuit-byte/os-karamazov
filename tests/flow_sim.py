@@ -114,6 +114,13 @@ class FlowSim:
         for i in range(hosts):
             self._add_host(_ROLES[i] if i < len(_ROLES) else _EXTRA[i % len(_EXTRA)])
 
+    def _lan(self, n, near=None):
+        """Address n of the local network that the address near is in."""
+        return f"192.0.2.{n}"
+
+    def _inside(self, ip):
+        return ip.startswith("192.0.2.")
+
     def _service(self, app, i):
         r = self.rng
         name = f"{app}{i}.{r.choice(('example.com', 'example.net', 'example.org'))}"
@@ -123,7 +130,7 @@ class FlowSim:
 
     def _add_host(self, role):
         r = self.rng
-        h = {"ip": f"192.0.2.{10 + len(self.hosts)}", "role": role, "busy": 1.0, "until": 0.0,
+        h = {"ip": self._lan(10 + len(self.hosts)), "role": role, "busy": 1.0, "until": 0.0,
              "share": _SHARE[role] * r.lognormvariate(0, .4), "timers": {},
              "apps": list(_MIX[role]), "weights": list(_MIX[role].values())}
         # [next fire, period, jitter in seconds]
@@ -170,7 +177,7 @@ class FlowSim:
 
     def _conn(self, ts, h, dst, dport, proto, app, up, down, age, **kw):
         r = self.rng
-        if "isp_change" in self.drifts and not dst.startswith("192.0.2."):
+        if "isp_change" in self.drifts and not self._inside(dst):
             age = age * 1.7 + r.expovariate(.5)
         if proto == "TCP" and r.random() < .015:
             up, down, age, app = 60 * r.randrange(1, 4), 60 * r.randrange(0, 2), r.randrange(0, 20), ""
@@ -268,7 +275,7 @@ class FlowSim:
         if kind == "ntp":
             self._conn(ts, h, "203.0.113.55", 123, "UDP", "ntp", 90, 90, 0, pu=1, pd=1)
         elif kind == "mdns":
-            self._conn(ts, h, "192.0.2.255", 5353, "UDP", "dns", r.randrange(80, 500), 0, 0, pd=0)
+            self._conn(ts, h, self._lan(255), 5353, "UDP", "dns", r.randrange(80, 500), 0, 0, pd=0)
         elif kind == "checkin":
             if r.random() < .05:
                 self._lookup(ts, h, vendor)
@@ -391,7 +398,7 @@ class FlowSim:
             port = r.choice((22, 445, 3389, 80))
             order = r.sample(range(1, 255), 254)
             for i, t in enumerate(bursts(2400, (10, 40), r.uniform(.5, 5))):
-                d = f"192.0.2.{order[i % 254]}"
+                d = self._lan(order[i % 254], srcs[0])
                 yield probe(t, d, port, .15 if d in peers else 0)
         elif name in ("beacon", "beacon_odd_port"):
             port = 443 if name == "beacon" else r.choice((4444, 8081, 8444, 9001, r.randrange(1024, 50000)))
