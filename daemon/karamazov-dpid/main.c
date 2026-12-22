@@ -12,6 +12,7 @@
 #include "packet_parse.h"
 #include "policy.h"
 #include "rst_inject.h"
+#include "sandbox_linux.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -336,11 +337,11 @@ static int drop_privileges_to_user(const char *username) {
     return 0;
 }
 
-static int enter_capsicum_sandbox(int pcap_fd,
-                                  int raw_fd,
-                                  int enforcer_fd,
-                                  int telemetry_fd,
-                                  int run_dir_fd) {
+static int enter_sandbox(int pcap_fd,
+                         int raw_fd,
+                         int enforcer_fd,
+                         int telemetry_fd,
+                         int run_dir_fd) {
 #ifdef __FreeBSD__
     cap_rights_t rights;
 
@@ -407,6 +408,19 @@ static int enter_capsicum_sandbox(int pcap_fd,
     (void)enforcer_fd;
     (void)telemetry_fd;
     (void)run_dir_fd;
+#ifdef __linux__
+    {
+        int rc = karamazov_sandbox_enter();
+        if (rc < 0) {
+            perror("karamazov-dpid: sandbox");
+            return -1;
+        }
+        if (rc > 0) {
+            fprintf(stderr, "karamazov-dpid: this kernel has no system call filter; "
+                            "running with the service user's rights only\n");
+        }
+    }
+#endif
 #endif
     return 0;
 }
@@ -544,8 +558,8 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    if (enter_capsicum_sandbox(pcap_fd, raw_fd, enforcer.fd,
-                               telemetry.fd, run_dir_fd) != 0) {
+    if (enter_sandbox(pcap_fd, raw_fd, enforcer.fd,
+                      telemetry.fd, run_dir_fd) != 0) {
         goto cleanup;
     }
 

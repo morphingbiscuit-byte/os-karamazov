@@ -32,7 +32,7 @@ LDLIBS += -lndpi -lpcap
 endif
 
 CORE_SRCS := flow_table.c packet_parse.c dpi_engine.c policy.c rst_inject.c
-DAEMON_SRCS := $(CORE_SRCS) main.c
+DAEMON_SRCS := $(CORE_SRCS) sandbox_linux.c main.c
 DAEMON_OBJS := $(DAEMON_SRCS:.c=.o)
 
 TARGET := karamazov-dpid

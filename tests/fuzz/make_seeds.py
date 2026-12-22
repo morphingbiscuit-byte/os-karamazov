@@ -1,0 +1,69 @@
+"""Write starting inputs for fuzz_dpid: valid frames of each kind the parser knows."""
+import os
+import struct
+import sys
+
+
+def ip4(proto, payload, options=b"", frag=0):
+    ihl = 5 + len(options) // 4
+    return struct.pack("!BBHHHBBH4s4s", 0x40 | ihl, 0, ihl * 4 + len(payload), 1, frag, 64, proto, 0,
+                       bytes([192, 0, 2, 10]), bytes([198, 51, 100, 7])) + options + payload
+
+
+def ip6(proto, payload, ext=b"", first=None):
+    body = ext + payload
+    return struct.pack("!IHBB", 0x60000000, len(body), proto if first is None else first, 64) + \
+        bytes.fromhex("20010db8000000000000000000000001") + bytes.fromhex("20010db8000000000000000000000002") + body
+
+
+def tcp(payload, sport=40000, dport=443, flags=0x18):
+    return struct.pack("!HHIIBBHHH", sport, dport, 1, 2, 0x50, flags, 1000, 0, 0) + payload
+
+
+def udp(payload, sport=40000, dport=53):
+    return struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
+
+
+def eth(kind, payload, tags=()):
+    out = b"\x02\0\0\0\0\1\x02\0\0\0\0\2"
+    for tag in tags:
+        out += struct.pack("!HH", 0x8100, tag)
+    return out + struct.pack("!H", kind) + payload
+
+
+def hello(name):
+    sni = struct.pack("!HHHBH", 0, len(name) + 5, len(name) + 3, 0, len(name)) + name
+    body = b"\x03\x03" + b"\0" * 32 + b"\0" + b"\0\x02\x13\x01" + b"\x01\0" + struct.pack("!H", len(sni)) + sni
+    hs = b"\x01" + struct.pack("!I", len(body))[1:] + body
+    return b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs
+
+
+def frames():
+    dns = b"\0\1\1\0\0\1\0\0\0\0\0\0\3www\7example\0\0\1\0\1"
+    http = b"GET / HTTP/1.1\r\nHost: abc.test\r\n\r\n"
+    yield "tls", [eth(0x0800, ip4(6, tcp(hello(b"a.b.c.example"))))]
+    yield "http", [eth(0x0800, ip4(6, tcp(http, dport=80)), tags=(7,))]
+    yield "ssh", [eth(0x0800, ip4(6, tcp(b"SSH-2.0-OpenSSH_9.6\r\n", dport=22)))]
+    yield "dns", [eth(0x0800, ip4(17, udp(dns)))]
+    yield "dnstcp", [eth(0x0800, ip4(6, tcp(struct.pack("!H", len(dns)) + dns, dport=53)))]
+    yield "quic", [eth(0x0800, ip4(17, udp(b"\xc3\0\0\0\1" + bytes(range(256)), dport=443)))]
+    yield "icmp", [eth(0x0800, ip4(1, b"\x08\0\0\0" + b"x" * 24))]
+    yield "opts", [eth(0x0800, ip4(6, tcp(http), options=b"\1" * 8))]
+    yield "frag4", [eth(0x0800, ip4(17, udp(dns), frag=0x2000)), eth(0x0800, ip4(17, b"y" * 32, frag=4))]
+    yield "ip6", [eth(0x86DD, ip6(6, tcp(hello(b"v6.example")))), eth(0x86DD, ip6(17, udp(dns)))]
+    yield "ip6ext", [eth(0x86DD, ip6(6, tcp(http), ext=bytes([60, 0]) + b"\0" * 6 + bytes([44, 0]) + b"\0" * 6 +
+                                     bytes([6, 0, 0, 1, 0, 0, 0, 9]), first=0))]
+    yield "esp", [eth(0x86DD, ip6(50, b"z" * 40)), eth(0x0800, ip4(51, b"z" * 40))]
+    yield "many", [eth(0x0800, ip4(17, udp(dns, sport=1000 + n))) for n in range(12)]
+
+
+def main(folder):
+    os.makedirs(folder, exist_ok=True)
+    for name, items in frames():
+        with open(os.path.join(folder, name), "wb") as fh:
+            for item in items:
+                fh.write(struct.pack("!HB", len(item), 3) + item)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1])

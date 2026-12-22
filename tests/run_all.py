@@ -289,6 +289,19 @@ def check_c11(require_c: bool = False) -> CheckResult:
         if p_run.returncode != 0:
             return CheckResult("c11", "FAIL", f"test_policy failed: {p_run.stderr or p_run.stdout}")
 
+        if sys.platform.startswith("linux"):
+            box_bin = tmp / "test_sandbox"
+            dpid = REPO_ROOT / "daemon" / "karamazov-dpid"
+            p_compile = subprocess.run(
+                [cc_bin, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{dpid}",
+                 str(REPO_ROOT / "tests" / "test_sandbox.c"), str(dpid / "sandbox_linux.c"),
+                 "-o", str(box_bin)], capture_output=True, text=True, check=False)
+            if p_compile.returncode != 0:
+                return CheckResult("c11", "FAIL", f"test_sandbox compile failed: {p_compile.stderr}")
+            p_run = subprocess.run([str(box_bin)], capture_output=True, text=True, check=False)
+            if p_run.returncode != 0:
+                return CheckResult("c11", "FAIL", f"test_sandbox failed: {p_run.stdout}{p_run.stderr}")
+
         ml_bin = tmp / "test_ml"
         cmd_ml = [
             cc_bin,
@@ -313,7 +326,7 @@ def check_c11(require_c: bool = False) -> CheckResult:
         if m_run.returncode != 0:
             return CheckResult("c11", "FAIL", f"test_ml failed: {m_run.stderr or m_run.stdout}")
 
-    return CheckResult("c11", "PASS", f"Compiled & passed test_policy + test_ml ({cc_bin} ASan/UBSan)")
+    return CheckResult("c11", "PASS", f"Compiled & passed test_policy + test_sandbox + test_ml ({cc_bin} ASan/UBSan)")
 
 
 def check_js(require_node: bool = False) -> CheckResult:
