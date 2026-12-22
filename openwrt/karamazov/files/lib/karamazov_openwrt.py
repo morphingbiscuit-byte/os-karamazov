@@ -399,7 +399,7 @@ def device_limit(opts: dict[str, Any], meminfo: Path = Path("/proc/meminfo")) ->
     except (OSError, ValueError, IndexError, StopIteration):
         return 64
     # The kernel keeps some RAM for itself, so a "512 MB" router reports a little less.
-    return next((n for mb, n in ((1800, 1024), (900, 512), (440, 256), (220, 128)) if total >= mb), 64)
+    return next((n for mb, n in ((3600, 1024), (1800, 512), (900, 256), (440, 128)) if total >= mb), 64)
 
 
 def render_karamazov_json(uci: dict[str, Any]) -> dict[str, Any]:

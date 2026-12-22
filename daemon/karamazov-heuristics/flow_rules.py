@@ -37,6 +37,7 @@ CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
 ONE_TRANSFER_MAX, TRANSFER_MEMORY = 1e9, 7 * DAY
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
+BEACON_MIN, BEACON_SHARE = 5, 0.03
 
 
 class Capped(OrderedDict):
@@ -128,6 +129,7 @@ class FlowRules:
         self.crossed: Capped = Capped(512)       # (zone, other zone, administration port) -> first use
         self.transfers: Capped = Capped(256)     # (device, day) -> its largest single upload to a new address
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
+        self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
 
     def _hash(self, text: str) -> str:
@@ -331,7 +333,7 @@ class FlowRules:
             usual = self._usual_transfer(self._id(src), total_up) if len(sent) < 3 else 0.0
             if total_up > usual:
                 say("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", summary=f"This device sent "
-                f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
+                    f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
                     evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)
         if port and t - self.net_ports.get(port, t) < DAY:
             open_for = dev.sessions.get(key) or deque(maxlen=32)
@@ -371,10 +373,21 @@ class FlowRules:
         days = int(min(self.t, TRANSFER_MEMORY) // DAY) + 1
         return min(ONE_TRANSFER_MAX, others[days]) if len(others) > days else 0.0
 
+    def _shared_beacon(self, device: str) -> bool:
+        """The first few devices with a new regular contact are told one by one. When many get one within an
+        hour, a service they share has moved, or many are infected: both are one story, not one per device."""
+        first, shared = self.beacons.get(device, (-DAY, False))
+        if self.t - first >= DAY:  # decided once a day, so that repeats stay with the story they began in
+            others = sum(self.t - since < 3600 for since, _ in self.beacons.values())
+            first, shared = self.t, not self.learning and others >= max(BEACON_MIN, BEACON_SHARE * len(self.devices))
+        self.beacons.put(device, (first, shared))
+        return shared
+
     def _found(self, detector: str, mitre: str, score: int, behaviour: str, f: dict[str, Any], summary: str = "",
                evidence: dict[str, Any] | None = None, about: str | None = None) -> dict[str, Any]:
         """about: what repeats of this are told apart by; the destination and port unless given."""
-        wide = behaviour in ("beacon", "upload", "lasting_contact") and self.network_moved
+        wide = behaviour in ("beacon", "upload", "lasting_contact") and self.network_moved or (
+            behaviour == "beacon" and self._shared_beacon(self._id(f["src_ip"])))
         return {
             "detector": detector, "mitre_id": mitre, "score": score, "summary": summary,
             "evidence": {"behaviour": behaviour, **(evidence or {}), **({"learning": True} if self.learning else {}),

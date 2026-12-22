@@ -155,6 +155,31 @@ class TestSweepsBesideNormalUse(unittest.TestCase):
         self.assertEqual(self.sweep(3), {"host_sweep"})
 
 
+class TestManyNewBeacons(unittest.TestCase):
+    def test_a_moved_service_is_one_story_after_the_first_few(self) -> None:
+        """Every PC's agent gets a new address of its own at once: five are told, the rest join one incident."""
+        r = fresh()
+        t = two_days(r)
+        for n in range(20):
+            r.observe(flow(t, src=f"10.1.0.{40 + n}"))
+        alone, shared = set(), set()
+        for i in range(30):
+            for n in range(20):
+                src = f"10.1.0.{40 + n}"
+                for x in r.observe(flow(t + 60 + i * 300 + n, src=src, dst=f"203.0.113.{n + 1}")):
+                    if x["evidence"]["behaviour"] == "beacon":
+                        (shared if x["evidence"].get("widespread") else alone).add(src)
+        self.assertEqual((len(alone), len(shared)), (5, 15))
+        self.assertFalse(alone & shared, "a repeat must stay with the story it began in")
+
+    def test_one_infected_device_stays_its_own_incident(self) -> None:
+        r = fresh()
+        t = two_days(r)
+        seen = [x for i in range(200) for x in r.observe(flow(t + i * 300, src=OFFICE, dst=BAD))]
+        self.assertTrue(seen)
+        self.assertFalse(any(x["evidence"].get("widespread") for x in seen))
+
+
 class TestLongNames(unittest.TestCase):
     def ask(self, d: HeuristicDetectors, ts: float, n: int) -> list:
         return [f for f in d.process_event({"event_type": "dns", "src_ip": OFFICE, "dest_ip": "10.1.0.1", "dest_port": 53,

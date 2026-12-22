@@ -160,7 +160,7 @@ class TestDeviceLimit(unittest.TestCase):
             return kow.device_limit(opts, path)
 
     def test_by_memory(self) -> None:
-        for mb, want in ((120, 64), (240, 128), (490, 256), (990, 512), (2000, 1024), (16000, 1024)):
+        for mb, want in ((240, 64), (490, 128), (990, 256), (1990, 512), (3900, 1024), (16000, 1024)):
             with self.subTest(mb=mb):
                 self.assertEqual(self.limit(f"MemTotal:  {mb * 1024} kB\nMemFree: 5 kB\n"), want)
 

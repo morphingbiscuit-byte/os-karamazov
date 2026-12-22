@@ -74,8 +74,9 @@ if __name__ == "__main__":
     # Monday 6 o'clock, so that the learning days are working days.
     SIM = OfficeSim(seed=seed, hosts=int(sys.argv[2]) if len(sys.argv) > 2 else 200, start_ts=1_750_032_000.0 + 6 * 3600)
     NOW[0] = SIM.t
-    MODEL = AdaptiveModel(is_local=lambda ip: bool(ZONES.zone_for_ip(ip)), clock=lambda: NOW[0], wall=lambda: NOW[0])
-    DET = HeuristicDetectors(zone_map=ZONES, configured_dns_ips={real(GATEWAY)}, adaptive=MODEL)
+    MODEL = AdaptiveModel(is_local=lambda ip: bool(ZONES.zone_for_ip(ip)), clock=lambda: NOW[0], wall=lambda: NOW[0], max_hosts=512)
+    DET = HeuristicDetectors(zone_map=ZONES, configured_dns_ips={real(GATEWAY)}, adaptive=MODEL,
+                             max_rule_devices=512)  # as in the OPNsense package
     INC = Incidents(lambda ip: ip == real(GATEWAY), DET.flow_rules.known_destination)
     cpu = time.process_time()
     learned, events = feed(SIM.benign(50))

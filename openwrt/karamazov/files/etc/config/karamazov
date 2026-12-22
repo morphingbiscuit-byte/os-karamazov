@@ -42,7 +42,7 @@ config karamazov 'main'
 
 	# Findings database size in RAM, in MB.
 	option db_max_mb '16'
-	# How many devices to learn (0: chosen from the RAM, 64 below 256 MB up to 1024 at 2 GB).
+	# How many devices to learn (0: chosen from the RAM, 64 below 512 MB, up to 1024 at 4 GB).
 	option max_devices '0'
 	#option syslog_server '192.168.1.2'
 	#option syslog_port '514'
