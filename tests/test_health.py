@@ -259,6 +259,25 @@ class TestAnomalyModelLine(TestHealth):
         self.assertEqual(line["status"], "ok")
         self.assertIn("Learned from this network", line["detail"])
 
+    def _devices(self, **status: object) -> dict:
+        self._ml(mlAdaptive=True)
+        if status:
+            state = {"version": 1, "status": {"phase": "watching", "saved_at": time.time(), "devices": 9, **status}}
+            (Path(self.paths["model_dir"]) / "adaptive-state.json").write_text(json.dumps(state, separators=(",", ":")), encoding="utf-8")
+        return self._run()["ml_devices"]
+
+    def test_device_model_reports_what_it_is_doing(self) -> None:
+        self._ml()
+        self.assertNotIn("ml_devices", self._run())
+        self.assertEqual(self._devices()["status"], "info")
+        self.assertIn("Watching 9 devices", self._devices(alerts=2)["detail"])
+        self.assertIn("beyond its limit", self._devices(ignored_hosts=4)["detail"])
+        self.assertEqual(self._devices(phase="learning", uptime_hours=3)["status"], "info")
+        for bad in ({"errors": 3}, {"note": "state_reset"}, {"saved_at": time.time() - 14 * 3600}):
+            self.assertEqual(self._devices(**bad)["status"], "warn", bad)
+        (Path(self.paths["model_dir"]) / "adaptive-state.json").write_text("{", encoding="utf-8")
+        self.assertEqual(self._run()["ml_devices"]["status"], "warn")
+
     def test_missing_model_is_a_warning(self) -> None:
         (Path(self.paths["model_dir"]) / "active.karamazovml").unlink()
         self.assertEqual(self._ml()["status"], "warn")

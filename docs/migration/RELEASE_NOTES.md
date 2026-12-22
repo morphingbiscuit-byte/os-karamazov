@@ -1,10 +1,22 @@
-# Rust migration: release notes (unreleased, branch `feat/rust-migration`)
+# Release notes: Rust migration and adaptive model
 
-Nothing here is released, merged or deployed. These notes describe what the branch contains so a
-maintainer can decide what to review first. `PROGRESS.md` in this folder holds the evidence and the
-list of what was not verified.
+`PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
-## What is new
+## After 1.3.0 (not released yet)
+
+- New: a model that learns how each device on the network behaves and alerts when a device departs from its
+  own past. It keeps learning, stays silent for the first 24 hours and then aims for about two alerts a day.
+  Its findings never block or ban.
+- It is on after the upgrade. To turn it off, clear "Watch every device for unusual behaviour" in the
+  settings (OPNsense), or set `ml_adaptive` to `0` in `/etc/config/karamazov` or the same switch in LuCI
+  (OpenWrt).
+- The OPNsense Setup check and the LuCI overview have a new "Device behaviour" line.
+- Fixed: an event with an absurdly large timestamp could stop the beacon check with an overflow error.
+- The behaviour engine handles each event faster. In a development test on 28,885 simulated events the time
+  per event fell from 789 to 76 microseconds with identical findings.
+- Tested on simulated traffic only. It has not run on a real network or on an appliance.
+
+## New in 1.3.0
 
 - A Rust workspace in `rust/` with two crates. `karamazov-ml` has no dependencies and forbids
   `unsafe`. `karamazov-ffi` is the only crate with `unsafe` and exposes a C ABI (version 1) as a
@@ -22,7 +34,7 @@ list of what was not verified.
 - An opt-in Python bridge, `daemon/karamazov-ml/rust_backend.py`, used by
   `load_karamazovml_iforest_scorer`.
 
-## What did not change
+## What did not change in 1.3.0
 
 - The default backend is still Python. `KARAMAZOV_ML_BACKEND=rust` (or `auto`) affects only
   `detectors.load_karamazovml_iforest_scorer`, which the daemon does not call yet: it scores through
@@ -32,7 +44,7 @@ list of what was not verified.
 - No daemon, enforcer, plugin or package was rewritten. The C scorer remains in place.
 - Model files, configuration, modes and packaging are unchanged.
 
-## Known limits
+## Known limits of the Rust code
 
 - The detectors were compared on synthetic flows with one seed. The result does not say which one
   is best on real traffic, and the detectors are compact designs, not ports of the published code.
@@ -43,4 +55,5 @@ list of what was not verified.
 
 ## Upgrade notes
 
-None. A system that ignores the new environment variable behaves as before.
+1.3.0 needs no action: a system that ignores the new environment variable behaves as before. After the next
+release, expect a few extra alerts from the device model in its first days.

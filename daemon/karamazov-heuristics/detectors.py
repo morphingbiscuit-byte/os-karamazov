@@ -6,17 +6,19 @@ from __future__ import annotations
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 import hashlib
 import ipaddress
 import logging
 import math
 import re
-import statistics
 import time
 from typing import Any, Callable, Sequence
 
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
+
+LOGGER = logging.getLogger("karamazov-heuristics.detectors")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _XSS_CHAR_RE = re.compile(r'[<>"\'\\]')
@@ -215,8 +217,12 @@ def _clamp_score(score: int | float) -> int:
 
 
 def _parse_timestamp(raw_ts: Any) -> float:
-    if isinstance(raw_ts, (int, float)) and math.isfinite(float(raw_ts)):
-        return float(raw_ts)
+    if isinstance(raw_ts, (int, float)):
+        try:
+            if abs(float(raw_ts)) < 1e15:  # false for nan and inf; a larger one overflows the interval maths
+                return float(raw_ts)
+        except OverflowError:  # an integer too long for a float
+            pass
     if isinstance(raw_ts, str) and raw_ts.strip():
         s = raw_ts.strip()
         if s.endswith("Z"):
@@ -234,18 +240,24 @@ def _parse_port(raw_port: Any) -> int:
     try:
         port = int(raw_port)
         return port if 0 <= port <= 65535 else 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # int(Infinity) overflows
         return 0
 
 
 def _parse_int(raw_val: Any) -> int:
     try:
-        val = int(raw_val)
-        return max(0, val)
-    except (TypeError, ValueError):
+        return min(max(0, int(raw_val)), 1 << 63)
+    except (TypeError, ValueError, OverflowError):
         return 0
 
 
+def _mean_std(values: Sequence[float]) -> tuple[float, float]:
+    """Mean and population deviation in floats; the statistics module's exact fractions cost 20x more per flow."""
+    mean = math.fsum(values) / len(values)
+    return mean, math.sqrt(math.fsum((v - mean) ** 2 for v in values) / len(values))
+
+
+@lru_cache(maxsize=8192)
 def _is_internal_ip(raw_ip: str) -> bool:
     if not raw_ip:
         return False
@@ -475,6 +487,7 @@ class HeuristicDetectors:
         non_browser_ja4s: Sequence[str] | set[str] | None = None,
         ml_scorer: Callable[[Sequence[float]], Any] | None = None,
         ml_sample_sink: Callable[[Sequence[float], str], Any] | None = None,
+        adaptive: Any = None,
         exfil_threshold_bytes: int = 10 * 1024 * 1024,
         nod_novelty_window_sec: float = 3600.0,
         max_tracked_flows: int = 16384,
@@ -525,6 +538,7 @@ class HeuristicDetectors:
         self.non_browser_ja4s: frozenset[str] = frozenset(non_browser_ja4s or ())
         self.ml_scorer = ml_scorer
         self.ml_sample_sink = ml_sample_sink
+        self.adaptive = adaptive  # AdaptiveModel, or None when it is off
         self.exfil_threshold_bytes = int(exfil_threshold_bytes)
         self.nod_novelty_window_sec = max(0.0, float(nod_novelty_window_sec))
 
@@ -568,7 +582,7 @@ class HeuristicDetectors:
             ndpi_risk = float(event.get("ndpi_risk_score") or 0.0)
             if not math.isfinite(ndpi_risk):
                 ndpi_risk = 0.0
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             ndpi_risk = 0.0
 
         return {
@@ -619,6 +633,10 @@ class HeuristicDetectors:
             "app_proto": str(event.get("app_proto") or event.get("ndpi_proto") or "")[:32].lower(),
             "bytes_out": bytes_out,
             "bytes_in": bytes_in,
+            # None: the source does not count packets, which is not the same as no reply.
+            "pkts_in": _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None,
+            "age": _parse_int(flow_obj.get("age")),
+            "dns_type": str(dns_obj.get("type") or "")[:16].lower(),
             "is_nrd": bool(event.get("is_nrd", False)),
             "canary_hit": bool(event.get("canary_hit", False)),
             "ml_features": event.get("ml_features"),
@@ -676,15 +694,14 @@ class HeuristicDetectors:
         if len(positive_iats) < self.beacon_min_callbacks - 1:
             return None
 
-        iat_mean = statistics.mean(positive_iats)
+        iat_mean, iat_std = _mean_std(positive_iats)
         if iat_mean < 1.0:
             return None
-        iat_std = statistics.pstdev(positive_iats)
         iat_cv = iat_std / iat_mean
 
         sizes = [item[1] for item in ordered]
-        size_mean = statistics.mean(sizes)
-        size_cv = 0.0 if size_mean <= 0.0 else statistics.pstdev(sizes) / size_mean
+        size_mean, size_std = _mean_std(sizes)
+        size_cv = 0.0 if size_mean <= 0.0 else size_std / size_mean
 
         low_jitter = iat_cv < 0.15 and size_cv < 0.25
         mod_jitter = (
@@ -932,7 +949,7 @@ class HeuristicDetectors:
                         (f["src_ip"], f["dst_ip"]), lambda: deque(maxlen=32)
                     )
                     if len(rtt_win) >= 3:
-                        baseline = statistics.mean(rtt_win)
+                        baseline = math.fsum(rtt_win) / len(rtt_win)
                         if rtt > max(baseline * 3.0, baseline + 50.0):
                             reasons.append(f"ja4l_rtt_jump={rtt:.1f}ms_vs_{baseline:.1f}ms")
                             mitre_id = "T1090.004"
@@ -1344,6 +1361,27 @@ class HeuristicDetectors:
             evidence={"ml_iforest_score": round(ml_score, 4), "ml_cutoff": round(cutoff, 4)},
         )
 
+    def _detect_adaptive(self, f: dict[str, Any]) -> list[Finding]:
+        """Alerts of the per-device model; one may be about another device than this event's."""
+        try:
+            return [
+                self._mk_finding(
+                    {**f, "proto": "", "sni": "", "ja4": "",
+                     **{k: a[k] for k in ("src_ip", "vlan_zone", "dst_ip", "dst_port")}},
+                    detector="ml_adaptive_device",
+                    mitre_id=a["mitre_id"],
+                    score=a["score"],
+                    summary=a["summary"],
+                    evidence=a["evidence"],
+                )
+                for a in self.adaptive.observe(f)
+            ]
+        except Exception:  # noqa: BLE001 - a model error must not end detection, nor switch the model off
+            errors = self.adaptive.counts["errors"] = self.adaptive.counts["errors"] + 1
+            if errors <= 10 or errors % 1000 == 0:
+                LOGGER.exception("The adaptive model could not use an event (%d so far)", errors)
+            return []
+
     def _ml_vector(self, f: dict[str, Any]) -> list[float] | None:
         raw_vec = f["ml_features"]
         try:
@@ -1385,6 +1423,8 @@ class HeuristicDetectors:
             if _DETECTOR_TO_GROUP.get(name) not in self.disabled_groups
         ]
         findings = [finding for finding in candidates if finding is not None]
+        if self.adaptive is not None:
+            findings += self._detect_adaptive(f)
         # Self-learning only ever sees flows that nothing flagged.
         if not findings and self.ml_sample_sink is not None and f.get("_ml_vector") is not None and f.get("src_ip"):
             try:

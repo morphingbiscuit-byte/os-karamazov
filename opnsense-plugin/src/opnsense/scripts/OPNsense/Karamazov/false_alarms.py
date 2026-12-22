@@ -26,6 +26,8 @@ LOGGER = logging.getLogger("karamazov.false_alarms")
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
 DEFAULT_MODEL_DIR = Path("/var/db/karamazov/models")
 ML_DETECTOR_PREFIX = "ml_"
+# Has its own alert budget and no older version to go back to.
+ADAPTIVE_DETECTOR = "ml_adaptive_device"
 WINDOW_SEC = 3600
 MIN_FALSE_ALARMS = 3
 COOLDOWN_SEC = 3600
@@ -75,10 +77,10 @@ def zone_windows(db_path: Path, since_ts: float, now: float) -> list[dict[str, A
             """
             SELECT vlan_zone, COUNT(*), COALESCE(SUM(false_alarm), 0)
             FROM findings
-            WHERE ts >= ? AND ts <= ? AND detector LIKE ? ESCAPE '\\'
+            WHERE ts >= ? AND ts <= ? AND detector LIKE ? ESCAPE '\\' AND detector != ?
             GROUP BY vlan_zone;
             """,
-            (float(since_ts), float(now), ML_DETECTOR_PREFIX.replace("_", "\\_") + "%"),
+            (float(since_ts), float(now), ML_DETECTOR_PREFIX.replace("_", "\\_") + "%", ADAPTIVE_DETECTOR),
         ).fetchall()
     finally:
         conn.close()

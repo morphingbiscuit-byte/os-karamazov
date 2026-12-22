@@ -6,6 +6,7 @@
     "failSafeBypass": {{ (OPNsense.Karamazov.general.failSafeBypass|default('1') == '1')|lower }},
     "mlThreshold": {{ OPNsense.Karamazov.general.mlThreshold|default('75')|int }},
     "mlAutoRollback": {{ (OPNsense.Karamazov.general.mlAutoRollback|default('1') == '1')|lower }},
+    "mlAdaptive": {{ (OPNsense.Karamazov.general.mlAdaptive|default('1') == '1')|lower }},
     "mlSelfLearning": {{ (OPNsense.Karamazov.general.mlSelfLearning|default('0') == '1')|lower }},
     "memoryCapMb": {{ OPNsense.Karamazov.general.memoryCapMb|default('4096')|int }},
     "rulePriority": "{{ OPNsense.Karamazov.general.rulePriority|default('first') }}",

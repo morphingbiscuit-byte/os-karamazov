@@ -47,7 +47,7 @@ def _clean_ip(raw: Any) -> str:
 def _port(raw: Any) -> int:
     try:
         val = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return val if 0 <= val <= 65535 else 0
 
@@ -66,7 +66,7 @@ def normalize_dpid_event(obj: Any) -> Optional[dict[str, Any]]:
         proto = str(raw_proto or "TCP").upper()[:16]
     try:
         risk = float(obj.get("risk_score") or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         risk = 0.0
     event: dict[str, Any] = {
         "event_type": "dpi",
@@ -133,22 +133,16 @@ def parse_conntrack_line(line: str, now: Callable[[], float] = time.time) -> Opt
     if ipaddress.ip_address(src).is_loopback or ipaddress.ip_address(dst).is_loopback:
         return None
 
-    def _num(d: dict[str, str], k: str) -> int:
+    # A counter the kernel did not report is left out: zero would read as "nobody answered".
+    flow: dict[str, Any] = {}
+    for name, counters, key in (
+        ("pkts_toserver", orig, "packets"), ("pkts_toclient", reply, "packets"),
+        ("bytes_toserver", orig, "bytes"), ("bytes_toclient", reply, "bytes"), ("age", extra, "delta-time"),
+    ):
         try:
-            return max(0, int(d.get(k, "0")))
-        except ValueError:
-            return 0
-
-    flow: dict[str, Any] = {
-        "pkts_toserver": _num(orig, "packets"),
-        "pkts_toclient": _num(reply, "packets"),
-        "bytes_toserver": _num(orig, "bytes"),
-        "bytes_toclient": _num(reply, "bytes"),
-    }
-    try:
-        flow["age"] = max(0, int(extra.get("delta-time", "0")))
-    except ValueError:
-        pass
+            flow[name] = max(0, int(counters[key]))
+        except (KeyError, ValueError):
+            pass
     return {
         "event_type": "flow",
         "source": "conntrack",

@@ -296,6 +296,13 @@ class TestFalseAlarmRollback(unittest.TestCase):
         for p in self.model_dir.iterdir():
             os.utime(p, (old, old))
 
+    def test_adaptive_alerts_never_roll_the_flow_model_back(self) -> None:
+        self._model_dir_older_than_findings()
+        for fid in self._ml_findings(10, detector="ml_adaptive_device"):
+            self.assertTrue(self.fa.mark(self.db_path, fid)["ok"])
+        self.assertIsNone(self.fa.evaluate(self.cfg, db_path=self.db_path, model_dir=self.model_dir,
+                                           now=self.now)["rollback"])
+
     def test_cli_marks_and_rolls_back_end_to_end(self) -> None:
         self._model_dir_older_than_findings()
         ids = self._ml_findings(10)

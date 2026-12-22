@@ -52,7 +52,7 @@ DEFAULTS: dict[str, str] = {
     "dns_events": "0",
     "dpi": "0",
     "dpi_interface": "br-lan",
-    "ml_self_learning": "0",
+    "ml_adaptive": "1", "ml_self_learning": "0",
     "include_opt_in": "0",
     "alert_threshold": "40",
     "ban_short_threshold": "70",
@@ -377,6 +377,8 @@ def render_heuristics(uci: dict[str, Any], facts: dict[str, list[str]]) -> dict[
             "enabled": True,
             "model_path": str(MODEL_DIR / "active.karamazovml"),
             "self_learning": _bool(opts, "ml_self_learning"),
+            "adaptive": _bool(opts, "ml_adaptive"),
+            "adaptive_max_hosts": 64,  # routers have little memory
             # Flash storage: save the learning sample hourly, not every 10 minutes.
             "reservoir_save_sec": 3600,
         },
@@ -500,6 +502,10 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         out["self_learning"]["enabled"] = _bool(opts, "ml_self_learning")
     except Exception as exc:  # noqa: BLE001
         out["self_learning_error"] = str(exc)[:200]
+    try:
+        out["adaptive"] = {**_import("adaptive_model").adaptive_status(MODEL_DIR), "enabled": _bool(opts, "ml_adaptive")}
+    except Exception as exc:  # noqa: BLE001
+        out["adaptive_error"] = str(exc)[:200]
     nft = run(["nft", "list", "table", "inet", "karamazov"])
     out["firewall_table_loaded"] = "table inet karamazov" in nft
     return out

@@ -330,7 +330,7 @@ chmod 0755 \
   "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/icap_server.py"
 fi
 
-for mod in model_manager.py train_karamazov_ml.py live_model.py; do
+for mod in model_manager.py train_karamazov_ml.py live_model.py adaptive_model.py; do
   cp "${REPO_ROOT}/daemon/karamazov-ml/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/${mod}"

@@ -31,6 +31,10 @@ return view.extend({
 		o.value('enforce', _('Enforce (blocks)'));
 		o.default = 'monitor';
 
+		o = s.taboption('general', form.Flag, 'ml_adaptive', _('Watch every device for unusual behaviour'),
+			_('Learns how each device normally behaves and keeps learning. It stays quiet for the first 24 hours, then aims for about two alerts a day for the whole network. Its findings only raise alerts, never blocks. A device that was already infected during the first day looks normal to it. Addresses are stored hashed.'));
+		o.default = '1';
+
 		o = s.taboption('general', form.Flag, 'ml_self_learning', _('Learn what normal traffic looks like here'),
 			_('Collects about 2000 ordinary connections over at least a day, then trains an anomaly model once a day. A new model is used only if it raises false alarms on under 5% of held-back normal traffic and catches at least 80% of planted anomalies. Its findings only raise alerts, never blocks. Addresses are stored hashed.'));
 

@@ -22,7 +22,7 @@ Both versions install switched off and start in Monitor mode, where they only re
 | Malicious downloads (OPNsense) | Scans files in five steps (hash lists, similarity to known malware, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
 | Unwanted applications | Recognises apps such as Tor, BitTorrent or remote-desktop tools even on unusual ports, and can log, reset or ban them per rule. |
 | Attackers who keep coming back | Each return makes the ban longer: 15 minutes, then 1 hour, 4 hours, 16 hours, up to 30 days. |
-| Threats nobody has listed yet | A small anomaly model scores every finished connection. It can learn what normal looks like on your network; see [Self-learning model](#self-learning-model). |
+| Threats nobody has listed yet | One small model learns how each of your devices behaves and alerts when a device departs from its own past; see [Device behaviour model](#device-behaviour-model). A second scores every finished connection; see [Self-learning model](#self-learning-model). |
 
 ## How a connection is checked
 
@@ -50,6 +50,23 @@ Both versions install switched off and start in Monitor mode, where they only re
 - OPNsense has a Setup check on the Dashboard that lists anything not working (feeds missing, Suricata not logging, DNS blocking without a resolver, too little memory) with the fix for each.
 
 What it does not do: it does not decrypt HTTPS (OPNsense can scan files through its web proxy for zones you choose). DNS blocking only covers devices that use the firewall or router as their DNS server. It does not replace updates and antivirus on your devices; it adds a layer in front of them.
+
+## Device behaviour model
+
+This model watches devices, not single connections. For each device on your network it sums up the last 10 minutes and the last 2 hours: how many places the device contacted, how many of them were new, how much it sent, how regularly it called out, and so on. It compares that with the same device's own past and keeps learning as your network changes. A new device is compared with the network's average until it has a past of its own.
+
+It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, then aims for about two alerts a day for the whole network. That number is a target for how many alerts you get. It says nothing about how many of them are real attacks.
+
+Findings from this model only raise alerts, in every mode. They never cut a connection or ban anything by themselves. Its saved state holds salted hashes instead of addresses.
+
+What we measured, on our own simulated traffic only: it caught 75 of 78 simulated attacks and raised about 1.4 false alarms a day on a steady simulated network, using random seeds that were not used for tuning. The three misses were a slow upload, a bulk upload and a regular call home. Changing internet provider or adding new devices raised more, up to 17 false alarms on the first day. We have no figures from a real network yet, so expect yours to differ.
+
+What it cannot see:
+
+- A device that was already infected during the first 24 hours looks normal to it.
+- An attacker who changes a device's behaviour slowly enough can stay under the alarm level. Limits on how far the model may drift each week make this slower, not impossible.
+- A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
+- Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.
 
 ## Self-learning model
 
