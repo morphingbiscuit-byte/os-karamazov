@@ -43,7 +43,7 @@ New since 1.5.2:
 - An outside address counts as ordinary only after three devices use it. Before, one device could make its server ordinary by
   contacting it once and waiting a day.
 - **Common attacks are reported during the first day**, while Karamazov still learns. Suspicious contacts of that day are
-  checked again on the second day, which can add a few notices once. Nothing is blocked earlier than before.
+  checked again later, mostly on the second day, which can add a few notices. Nothing is blocked earlier than before.
 - Fixed: a server name in a later HTTP request of the same connection, with a final dot or with a port was not compared with the
   rules, and floods and uploads on port 53 were not judged.
 
