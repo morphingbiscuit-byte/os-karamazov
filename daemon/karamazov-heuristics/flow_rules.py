@@ -34,6 +34,7 @@ AUTH_PORTS = frozenset({21, 22, 23, 445, 3389, 5900})
 SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
 SESSION_WINDOW, SESSION_MIN_AGE, SESSION_MAX_RATE = 3 * 3600.0, 5400.0, 2000.0
+MAIL_SERVERS = 10  # new ones within an hour, contacted directly
 CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
 # In an office someone sends a large file to a new address every hour. A single transfer is only worth a
 # word when it is larger than what happens here about once a day.
@@ -252,12 +253,16 @@ class FlowRules:
         if f["dns_query"]:
             dev = self._device(src) if inside else None
             return self._dns(dev, f) if dev is not None and f.get("dns_type") not in ("answer", "response") else []
-        if f["event_type"] != "flow" or not dst or port == 53 or dst == "255.255.255.255":
+        if f["event_type"] != "flow" or not dst or dst == "255.255.255.255":
             return []
         if not inside:
             return self._from_outside(f)
+        if port == 53 and (self.is_internal(dst) or self.zone_of(dst)):
+            return []
         dev = self._device(src)
-        return [] if dev is None else self._flow(dev, f)
+        if dev is None:
+            return []
+        return self._port_53(dev, f) if port == 53 else self._flow(dev, f)
 
     def _from_outside(self, f: dict[str, Any]) -> list[dict[str, Any]]:
         tried = self.outside.get(f["src_ip"])
@@ -287,6 +292,21 @@ class FlowRules:
         return [self._found("dga_dns_tunnel", "T1071.004", 78, "dns_volume", f,
                             f"{n} different long names under {zone} within ten minutes",
                             {"dns_query": zone, "different_names": n, "characters": volume}, about=zone)]
+
+    def _port_53(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
+        """Name lookups go to outside servers all day, so only what no lookup looks like counts: a flood or an upload."""
+        key, ts, out = (self._id(f["dst_ip"]), 53), f["ts"], []
+        recent = dev.flows.get(key) or array("d")
+        dev.flows.put(key, recent)
+        recent.append(ts)
+        if len(recent) > 64:
+            del recent[0]
+        if f.get("pkts_in") == 0:
+            if len(recent) == 64 and ts - recent[0] < 60:
+                out.append(self._flood(f))
+        elif f["bytes_out"] > 5e4 or key[0] in dev.sent:
+            out += self._upload(dev, f, key[0])
+        return out
 
     def _flow(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
         src, dst, port, ts, t = f["src_ip"], f["dst_ip"], f["dst_port"], f["ts"], self.t
@@ -360,8 +380,12 @@ class FlowRules:
                         f"administration on {n} local addresses it had not used before", evidence={"new_targets": n}, about="")
             return out
         if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
-            say("lateral_recon", "T1498", 78, "flood", summary="This device sends one address a flood of traffic "
-                "that is not answered", evidence={"flows_per_minute": 64})
+            out.append(self._flood(f))
+        if port == 25 and not common:
+            n = self._mail_servers(dev, key[0], ts)
+            if n:
+                say("lateral_recon", "T1071.003", 76, "mail_burst", summary=f"This device sent mail directly to {n} new mail "
+                    "servers within an hour, as devices that spread spam do", evidence={"mail_servers": n}, about="25")
         if failed and not common and not ntp:
             calls = dev.silent.get(key)
             if calls is None or ts - calls[1] > 3600:
@@ -382,23 +406,7 @@ class FlowRules:
                 say("c2_beacon", "T1071", 70 + int(18 * steady), "beacon", summary=f"This device contacts a new "
                     f"address about every {mid:.0f} seconds", evidence={
                         "callbacks": len(recent), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3)})
-        sent = dev.sent.get(key[0]) or deque()
-        dev.sent.put(key[0], sent)
-        slot = int(ts // 300)
-        if not sent or sent[-1][0] < slot:
-            sent.append([slot, 0, 0, 0])
-        while sent[0][0] < slot - 12:
-            sent.popleft()
-        sent[-1][1:] = sent[-1][1] + up, sent[-1][2] + down, sent[-1][3] + 1
-        total_up, total_down, count = (sum(x[i] for x in sent) for i in (1, 2, 3))
-        if total_up > self.exfil_ratio * total_down and (
-                total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
-            ratio = total_up / max(1.0, total_down)
-            usual = self._usual_transfer(self._id(src), total_up) if len(sent) < 3 else 0.0
-            if total_up > usual and self._upload_is_news(self._id(src), key[0], dst, total_up):
-                say("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", summary=f"This device sent "
-                    f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
-                    evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)
+        out += self._upload(dev, f, key[0])
         if port and t - self.net_ports.get(port, t) < DAY:
             open_for = dev.sessions.get(key) or deque(maxlen=32)
             dev.sessions.put(key, open_for)
@@ -415,6 +423,41 @@ class FlowRules:
                and "widespread" not in x["evidence"] for x in out):
             self._report(key[0], self._id(src))
         return out
+
+    def _flood(self, f: dict[str, Any]) -> dict[str, Any]:
+        return self._found("lateral_recon", "T1498", 78, "flood", f, "This device sends one address a flood of traffic "
+                           "that is not answered", {"flows_per_minute": 64})
+
+    def _mail_servers(self, dev: _Device, target: str, ts: float) -> int:
+        """How many new mail servers this device tried within the hour, once it is a burst. Computers hand their mail to one
+        server on another port; a real mail server has done this for more than a day, so it is left alone."""
+        tried = dev.hosts.get("mail") or OrderedDict()
+        dev.hosts.put("mail", tried)
+        n = _distinct(tried, target, ts, SCAN_HOST_WINDOW)
+        if n < MAIL_SERVERS or any(p == 25 and self.t - first >= DAY for (_, p), first in dev.known.items()):
+            return 0
+        return n
+
+    def _upload(self, dev: _Device, f: dict[str, Any], target: str) -> list[dict[str, Any]]:
+        src, dst, ts, up, down = f["src_ip"], f["dst_ip"], f["ts"], f["bytes_out"], f["bytes_in"]
+        sent = dev.sent.get(target) or deque()
+        dev.sent.put(target, sent)
+        slot = int(ts // 300)
+        if not sent or sent[-1][0] < slot:
+            sent.append([slot, 0, 0, 0])
+        while sent[0][0] < slot - 12:
+            sent.popleft()
+        sent[-1][1:] = sent[-1][1] + up, sent[-1][2] + down, sent[-1][3] + 1
+        total_up, total_down, count = (sum(x[i] for x in sent) for i in (1, 2, 3))
+        if total_up > self.exfil_ratio * total_down and (
+                total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
+            ratio = total_up / max(1.0, total_down)
+            usual = self._usual_transfer(self._id(src), total_up) if len(sent) < 3 else 0.0
+            if total_up > usual and self._upload_is_news(self._id(src), target, dst, total_up):
+                return [self._found("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", f, summary=f"This device sent "
+                    f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
+                    evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)]
+        return []
 
     def _crosses(self, here: str, there: str, port: int, failed: bool) -> bool:
         """Whether this is the first use of an administration port from one zone to another."""
