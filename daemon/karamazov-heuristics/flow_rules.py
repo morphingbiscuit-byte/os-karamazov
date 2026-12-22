@@ -1,8 +1,9 @@
 """Behaviour rules that first learn what each device normally talks to.
 
 A (device, destination, port) seen for more than a day is ordinary and no longer judged, and so is a
-destination any device has used for a day when the question is a beacon or an upload. Every table has a
-cap, so a hostile device can only push out its own history.
+destination any device has used for a day when the question is a beacon or an upload. A destination that was
+reported does not become ordinary by getting older. Every table has a cap, so a hostile device can only push
+out its own history.
 """
 
 from __future__ import annotations
@@ -11,13 +12,14 @@ from array import array
 from collections import OrderedDict, deque
 from functools import lru_cache
 import hashlib
+import ipaddress
 import json
 import logging
 import math
 from pathlib import Path
 import secrets
 import statistics
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 LOGGER = logging.getLogger("karamazov-heuristics.flow_rules")
 
@@ -27,6 +29,7 @@ MAX_STATE_BYTES = 32 * 1024 * 1024
 DAY = 86400.0
 LEARN_SEC = DAY  # findings of the first day are a start-up summary, never a reason to block
 MAX_CLOCK_STEP = 3600.0
+UNPROVEN_IDLE = 600.0  # a source address that nothing answers gives up its place after this long
 AUTH_PORTS = frozenset({21, 22, 23, 445, 3389, 5900})
 SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
@@ -36,9 +39,24 @@ CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
 # word when it is larger than what happens here about once a day.
 # At home it is rare, so there the fixed limit stays.
 ONE_TRANSFER_MAX, TRANSFER_MEMORY, TRANSFER_MIN_DEVICES = 1e9, 7 * DAY, 50
+# Backup and file services change their address daily but stay in one block. From the day after an upload
+# to a block was told, others to that block are told only when they are more than twice as large. The level rises only
+# with a told upload, so it cannot be raised quietly step by step.
+UPLOAD_AGAIN, UPLOAD_MEMORY = 2.0, 90 * DAY
+# A reported destination stays reported this long after the last time, unless marked as a false alarm. Otherwise a
+# control server would count as ordinary after a day, and the next device it takes over would raise nothing.
+# A destination told for more devices than REPORTED_MAX may become ordinary: it is more likely a new service, and the
+# administrator has heard of it often enough.
+REPORTED_MEMORY, REPORTED_MAX = 30 * DAY, 3
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
 BEACON_MIN, BEACON_SHARE = 5, 0.03
+
+
+def _block(ip: str) -> str:
+    """The neighbourhood of an address: /20 in IPv4, /48 in IPv6."""
+    addr = ipaddress.ip_address(ip)
+    return f"{addr.version}:{int(addr) >> (12 if addr.version == 4 else 80):x}"
 
 
 class Capped(OrderedDict):
@@ -57,10 +75,11 @@ class Capped(OrderedDict):
 
 
 class _Device:
-    __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good")
+    __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good",
+                 "seen")
 
     def __init__(self, t: float, max_known: int) -> None:
-        self.born = t
+        self.born = self.seen = t
         self.known: Capped = Capped(max_known)   # (destination, port) -> first seen
         self.ports: Capped = Capped(32)          # destination -> {port: time} of connections that failed
         self.hosts: Capped = Capped(32)          # port -> {destination: time} of connections that failed
@@ -125,10 +144,14 @@ class FlowRules:
         self.salt = secrets.token_bytes(16)
         self._id = lru_cache(maxsize=16384)(self._hash)
         self.devices: Capped = Capped(max_devices)
+        self.unproven: OrderedDict = OrderedDict()  # devices that nothing has answered yet -> last look
         self.network: Capped = Capped(8192)      # (destination, port) -> first seen by any device
         self.net_ports: Capped = Capped(1024)    # port -> first seen with an answer from outside
         self.crossed: Capped = Capped(512)       # (zone, other zone, administration port) -> first use
         self.transfers: Capped = Capped(256)     # (device, day) -> its largest single upload to a new address
+        self.told_uploads: Capped = Capped(512)  # address block -> [first told, last seen, size told, by which device and to where]
+        self.reported: Capped = Capped(2048)     # destination of a beacon, upload or lasting contact -> [last told, devices]
+        self.cleared: frozenset[str] = frozenset()  # of these, the ones marked as false alarms
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
         self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
@@ -148,10 +171,28 @@ class FlowRules:
         return not self.learning and moved >= max(MOVED_MIN_DEVICES, len(active) / 2)
 
     def known_destination(self, dst: str) -> bool:
-        """True when some device has used this address for more than a day."""
-        key = self._id(dst)
+        """True when some device has used this address for more than a day and it was not reported."""
+        return self._common(self._id(dst))
+
+    def _common(self, key: str) -> bool:
         seen = self.network.get(key)
-        return seen is not None and self.t - seen >= DAY
+        return seen is not None and self.t - seen >= DAY and not self._reported(key)
+
+    def _reported(self, key: str) -> bool:
+        told = self.reported.get(key)
+        return (told is not None and self.t - told[0] < REPORTED_MEMORY and len(told[1]) <= REPORTED_MAX
+                and key not in self.cleared)
+
+    def _report(self, key: str, device: str) -> None:
+        told = self.reported.get(key)
+        devices = told[1] if told is not None and self.t - told[0] < REPORTED_MEMORY else []
+        if device not in devices and len(devices) <= REPORTED_MAX:
+            devices = [*devices, device]
+        self.reported.put(key, [self.t, devices])
+
+    def clear(self, addresses: Iterable[str]) -> None:
+        """The destinations of all findings now marked as false alarms: these may become ordinary."""
+        self.cleared = frozenset(self._id(ip) for ip in addresses if ip)
 
     def _tick(self, ts: float) -> None:
         step = ts - self.last
@@ -169,14 +210,35 @@ class FlowRules:
         key = self._id(src)
         dev = self.devices.get(key)
         if dev is None:
-            if len(self.devices) >= self.devices.cap:
-                # Made-up source addresses must not push out devices that are in use.
-                oldest = next(iter(self.devices.values()))
-                if self.t - max(oldest.known.values(), default=oldest.born) < DAY:
-                    self.ignored_devices += 1
-                    return None
+            if len(self.devices) >= self.devices.cap and not self._make_room():
+                self.ignored_devices += 1
+                return None
             dev = _Device(self.t, self.max_known)
+            self.unproven[key] = self.t
+        dev.seen = self.t
         return self.devices.put(key, dev)
+
+    def _make_room(self) -> bool:
+        """Made-up source addresses must not push out devices that are in use, or keep new ones out for long."""
+        while self.unproven:  # nothing has ever answered these; the one not looked at for longest is first
+            key, looked = next(iter(self.unproven.items()))
+            dev = self.devices.get(key)
+            if dev is None or dev.known:
+                del self.unproven[key]
+            elif self.t - dev.seen >= UNPROVEN_IDLE:
+                del self.unproven[key], self.devices[key]
+                return True
+            elif self.t - looked >= UNPROVEN_IDLE:  # still busy
+                self.unproven[key] = self.t
+                self.unproven.move_to_end(key)
+            else:
+                break
+        key, dev = next(iter(self.devices.items()))
+        if self.t - dev.seen < DAY:
+            return False
+        del self.devices[key]
+        self.unproven.pop(key, None)
+        return True
 
     # Rules ------------------------------------------------------------------------------------
 
@@ -240,12 +302,12 @@ class FlowRules:
         if not failed:  # an address that never answers is not part of ordinary use
             dev.known.put(key, first)
         shared = self.network.get(key[0])
-        common = shared is not None and t - shared >= DAY
+        common = self._common(key[0])
         if not failed and not inside:
             dev.good.put(port, [ts, self._good(dev, port, ts) + 1])
             dev.answered += 1
             dev.novel += 0.02 * ((not common) - dev.novel)
-        if t - first >= DAY:
+        if t - first >= DAY and (inside or not self._reported(key[0])):
             return []
         out: list[dict[str, Any]] = []
         here, there = f.get("vlan_zone") or self.zone_of(src), f.get("dst_vlan_zone") or self.zone_of(dst)
@@ -332,7 +394,7 @@ class FlowRules:
                 total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
             ratio = total_up / max(1.0, total_down)
             usual = self._usual_transfer(self._id(src), total_up) if len(sent) < 3 else 0.0
-            if total_up > usual:
+            if total_up > usual and self._upload_is_news(self._id(src), key[0], dst, total_up):
                 say("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", summary=f"This device sent "
                     f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
                     evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)
@@ -347,6 +409,10 @@ class FlowRules:
                 say("c2_beacon", "T1496", 60, "lasting_contact", summary=f"This device stays connected to a new "
                     f"address on port {port}, which nothing else here uses", evidence={
                         "minutes_connected": round(total / 60), "connections": len(open_for)})
+        # Not when many devices do the same at once: then a service moved, and it should become ordinary.
+        if any(x["evidence"]["behaviour"] in ("beacon", "upload", "lasting_contact") and "learning" not in x["evidence"]
+               and "widespread" not in x["evidence"] for x in out):
+            self._report(key[0], self._id(src))
         return out
 
     def _crosses(self, here: str, there: str, port: int, failed: bool) -> bool:
@@ -375,6 +441,19 @@ class FlowRules:
         if len(self.devices) < TRANSFER_MIN_DEVICES or len(others) <= days:
             return 0.0
         return min(ONE_TRANSFER_MAX, others[days])
+
+    def _upload_is_news(self, device: str, target: str, dst: str, size: float) -> bool:
+        try:
+            block = self._id(_block(dst))
+        except ValueError:
+            return True
+        told = self.told_uploads.get(block)
+        if told is None or self.t - told[1] >= UPLOAD_MEMORY:
+            told = [self.t, self.t, 0.0, []]
+        news = self.t - told[0] < DAY or size > UPLOAD_AGAIN * told[2] or told[3] == [device, target]
+        self.told_uploads.put(block, [told[0], self.t, max(size, told[2]), [device, target]] if news
+                              else [told[0], self.t, *told[2:]])
+        return news
 
     def _shared_beacon(self, device: str) -> bool:
         """The first few devices with a new regular contact are told one by one. When many get one within an
@@ -408,6 +487,8 @@ class FlowRules:
             "network": [[k, round(v)] for k, v in self.network.items()],
             "ports": [[k, round(v)] for k, v in self.net_ports.items()],
             "crossed": [[*k, round(v)] for k, v in self.crossed.items()],
+            "uploads": [[k, round(first), round(last), round(size), *who] for k, (first, last, size, who) in self.told_uploads.items()],
+            "reported": [[k, round(last), *who] for k, (last, who) in self.reported.items()],
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
             "devices": [[k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]]
                         for k, d in self.devices.items()],
@@ -437,12 +518,21 @@ class FlowRules:
             self.net_ports.put(int(k), when(v))
         for zone, a, p, v in st.get("crossed", ()):  # not in the state of 1.5.0
             self.crossed.put((str(zone), str(a), int(p)), when(v))
+        for k, last, *who in st.get("reported", ()):  # not in the state of 1.5.1
+            self.reported.put(str(k), [when(last), [str(x) for x in who[:REPORTED_MAX + 1]]])
         for k, day, v in st.get("transfers", ()):
             if not math.isfinite(v) or v < 0:
                 raise ValueError("bad size")
             self.transfers.put((str(k), int(day)), float(v))
+        for k, first, last, size, device, target in st.get("uploads", ()):  # not in the state of 1.5.1
+            if not math.isfinite(size) or size < 0:
+                raise ValueError("bad size")
+            self.told_uploads.put(str(k), [when(first), when(last), float(size), [str(device), str(target)]])
         for k, born, known in st["devices"]:
             dev = _Device(when(born), self.max_known)
+            dev.seen = self.t
             for a, p, v in known:
                 dev.known.put((str(a), int(p)), when(v))
+            if not dev.known:
+                self.unproven[str(k)] = self.t
             self.devices.put(str(k), dev)

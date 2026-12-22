@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=karamazov-dpid
-PKG_VERSION:=1.5.1
+PKG_VERSION:=1.5.2
 PKG_RELEASE:=1
 
 PKG_LICENSE:=BSD-2-Clause
@@ -56,6 +56,14 @@ endef
 define Package/karamazov-dpid/install
 	$(INSTALL_DIR) $(1)/usr/sbin
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/karamazov-dpid $(1)/usr/sbin/
+endef
+
+# The service starts dpid only when the program is there, so it has to look again after an installation.
+define Package/karamazov-dpid/postinst
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] && exit 0
+/etc/init.d/karamazov enabled && /etc/init.d/karamazov restart
+exit 0
 endef
 
 $(eval $(call BuildPackage,karamazov-dpid))

@@ -12,6 +12,7 @@
 #include "packet_parse.h"
 #include "policy.h"
 #include "rst_inject.h"
+#include "sandbox_linux.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -19,6 +20,7 @@
 #include <grp.h>
 #include <netinet/in.h>
 #include <pwd.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -336,11 +338,11 @@ static int drop_privileges_to_user(const char *username) {
     return 0;
 }
 
-static int enter_capsicum_sandbox(int pcap_fd,
-                                  int raw_fd,
-                                  int enforcer_fd,
-                                  int telemetry_fd,
-                                  int run_dir_fd) {
+static int enter_sandbox(int pcap_fd,
+                         int raw_fd,
+                         int enforcer_fd,
+                         int telemetry_fd,
+                         int run_dir_fd) {
 #ifdef __FreeBSD__
     cap_rights_t rights;
 
@@ -407,6 +409,19 @@ static int enter_capsicum_sandbox(int pcap_fd,
     (void)enforcer_fd;
     (void)telemetry_fd;
     (void)run_dir_fd;
+#ifdef __linux__
+    {
+        int rc = karamazov_sandbox_enter();
+        if (rc < 0) {
+            perror("karamazov-dpid: sandbox");
+            return -1;
+        }
+        if (rc > 0) {
+            fprintf(stderr, "karamazov-dpid: this kernel has no system call filter; "
+                            "running with the service user's rights only\n");
+        }
+    }
+#endif
 #endif
     return 0;
 }
@@ -530,6 +545,14 @@ int main(int argc, char **argv) {
         }
     }
     pcap_fd = pcap_fileno(pcap);
+#ifdef __linux__
+    /* The Linux read timeout does not end a wait without packets, so a quiet interface would never
+     * write statistics: do not block in libpcap, wait in poll() below. */
+    if (pcap_setnonblock(pcap, 1, pcap_err) != 0) {
+        fprintf(stderr, "karamazov-dpid: pcap_setnonblock(%s) failed: %s\n", iface, pcap_err);
+        goto cleanup;
+    }
+#endif
     g_pcap = pcap;
     raw_fd = open_raw_ipv4_socket();
 #else
@@ -544,8 +567,8 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    if (enter_capsicum_sandbox(pcap_fd, raw_fd, enforcer.fd,
-                               telemetry.fd, run_dir_fd) != 0) {
+    if (enter_sandbox(pcap_fd, raw_fd, enforcer.fd,
+                      telemetry.fd, run_dir_fd) != 0) {
         goto cleanup;
     }
 
@@ -611,9 +634,16 @@ int main(int argc, char **argv) {
             } else {
                 stats.packets_dropped++;
             }
-        } else if (rc == -1 || rc == PCAP_ERROR_BREAK) {
+        } else if (rc != 0) { /* the interface is gone, or a stop was asked for */
             break;
         }
+#ifdef __linux__
+        else {
+            struct pollfd wait_for = { .fd = pcap_fd, .events = POLLIN };
+            (void)poll(&wait_for, 1u, 1000);
+            now_ms = now_monotonic_ms();
+        }
+#endif
 
         if (now_ms >= last_sweep_ms + 10000ULL) {
             (void)flow_table_sweep_idle(ft, now_ms, KARAMAZOV_FLOW_IDLE_MS);

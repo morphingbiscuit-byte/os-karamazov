@@ -2,6 +2,58 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 1.5.2
+
+Upgrade is recommended for everyone, above all on OpenWrt.
+
+- **Fixed: app detection on OpenWrt 23.05 and 24.10 recognised nothing.** With the nDPI version of these releases every protocol
+  stayed switched off, so rules for applications had no effect. This was the case in every earlier version.
+- A second audit found twelve issues; nine are fixed and three are reduced. Severities and known limits are in
+  [`docs/SECURITY-AUDIT-1.5.2.md`](../SECURITY-AUDIT-1.5.2.md).
+- Fixed: a full disk or a damaged findings database stopped the behaviour engine. It now goes on without storing, or with a
+  new database.
+- Fixed: an address that appeared on a list was blocked for new connections only. Open connections are now cut too.
+- Fixed: a server that the behaviour rules had reported counted as ordinary after a day, so the next infected device was not
+  reported for it. A reported server now stays reported for 30 days, unless you mark the finding as a false alarm.
+- Fixed: a false-alarm mark on a small spread or scan also silenced a much larger one from the same device. It now covers
+  at most twice the marked number of addresses or ports.
+- Fixed: an alert flood could push the evidence of a real incident out of the database.
+- OpenWrt: each service runs with only the rights it needs, and the reader of connection and DNS log lines no longer runs as
+  root. `karamazov-dpid` filters its own system calls on Linux.
+- Traffic from a listed address is dropped before the router tracks the connection, and single addresses are in a
+  faster set that needs less memory.
+- Fewer repeated notices: after an upload to an address block was reported, others to the same block are reported from the
+  next day only when they are more than twice as large.
+- Installing a new `karamazov-dpid` package now restarts the service, and its status is written on a quiet network too.
+
+Simulated company network of 60 devices over 13 months (396 days, about 17.9 million events for each seed), the same
+traffic for both versions:
+
+| | 1.5.1, seed 301 | 1.5.2, seed 301 | 1.5.1, seed 302 | 1.5.2, seed 302 |
+| --- | --- | --- | --- | --- |
+| Simulated attacks reported | 15 of 15 | 15 of 15 | 16 of 16 | 16 of 16 |
+| False notices | 1,216 | 1,035 | 1,346 | 1,159 |
+| False notices per day after the first month | 3.1 | 2.6 | 3.5 | 3.0 |
+| Days without a false notice | 52 | 73 | 63 | 88 |
+| Most false notices on one day | 33 | 43 | 49 | 51 |
+| Share of all notices that concern an attack | 3.0% | 3.5% | 2.6% | 2.9% |
+| Ordinary traffic that qualified for a block | none | none | none | none |
+| Highest memory use of the test program | 203 MB | 203 MB | 216 MB | 218 MB |
+
+Most notices are therefore false alarms in this simulation: about 30 for each one that concerns an attack. The worst
+days are those of an outage or a change of provider. Notices about regular contact roughly doubled, because a reported service is
+now reported for up to four devices; notices about uploads fell by more than three quarters.
+
+With 200 devices (seeds 205 and 206) 32 of 32 attacks were reported, with 3 and 9 notices in two ordinary days.
+
+[`docs/BENCHMARKS.md`](../BENCHMARKS.md) describes the method and its limits.
+
+- The simulated company was built by the same people who wrote the rules. The number of notices on a real company
+  network is not known.
+- With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection and
+  misses many names. Use one or the other.
+- Not tested on a physical router or an OPNsense appliance.
+
 ## New in 1.5.1
 
 Upgrade from 1.5.0 is recommended, above all on OPNsense with file scanning or app detection.

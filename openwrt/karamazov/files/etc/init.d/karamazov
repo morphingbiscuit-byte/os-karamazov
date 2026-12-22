@@ -89,6 +89,15 @@ load_table() {
 	fi
 }
 
+# Take away every right of root that the open instance does not need, for good. procd honours
+# no_new_privs and a capability list only for services that it starts through ujail.
+confine() {
+	[ -x /sbin/ujail ] && [ -e "/etc/capabilities/$1.json" ] || return 0
+	procd_add_jail "$1"
+	procd_set_param capabilities "/etc/capabilities/$1.json"
+	procd_set_param no_new_privs 1
+}
+
 start_service() {
 	local enabled flow dns dpi dpi_if hours
 	config_load karamazov
@@ -124,10 +133,10 @@ start_service() {
 	procd_open_instance enforcer
 	procd_set_param command "$PY" "$LIB/enforcer/karamazov_enforcer.py" --backend nft \
 		--protected-nets "$RUN_ETC/protected-nets.conf" --state "$RUNTIME_BANS"
-	procd_set_param env KARAMAZOV_GROUP="$SVC_USER" KARAMAZOV_ETC_DIR="$RUN_ETC"
+	procd_set_param env PATH="$PATH" KARAMAZOV_GROUP="$SVC_USER" KARAMAZOV_ETC_DIR="$RUN_ETC"
 	# The daemons read these files at start only: restart them when a reload changed the content.
 	procd_set_param file "$RUN_ETC/protected-nets.conf"
-	procd_set_param no_new_privs 1
+	confine karamazov-enforcer
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
 	procd_close_instance
@@ -136,11 +145,11 @@ start_service() {
 	# unprivileged.
 	procd_open_instance heuristics
 	procd_set_param command "$PY" "$LIB/heuristics/engine.py" --config "$RUN_ETC/heuristics.json"
-	procd_set_param env KARAMAZOV_ETC_DIR="$RUN_ETC" KARAMAZOV_LIBEXEC_DIR="$LIB"
+	procd_set_param env PATH="$PATH" KARAMAZOV_ETC_DIR="$RUN_ETC" KARAMAZOV_LIBEXEC_DIR="$LIB"
 	procd_set_param file "$RUN_ETC/heuristics.json" "$RUN_ETC/protected-nets.conf"
 	procd_set_param user "$SVC_USER"
 	procd_set_param group "$SVC_USER"
-	procd_set_param no_new_privs 1
+	confine karamazov-engine
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
 	procd_close_instance
@@ -160,8 +169,9 @@ start_service() {
 		fi
 		procd_open_instance collect
 		procd_set_param command "$PY" "$LIB/heuristics/sources.py" $args \
-			--forward /var/run/karamazov/eve.sock
-		procd_set_param no_new_privs 1
+			--user "$SVC_USER" --forward /var/run/karamazov/eve.sock
+		procd_set_param env PATH="$PATH"
+		confine karamazov-collect
 		procd_set_param respawn 3600 5 5
 		procd_set_param stderr 1
 		procd_close_instance
@@ -169,11 +179,13 @@ start_service() {
 
 	if [ "$dpi" = 1 ]; then
 		if [ -x /usr/sbin/karamazov-dpid ]; then
-			# Opens the capture as root, then drops to the karamazov user.
+			# Opens the capture as root, then drops to the karamazov user and filters its own
+			# system calls (sandbox_linux.c).
 			procd_open_instance dpid
 			procd_set_param command /usr/sbin/karamazov-dpid -i "$dpi_if" -u "$SVC_USER" -p /etc/karamazov/dpi-policy.conf \
 				-e /var/run/karamazov/enforcer.sock -t /var/run/karamazov/dpi.sock
 			procd_set_param file /etc/karamazov/dpi-policy.conf
+			procd_set_param no_new_privs 1
 			procd_set_param respawn 3600 5 5
 			procd_set_param stderr 1
 			procd_close_instance

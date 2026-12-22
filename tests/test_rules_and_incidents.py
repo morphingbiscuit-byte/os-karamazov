@@ -23,7 +23,7 @@ import query_db  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB, _atomic_write_text, protected_addresses  # noqa: E402
 from flow_rules import DAY, FlowRules  # noqa: E402
-from incidents import Incidents, finding_key
+from incidents import Incidents, excuses
 from responder import GraduatedResponder  # noqa: E402
 from zones import ZoneMap  # noqa: E402
 
@@ -65,6 +65,55 @@ class TestFlowRules(unittest.TestCase):
 
     def test_an_address_another_device_uses_is_no_beacon(self) -> None:
         self.assertEqual(self.see(*(flow(self.t + i * 300, src=NAS) for i in range(30))), set())
+
+    def beacon(self, start: float, hours: float, src: str = PC) -> set[str]:
+        return self.see(*(flow(start + i * 300, src=src, dst=BAD) for i in range(int(hours * 12))))
+
+    def test_a_reported_server_does_not_become_ordinary(self) -> None:
+        self.assertEqual(self.beacon(self.t, 30), {"beacon"})
+        self.assertFalse(self.r.known_destination(BAD))
+        self.assertTrue(self.r.known_destination(WEB))
+        later = self.t + 40 * 3600
+        self.assertEqual(self.beacon(later, 3, src=NAS), {"beacon"})  # the next device it takes over
+        self.assertEqual(self.beacon(later + 9 * 3600, 3), {"beacon"})  # and the first one again
+
+    def test_a_reported_server_marked_as_false_alarm_becomes_ordinary(self) -> None:
+        self.beacon(self.t, 30)
+        self.r.clear([BAD, ""])
+        self.assertTrue(self.r.known_destination(BAD))
+        self.assertEqual(self.beacon(self.t + 40 * 3600, 3, src=NAS), set())
+        self.r.clear([])  # the mark was taken back
+        self.assertFalse(self.r.known_destination(BAD))
+
+    def test_a_service_reported_for_many_devices_becomes_ordinary(self) -> None:
+        for i in range(4):
+            self.assertFalse(self.r.known_destination(BAD))
+            self.assertEqual(self.beacon(self.t + i * 30 * 3600, 6, src=f"10.9.0.{30 + i}"), {"beacon"})
+        self.assertTrue(self.r.known_destination(BAD))
+        self.assertEqual(self.beacon(self.t + 130 * 3600, 6, src="10.9.0.40"), set())
+
+    def test_a_sweep_does_not_fill_the_table_of_reported_servers(self) -> None:
+        seen = self.see(*(flow(self.t + i, dst=f"203.0.113.{i + 1}", port=22, pkts_in=None) for i in range(200)),
+                        *(flow(self.t + 300 + i, dst=BAD, port=1000 + i, pkts_in=None) for i in range(20)))
+        self.assertIn("port_scan", seen)
+        self.assertEqual(len(self.r.reported), 0)
+
+    def test_a_report_of_the_learning_day_does_not_last(self) -> None:
+        self.r = rules()
+        self.assertEqual(self.beacon(1000.0, 23), {"beacon"})
+        self.beacon(1000.0 + 23 * 3600, 6)
+        self.assertTrue(self.r.known_destination(BAD))
+
+    def test_reports_survive_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "state.json"
+            self.r = rules(state_path=path)
+            self.t = learned(self.r)
+            self.beacon(self.t, 30)
+            self.r.save(_atomic_write_text)
+            again = rules(state_path=path)
+            self.assertTrue(again.known_destination(WEB))
+            self.assertFalse(again.known_destination(BAD))
 
     def test_irregular_contact_is_no_beacon(self) -> None:
         rng = random.Random(1)
@@ -177,6 +226,28 @@ class TestFlowRules(unittest.TestCase):
         for d in r.devices.values():
             self.assertLessEqual(max((len(x) for x in d.hosts.values()), default=0), 64)
 
+    def test_made_up_devices_do_not_push_out_a_settled_one_that_paused(self) -> None:
+        r = rules(max_devices=16)
+        learned(r)
+        r.observe(flow(self.t + 3 * 86400))  # settled: its last new destination was days ago
+        t = self.t + 3 * 86400 + 3600        # and it has been quiet for an hour
+        for i in range(400):
+            r.observe(flow(t + i / 50, src=f"10.9.{i % 200}.{i % 251}", port=1 + i, down=0, pkts_in=0))
+        self.assertIn(r._id(PC), r.devices)
+        self.assertTrue(r.devices[r._id(PC)].known)
+
+    def test_a_new_device_gets_a_place_soon_after_a_flood_of_made_up_ones(self) -> None:
+        r = rules(max_devices=16)
+        learned(r)
+        t = self.t
+        for i in range(400):
+            r.observe(flow(t + i / 50, src=f"10.9.{i % 200}.{i % 251}", port=1 + i, down=0, pkts_in=0))
+        r.observe(flow(t + 60, src="10.1.1.77"))
+        self.assertNotIn(r._id("10.1.1.77"), r.devices)
+        r.observe(flow(t + 700, src="10.1.1.77"))
+        self.assertIn(r._id("10.1.1.77"), r.devices)
+        self.assertLessEqual(set(r.unproven), set(r.devices))
+
 
 def finding(detector="c2_beacon", behaviour="beacon", dst=BAD, ts=NOW, score=88, src=PC, **ev) -> Finding:
     return Finding(detector=detector, mitre_id="T1071", score=score, src_ip=src, dst_ip=dst, dst_port=443, proto="TCP",
@@ -238,7 +309,7 @@ class TestIncidents(unittest.TestCase):
         def after(incident: str, excused: bool = False) -> str:
             i = Incidents()
             if excused:
-                i.excused = {finding_key(finding()): 7}
+                i.excused = excuses([(finding(), 7)])
             i.restore([(finding(), 7, 3, incident, False, False, BAD)])
             return i.judge(finding("threat_intel_domain", "", ts=NOW + 60)).hold
 
@@ -383,6 +454,47 @@ class TestEngine(unittest.TestCase):
         false_alarms.mark(self.engine.db.db_path, row, False)
         self.engine.read_marks()
         self.assertEqual(self.engine.incidents.excused, {})
+
+    def test_a_false_alarm_mark_does_not_cover_a_much_wider_spread(self) -> None:
+        def spread(n: int, after: float = 0.0) -> Finding:
+            return finding("lateral_recon", "lateral_movement", ts=NOW + after, new_targets=n, about="")
+
+        judge = self.engine.incidents.judge
+
+        def record(f: Finding):
+            v = judge(f)
+            if v.news != "repeat":
+                self.engine.incidents.stored(f, self.engine.db.insert_finding(f, incident=v.incident))
+            return v
+
+        record(spread(4))
+        row = self.items()[0]["id"]
+        false_alarms.mark(self.engine.db.db_path, row, True)
+        self.engine.read_marks()
+        for n in (4, 6, 8):
+            v = record(spread(n, 60.0 * n))
+            self.assertEqual((v.news, v.row), ("repeat", row))
+        v = record(spread(9, 600))
+        self.assertEqual(v.news, "escalation")  # told, although it is the same incident
+        wider = self.items()[0]["id"]
+        self.assertNotEqual(wider, row)
+        for n in (10, 60, 4):  # told once
+            self.assertEqual((record(spread(n, 700)).news), "repeat")
+        self.assertEqual(judge(spread(60, 701)).row, wider)
+        false_alarms.mark(self.engine.db.db_path, wider, True)
+        self.engine.read_marks()
+        self.assertEqual(judge(spread(18, 800)).hold, "marked as a false alarm")
+        self.assertEqual(judge(spread(4, 9 * DAY)).hold, "marked as a false alarm")
+        self.assertNotEqual(judge(spread(19, 20 * DAY)).hold, "marked as a false alarm")
+
+    def test_marks_and_reports_survive_a_restart(self) -> None:
+        f = finding("lateral_recon", "lateral_movement", new_targets=4, about="")
+        self.engine.db.insert_finding(f)
+        false_alarms.mark(self.engine.db.db_path, self.items()[0]["id"], True)
+        again = self.build()
+        self.assertEqual(again.incidents.judge(f).hold, "marked as a false alarm")
+        f.evidence["new_targets"] = 9
+        self.assertEqual(again.incidents.judge(f).news, "incident")
 
     def test_database_of_1_4_0_is_upgraded(self) -> None:
         import sqlite3

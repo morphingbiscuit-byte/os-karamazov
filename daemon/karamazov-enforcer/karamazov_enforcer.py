@@ -128,6 +128,16 @@ def _atomic_write_text(path: Path, text: str, mode: int) -> None:
         raise
 
 
+# A long list takes far longer than one ban: 50000 networks need several seconds on a slow router.
+COMMAND_TIMEOUT_SEC = 5
+LIST_TIMEOUT_SEC = 120
+
+
+def command_timeout(argv: list[str]) -> int:
+    """Seconds a firewall command may take: more for loading a list or reading all connections."""
+    return LIST_TIMEOUT_SEC if {"-f", "-L", "-ss"} & set(argv[1:]) and "-D" not in argv else COMMAND_TIMEOUT_SEC
+
+
 def default_cmd_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
     """Execute a validated command list without shell interpolation."""
     return subprocess.run(
@@ -135,7 +145,7 @@ def default_cmd_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
         shell=False,
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=command_timeout(argv),
         check=False,
     )
 
@@ -330,10 +340,37 @@ class PfBackend:
             argv[1:1] = ["-a", self.pf_anchor]
         return [argv]
 
+    def list_state_cmds(self) -> list[list[str]]:
+        return [["pfctl", "-ss"]]
+
 
 NFT_TABLE = "karamazov"
 NFT_SETS = {"ban": ("ban4", "ban6"), "feed": ("feed4", "feed6"), "custom": ("custom4", "custom6")}
+# Single feed addresses go into hash sets: loading 50000 of them needs about a quarter of the
+# memory of an interval set, and nft does not read them back when it bans an address.
+NFT_HOST_SETS = {"feed": ("feedip4", "feedip6")}
 NFT_CHUNK = 1000
+# After a list changes, open connections to at most this many listed addresses are cut.
+MAX_SWEEP_KILLS = 512
+_STATE_ADDR_RE = re.compile(r"[0-9a-fA-F:.]{3,45}")
+
+
+class NetIndex:
+    """Which of many networks contains an address: one set lookup per prefix length in use."""
+
+    def __init__(self, entries: list[str]) -> None:
+        self._nets: dict[tuple[int, int], set[int]] = {}
+        for raw in entries:
+            try:
+                net = ipaddress.ip_network(raw.strip(), strict=False)
+            except ValueError:
+                continue
+            shift = net.max_prefixlen - net.prefixlen
+            self._nets.setdefault((net.version, shift), set()).add(int(net.network_address) >> shift)
+
+    def __contains__(self, addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+        value = int(addr)
+        return any(ver == addr.version and value >> shift in nets for (ver, shift), nets in self._nets.items())
 
 
 class NftBackend:
@@ -386,20 +423,30 @@ class NftBackend:
         v4_set, v6_set = NFT_SETS[kind]
         v4: list[str] = []
         v6: list[str] = []
+        hosts = NFT_HOST_SETS.get(kind)
+        h4: list[str] = []
+        h6: list[str] = []
         for raw in entries:
             try:
                 net = ipaddress.ip_network(raw.strip(), strict=False)
             except ValueError:
                 continue
-            (v4 if net.version == 4 else v6).append(str(net))
-        lines = [f"flush set inet {self.table} {v4_set}", f"flush set inet {self.table} {v6_set}"]
-        for set_name, nets in ((v4_set, v4), (v6_set, v6)):
+            if hosts and net.prefixlen == net.max_prefixlen:
+                (h4 if net.version == 4 else h6).append(str(net.network_address))
+            else:
+                (v4 if net.version == 4 else v6).append(str(net))
+        targets = [(v4_set, v4), (v6_set, v6)] + ([(hosts[0], h4), (hosts[1], h6)] if hosts else [])
+        lines = [f"flush set inet {self.table} {set_name}" for set_name, _ in targets]
+        for set_name, nets in targets:
             for i in range(0, len(nets), NFT_CHUNK):
                 lines.append(f"add element inet {self.table} {set_name} {{ {', '.join(nets[i:i + NFT_CHUNK])} }}")
         return "\n".join(lines) + "\n"
 
     def replace_cmds(self, kind: str, path: str) -> list[list[str]]:
         return [[self.nft_bin, "-f", path]]
+
+    def list_state_cmds(self) -> list[list[str]]:
+        return [[self.conntrack_bin, "-L", "-f", family] for family in ("ipv4", "ipv6")]
 
 
 def detect_backend() -> str:
@@ -898,7 +945,48 @@ class KaramazovEnforcer:
         ok, err = self._replace_from_file(kind, path)
         if not ok:
             return {"ok": False, "status": self._fail_status, "error": err}
-        return {"ok": True, "status": status}
+        return {"ok": True, "status": status, "connections_cut": self._cut_listed(path)}
+
+    def _cut_listed(self, path: str) -> int:
+        """Close the open connections of addresses on a list that was just loaded.
+
+        pf lets an open connection pass without looking at its tables again, and a connection that
+        flow offloading took over on OpenWrt passes no nftables chain. Without this, a connection to
+        an address that enters a list would go on until one side closes it.
+        """
+        try:
+            with open(path, encoding="utf-8") as fh:
+                listed = NetIndex([ln for ln in fh.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")])
+        except OSError:
+            return 0
+        seen: set[str] = set()
+        cut = 0
+        for argv in self._backend.list_state_cmds():
+            try:
+                out = getattr(self._cmd_runner(argv), "stdout", "") or ""
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.info("Open connections not listed (%s): %s", argv[0], exc)
+                continue
+            for token in _STATE_ADDR_RE.findall(out):
+                # pf writes an IPv4 port as address:port.
+                text = token.split(":")[0] if "." in token else token
+                if text in seen:
+                    continue
+                seen.add(text)
+                try:
+                    addr = ipaddress.ip_address(text)
+                except ValueError:
+                    continue
+                if addr not in listed or self.is_protected_target(ipaddress.ip_network(text)):
+                    continue
+                if cut >= MAX_SWEEP_KILLS:
+                    LOGGER.warning("More than %d listed addresses have open connections; the rest was left", cut)
+                    return cut
+                self._kill_states(ipaddress.ip_network(text))
+                cut += 1
+        if cut:
+            LOGGER.info("Closed the open connections of %d newly listed address(es)", cut)
+        return cut
 
     def reload_feed_table(self) -> dict[str, Any]:
         """Refresh <karamazov_feed_ban> from the swapped feed blocklist (persist-file tables load only once)."""

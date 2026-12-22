@@ -92,7 +92,9 @@ class TestZones(unittest.TestCase):
             self.r.save(_atomic_write_text)
             good = json.loads(path.read_text(encoding="utf-8"))
             for key, bad in (("crossed", [["OFFICE"]]), ("crossed", 7), ("transfers", [["x", 1, -5]]),
-                             ("transfers", [["x", "y", 5]]), ("transfers", None)):
+                             ("transfers", [["x", "y", 5]]), ("transfers", None),
+                             ("uploads", [["x", 1, 1, -5, "a", "b"]]), ("uploads", [["x"]]),
+                             ("reported", [["x", -1]]), ("reported", [["x"]])):
                 path.write_text(json.dumps({**good, key: bad}), encoding="utf-8")
                 with self.subTest(key=key, bad=bad):
                     self.assertEqual(len(fresh(state_path=path).devices), 0)
@@ -145,6 +147,38 @@ class TestLargeTransfers(unittest.TestCase):
         for n in range(6):
             seen |= self.upload(r, t + n * 400, OFFICE, BAD, 12 * MB)
         self.assertEqual(seen, {"upload"})
+
+
+    def told_before(self) -> tuple[FlowRules, float]:
+        r, t = self.quiet()
+        self.assertEqual(self.upload(r, t, OFFICE, "198.51.100.77", 60 * MB), {"upload"})
+        for n in range(26):  # a day passes
+            r.observe(flow(t + (n + 1) * 3600))
+        return r, t + 26 * 3600
+
+    def test_another_address_of_a_told_block_is_quiet_from_the_next_day(self) -> None:
+        r, t = self.told_before()
+        self.assertEqual(self.upload(r, t, OFFICE, "198.51.100.8", 100 * MB), set())
+        self.assertEqual(self.upload(r, t + 60, OFFICE, "203.0.113.8", 100 * MB), {"upload"})  # another block
+
+    def test_a_much_larger_upload_to_a_told_block_is_told(self) -> None:
+        r, t = self.told_before()
+        self.assertEqual(self.upload(r, t, OFFICE, "198.51.100.8", 130 * MB), {"upload"})
+
+    def test_quiet_uploads_do_not_raise_the_level(self) -> None:
+        r, t = self.told_before()
+        for n in range(8):
+            self.assertEqual(self.upload(r, t + n * 4000, OFFICE, f"198.51.100.{20 + n}", 110 * MB), set(), n)
+        self.assertEqual(self.upload(r, t + 40000, OFFICE, "198.51.100.99", 200 * MB), {"upload"})
+
+    def test_told_blocks_survive_a_restart(self) -> None:
+        r, t = self.told_before()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flow-rules.json"
+            r.state_path = path
+            r.save(_atomic_write_text)
+            again = fresh(state_path=path)
+        self.assertEqual(self.upload(again, t, OFFICE, "198.51.100.8", 100 * MB), set())
 
 
 class TestSweepsBesideNormalUse(unittest.TestCase):

@@ -260,6 +260,7 @@ else
       "${DPID_DIR}/dpi_engine.c" \
       "${DPID_DIR}/policy.c" \
       "${DPID_DIR}/rst_inject.c" \
+      "${DPID_DIR}/sandbox_linux.c" \
       "${DPID_DIR}/main.c" \
       -pie -Wl,-z,relro,-z,now ${EXTRA_DPID_LIBS} \
       -o "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"

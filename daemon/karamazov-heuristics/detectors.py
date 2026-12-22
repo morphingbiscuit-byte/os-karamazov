@@ -279,6 +279,8 @@ def _is_external(raw_ip: str) -> bool:
 
 
 def _normalize_domain(raw_domain: str) -> str:
+    if not raw_domain:
+        return ""
     dom = raw_domain.strip().lower().rstrip(".")
     if ":" in dom and not dom.startswith("["):
         dom = dom.split(":", 1)[0]
@@ -479,6 +481,21 @@ def load_karamazovml_iforest_scorer(model_path: str) -> Callable[[Sequence[float
 
     return rust_scorer
 
+# The optional part of an event, and what its fields are when none of it is there.
+_DETAIL_KEYS = frozenset({
+    "tls", "http", "dns", "sni", "http_host", "http_uri", "uri", "url", "http_status", "http_content_type", "content_type",
+    "user_agent", "http_method", "dns_query", "dns_rrtype", "dns_rcode", "ja4", "ja4s", "ja4h", "ja4x", "ja4l",
+    "ja4l_rtt_ms", "ja4ssh", "tls_version", "tls_cipher", "tls_subject", "self_signed", "ech_present", "is_nrd", "canary_hit", "alert", "av", "dpi", "ml_features", "ndpi_risk_score",
+})
+_NO_DETAILS: dict[str, Any] = {
+    **dict.fromkeys((
+        "sni", "http_host", "http_uri", "http_content_type", "user_agent", "http_method", "dns_query", "dns_rrtype",
+        "dns_rcode", "ja4", "ja4s", "ja4h", "ja4x", "ja4ssh", "tls_version", "tls_cipher", "tls_subject",
+        "dns_type"), ""),
+    "http_status": 0, "ja4l": None, "self_signed": False, "ech_present": False, "is_nrd": False, "canary_hit": False,
+    "verdict": {}, "ml_features": None, "ndpi_risk_score": 0.0,
+}
+
 
 class HeuristicDetectors:
     """Stateful bounded sliding-window behavioral detectors plus the domain blocklist check."""
@@ -525,6 +542,21 @@ class HeuristicDetectors:
         self.disabled_groups: frozenset[str] = frozenset(
             g for g in (disabled_groups or ()) if g in DETECTOR_GROUPS
         )
+        # A disabled group is skipped entirely, so it neither alerts nor keeps tracking state.
+        self._pipeline = tuple(detect for name, detect in (
+            ("threat_intel_domain", self._detect_threat_intel_domain),
+            ("dga_dns_tunnel", self._detect_dga_dns_tunnel),
+            ("nrd_nod", self._detect_nrd_nod),
+            ("ja4_anomaly", self._detect_ja4_anomaly),
+            ("ech_tls_downgrade", self._detect_ech_tls_downgrade),
+            ("port_proto_mismatch", self._detect_port_proto_mismatch),
+            ("lateral_recon", self._detect_lateral_recon),
+            ("rogue_doh_dot", self._detect_rogue_doh_dot),
+            ("ai_agent_recon", self._detect_ai_agent_recon),
+            ("deception_canary", self._detect_deception_canary),
+            ("ml_zeroday_flow", self._detect_ml_fusion),
+            ("verdict", self._detect_verdict),
+        ) if _DETECTOR_TO_GROUP.get(name) not in self.disabled_groups)
         self.group_weights: dict[str, float] = {}
         for group, value in (group_sensitivity or {}).items():
             if group in DEFAULT_GROUP_SENSITIVITY:
@@ -575,94 +607,78 @@ class HeuristicDetectors:
         self._ai_agent_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
 
     def _extract_fields(self, event: dict[str, Any]) -> dict[str, Any]:
-        tls_obj = event.get("tls") if isinstance(event.get("tls"), dict) else {}
-        http_obj = event.get("http") if isinstance(event.get("http"), dict) else {}
-        dns_obj = event.get("dns") if isinstance(event.get("dns"), dict) else {}
-        flow_obj = event.get("flow") if isinstance(event.get("flow"), dict) else {}
+        """Every field the detectors read. Most events are plain connections, so the rest is filled only on demand."""
+        get = event.get
+        flow_obj = get("flow")
+        if not isinstance(flow_obj, dict):
+            flow_obj = {}
+        f = dict(_NO_DETAILS)
+        f["ts"] = _parse_timestamp(get("ts") if "ts" in event else get("timestamp"))
+        f["event_type"] = str(get("event_type") or "")[:32].lower()
+        f["src_ip"] = str(get("src_ip") or "")[:64]
+        f["dst_ip"] = str(get("dst_ip") or get("dest_ip") or "")[:64]
+        f["dst_port"] = _parse_port(get("dst_port") or get("dest_port") or 0)
+        f["proto"] = str(get("proto") or "TCP")[:16].upper()
+        f["app_proto"] = str(get("app_proto") or get("ndpi_proto") or "")[:32].lower()
+        f["vlan_zone"] = self.zone_map.resolve(event)
+        f["dst_vlan_zone"] = self.zone_map.resolve_dst(event)
+        f["bytes_out"] = _parse_int(
+            get("bytes_out") if "bytes_out" in event
+            else (flow_obj.get("bytes_toserver") or get("payload_bytes") or get("payload_len") or 0))
+        f["bytes_in"] = _parse_int(get("bytes_in") if "bytes_in" in event else (flow_obj.get("bytes_toclient") or 0))
+        # None: the source does not count packets, which is not the same as no reply.
+        f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
+        f["age"] = _parse_int(flow_obj.get("age"))
+        if not _DETAIL_KEYS.isdisjoint(event):
+            self._extract_details(event, f)
+        return f
 
-        dns_query = event.get("dns_query") or dns_obj.get("rrname") or ""
+    @staticmethod
+    def _extract_details(event: dict[str, Any], f: dict[str, Any]) -> None:
+        get = event.get
+        tls_obj, http_obj, dns_obj = (x if isinstance(x, dict) else {} for x in (get("tls"), get("http"), get("dns")))
+        dns_query = get("dns_query") or dns_obj.get("rrname") or ""
         if not dns_query and isinstance(dns_obj.get("query"), list) and dns_obj["query"]:
             first_q = dns_obj["query"][0]
             if isinstance(first_q, dict):
                 dns_query = first_q.get("rrname", "")
-
-        raw_ts = event.get("ts") if "ts" in event else event.get("timestamp")
-        bytes_out = _parse_int(
-            event.get("bytes_out")
-            if "bytes_out" in event
-            else (flow_obj.get("bytes_toserver") or event.get("payload_bytes") or event.get("payload_len") or 0)
-        )
-        bytes_in = _parse_int(
-            event.get("bytes_in")
-            if "bytes_in" in event
-            else (flow_obj.get("bytes_toclient") or 0)
-        )
         try:
-            ndpi_risk = float(event.get("ndpi_risk_score") or 0.0)
+            ndpi_risk = float(get("ndpi_risk_score") or 0.0)
             if not math.isfinite(ndpi_risk):
                 ndpi_risk = 0.0
         except (TypeError, ValueError, OverflowError):
             ndpi_risk = 0.0
-
-        return {
-            "ts": _parse_timestamp(raw_ts),
-            "event_type": str(event.get("event_type") or "")[:32].lower(),
-            "src_ip": str(event.get("src_ip") or "")[:64],
-            "dst_ip": str(event.get("dst_ip") or event.get("dest_ip") or "")[:64],
-            "dst_port": _parse_port(event.get("dst_port") or event.get("dest_port") or 0),
-            "proto": str(event.get("proto") or "TCP")[:16].upper(),
-            "vlan_zone": self.zone_map.resolve(event),
-            "dst_vlan_zone": self.zone_map.resolve_dst(event),
-            "sni": str(event.get("sni") or tls_obj.get("sni") or "")[:256],
-            "http_host": str(event.get("http_host") or http_obj.get("hostname") or "")[:256],
-            "http_uri": str(
-                event.get("http_uri")
-                or http_obj.get("url")
-                or event.get("uri")
-                or event.get("url")
-                or ""
-            )[:512],
-            "http_status": _parse_int(
-                event.get("http_status")
-                if "http_status" in event
-                else (http_obj.get("status") or 0)
-            ),
+        f.update({
+            "sni": str(get("sni") or tls_obj.get("sni") or "")[:256],
+            "http_host": str(get("http_host") or http_obj.get("hostname") or "")[:256],
+            "http_uri": str(get("http_uri") or http_obj.get("url") or get("uri") or get("url") or "")[:512],
+            "http_status": _parse_int(get("http_status") if "http_status" in event else (http_obj.get("status") or 0)),
             "http_content_type": str(
-                event.get("http_content_type")
-                or http_obj.get("content_type")
-                or event.get("content_type")
-                or ""
-            )[:128].lower(),
-            "user_agent": str(event.get("user_agent") or http_obj.get("http_user_agent") or "")[:512],
-            "http_method": str(event.get("http_method") or http_obj.get("http_method") or "")[:16].upper(),
+                get("http_content_type") or http_obj.get("content_type") or get("content_type") or "")[:128].lower(),
+            "user_agent": str(get("user_agent") or http_obj.get("http_user_agent") or "")[:512],
+            "http_method": str(get("http_method") or http_obj.get("http_method") or "")[:16].upper(),
             "dns_query": str(dns_query or "")[:256],
-            "dns_rrtype": str(event.get("dns_rrtype") or dns_obj.get("rrtype") or "")[:16].upper(),
-            "dns_rcode": str(event.get("dns_rcode") or dns_obj.get("rcode") or "")[:16].upper(),
-            "ja4": str(event.get("ja4") or tls_obj.get("ja4") or "")[:64],
-            "ja4s": str(event.get("ja4s") or tls_obj.get("ja4s") or "")[:64],
-            "ja4h": str(event.get("ja4h") or http_obj.get("ja4h") or "")[:64],
-            "ja4x": str(event.get("ja4x") or tls_obj.get("ja4x") or "")[:64],
-            "ja4l": event.get("ja4l") if "ja4l" in event else event.get("ja4l_rtt_ms"),
-            "ja4ssh": str(event.get("ja4ssh") or "")[:64],
-            "tls_version": str(event.get("tls_version") or tls_obj.get("version") or "")[:32],
-            "tls_cipher": str(event.get("tls_cipher") or tls_obj.get("cipher") or "")[:128],
-            "tls_subject": str(event.get("tls_subject") or tls_obj.get("subject") or "")[:256],
-            "self_signed": bool(event.get("self_signed") or tls_obj.get("self_signed", False)),
-            "ech_present": bool(event.get("ech_present") or tls_obj.get("ech_present", False)),
-            "app_proto": str(event.get("app_proto") or event.get("ndpi_proto") or "")[:32].lower(),
-            "bytes_out": bytes_out,
-            "bytes_in": bytes_in,
-            # None: the source does not count packets, which is not the same as no reply.
-            "pkts_in": _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None,
-            "age": _parse_int(flow_obj.get("age")),
+            "dns_rrtype": str(get("dns_rrtype") or dns_obj.get("rrtype") or "")[:16].upper(),
+            "dns_rcode": str(get("dns_rcode") or dns_obj.get("rcode") or "")[:16].upper(),
+            "ja4": str(get("ja4") or tls_obj.get("ja4") or "")[:64],
+            "ja4s": str(get("ja4s") or tls_obj.get("ja4s") or "")[:64],
+            "ja4h": str(get("ja4h") or http_obj.get("ja4h") or "")[:64],
+            "ja4x": str(get("ja4x") or tls_obj.get("ja4x") or "")[:64],
+            "ja4l": get("ja4l") if "ja4l" in event else get("ja4l_rtt_ms"),
+            "ja4ssh": str(get("ja4ssh") or "")[:64],
+            "tls_version": str(get("tls_version") or tls_obj.get("version") or "")[:32],
+            "tls_cipher": str(get("tls_cipher") or tls_obj.get("cipher") or "")[:128],
+            "tls_subject": str(get("tls_subject") or tls_obj.get("subject") or "")[:256],
+            "self_signed": bool(get("self_signed") or tls_obj.get("self_signed", False)),
+            "ech_present": bool(get("ech_present") or tls_obj.get("ech_present", False)),
             "dns_type": str(dns_obj.get("type") or "")[:16].lower(),
-            "is_nrd": bool(event.get("is_nrd", False)),
-            "canary_hit": bool(event.get("canary_hit", False)),
+            "is_nrd": bool(get("is_nrd", False)),
+            "canary_hit": bool(get("canary_hit", False)),
             # Verdicts other parts of the system already reached; only the matching event types carry them.
-            "verdict": next((event[k] for k in ("alert", "av", "dpi") if isinstance(event.get(k), dict)), {}),
-            "ml_features": event.get("ml_features"),
+            "verdict": next((event[k] for k in ("alert", "av", "dpi") if isinstance(get(k), dict)), {}),
+            "ml_features": get("ml_features"),
             "ndpi_risk_score": ndpi_risk,
-        }
+        })
 
     def _mk_finding(
         self,
@@ -1298,8 +1314,11 @@ class HeuristicDetectors:
 
     def _detect_adaptive(self, f: dict[str, Any]) -> list[Finding]:
         """Alerts of the per-device model; one may be about another device than this event's."""
-        moved = {"widespread": True} if self.flow_rules.network_moved else {}
         try:
+            alerts = self.adaptive.observe(f)
+            if not alerts:
+                return []
+            moved = {"widespread": True} if self.flow_rules.network_moved else {}
             return [
                 self._mk_finding(
                     {**f, "proto": "", "sni": "", "ja4": "",
@@ -1310,7 +1329,7 @@ class HeuristicDetectors:
                     summary=a["summary"],
                     evidence={**a["evidence"], **(moved if a["evidence"].get("behaviour") in ADDRESS_BEHAVIOURS else {})},
                 )
-                for a in self.adaptive.observe(f)
+                for a in alerts
             ]
         except Exception:  # noqa: BLE001 - a model error must not end detection, nor switch the model off
             errors = self.adaptive.counts["errors"] = self.adaptive.counts["errors"] + 1
@@ -1337,26 +1356,7 @@ class HeuristicDetectors:
         if not isinstance(event, dict):
             return []
         f = self._extract_fields(event)
-        pipeline = (
-            ("threat_intel_domain", self._detect_threat_intel_domain),
-            ("dga_dns_tunnel", self._detect_dga_dns_tunnel),
-            ("nrd_nod", self._detect_nrd_nod),
-            ("ja4_anomaly", self._detect_ja4_anomaly),
-            ("ech_tls_downgrade", self._detect_ech_tls_downgrade),
-            ("port_proto_mismatch", self._detect_port_proto_mismatch),
-            ("lateral_recon", self._detect_lateral_recon),
-            ("rogue_doh_dot", self._detect_rogue_doh_dot),
-            ("ai_agent_recon", self._detect_ai_agent_recon),
-            ("deception_canary", self._detect_deception_canary),
-            ("ml_zeroday_flow", self._detect_ml_fusion),
-            ("verdict", self._detect_verdict),
-        )
-        # A disabled group is skipped entirely, so it neither alerts nor keeps tracking state.
-        candidates = [
-            detect(f)
-            for name, detect in pipeline
-            if _DETECTOR_TO_GROUP.get(name) not in self.disabled_groups
-        ]
+        candidates = [detect(f) for detect in self._pipeline]
         findings = [finding for finding in candidates if finding is not None]
         findings += self._detect_flow_rules(f)
         if self.adaptive is not None:

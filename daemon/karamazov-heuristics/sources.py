@@ -9,8 +9,8 @@ Everything here turns some other format into the EVE-style events the detectors 
   client that asked
 
 Run as a collector, it reads conntrack and/or dnsmasq and forwards the events to the heuristics
-engine's EVE socket, the same way Suricata would. That keeps the engine itself unprivileged: only
-the collector needs CAP_NET_ADMIN, for conntrack's event stream.
+engine's EVE socket, the same way Suricata would. With --user only the two readers keep root rights
+(conntrack needs them for its event stream); this program, which reads their text, gives them up.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ import ipaddress
 import json
 import logging
 import os
+import pwd
 import re
 import select
 import signal
@@ -231,6 +232,7 @@ class CommandLineSource:
         self._buf = bytearray()
         self._backoff = 5.0
         self._next_start = 0.0
+        self._stdin = subprocess.DEVNULL
 
     def _ensure_running(self) -> bool:
         if self._proc is not None and self._proc.poll() is None:
@@ -245,7 +247,7 @@ class CommandLineSource:
             return False
         try:
             self._proc = self._popen(self.argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                     stdin=subprocess.DEVNULL, close_fds=True)
+                                     stdin=self._stdin, start_new_session=self._stdin == subprocess.PIPE, close_fds=True)
             os.set_blocking(self._proc.stdout.fileno(), False)
         except (OSError, ValueError) as exc:
             LOGGER.warning("Cannot start %s: %s", self.argv[0], exc)
@@ -286,12 +288,29 @@ class CommandLineSource:
 
     def close(self) -> None:
         if self._proc is not None and self._proc.poll() is None:
-            self._proc.terminate()
+            if self._stdin == subprocess.PIPE:
+                self._proc.stdin.close()  # see keep_running_as_root
+            else:
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                try:
+                    self._proc.kill()
+                except PermissionError:
+                    pass
         self._proc = None
+
+    def keep_running_as_root(self) -> None:
+        """Start now, under a shell that keeps root rights and starts the command again when it ends.
+
+        This program may not signal them once it gave its rights up, so the shell reads a pipe from here: when
+        that closes, also because this program was killed, the shell ends itself and the command.
+        """
+        self.argv = ["/bin/sh", "-c", 'exec 3<&0; { read -r _ <&3; kill 0; } & while :; do "$@" </dev/null 3<&-; sleep 5; done',
+                     "sh", *self.argv]
+        self._stdin = subprocess.PIPE
+        self._ensure_running()
 
 
 CONNTRACK_ARGV = ["conntrack", "-E", "-e", "DESTROY", "-o", "timestamp"]
@@ -334,11 +353,19 @@ class EveForwarder:
             self._sock = None
 
 
+def drop_rights(user: str) -> None:
+    entry = pwd.getpwnam(user)
+    os.setgroups([])
+    os.setresgid(entry.pw_gid, entry.pw_gid, entry.pw_gid)
+    os.setresuid(entry.pw_uid, entry.pw_uid, entry.pw_uid)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Karamazov event collector (conntrack, dnsmasq)")
     parser.add_argument("--conntrack", action="store_true", help="forward finished connections")
     parser.add_argument("--dnsmasq", action="store_true", help="forward DNS queries from the dnsmasq log")
     parser.add_argument("--forward", default="/var/run/karamazov/eve.sock")
+    parser.add_argument("--user", default="", help="run as this user once conntrack and logread are started")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
@@ -350,6 +377,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     if not sources:
         LOGGER.error("Nothing to collect: pass --conntrack and/or --dnsmasq")
         return 2
+    if args.user:
+        for src in sources:
+            src.keep_running_as_root()
+        drop_rights(args.user)
 
     stopping = False
 

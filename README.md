@@ -98,7 +98,7 @@ Every finding says what happened, how often, and why it was or was not blocked (
 
 - It installs switched off, and the first mode is Monitor, which blocks nothing. That includes the file scanner and the web proxy filter, which only record what they would have refused. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
 - The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
-- Addresses your network has used for more than a day are not blocked automatically, and neither is anything during the first 24 hours of learning.
+- Addresses your network has used for more than a day without a report are not blocked automatically, and neither is anything during the first 24 hours of learning.
 - Private addresses are not banned automatically unless you turn on internal isolation.
 - Each feed keeps a last good copy. If a download fails, does not parse, or suddenly shrinks, the last good copy stays in use and the feed list marks it "Last good copy", next to its licence and when it last updated.
 - Bans survive a restart. When the enforcer starts it rebuilds the ban list from what it saved, so no ban outlives its time.
@@ -119,6 +119,7 @@ These figures compare versions. They do not predict what you will see on your ne
 | Slower and quieter versions of the same simulated attacks | 45 of 52 reported |
 | Notices on an ordinary simulated day at home | About 2 |
 | The same on a simulated company network of 200 devices | 48 of 48 attacks reported, 2 to 5 notices on an ordinary day |
+| A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, about 3 false notices a day, no ordinary traffic qualified for a block |
 | First day after a simulated change of internet provider | About 3 notices at home, 8 to 9 in the company of 200 |
 | Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours. Nothing qualified for a block. About 140 notices on the second day. |
 
@@ -138,7 +139,7 @@ The fixed rules (regular calls home, large uploads, scans, repeated logins) lear
 <summary><b>What it cannot see</b></summary>
 
 - A device that was already infected during the first 24 hours looks normal to it. What the rules find on that first day is listed in one "start-up" incident, so read that one.
-- A server that an infected device has used for a day counts as known to the rules.
+- A server that a device has used for a day counts as known to the rules, unless they reported it. An attacker who makes one harmless connection and waits a day can use this.
 - An attacker who changes a device's behaviour slowly enough can stay under the alarm level. Limits on how far the model may drift each week make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
 - Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.
@@ -332,7 +333,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-1.5.1.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-1.5.2.tar.gz   # on the firewall
 ```
 
 | Option | Effect |
@@ -363,7 +364,8 @@ On Linux, `make test` runs the full test suite without building anything.
 | [Architecture](docs/ARCHITECTURE.md) | How the parts fit together, memory use and file layout |
 | [Security model](docs/SECURITY-MODEL.md) | Trust boundaries, rule order, DNS blocking, ban persistence and feed handling |
 | [Operations runbook](docs/OPERATIONS-RUNBOOK.md) | Moving from Monitor to Enforce, feeds, rollback and troubleshooting |
-| [Security audit](docs/SECURITY-AUDIT-1.5.1.md) | Findings, fixes and known limits of the audit for 1.5.1 |
+| Security audits [1.5.2](docs/SECURITY-AUDIT-1.5.2.md), [1.5.1](docs/SECURITY-AUDIT-1.5.1.md) | Findings, fixes and known limits |
+| [Benchmarks](docs/BENCHMARKS.md) | How the measurements are made, and what they cannot show |
 | [Web UI guide](docs/UI-GUIDE.md) | Every page under Services > Karamazov NGFW, and the LuCI pages |
 | [Development](docs/DEVELOPMENT.md) | Repository layout, tests and coding rules |
 

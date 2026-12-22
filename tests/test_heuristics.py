@@ -1008,6 +1008,34 @@ class TestResponderEngineAndDB(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_a_flood_of_one_kind_does_not_push_out_other_evidence(self) -> None:
+        def finding(detector: str, n: int) -> Finding:
+            return Finding(detector=detector, mitre_id="T1071", score=80, src_ip="172.16.20.99", dst_ip="203.0.113.99",
+                           dst_port=443, proto="TCP", vlan_zone="LAB", sni="", ja4="", summary="", ts=1000.0 + n, evidence={})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = TelemetryDB(Path(tmp) / "k.db")
+            try:
+                db.insert_finding(finding("scan", 0), action="kill_ban_short")
+                for n in range(5):
+                    db.insert_finding(finding("c2_beacon", n))
+                for n in range(300):
+                    db.insert_finding(finding("scan", n))
+                for n in range(100):
+                    db.insert_finding(finding("sweep", n))
+                left = lambda: dict(db._conn.execute("SELECT detector, COUNT(*) FROM findings GROUP BY detector"))  # noqa: E731
+                self.assertEqual(db.enforce_size_cap(max_rows=251), 155)
+                self.assertEqual(left(), {"c2_beacon": 5, "scan": 146, "sweep": 100})
+                self.assertEqual(db.query_recent(400)[-1]["action"], "kill_ban_short")
+                self.assertEqual(db.enforce_size_cap(max_rows=26), 225)
+                self.assertEqual(left(), {"c2_beacon": 5, "scan": 11, "sweep": 10})
+                db.enforce_size_cap(max_rows=1)
+                self.assertEqual([r["action"] for r in db.query_recent()], ["kill_ban_short"])
+                db.enforce_size_cap(max_rows=0)
+                self.assertEqual(left(), {})
+            finally:
+                db.close()
+
     def test_unix_socket_disconnect_failover_partial_lines_and_oversized_skip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

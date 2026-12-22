@@ -37,6 +37,23 @@ jobs:
       - name: Hygiene, XML, PHP, shell, C11 (ASan and UBSan), JavaScript and Python suites
         run: python3 -B tests/run_all.py --strict
 
+  fuzz:
+    # Hostile frames and policy files against the packet inspection, with ASan and UBSan.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Recognise plain traffic with nDPI, then fuzz for three minutes per target
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libndpi-dev libpcap-dev pkg-config
+          make -C daemon/karamazov-dpid test-ndpi HAVE_NDPI=1 CC=clang
+          tests/fuzz/run.sh 180
+
   rust:
     runs-on: ubuntu-latest
     steps:

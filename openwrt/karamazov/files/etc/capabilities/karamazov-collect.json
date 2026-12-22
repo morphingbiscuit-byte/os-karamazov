@@ -1,0 +1,23 @@
+{
+	"bounding": [
+		"CAP_NET_ADMIN",
+		"CAP_SETGID",
+		"CAP_SETUID"
+	],
+	"effective": [
+		"CAP_NET_ADMIN",
+		"CAP_SETGID",
+		"CAP_SETUID"
+	],
+	"ambient": [],
+	"permitted": [
+		"CAP_NET_ADMIN",
+		"CAP_SETGID",
+		"CAP_SETUID"
+	],
+	"inheritable": [
+		"CAP_NET_ADMIN",
+		"CAP_SETGID",
+		"CAP_SETUID"
+	]
+}
