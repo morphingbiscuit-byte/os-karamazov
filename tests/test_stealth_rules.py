@@ -203,6 +203,12 @@ class TestStealthRules(unittest.TestCase):
             self.assertLessEqual(len(table), table.cap)
         self.assertLessEqual(max(len(v) for w in s.devices.values() for v in w.today.values()), 256)
 
+    def test_a_record_without_a_valid_address_is_ignored(self) -> None:
+        for i in range(60):
+            self.p.see(flow(self.p.t + i, USUAL, f"10.9.1.{i}"))
+        for i, dst in enumerate(("\0", "not an address", "999.1.1.1", "x" * 5000)):
+            self.p.see(flow(self.p.t + 99 + i, dst))  # must not raise
+
     def test_a_clock_set_back_starts_the_watch_again(self) -> None:
         self.p.busy()
         self.p.see(*(flow(self.p.t + i * 4 * HOUR, src=PC) for i in range(4)))

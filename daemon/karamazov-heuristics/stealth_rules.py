@@ -60,14 +60,14 @@ class _Watched:
     __slots__ = ("contacts", "pools", "day", "today", "active", "past", "uploads", "zones")
 
     def __init__(self, day: int) -> None:
-        self.contacts: Capped = Capped(256)
+        self.contacts: Capped = Capped(128)
         self.pools: Capped = Capped(48)      # (port, size class) -> last visits to new addresses
         self.day = day
         self.active = 0
         self.today: dict[str, set[str]] = {"out": set(), "in": set(), "failed": set()}
         self.past: deque = deque(maxlen=HISTORY_DAYS)  # per full day: how many new ones of each kind
         self.uploads: deque = deque()        # [slot, sent, received, {address: sent}]
-        self.zones: Capped = Capped(32)      # domain -> {name below it: time}
+        self.zones: Capped = Capped(16)      # domain -> {name below it: time}
 
 
 def _spread(values: Any) -> tuple[float, float]:
@@ -97,11 +97,12 @@ class StealthRules:
 
     def _reset(self) -> None:
         self.last = 0.0
-        self.devices: Capped = Capped(self.rules.devices.cap)
-        self.users: Capped = Capped(4096)     # new outside address or its provider -> the first few devices that used it
+        cap = self.rules.devices.cap
+        self.devices: Capped = Capped(cap)
+        self.users: Capped = Capped(min(4096, 32 * cap))     # new outside address or its provider -> the first few devices that used it
         self.callers: Capped = Capped(1024)   # outside address -> (time, port) of its last answered connection to us
         self.spreads: Capped = Capped(256)    # (device, day) -> the most it sent to new addresses in half a day
-        self.zones: Capped = Capped(4096)     # domain -> [first seen, the first few devices that asked]
+        self.zones: Capped = Capped(min(4096, 32 * cap))     # domain -> [first seen, the first few devices that asked]
 
     # Rules ------------------------------------------------------------------------------------
 
@@ -188,7 +189,10 @@ class StealthRules:
         if rules.network_moved or self._shared(where, device):
             return out
         # In an office, a provider where several devices find new addresses is a service whose addresses change.
-        provider = len(rules.devices) >= TRANSFER_MIN_DEVICES and self._shared(rules._id(_block(dst)), device)
+        try:
+            provider = len(rules.devices) >= TRANSFER_MIN_DEVICES and self._shared(rules._id(_block(dst)), device)
+        except ValueError:  # a damaged record: no address
+            return out
 
         if f["proto"] == "TCP":
             called = self.callers.get(where)
@@ -327,7 +331,7 @@ class StealthRules:
         below = rules._id(".".join(parts[:-cut]))
         names.pop(below, None)
         names[below] = f["ts"]
-        while len(names) > 64 or next(iter(names.values())) < f["ts"] - DAY:
+        while len(names) > DNS_NAMES + 4 or next(iter(names.values())) < f["ts"] - DAY:
             names.popitem(last=False)
         if len(names) < DNS_NAMES:
             return []
