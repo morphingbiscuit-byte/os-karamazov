@@ -47,7 +47,7 @@ MODEL = "ml_adaptive_device"
 # Which number says how large a finding is. Counts that only grow with time (callbacks, tries) are not a size.
 SIZES = {"upload": "bytes_out", "port_scan": "unique_dst_ports", "outside_scan": "unique_dst_ports", "host_sweep": "unique_hosts",
          "lateral_movement": "new_targets", "repeated_login": "connections", "dns_volume": "characters",
-         "mail_burst": "mail_servers", "spread_upload": "bytes_out",
+         "mail_burst": "mail_servers", "login_sweep": "unique_hosts", "spread_upload": "bytes_out",
          "new_out": "new_addresses", "new_in": "new_addresses", "new_failed": "new_addresses"}
 
 Key = tuple[str, str, str, str]

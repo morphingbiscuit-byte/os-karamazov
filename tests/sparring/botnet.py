@@ -38,7 +38,7 @@ def _copy(dev):
         table = getattr(dev, name)
         if isinstance(table, dict):
             fresh = Capped(table.cap) if isinstance(table, Capped) else type(table)()
-            fresh.update((k, _value(v)) for k, v in table.items()) if name not in ("known", "admin") else fresh.update(table)
+            fresh.update((k, _value(v)) for k, v in table.items()) if name not in ("known", "admin", "logins") else fresh.update(table)
             setattr(new, name, fresh)
     return new
 
@@ -53,6 +53,7 @@ class World:
         self.kept = {name: list(getattr(self.rules, name).items()) for name in SHARED}
         self.used = {name: [(k, dict(v)) for t in (getattr(self.rules, name).few, getattr(self.rules, name).several)
                             for k, v in t.items()] for name in USERS}
+        self.first_day = [(k, at, list(who)) for k, (at, who) in self.rules.first_day.items()]
         self.t, self.last, self.unproven = self.rules.t, self.rules.last, list(self.rules.unproven.items())
 
     def back(self, src):
@@ -63,6 +64,7 @@ class World:
             table = Capped(getattr(r, name).cap)
             table.update(items)
             setattr(r, name, table)
+        r.first_day = {k: [at, list(who)] for k, at, who in self.first_day}
         for name, items in self.used.items():
             table = getattr(r, name)
             table.few.clear()

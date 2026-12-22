@@ -133,13 +133,13 @@ It is on by default ("Watch every device for unusual behaviour" in the settings 
 
 Findings from this model only raise alerts, in every mode. They never cut a connection or ban anything by themselves. Its saved state holds salted hashes instead of addresses.
 
-The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they only note which servers and ports each device uses, and afterwards they judge only what is new.
+The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they note which servers and ports each device uses, and afterwards they judge mainly what is new. Behaviour that points to an attack on any network is reported for the device from the first minute: scans, login attempts across many local devices, repeated remote logins, floods, data hidden in DNS names, and regular contact on TCP ports that ordinary services do not use.
 
 <details>
 <summary><b>What it cannot see</b></summary>
 
-- A device that was already infected during the first 24 hours looks normal to it. What the rules find on that first day is listed in one "start-up" incident, so read that one.
-- A server that three infected devices use counts as known to the rules after a day, unless they reported it. So does what an infected device already did during the first 24 hours.
+- A device that was already infected during the first 24 hours looks normal to the model. Regular calls to a usual port and large uploads on that first day are listed in one "start-up" incident, because ordinary services do the same. If one goes on afterwards, that device gets one more notice, unless three or more devices use the same service. Read both.
+- A server that three infected devices use counts as known to the rules after a day, unless they reported it.
 - An attacker who changes a device's behaviour slowly enough can stay under the alarm level. Limits on how far the model may drift each week make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
 - Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.

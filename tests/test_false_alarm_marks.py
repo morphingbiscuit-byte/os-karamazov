@@ -127,6 +127,15 @@ class TestEnd(unittest.TestCase):
         self.assertEqual(back.evidence["shown_again"], "ended")
         self.assertEqual(i.judge(f(ts=T + 7 * DAY + 500)).news, "repeat")
 
+    def test_a_mark_on_the_start_up_summary_also_covers_what_goes_on_afterwards(self) -> None:
+        for marked in (False, True):
+            i, m = Incidents(), Marks()
+            i.judge(f(learning=True))
+            if marked:
+                m.add(f(learning=True), T + 60)
+                i.use_marks(m, {})
+            self.assertEqual(i.judge(f(ts=T + DAY, since_start=True)).news, "repeat" if marked else "incident")
+
     def test_a_restart_does_not_tell_it_again(self) -> None:
         i, _ = self.story()
         again = Incidents()
