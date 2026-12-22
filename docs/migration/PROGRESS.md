@@ -27,12 +27,12 @@ workspace lives in `rust/` and is additive.
 | 2 | Port current ML (`.karamazovml` v1 reader, verifier, scorer) | Done and verified against the Python reference and the existing C implementation. |
 | 3 | Telemetry and features | Done as a library: `features.rs` maps a flow record to the 16 features. No collector feeds it yet. |
 | 4 | Adaptive tree models | Done. Adaptive, Online, Discretized and Streaming Isolation Forest variants, compared on synthetic flows only. |
-| 5 | Baselines and drift | Done as a library: EWMA baseline and Page-Hinkley test. Not wired to a live feed. |
+| 5 | Baselines and drift | Done as a library: EWMA baseline and Page-Hinkley test. The Rust version is not wired to a live feed; the live per-device baselines are in Python, see "Device behaviour model". |
 | 6 | Graph and sketch | Partly done. Count-Min and HyperLogLog sketches exist. No flow-graph model was built. |
 | 7 | Admin feedback learning | Done as a library (`feedback.rs`). No UI or daemon hook calls it yet. |
 | 8 | Component migration | Started. The Python scorer can use the Rust library through `rust_backend.py`, opt-in. No daemon, enforcer or packaging component was rewritten. |
 | 9 | Budgets, benchmarks, 9A, 9B, 9C | 9A and 9B done as a library with tests. 9C is only the run-time CPU probe: no SIMD kernel was written, so the scalar kernel always runs. Benchmarks ran on one Windows desktop only. |
-| 10 | Release material | Release notes written (`docs/migration/RELEASE_NOTES.md`). Nothing is tagged, merged or published. |
+| 10 | Release material | Done. 1.3.0 was merged, tagged and published with 38 release files. The device behaviour model came after it and is not in a release yet. |
 
 ## Phase 2 detail
 
@@ -208,8 +208,7 @@ Fixed on this branch:
 
 Not fixed or not verified:
 
-- The new CodeQL, `rust-deny` and attestation steps have not run yet; their first runs on this pull
-  request are the check.
+- Resolved: CodeQL and `rust-deny` run and pass on `main`, and the 1.3.0 release workflow completed.
 - The Python loader verifies a model and the Rust loader then reads the file again, so a file swapped
   between the two reads could pair different models. Passing the verified bytes to the buffer loader
   would close it.
@@ -218,8 +217,34 @@ Not fixed or not verified:
 - The static checks in `tests/test_static_validation.py` for `shell=True` and `innerHTML` do not
   cover `daemon/` or `rust/tools`.
 - Miri and `cargo-fuzz` were not run.
-- Repository settings need the owner: private vulnerability reporting is off, the only ruleset has an
-  empty include list and an unsuitable name, `main` has no required checks, and tags are unprotected.
+- Resolved: private vulnerability reporting is on, `main` requires `tests / tests` and `tests / rust`, and
+  a ruleset blocks changing or deleting `v*` tags.
+
+## Device behaviour model
+
+`daemon/karamazov-ml/adaptive_model.py` is wired into the behaviour engine as an alert-only detector and
+is on in the shipped OPNsense and OpenWrt settings. `docs/ARCHITECTURE.md` describes the design.
+
+All results below come from the simulator in `tests/flow_sim.py`, run by `tests/bench_adaptive.py`. The
+seeds were not used for tuning, but the attacks were written by the same people as the model.
+
+| Check | Result |
+|---|---|
+| Simulated attacks, seeds 31 to 36, 64-device limit | 75 of 78 caught. Missed once each: slow upload, bulk upload, regular beacon |
+| Steady network, same seeds, two days each | 17 false alarms in 12 days, about 1.4 a day |
+| New devices on the network | 2 to 16 on the first day, 0 to 11 on the second |
+| Changed internet provider | 7 to 17 on the first day, 0 or 1 on the second |
+| New application, nightly backup or working from home | 0 to 7 a day |
+| Slow poisoning ramps | All 12 raised an alert during the ramp |
+| Unit suite in a Debian 13 container | 450 tests. 7 failed only because the container has no PHP or Node.js; 16 skipped |
+
+Not verified:
+
+- No real traffic, recorded or live, has been through it. The detection and false-alarm figures say nothing
+  certain about a real network.
+- It has not run on an OPNsense or OpenWrt device. Memory and time were measured on x86-64 only.
+- The false-alarm target is a target. Ordinary changes on a network exceed it for a day.
+- The blind spots listed in `docs/SECURITY-MODEL.md` section 8 have no fix in this design.
 
 ## Decisions
 
@@ -239,14 +264,18 @@ Not fixed or not verified:
   always returns the scalar kernel, so no claim of CPU-specific acceleration is made.
 - The default backend stays Python. The Rust scorer is opt-in and falls back silently on any
   failure, after the Python loader has already verified the model file.
-- Rust and legacy backends coexist. Nothing is deployed, merged or released without maintainer
-  authorization.
+- Rust and legacy backends coexist. The maintainer authorizes every merge and release.
+- The live device model is Python, like the rest of the behaviour engine. The packages ship no Rust, and the
+  measured cost per event does not call for it.
+- Device behaviour findings only alert. Doing more than that would need at least 21 days on a real network
+  with the alert target met 7 days in a row, reviewed alerts at least 80% correct, and a manual switch.
+  Blocking on the anomaly score alone stays off the table.
 
 ## Next steps
 
 1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.
 2. Build the Rust library against musl for the OpenWrt targets and run it under QEMU or on a device.
-3. Replay recorded traffic through the four detectors and make the primary-detector choice on that.
+3. Replay recorded traffic through the device behaviour model and the four Rust detectors, and judge both on that.
 4. Write a vector kernel for the iForest scorer if a measurement shows the scalar one is too slow.
 5. Feed `features.rs` from a real collector and call `feedback.rs` from the Web UI.
 6. Decide whether `rust-mips` should become a required job once its toolchain dependencies are pinned.
