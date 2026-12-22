@@ -273,6 +273,18 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - One quiet DNS tunnel (seed 52) that 1.5.0 reported is no longer a notice. The finding is recorded, but a slow
   finding of the model no longer raises an incident that is already open.
 
+## Second audit and long runs (1.5.2)
+
+- `docs/SECURITY-AUDIT-1.5.2.md` lists twelve findings: nine fixed, three reduced. `docs/BENCHMARKS.md` describes the
+  method.
+- 13 simulated months with 60 devices, seeds 301 and 302, 1.5.1 against 1.5.2 on the same traffic: all 31 attacks reported
+  by both, 1,216 and 1,346 false notices against 1,035 and 1,159. A first run with 200 devices was stopped before its end
+  because it took too long, so no result for 13 months at that size exists.
+- An address that was reported stays reported. Without an upper limit of devices this raised the notices about regular
+  contact from 4 to 37 in 75 days (seed 401), because every further user of the same new service was reported. With the
+  limit it is 17, and the total differs little (176 against 168 on seed 401, 217 against 224 on seed 402).
+- Hostile traffic, damaged databases and a full disk: `tests/bench_worst.py` and `tests/test_review_fixes.py`.
+
 ## Decisions
 
 - Zero runtime dependencies in `karamazov-ml`, so the audit surface stays small and the crate

@@ -26,12 +26,32 @@ Upgrade is recommended for everyone, above all on OpenWrt.
   next day only when they are more than twice as large.
 - Installing a new `karamazov-dpid` package now restarts the service, and its status is written on a quiet network too.
 
-@@YEAR@@
+Simulated company network of 60 devices over 13 months (396 days, about 17.9 million events for each seed), the same
+traffic for both versions:
+
+| | 1.5.1, seed 301 | 1.5.2, seed 301 | 1.5.1, seed 302 | 1.5.2, seed 302 |
+| --- | --- | --- | --- | --- |
+| Simulated attacks reported | 15 of 15 | 15 of 15 | 16 of 16 | 16 of 16 |
+| False notices | 1,216 | 1,035 | 1,346 | 1,159 |
+| False notices per day after the first month | 3.1 | 2.6 | 3.5 | 3.0 |
+| Days without a false notice | 52 | 73 | 63 | 88 |
+| Most false notices on one day | 33 | 43 | 49 | 51 |
+| Share of all notices that concern an attack | 3.0% | 3.5% | 2.6% | 2.9% |
+| Ordinary traffic that qualified for a block | none | none | none | none |
+| Highest memory use of the test program | 203 MB | 203 MB | 216 MB | 218 MB |
+
+Most notices are therefore false alarms in this simulation: about 30 for each one that concerns an attack. The worst
+days are those of an outage or a change of provider. Notices about regular contact roughly doubled, because a reported service is
+now reported for up to four devices; notices about uploads fell by more than three quarters.
+
+With 200 devices (seeds 205 and 206) 32 of 32 attacks were reported, with 3 and 9 notices in two ordinary days.
 
 [`docs/BENCHMARKS.md`](../BENCHMARKS.md) describes the method and its limits.
 
 - The simulated company was built by the same people who wrote the rules. The number of notices on a real company
   network is not known.
+- With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection and
+  misses many names. Use one or the other.
 - Not tested on a physical router or an OPNsense appliance.
 
 ## New in 1.5.1
