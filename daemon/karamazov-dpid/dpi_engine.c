@@ -226,6 +226,12 @@ dpi_engine_t *dpi_engine_create(void) {
         return NULL;
     }
 #else
+    {
+        /* Before nDPI 5 every protocol is off until it is asked for. */
+        NDPI_PROTOCOL_BITMASK all;
+        NDPI_BITMASK_SET_ALL(all);
+        (void)ndpi_set_protocol_detection_bitmask2(eng->ndpi, &all);
+    }
     ndpi_finalize_initialization(eng->ndpi); /* returns void before nDPI 5 */
 #endif
 
@@ -296,8 +302,11 @@ int dpi_engine_inspect(dpi_engine_t *eng,
         nflow,
         frame + pkt->l3_offset,
         pkt->l3_len,
-        now_ms,
-        NULL);
+        now_ms
+#if !defined(KARAMAZOV_NDPI_INPUT_INFO) || KARAMAZOV_NDPI_INPUT_INFO
+        , NULL
+#endif
+        );
 
     out->master_proto = KZ_MASTER_PROTO(proto);
     out->app_proto = KZ_APP_PROTO(proto);

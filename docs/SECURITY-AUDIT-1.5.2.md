@@ -8,28 +8,37 @@ attack surface; what that report lists as checked is not repeated here.
 
 | No. | Severity | Finding | Present in 1.5.1 | State |
 |---|---|---|---|---|
-| 1 | High | A damaged findings database (after a power cut, for example) stopped the behaviour engine at every start. A full disk stopped it at the next cleanup, and before that a finding that could not be stored prevented the evaluation of later findings from the same event. | yes | fixed |
-| 2 | Medium | An address that appeared in a threat feed or on the own list was blocked for new connections only. A connection that was already open and handled by flow offloading went on. | yes | fixed |
-| 3 | Medium | On OpenWrt the settings asked for `no_new_privs`, but procd applies it only to services that it starts through `ujail`, so it had no effect. The enforcer and the event collector had every right of root. | yes | fixed |
-| 4 | Medium | The findings database deleted its oldest rows first. A flood of alerts, which an outside address can cause, could therefore push out the evidence of a real incident. | yes | fixed |
-| 5 | Medium | Made-up source addresses could fill the table of learned devices and push out settled ones, which then had to be learned again. | yes | fixed |
-| 6 | Low | `karamazov-dpid` had no limit on its system calls on Linux. A flaw in it or in nDPI would have had every call of the service user. | yes | reduced |
-| 7 | Low | On an interface without traffic `karamazov-dpid` never wrote its status, so the status page could not tell it from a stopped service. | yes | fixed |
-| 8 | Low | Installing a new `karamazov-dpid` package on OpenWrt left the old program running. | yes | fixed |
-| 9 | Low | Loading a large list into nftables could take longer than the five seconds the enforcer allowed. | yes | fixed |
+| 1 | High | With nDPI before version 5, which OpenWrt 23.05 and 24.10 use, `karamazov-dpid` recognised no application and no server name. These nDPI versions start with every protocol switched off, and the program never switched them on. Rules for applications had no effect there. | yes | fixed |
+| 2 | High | A damaged findings database (after a power cut, for example) stopped the behaviour engine at every start. A full disk stopped it at the next cleanup, and before that a finding that could not be stored prevented the evaluation of later findings from the same event. | yes | fixed |
+| 3 | Medium | An address that appeared in a threat feed or on the own list was blocked for new connections only. A connection that was already open and handled by flow offloading went on. | yes | fixed |
+| 4 | Medium | On OpenWrt the settings asked for `no_new_privs`, but procd applies it only to services that it starts through `ujail`, so it had no effect. The enforcer and the event collector had every right of root. | yes | fixed |
+| 5 | Medium | The findings database deleted its oldest rows first. A flood of alerts, which an outside address can cause, could therefore push out the evidence of a real incident. | yes | fixed |
+| 6 | Medium | Made-up source addresses could fill the table of learned devices and push out settled ones, which then had to be learned again. | yes | fixed |
+| 7 | Medium | An outside address that the behaviour rules had reported counted as ordinary after 24 hours like any other. A second device that contacted the same control server was then not reported by these rules, and a match on a threat list for that address did not block. | yes | reduced |
+| 8 | Medium | One false-alarm mark on "reached for remote administration on 4 local addresses" silenced the same device for any number of addresses later, as in the spread of ransomware. The same held for marked scans. | yes | reduced |
+| 9 | Low | `karamazov-dpid` had no limit on its system calls on Linux. A flaw in it or in nDPI would have had every call of the service user. | yes | reduced |
+| 10 | Low | On an interface without traffic `karamazov-dpid` never wrote its status, so the status page could not tell it from a stopped service. | yes | fixed |
+| 11 | Low | Installing a new `karamazov-dpid` package on OpenWrt left the old program running. | yes | fixed |
+| 12 | Low | Loading a large list into nftables could take longer than the five seconds the enforcer allowed. | yes | fixed |
 
 How each was handled:
 
-1. A damaged database is renamed and a new one started. With a full disk, or without any database, detection and
+1. All protocols are switched on. A new test in the continuous integration sends plain TLS, HTTP and DNS through the real
+   nDPI library and requires the name; the older tests used a small engine without nDPI and could not see the fault.
+2. A damaged database is renamed and a new one started. With a full disk, or without any database, detection and
    blocking go on, and the log says that findings are not stored.
-2. When a list changes, the enforcer deletes the tracked connections of newly listed addresses, at most 512
+3. When a list changes, the enforcer deletes the tracked connections of newly listed addresses, at most 512
    per change. The next packet meets the block.
-3. Each service has a list of rights in `/etc/capabilities/`. The enforcer keeps two (network administration and
+4. Each service has a list of rights in `/etc/capabilities/`. The enforcer keeps two (network administration and
    changing the owner of a file). The program that reads connection and DNS log lines keeps none and runs as the
    service user; only the two small readers it starts keep root.
-4. The most frequent kind of finding loses its rows first. Blocks and false-alarm marks go last.
-5. A device with a history is kept over an address seen only briefly.
-6. A seccomp filter allows about 50 system calls and refuses new programs, network sockets and executable memory. It
+5. The most frequent kind of finding loses its rows first. Blocks and false-alarm marks go last.
+6. A device with a history is kept over an address seen only briefly.
+7. A reported address stays reported for 30 days after the last time, unless the administrator marks the finding as a
+   false alarm. Reports of the first day and of changes that many devices show at once do not count. An address reported
+   for more than three devices may become ordinary again, because it is more likely a new service.
+8. A mark covers at most twice the marked number of addresses or ports. More is told again, once.
+9. A seccomp filter allows about 50 system calls and refuses new programs, network sockets and executable memory. It
    limits what an attacker gains. It does not prevent the flaw itself.
 
 ## Tests
@@ -37,7 +46,7 @@ How each was handled:
 | Test | Result |
 |---|---|
 | Fuzzing of the packet path without nDPI | About 1.6 million generated inputs, no crash |
-| Fuzzing of the packet path with nDPI 4.2 (20 minutes) | @@FUZZ@@ |
+| Fuzzing of the packet path with nDPI 4.2 (20 minutes) | About 14.5 million generated inputs, no crash |
 | Hostile traffic, 11 scenarios (`tests/bench_worst.py`) | Mean time per event 35 to 228 microseconds, slowest single event 20 ms, at most 13 MB added |
 | Findings database damaged at the header, in the middle, or cut off; disk full | Detection goes on |
 | The confined services on OpenWrt 23.05.6 | Start, restart, stop, block, unblock and feed change work. Rights read from `/proc` match the lists. |
@@ -60,8 +69,13 @@ Measured on one shared computer. The figures are for comparison only.
 
 ## Known limits
 
+- **An address that was not reported still becomes ordinary after a day.** An attacker who makes one harmless connection
+  and waits a day is not reported by the rules for regular contact and uploads, and the address is exempt from automatic
+  blocking. A change of this rule is being tested for a later version.
 - **On OPNsense the behaviour engine, the file scanner and the web proxy filter still run as root.** This needs a test
   on an appliance.
+- A false-alarm mark has no end date, and a mark on a finding of the behaviour model that names no address covers any
+  strength. A mark made by mistake therefore hides that behaviour of that device until it is taken back.
 - Feed updates on OpenWrt run as root with every right.
 - C code of this project still reads packets. Moving it to Rust is planned; nDPI and libpcap would remain C.
 - `karamazov-dpid` sends resets on IPv4 only.

@@ -25,9 +25,12 @@ endif
 NDPI_LICENSE_ARG ?= $(shell printf '\043include <ndpi_api.h>\nint main(void){(void)ndpi_init_detection_module(0, NDPI_LICENSE_NOT_FOR_PROFIT_LGPL);return 0;}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
 # nDPI 6 splits struct ndpi_flow_struct into core and metadata parts; probe for that too.
 NDPI_FLOW_SPLIT ?= $(shell printf '\043include <ndpi_api.h>\nint main(void){return (int)sizeof(((struct ndpi_flow_struct *)0)->core.risk);}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
+# nDPI 4.2, which Ubuntu 24.04 ships and the CI test uses, has no input information argument yet.
+NDPI_INPUT_INFO ?= $(shell printf '\043include <ndpi_api.h>\nint main(void){(void)ndpi_detection_process_packet(0,0,0,0,0,0);return 0;}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -D_DEFAULT_SOURCE -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
 # nDPI's headers use the BSD types u_int8_t..u_int64_t, which musl (OpenWrt) and glibc hide
 # under -std=c11 unless _DEFAULT_SOURCE is set. FreeBSD always has them.
-ALL_CFLAGS += -D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=$(NDPI_LICENSE_ARG) -DKARAMAZOV_NDPI_FLOW_SPLIT=$(NDPI_FLOW_SPLIT) $(NDPI_INC)
+NDPI_FLAGS := -D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=$(NDPI_LICENSE_ARG) -DKARAMAZOV_NDPI_FLOW_SPLIT=$(NDPI_FLOW_SPLIT) -DKARAMAZOV_NDPI_INPUT_INFO=$(NDPI_INPUT_INFO) $(NDPI_INC)
+ALL_CFLAGS += $(NDPI_FLAGS)
 LDLIBS += -lndpi -lpcap
 endif
 
@@ -46,7 +49,7 @@ BUILD_DIR := build
 TEST_BIN := $(BUILD_DIR)/test_policy
 TEST_SRC := ../../tests/test_policy.c
 
-.PHONY: all test clean
+.PHONY: all test test-ndpi print-ndpi-flags clean
 
 all: $(TARGET)
 
@@ -63,6 +66,15 @@ test:
 		$(TEST_SRC) $(CORE_SRCS) $(RUST_PARSER) \
 		$(if $(filter 1,$(HAVE_NDPI)),-lndpi -lpcap,) -lm -o $(TEST_BIN)
 	./$(TEST_BIN)
+
+# Needs libndpi: the other tests use the small engine without it and cannot see whether nDPI recognises anything.
+test-ndpi:
+	@mkdir -p $(BUILD_DIR)
+	$(CC) $(filter-out -O3,$(ALL_CFLAGS)) -O1 -g -fsanitize=address,undefined ../../tests/test_ndpi.c $(CORE_SRCS) $(LDLIBS) -o $(BUILD_DIR)/test_ndpi
+	./$(BUILD_DIR)/test_ndpi
+
+print-ndpi-flags:
+	@echo "$(NDPI_FLAGS)"
 
 clean:
 	rm -rf $(DAEMON_OBJS) $(TARGET) $(BUILD_DIR)
