@@ -287,7 +287,7 @@ class Case:
         return out
 
     def _agent_tools(self):
-        """Traffic of an automated assistant that calls remote tools: bursts with log-normal pauses in working hours."""
+        """Traffic of an automation program that calls remote tools: bursts with log-normal pauses in working hours."""
         pause, hosts = self._p(pause=self._log(20, 900), hosts=self.rng.randrange(1, 6))
         pool, t, out = [_rare_ip(self.rng) for _ in range(hosts)], self.start, []
         while t < self.end:
