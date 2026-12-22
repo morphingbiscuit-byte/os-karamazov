@@ -50,6 +50,7 @@ class OwnPublicAddresses(unittest.TestCase):
             self.assertEqual(self.banned(other, own), [other, other])
             self.assertEqual(self.banned(own, other), [other, other])
             self.assertEqual(self.engine.responder.ban_target(finding(other, own)), other)
+        self.assertEqual(self.banned("198.51.100.9", "::ffff:203.0.113.5"), ["198.51.100.9"] * 2)
 
     def test_between_two_own_devices_nothing_is_blocked(self) -> None:
         self.assertEqual(self.banned("203.0.113.5", "203.0.113.6"), [])

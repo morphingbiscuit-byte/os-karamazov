@@ -138,6 +138,7 @@ class ZoneMap:
             addr = ipaddress.ip_address(raw_ip)
         except ValueError:
             return False
+        addr = getattr(addr, "ipv4_mapped", None) or addr  # ::ffff:203.0.113.5
         return any(net.version == addr.version and addr in net and net.prefixlen >= (8 if addr.version == 4 else 16)
                    for net, _name in self._prefixes)
 
