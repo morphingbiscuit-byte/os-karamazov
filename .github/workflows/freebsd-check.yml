@@ -1,0 +1,49 @@
+name: FreeBSD check
+on:
+  push:
+    branches: [ 'test/freebsd-check' ]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  freebsd:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Build the packet parser in Rust
+        run: deploy/build_rust_parser.sh freebsd
+
+      - name: Build package on FreeBSD 15
+        # vmactions/freebsd-vm v1.6.1, pinned to a full commit.
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915
+        env:
+          PLUGIN_VERSION: 2.0.0
+          SOURCE_REVISION: ${{ github.sha }}
+        with:
+          release: '15.0'
+          envs: 'PLUGIN_VERSION SOURCE_REVISION'
+          usesh: true
+          sync: rsync
+          prepare: |
+            pkg install -y bash python3 ndpi pkgconf
+          run: |
+            set -eu
+            # Resets of blocked connections, which only FreeBSD itself can show to work.
+            sh tests/freebsd_rst.sh
+            # Generic x86-64 code so the binaries run on any amd64 firewall, not only newer CPUs.
+            # full: every component, Active DPI built against nDPI.
+            bash deploy/build_pkg.sh --cpu=generic --with-ndpi
+            # lite: firewall core, feeds, your lists and behaviour checks; no DPI or file scanning,
+            # so no nDPI, ClamAV or YARA dependencies. For small boxes.
+            bash deploy/build_pkg.sh --cpu=generic --without=dpi,av --variant=lite
+            ls -l dist
+            tar tzf dist/os-karamazov-2.0.0.tar.gz | grep -c . || true
+
