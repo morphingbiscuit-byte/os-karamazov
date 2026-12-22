@@ -27,6 +27,7 @@ MAX_STATE_BYTES = 32 * 1024 * 1024
 DAY = 86400.0
 LEARN_SEC = DAY  # findings of the first day are a start-up summary, never a reason to block
 MAX_CLOCK_STEP = 3600.0
+UNPROVEN_IDLE = 600.0  # a source address that nothing answers gives up its place after this long
 AUTH_PORTS = frozenset({21, 22, 23, 445, 3389, 5900})
 SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
@@ -57,10 +58,11 @@ class Capped(OrderedDict):
 
 
 class _Device:
-    __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good")
+    __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good",
+                 "seen")
 
     def __init__(self, t: float, max_known: int) -> None:
-        self.born = t
+        self.born = self.seen = t
         self.known: Capped = Capped(max_known)   # (destination, port) -> first seen
         self.ports: Capped = Capped(32)          # destination -> {port: time} of connections that failed
         self.hosts: Capped = Capped(32)          # port -> {destination: time} of connections that failed
@@ -125,6 +127,7 @@ class FlowRules:
         self.salt = secrets.token_bytes(16)
         self._id = lru_cache(maxsize=16384)(self._hash)
         self.devices: Capped = Capped(max_devices)
+        self.unproven: OrderedDict = OrderedDict()  # devices that nothing has answered yet -> last look
         self.network: Capped = Capped(8192)      # (destination, port) -> first seen by any device
         self.net_ports: Capped = Capped(1024)    # port -> first seen with an answer from outside
         self.crossed: Capped = Capped(512)       # (zone, other zone, administration port) -> first use
@@ -169,14 +172,35 @@ class FlowRules:
         key = self._id(src)
         dev = self.devices.get(key)
         if dev is None:
-            if len(self.devices) >= self.devices.cap:
-                # Made-up source addresses must not push out devices that are in use.
-                oldest = next(iter(self.devices.values()))
-                if self.t - max(oldest.known.values(), default=oldest.born) < DAY:
-                    self.ignored_devices += 1
-                    return None
+            if len(self.devices) >= self.devices.cap and not self._make_room():
+                self.ignored_devices += 1
+                return None
             dev = _Device(self.t, self.max_known)
+            self.unproven[key] = self.t
+        dev.seen = self.t
         return self.devices.put(key, dev)
+
+    def _make_room(self) -> bool:
+        """Made-up source addresses must not push out devices that are in use, or keep new ones out for long."""
+        while self.unproven:  # nothing has ever answered these; the one not looked at for longest is first
+            key, looked = next(iter(self.unproven.items()))
+            dev = self.devices.get(key)
+            if dev is None or dev.known:
+                del self.unproven[key]
+            elif self.t - dev.seen >= UNPROVEN_IDLE:
+                del self.unproven[key], self.devices[key]
+                return True
+            elif self.t - looked >= UNPROVEN_IDLE:  # still busy
+                self.unproven[key] = self.t
+                self.unproven.move_to_end(key)
+            else:
+                break
+        key, dev = next(iter(self.devices.items()))
+        if self.t - dev.seen < DAY:
+            return False
+        del self.devices[key]
+        self.unproven.pop(key, None)
+        return True
 
     # Rules ------------------------------------------------------------------------------------
 
@@ -443,6 +467,9 @@ class FlowRules:
             self.transfers.put((str(k), int(day)), float(v))
         for k, born, known in st["devices"]:
             dev = _Device(when(born), self.max_known)
+            dev.seen = self.t
             for a, p, v in known:
                 dev.known.put((str(a), int(p)), when(v))
+            if not dev.known:
+                self.unproven[str(k)] = self.t
             self.devices.put(str(k), dev)

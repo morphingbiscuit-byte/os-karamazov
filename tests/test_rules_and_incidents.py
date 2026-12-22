@@ -177,6 +177,28 @@ class TestFlowRules(unittest.TestCase):
         for d in r.devices.values():
             self.assertLessEqual(max((len(x) for x in d.hosts.values()), default=0), 64)
 
+    def test_made_up_devices_do_not_push_out_a_settled_one_that_paused(self) -> None:
+        r = rules(max_devices=16)
+        learned(r)
+        r.observe(flow(self.t + 3 * 86400))  # settled: its last new destination was days ago
+        t = self.t + 3 * 86400 + 3600        # and it has been quiet for an hour
+        for i in range(400):
+            r.observe(flow(t + i / 50, src=f"10.9.{i % 200}.{i % 251}", port=1 + i, down=0, pkts_in=0))
+        self.assertIn(r._id(PC), r.devices)
+        self.assertTrue(r.devices[r._id(PC)].known)
+
+    def test_a_new_device_gets_a_place_soon_after_a_flood_of_made_up_ones(self) -> None:
+        r = rules(max_devices=16)
+        learned(r)
+        t = self.t
+        for i in range(400):
+            r.observe(flow(t + i / 50, src=f"10.9.{i % 200}.{i % 251}", port=1 + i, down=0, pkts_in=0))
+        r.observe(flow(t + 60, src="10.1.1.77"))
+        self.assertNotIn(r._id("10.1.1.77"), r.devices)
+        r.observe(flow(t + 700, src="10.1.1.77"))
+        self.assertIn(r._id("10.1.1.77"), r.devices)
+        self.assertLessEqual(set(r.unproven), set(r.devices))
+
 
 def finding(detector="c2_beacon", behaviour="beacon", dst=BAD, ts=NOW, score=88, src=PC, **ev) -> Finding:
     return Finding(detector=detector, mitre_id="T1071", score=score, src_ip=src, dst_ip=dst, dst_port=443, proto="TCP",
