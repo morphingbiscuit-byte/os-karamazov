@@ -1,0 +1,19 @@
+{
+	"bounding": [
+		"CAP_CHOWN",
+		"CAP_NET_ADMIN"
+	],
+	"effective": [
+		"CAP_CHOWN",
+		"CAP_NET_ADMIN"
+	],
+	"ambient": [],
+	"permitted": [
+		"CAP_CHOWN",
+		"CAP_NET_ADMIN"
+	],
+	"inheritable": [
+		"CAP_CHOWN",
+		"CAP_NET_ADMIN"
+	]
+}

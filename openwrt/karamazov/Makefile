@@ -78,9 +78,10 @@ define Package/karamazov/install
 	$(INSTALL_DIR) $(1)/usr/share/karamazov
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/factory-default.karamazovml $(1)/usr/share/karamazov/
 
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults $(1)/etc/karamazov
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults $(1)/etc/karamazov $(1)/etc/capabilities
 	$(INSTALL_BIN) ./files/usr/sbin/karamazov $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/etc/init.d/karamazov $(1)/etc/init.d/
+	$(INSTALL_DATA) ./files/etc/capabilities/*.json $(1)/etc/capabilities/
 	$(INSTALL_CONF) ./files/etc/config/karamazov $(1)/etc/config/
 	$(INSTALL_DATA) ./files/etc/karamazov/dpi-policy.conf $(1)/etc/karamazov/
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-karamazov $(1)/etc/uci-defaults/

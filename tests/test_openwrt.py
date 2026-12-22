@@ -10,12 +10,14 @@ from __future__ import annotations
 import ast
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from typing import Any
 
@@ -542,6 +544,44 @@ class TestDnsmasqBlocklist(unittest.TestCase):
                                                         encoding="utf-8")
         self.assertEqual(dnsmasq_blocklist.find_confdir(str(var_etc)), Path("/tmp/dnsmasq.cfg01411c.d"))
         self.assertEqual(dnsmasq_blocklist.find_confdir(str(self.dir / "missing")), Path("/tmp/dnsmasq.d"))
+
+
+class TestCollectorGivesUpRoot(unittest.TestCase):
+    def test_the_reader_ends_with_the_collector(self) -> None:
+        for how in ("close", "kill"):
+            with self.subTest(how), tempfile.TemporaryDirectory() as tmp:
+                pid_file = Path(tmp) / "pid"
+                code = ("import sys, time; sys.path.insert(0, sys.argv[1]); import sources\n"
+                        "src = sources.CommandLineSource(['sh', '-c', 'echo $$ > ' + sys.argv[2] + '; echo one; exec sleep 60'],"
+                        " lambda line: {'line': line})\n"
+                        "src.keep_running_as_root()\n"
+                        "while not (got := src.poll_events()): time.sleep(0.05)\n"
+                        "print(got, flush=True); sys.stdin.read(1); src.close(); print('closed', flush=True)\n")
+                with subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(sources.__file__).parent), str(pid_file)],
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as proc:
+                    self.assertEqual(proc.stdout.readline().strip(), "[{'line': 'one'}]")
+                    child = int(pid_file.read_text())
+                    os.kill(child, 0)
+                    if how == "kill":
+                        proc.kill()
+                    else:
+                        proc.stdin.close()
+                        self.assertEqual(proc.stdout.readline().strip(), "closed")
+                        proc.stdin = None
+                    end = time.monotonic() + 10
+                    while time.monotonic() < end and Path(f"/proc/{child}").exists() and \
+                            ") Z " not in Path(f"/proc/{child}/stat").read_text():
+                        time.sleep(0.05)
+                    self.assertLess(time.monotonic(), end)
+
+    def test_every_confined_service_has_its_list_of_rights(self) -> None:
+        text = (PKG / "files" / "etc/init.d/karamazov").read_text()
+        names = re.findall(r"^\s+confine (\S+)$", text, re.M)
+        self.assertEqual(sorted(names), ["karamazov-collect", "karamazov-enforcer", "karamazov-engine"])
+        for name in names:
+            rights = json.loads((PKG / "files" / f"etc/capabilities/{name}.json").read_text())
+            self.assertEqual(rights["ambient"], [])
+            self.assertLessEqual(set(rights["bounding"]), {"CAP_NET_ADMIN", "CAP_CHOWN", "CAP_SETUID", "CAP_SETGID"})
 
 
 class TestSources(unittest.TestCase):
