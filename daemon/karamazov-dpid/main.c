@@ -11,6 +11,7 @@
 #include "flow_table.h"
 #include "packet_parse.h"
 #include "policy.h"
+#include "rst_helper.h"
 #include "rst_inject.h"
 #include "sandbox_linux.h"
 
@@ -47,6 +48,15 @@
 #include <net/bpf.h>
 #include <sys/capsicum.h>
 #include <sys/ioctl.h>
+#endif
+
+/* Whether TCP resets go through the separate process in rst_helper.c. Needed in FreeBSD's capability mode. */
+#ifndef KARAMAZOV_RST_HELPER
+#ifdef __FreeBSD__
+#define KARAMAZOV_RST_HELPER 1
+#else
+#define KARAMAZOV_RST_HELPER 0
+#endif
 #endif
 
 #define KARAMAZOV_DEFAULT_POLICY "/usr/local/etc/karamazov/dpi-policy.conf"
@@ -261,6 +271,20 @@ static uint32_t read_be32(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
+/* raw_fd is the raw socket, or the pipe to the process that has it. */
+static int send_rst(int raw_fd, const uint8_t *rst_pkt, size_t rst_len, uint32_t dst_ip_be) {
+#if KARAMAZOV_RST_HELPER
+    (void)dst_ip_be; /* the helper reads it from the packet */
+    return rst_helper_send(raw_fd, rst_pkt, rst_len);
+#else
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr.s_addr = dst_ip_be;
+    return sendto(raw_fd, rst_pkt, rst_len, 0, (struct sockaddr *)&sin, sizeof(sin)) >= 0 ? 0 : -1;
+#endif
+}
+
 static void send_dual_tcp_rst(int raw_fd,
                               const parsed_packet_t *pkt,
                               const uint8_t *frame,
@@ -271,7 +295,6 @@ static void send_dual_tcp_rst(int raw_fd,
     uint32_t dst_ip_be = 0u;
     uint32_t seq = 0u;
     uint32_t ack = 0u;
-    struct sockaddr_in sin;
 
     if (raw_fd < 0 || pkt == NULL || frame == NULL ||
         pkt->ip_version != 4u || pkt->l4_proto != 6u) {
@@ -286,27 +309,17 @@ static void send_dual_tcp_rst(int raw_fd,
     /* Direction 1: spoofed server -> client RST/ACK */
     if (rst_build_ipv4_tcp(dst_ip_be, src_ip_be, pkt->dst_port, pkt->src_port,
                            ack, seq + (uint32_t)pkt->payload_len + 1u,
-                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0) {
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        sin.sin_addr.s_addr = src_ip_be;
-        if (sendto(raw_fd, rst_pkt, rst_len, 0,
-                   (struct sockaddr *)&sin, sizeof(sin)) >= 0) {
-            st->rst_sent_total++;
-        }
+                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0 &&
+        send_rst(raw_fd, rst_pkt, rst_len, src_ip_be) == 0) {
+        st->rst_sent_total++;
     }
 
     /* Direction 2: spoofed client -> server RST/ACK */
     if (rst_build_ipv4_tcp(src_ip_be, dst_ip_be, pkt->src_port, pkt->dst_port,
                            seq + (uint32_t)pkt->payload_len, ack,
-                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0) {
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        sin.sin_addr.s_addr = dst_ip_be;
-        if (sendto(raw_fd, rst_pkt, rst_len, 0,
-                   (struct sockaddr *)&sin, sizeof(sin)) >= 0) {
-            st->rst_sent_total++;
-        }
+                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0 &&
+        send_rst(raw_fd, rst_pkt, rst_len, dst_ip_be) == 0) {
+        st->rst_sent_total++;
     }
 }
 #endif /* HAVE_PCAP */
@@ -359,8 +372,8 @@ static int enter_sandbox(int pcap_fd,
         }
     }
 
-    if (raw_fd >= 0) {
-        cap_rights_init(&rights, CAP_WRITE, CAP_CONNECT, CAP_EVENT);
+    if (raw_fd >= 0) { /* the pipe to the reset helper */
+        cap_rights_init(&rights, CAP_WRITE, CAP_EVENT);
         if (cap_rights_limit(raw_fd, &rights) < 0) {
             perror("karamazov-dpid: cap_rights_limit(raw)");
             return -1;
@@ -516,7 +529,8 @@ int main(int argc, char **argv) {
      * Privilege-separated startup order (FreeBSD 14 Capsicum):
      * 1. Open pcap_open_live(iface) + raw socket + run_dir_fd + Unix IPC sockets.
      * 2. Drop privileges to _karamazov via setgid/setuid.
-     * 3. Limit descriptor rights (cap_rights_limit + cap_ioctls_limit) and cap_enter().
+     * 3. Start the process that sends TCP resets (rst_helper.c); it keeps the raw socket, this one closes it.
+     * 4. Limit descriptor rights (cap_rights_limit + cap_ioctls_limit) and cap_enter().
      */
 #ifdef HAVE_PCAP
     memset(pcap_err, 0, sizeof(pcap_err));
@@ -566,6 +580,15 @@ int main(int argc, char **argv) {
     if (drop_privileges_to_user(drop_user) != 0) {
         goto cleanup;
     }
+
+#if defined(HAVE_PCAP) && KARAMAZOV_RST_HELPER
+    raw_fd = rst_helper_start(raw_fd);
+#endif
+#ifdef HAVE_PCAP
+    if (raw_fd < 0) {
+        fprintf(stderr, "karamazov-dpid: cannot send TCP resets; rules that block will only report\n");
+    }
+#endif
 
     if (enter_sandbox(pcap_fd, raw_fd, enforcer.fd,
                       telemetry.fd, run_dir_fd) != 0) {

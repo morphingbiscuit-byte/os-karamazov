@@ -265,6 +265,7 @@ else
       "${DPID_DIR}/dpi_engine.c" \
       "${DPID_DIR}/policy.c" \
       "${DPID_DIR}/rst_inject.c" \
+      "${DPID_DIR}/rst_helper.c" \
       "${DPID_DIR}/sandbox_linux.c" \
       "${DPID_DIR}/main.c" \
       "${PARSER}" \

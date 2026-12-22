@@ -41,7 +41,7 @@ ifneq ($(RUST_PARSER),)
 CORE_SRCS := $(filter-out packet_parse.c,$(CORE_SRCS))
 LDLIBS += $(RUST_PARSER)
 endif
-DAEMON_SRCS := $(CORE_SRCS) sandbox_linux.c main.c
+DAEMON_SRCS := $(CORE_SRCS) rst_helper.c sandbox_linux.c main.c
 DAEMON_OBJS := $(DAEMON_SRCS:.c=.o)
 
 TARGET := karamazov-dpid
