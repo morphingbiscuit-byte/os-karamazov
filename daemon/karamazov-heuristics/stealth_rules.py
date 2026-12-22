@@ -17,7 +17,7 @@ from pathlib import Path
 import statistics
 from typing import Any, Callable
 
-from flow_rules import DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, _block
+from flow_rules import AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, _block
 
 LOGGER = logging.getLogger("karamazov-heuristics.stealth_rules")
 
@@ -42,6 +42,19 @@ UPLOAD_SLOT, UPLOAD_SLOTS = 1800.0, 24
 SLOW_UPLOAD, SLOW_UPLOAD_CONNECTIONS, SLOW_UPLOAD_HOURS = 2_000_000, 8, 4
 SETTLED_UPLOAD = 1_000_000
 LONG_LABEL, DNS_NAMES = 16, 20
+# What is counted per device and day and compared with its own last days.
+KINDS = ("out", "in", "failed", "admin", "logins", "sent")
+UNKNOWN = 10 ** 15  # more than can be exceeded
+ADDRESSES = ("out", "in", "failed", "admin")
+ADMIN_PORTS = SENSITIVE_PORTS | AUTH_PORTS
+ADMIN_MIN, ADMIN_TIMES = 4, 2
+# A login that was refused is short and small, whatever the protocol.
+LOGIN_UP, LOGIN_DOWN, LOGIN_AGE, LOGINS_MIN, LOGINS_TIMES = 5000, 8000, 30, 20, 3
+DEAD_CALLS, DEAD_ADDRESSES = 12, 4
+SLOW_MAIL = 6
+SLOW_PORTS = 8            # in a day; flow_rules.py looks for as many within two hours
+HABIT_CALLS, HABIT_SPAN = 16, HOUR
+SENT_MIN, SENT_TIMES = 50_000_000, 5
 
 
 class _Contact:
@@ -57,14 +70,21 @@ class _Contact:
 
 
 class _Watched:
-    __slots__ = ("contacts", "pools", "day", "today", "active", "past", "uploads", "zones")
+    __slots__ = ("contacts", "pools", "day", "today", "active", "past", "uploads", "zones", "dead", "habits", "logins", "sent",
+                 "sent_checked", "ports", "mail")
 
     def __init__(self, day: int) -> None:
         self.contacts: Capped = Capped(128)
         self.pools: Capped = Capped(48)      # (port, size class) -> last visits to new addresses
         self.day = day
         self.active = 0
-        self.today: dict[str, set[str]] = {"out": set(), "in": set(), "failed": set()}
+        self.today: dict[str, set[str]] = {kind: set() for kind in ADDRESSES}
+        self.logins = self.sent = 0          # today: short logins to local devices, bytes sent to services in use
+        self.dead: Capped = Capped(16)       # port -> last calls to addresses that never answered
+        self.habits: Capped = Capped(128)    # (service in use, size class) -> last calls
+        self.sent_checked = 0                # what it was when last compared with the other devices
+        self.mail: set[str] = set()          # today: new mail servers contacted directly
+        self.ports: Capped = Capped(32)      # today: local address -> ports that did not answer
         self.past: deque = deque(maxlen=HISTORY_DAYS)  # per full day: how many new ones of each kind
         self.uploads: deque = deque()        # [slot, sent, received, {address: sent}]
         self.zones: Capped = Capped(16)      # domain -> {name below it: time}
@@ -100,6 +120,8 @@ class StealthRules:
         cap = self.rules.devices.cap
         self.devices: Capped = Capped(cap)
         self.users: Capped = Capped(min(4096, 32 * cap))     # new outside address or its provider -> the first few devices that used it
+        self.regulars: Capped = Capped(1024)  # service in use -> {device that calls it at even intervals: since when}
+        self.regulars_from = self.rules.t     # habits as old as this table are not new
         self.callers: Capped = Capped(1024)   # outside address -> (time, port) of its last answered connection to us
         self.spreads: Capped = Capped(256)    # (device, day) -> the most it sent to new addresses in half a day
         self.zones: Capped = Capped(min(4096, 32 * cap))     # domain -> [first seen, the first few devices that asked]
@@ -146,8 +168,11 @@ class StealthRules:
         self.devices.put(device, watched)
         if watched.day != today:
             if watched.day > 0 and watched.active >= ACTIVE_DAY:  # on the first day everything is new
-                watched.past.append([len(watched.today[k]) for k in ("out", "in", "failed")])
-            watched.day, watched.active = today, 0
+                watched.past.append([*(len(names) for names in watched.today.values()), watched.logins, watched.sent])
+            watched.day, watched.active, watched.logins, watched.sent = today, 0, 0, 0
+            watched.sent_checked = 0
+            watched.ports.clear()
+            watched.mail.clear()
             for names in watched.today.values():
                 names.clear()
         return watched
@@ -171,8 +196,29 @@ class StealthRules:
                 say("lateral_recon" if inside or failed else "c2_beacon", "T1018" if inside else "T1595" if failed else "T1071", 70,
                     f"new_{kind}", f"This device tried {n} addresses {'on the local network ' if inside else ''}today that it "
                     f"had not used before; on its busiest recent day there were {usual}", {"new_addresses": n, "usual": usual}, about="")
-        if inside or failed:
+        if inside:
+            if failed and met is None and f["proto"] == "TCP" and port:
+                ports = watched.ports.get(where) or array("H")  # a set of numbers would take ten times the memory
+                watched.ports.put(where, ports)
+                if len(ports) < 64 and port not in ports:
+                    ports.append(port)
+                if len(ports) >= SLOW_PORTS:
+                    say("lateral_recon", "T1046", 74, "port_scan", f"This device tried {len(ports)} ports of one local address today without "
+                        "an answer", {"unique_dst_ports": len(ports)}, about=dst)
+            if f["proto"] == "TCP" and port in ADMIN_PORTS:
+                self._admin(say, f, watched, where, port, fresh, failed)
             return out
+        if failed:
+            if met is None:
+                self._dead(say, watched, where, port, ts)
+            return out
+
+        if port == 25 and fresh and not rules.learning and len(watched.mail) < 64:
+            watched.mail.add(where)
+            # Computers hand their mail to one server on another port; a real mail server has done this for days.
+            if len(watched.mail) >= SLOW_MAIL and not any(p == 25 and t - since >= DAY for (_, p), since in known.known.items()):
+                say("lateral_recon", "T1071.003", 72, "mail_burst", f"This device sent mail directly to {len(watched.mail)} new mail servers "
+                    "today and never did so before, as devices that spread spam do", {"mail_servers": len(watched.mail)}, about="25")
 
         first = rules.network.get(where)
         contact = watched.contacts.get(where)
@@ -181,12 +227,13 @@ class StealthRules:
             unusual_here = first is not None and first >= LEARN_SEC and t - first < DAY
             # For a settled device an address is news even when others use it.
             if not fresh or rules.learning or not (unusual_here or settled is not None and settled <= SETTLED):
+                self._service(say, device, watched, where, port, up, down, ts - f["age"])
                 return out
             contact = _Contact(t, ts - f["age"])
         watched.contacts.put(where, contact)
-        if t - contact.first > WATCH:
-            return out
-        if rules.network_moved or self._shared(where, device):
+        if t - contact.first > WATCH or rules.network_moved or self._shared(where, device):
+            if rules._common(where):  # by now a service in use here
+                self._service(say, device, watched, where, port, up, down, ts - f["age"])
             return out
         # In an office, a provider where several devices find new addresses is a service whose addresses change.
         try:
@@ -214,6 +261,86 @@ class StealthRules:
         self._upload(say, watched, contact, device, where, dst, port, up, down, ts, provider)
         return out
 
+    def _admin(self, say: Callable[..., None], f: dict[str, Any], watched: _Watched, where: str, port: int, fresh: bool,
+               failed: bool) -> None:
+        """Ways into other local devices, looked for or tried so slowly that no hour stands out."""
+        if fresh and len(watched.today["admin"]) < 256:
+            watched.today["admin"].add(where)
+            n, usual = len(watched.today["admin"]), self._usual(watched, "admin")
+            if usual is not None and n >= ADMIN_MIN + ADMIN_TIMES * usual:
+                say("lateral_recon", "T1021", 74, "new_admin", f"This device reached for remote administration or file sharing on {n} local "
+                    f"addresses today that it had not used before; on its busiest recent day there were {usual}", {
+                        "new_addresses": n, "usual": usual}, about="")
+        if failed or port not in AUTH_PORTS or f["bytes_out"] > LOGIN_UP or f["bytes_in"] > LOGIN_DOWN or f["age"] > LOGIN_AGE:
+            return
+        watched.logins += 1
+        usual = self._usual(watched, "logins")
+        if usual is not None and watched.logins >= LOGINS_MIN + LOGINS_TIMES * usual:
+            say("lateral_recon", "T1110", 72, "slow_logins", f"This device made {watched.logins} short connections to login services of "
+                f"local devices today, as when passwords are tried slowly; on its busiest recent day there were {usual}", {
+                    "connections": watched.logins, "usual": usual}, about=str(port))
+
+    def _dead(self, say: Callable[..., None], watched: _Watched, where: str, port: int, ts: float) -> None:
+        """Calls for a control server that is gone, too far apart for calls_dead_address."""
+        calls = watched.dead.get(port) or []
+        watched.dead.put(port, calls)
+        if calls and ts - calls[-1][0] < VISIT_GAP:
+            return
+        calls.append((ts, where))
+        del calls[:-DEAD_CALLS]
+        if len(calls) < DEAD_CALLS or len({w for _, w in calls}) > DEAD_ADDRESSES:
+            return
+        gaps = _gaps(x for x, _ in calls)
+        every, timing = _spread(gaps)
+        if every >= 600 and timing < 0.35 and max(gaps) < 4 * every:
+            say("c2_beacon", "T1071", 66, "calls_dead_address", f"This device has called for the same few addresses about every {every / 60:.0f} "
+                "minutes and never got an answer", {"tries": len(calls), "addresses": len({w for _, w in calls}), "interval_sec": round(every)})
+
+    def _service(self, say: Callable[..., None], device: str, watched: _Watched, where: str, port: int, up: int, down: int,
+                 begun: float) -> None:
+        """Changes in how a device uses a service that is in use here. Malware likes to hide behind one."""
+        t = self.rules.t
+        if self.rules.network_moved:
+            return
+        if up > 2 * down and (port < 1024 or port in WEB_PORTS):
+            watched.sent += up
+            usual = self._usual(watched, "sent")
+            if usual is not None and watched.sent >= max(SENT_MIN, SENT_TIMES * usual, 1.2 * watched.sent_checked):
+                watched.sent_checked = watched.sent
+                most = 0
+                if len(self.rules.devices) >= TRANSFER_MIN_DEVICES:  # in an office someone does this every day
+                    most = max((day[KINDS.index("sent")] for d in self.devices.values() if d is not watched for day in d.past), default=0)
+                if watched.sent <= most:
+                    return
+                say("exfil_asymmetry", "T1567", 66, "service_upload", f"This device sent {watched.sent / 1e6:.0f} MB to services in use here today; "
+                    f"on its busiest recent day it was {usual / 1e6:.0f} MB", {"bytes_out": watched.sent, "usual": usual}, about="")
+        size = math.log(max(1, up)) * 4
+        for key in ((where, 0, int(size)), (where, 1, int(size + 0.5))):
+            calls = watched.habits.get(key) or array("d")
+            watched.habits.put(key, calls)
+            if calls and begun - calls[-1] < VISIT_GAP / 2:
+                continue
+            calls.append(begun)
+            if len(calls) > HABIT_CALLS:
+                del calls[0]
+            if len(calls) < HABIT_CALLS or calls[-1] - calls[0] < HABIT_SPAN:
+                continue
+            gaps = _gaps(calls)
+            every, timing = _spread(gaps)
+            if every < VISIT_GAP or timing > 0.45:
+                continue
+            regulars = self.regulars.get(where) or {}
+            self.regulars.put(where, regulars)
+            if device not in regulars and len(regulars) < MANY_USE:
+                began = t - (calls[-1] - calls[0])
+                regulars[device] = 0.0 if began < self.regulars_from + LEARN_SEC else t
+            # Programs that several devices run call their service like this; so did this one, if it began long ago.
+            if len(regulars) > 1 or t - regulars.get(device, 0.0) > WATCH or not regulars[device]:
+                continue
+            if timing < 0.3 and max(gaps) < 3 * every and min(gaps) > 0.15 * every:
+                say("c2_beacon", "T1102", 60, "service_calls", f"This device has begun to call a service in use here about every {every / 60:.0f} "
+                    "minutes in the same way each time", {"callbacks": len(calls), "interval_sec": round(every), "spread": round(timing, 3)})
+
     def _shared(self, where: str, device: str) -> bool:
         users = self.users.get(where) or []
         if device not in users and len(users) < MANY_USE:
@@ -226,7 +353,7 @@ class StealthRules:
         """The most new addresses of this kind on one of the last days; None while there are too few days."""
         if len(watched.past) < ENOUGH_DAYS:
             return None
-        return max(day[("out", "in", "failed").index(kind)] for day in watched.past)
+        return max(day[KINDS.index(kind)] for day in watched.past)
 
     def _visits(self, say: Callable[..., None], watched: _Watched, contact: _Contact, provider: bool) -> None:
         n, times = len(contact.times), contact.times
@@ -356,7 +483,9 @@ class StealthRules:
             "version": STATE_VERSION, "of": self._of(),
             "zones": [[k, round(first), users] for k, (first, users) in self.zones.items()],
             "users": list(self.users.items()), "spreads": [[*k, v] for k, v in self.spreads.items()],
-            "devices": [[k, w.day, w.active, {kind: sorted(v) for kind, v in w.today.items()}, list(w.past), [
+            "regulars_from": round(self.regulars_from),
+            "regulars": [[k, *(x for d, v in who.items() for x in (d, round(v)))] for k, who in self.regulars.items()],
+            "devices": [[k, w.day, w.active, {kind: sorted(v) for kind, v in w.today.items()}, list(w.past), [w.logins, w.sent], [
                 [c, round(x.first), round(x.since), round(x.begun), [round(v) for v in x.times], [round(v) for v in x.sizes],
                  f"{x.hours:x}", x.up, x.down, x.count] for c, x in w.contacts.items()]] for k, w in self.devices.items()],
         }, separators=(",", ":")))
@@ -384,12 +513,18 @@ class StealthRules:
             self.users.put(str(key), [str(u) for u in users[:MANY_USE]])
         for key, day, sent in st["spreads"]:
             self.spreads.put((str(key), int(number(day, today))), int(number(sent)))
-        for key, day, active, new, past, contacts in st["devices"]:
+        self.regulars_from = min(number(st.get("regulars_from", now)), now)  # not in the state of 2.0
+        for key, *who in st.get("regulars", ()):
+            self.regulars.put(str(key), {str(d): min(number(v), now) for d, v in zip(who[:2 * MANY_USE:2], who[1::2], strict=False)})
+        for key, day, active, new, past, *totals, contacts in st["devices"]:
             watched = _Watched(int(number(day, today)))
             watched.active = int(number(active))
             for kind, names in watched.today.items():
-                names.update(str(v) for v in new[kind][:256])
-            watched.past.extend([int(number(v)) for v in counts] for counts in past if len(counts) == 3)
+                names.update(str(v) for v in new.get(kind, ())[:256])
+            if totals:  # not in the state of 2.0, whose days say nothing about the kinds added since
+                watched.logins, watched.sent = (int(number(v)) for v in totals[0])
+            watched.past.extend([*(int(number(v)) for v in counts), *[UNKNOWN] * (len(KINDS) - len(counts))]
+                                for counts in past[-HISTORY_DAYS:] if 3 <= len(counts) <= len(KINDS))
             for where, first, since, begun, times, sizes, hours, up, down, count in contacts:
                 if len(times) != len(sizes):  # both are empty for an address that several devices already used
                     raise ValueError("bad contact")

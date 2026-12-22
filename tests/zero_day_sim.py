@@ -46,10 +46,12 @@ MAX_HOURS = max(h for h, _ in FAMILIES.values())
 
 
 class Case:
+    FAMILIES = FAMILIES
+
     def __init__(self, sim, family, number):
         self.family, self.number = family, number
         self.rng = r = random.Random(f"zero-day:{sim.seed}:{family}:{number}")
-        hours, roles = FAMILIES[family]
+        hours, roles = self.FAMILIES[family]
         self.host = r.choice([h for h in sim.hosts if h["role"] in roles])
         self.sim, self.src = sim, self.host["ip"]
         self.start = sim.t + r.uniform(0, 4 * HOUR)
