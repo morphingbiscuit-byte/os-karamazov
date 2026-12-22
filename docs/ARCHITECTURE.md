@@ -44,6 +44,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 
 ### Path 2: Out-of-Band Zero-Copy Active DPI (`karamazov-dpid`)
 - Implemented in C11 under `daemon/karamazov-dpid/` (`main.c`, `flow_table.c`, `packet_parse.c`, `dpi_engine.c`, `policy.c`, `rst_inject.c`, `sandbox_linux.c`) and installed to `/usr/local/sbin/karamazov-dpid`.
+- The packet parser exists twice with the same interface. The packages for x86-64 and ARM and the OPNsense package link the Rust version (`rust/crates/karamazov-packet`, no `unsafe` code; the thin C interface in `karamazov-packet-ffi` contains the only `unsafe` blocks). MIPS packages and builds without Rust use `packet_parse.c`. `tests/fuzz/fuzz_parity.c` requires the same answer from both for every generated frame.
 - Opens `bpf(4)` via `pcap_open_live()` and pre-connects `/var/run/karamazov/enforcer.sock` before dropping privileges to `_karamazov` and entering a Capsicum sandbox (`cap_enter(2)`, `cap_rights_limit()`, `cap_ioctls_limit()`).
 - Maintains a fixed, pre-allocated 65,536-slot cache-aligned (`_Alignas(64)`) LRU flow table (zero hot-path `malloc`/`free`) and a 256-entry precomputed `log2` LUT for Shannon entropy.
 - Parses L2 Ethernet / 802.1Q / IPv4 / IPv6 (`ext_depth <= 8`) / TCP / UDP headers with strict bounds checking, strips L2 headers before invoking `ndpi_detection_process_packet()`, and uses `ndpi_detection_get_sizeof_ndpi_flow_struct()`.
