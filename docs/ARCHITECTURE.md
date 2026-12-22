@@ -88,7 +88,8 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
      - reaching for remote administration or file sharing on more new local addresses in a day than usual for this device (at least 4 plus twice its busiest recent day), and many short, small connections to login services (at least 20 plus three times that day);
      - 12 even calls, at least 10 minutes apart, to at most 4 addresses that never answer; 8 ports of one local device that do not answer within a day; mail sent directly to 6 new mail servers in a day by a device that never did so before;
      - 16 calls of about the same size at even intervals to a service that is in use here, if the device began this within the last seven days and no other device calls the service like this;
-     - at least 50 MB and five times its busiest recent day sent to services in use. With 50 devices or more it must also exceed what every other device sent on any day of the past week.
+     - a connection to a new outside address within a minute of a TCP packet, or a UDP packet to a port below 1024, from it that this device did not answer, as a sleeping back door makes;
+     - at least 500 MB and five times its busiest recent day sent to services in use. With 50 devices or more it must also exceed what every other device sent on any day of the past week.
 
      Their state goes to `stealth-rules.json` with the same hashes. With every slot full it added 6 MB of memory with 64 devices, 17 MB with 200 and 42 MB with 512, and state files of 0.9, 2.6 and 6.1 MB (x86-64 test container). The tables of 2.1 add up to 9, 27 and 70 MB of memory and 0.3, 0.9 and 2.1 MB of state to that. In a simulated company with 60 devices the whole process grew by 3 MB.
 

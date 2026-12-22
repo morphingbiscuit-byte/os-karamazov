@@ -53,27 +53,30 @@ sites and no adversary who adapts to the engine. Only 60 devices were used for t
 
 ## Quiet bots
 
-Simulated on 2026-12-22 with `tests/bench_zero_day.py --quiet --held-out --networks 201,202,203,204,205,206`, a home network
-of 20 devices each. Limits were chosen on networks 1 to 3 only. "Before" is the 2.0.0 candidate as a whole, "after" adds the rules
+Simulated on 2026-12-22 with `tests/bench_zero_day.py --quiet --held-out --networks 211,212,213,214 --attacks 200 --lookalikes 50`,
+home networks of 20 devices each, none used to choose limits. "Before" is the 2.0.0 candidate as a whole, "after" adds the rules
 for quiet behaviour. Each bot is active for up to two days.
 
 | Cases | Before | After |
 | --- | --- | --- |
-| 900 attacks of the 15 families used for tuning | 74.2% | 93.6% |
-| 300 attacks of the 5 families held out | 50.3% | 78.3% |
-| Of all, those that work inside a service already in use: regular calls or bursts of calls | 16.7% of 120 | 88.3% of 120 |
-| and large uploads or relayed traffic there | 10.0% of 120 | 46.7% of 120 |
-| 180 harmless look-alikes of the 6 families used for tuning (should be low) | 42.2% | 52.8% |
-| 120 harmless look-alikes of the 4 families held out (should be low) | 21.7% | 25.0% |
-| Notices on ordinary traffic, 240 device days | 39 | 45 |
+| 600 attacks of the 15 families used for tuning | 73.2% | 90.5% |
+| 200 attacks of the 5 families held out | 49.0% | 70.0% |
+| Of all, regular calls or bursts of calls to a service already in use | 7.5% of 80 | 85.0% of 80 |
+| Of all, uploads or relayed traffic there | 8.8% of 80 | 17.5% of 80 |
+| 120 harmless look-alikes of the 6 families used for tuning (should be low) | 45.0% | 56.7% |
+| 80 harmless look-alikes of the 4 families held out (should be low) | 20.0% | 23.8% |
+| Notices on ordinary traffic, networks 221 to 228, 480 device days | 46 | 48 |
 
-No notice could have led to blocking. Most of the additional look-alikes are a first large upload to a cloud store (`file_sync`, 17 of
-30 instead of 2), which looks the same as stolen data. In the simulated company with 60 devices over 28 days there were 106
-false notices before and after on seed 1, and 80 and 81 on seed 2. In capture 44 of the public CTU-13 recordings, days one and two after
-the learning day gave 38 and 23 notices instead of 37 and 21. The engine took 47 microseconds per event there, 48 before.
+No notice could have led to blocking. Most of the additional look-alikes are a first large upload to a cloud store, which looks the
+same as stolen data. An earlier limit of 50 MB a day reported more uploads (31 of 60 instead of 9 of 40 in the family `service_upload`),
+but also 51 instead of 39 notices on ordinary traffic of networks 1 to 8; with 500 MB there were 41.
+
+In the simulated company with 60 devices over 28 days there were 106 false notices before and after on seed 1, and 80 and 82 on
+seed 2. In capture 44 of the public CTU-13 recordings, days one and two after the learning day gave 38 and 23 notices instead of
+37 and 21. The recording was also used to narrow the rule for unanswered packets, so for that rule it is not an independent test.
 
 Not seen: traffic hidden in ordinary use of a service with irregular times and sizes, a single long connection to a new
-address, and most uploads that are not large for the device.
+address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 
 ## Performance
 

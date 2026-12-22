@@ -145,6 +145,19 @@ class TestStealthRules(unittest.TestCase):
         self.assertNotIn("connect_back", self.p.see(flow(t + 60, NAS, "203.0.113.67", 443), flow(t + 90, "203.0.113.67", NAS, 443)))
         self.assertNotIn("connect_back", self.p.see(flow(t + 99, NAS, "203.0.113.68", 80, pkts_in=0, down=0), flow(t + 120, "203.0.113.68", NAS, 4444)))
 
+    def test_connection_to_an_address_whose_packet_was_not_answered(self) -> None:
+        def knock(wait, to=NAS, port=4444, by=("TCP", 80), **kw):
+            p = Pair()
+            return p.see(flow(p.t, to, BAD, by[1], pkts_in=0, down=0, proto=by[0]), flow(p.t + wait, BAD, NAS, port, **kw))
+        self.assertIn("knock_back", knock(9))
+        self.assertIn("knock_back", knock(1809, age=1800))  # told when the connection has ended
+        self.assertIn("knock_back", knock(9, by=("UDP", 69)))
+        self.assertNotIn("knock_back", knock(9, by=("UDP", 6881)))
+        self.assertNotIn("knock_back", knock(9, by=("ICMP", 0)))
+        self.assertNotIn("knock_back", knock(600))
+        self.assertNotIn("knock_back", knock(9, to=PC))
+        self.assertNotIn("knock_back", knock(9, app_proto="bittorrent"))
+
     def test_upload_over_many_addresses_or_many_hours(self) -> None:
         self.p.busy()
         t = self.p.t
@@ -265,17 +278,17 @@ class TestStealthRules(unittest.TestCase):
             got = during(p, 4, *(flow(p.t + i * 600, USUAL, src, up=total // 10, down=9000) for i in range(10)))
             during(p, 20)
             return got
-        self.assertIn("service_upload", send(morning(), 90_000_000))
-        self.assertNotIn("service_upload", send(morning(), 30_000_000))
+        self.assertIn("service_upload", send(morning(), 900_000_000))
+        self.assertNotIn("service_upload", send(morning(), 300_000_000))
         copy = morning()  # a copy every day
         for _ in range(8):
-            send(copy, 80_000_000)
-        self.assertNotIn("service_upload", send(copy, 200_000_000))
+            send(copy, 800_000_000)
+        self.assertNotIn("service_upload", send(copy, 2_000_000_000))
         office = morning()  # where another device sends as much on some days
         office.see(*(flow(office.t + i, USUAL, f"10.9.1.{i}") for i in range(60)))
-        send(office, 400_000_000, NAS)
-        self.assertNotIn("service_upload", send(office, 90_000_000))
-        self.assertIn("service_upload", send(office, 900_000_000))
+        send(office, 4_000_000_000, NAS)
+        self.assertNotIn("service_upload", send(office, 900_000_000))
+        self.assertIn("service_upload", send(office, 9_000_000_000))
 
     def test_the_new_counts_survive_a_restart_and_the_state_of_2_0_loads(self) -> None:
         def logins(p, n):

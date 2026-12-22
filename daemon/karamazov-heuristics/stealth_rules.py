@@ -39,6 +39,7 @@ LOCAL_PORTS = SENSITIVE_PORTS | {23, 80, 8080, 5900}  # where one device takes o
 BURST_MIN, BURST_TIMES = {"out": 3, "in": 4, "failed": 4}, 3
 SETTLED = 1              # so few new addresses a day that a single one is worth watching
 CALLBACK_SEC = HOUR
+KNOCK_SEC = 60.0          # a sleeping back door calls at once when its packet arrives
 UPLOAD_SLOT, UPLOAD_SLOTS = 1800.0, 24
 SLOW_UPLOAD, SLOW_UPLOAD_CONNECTIONS, SLOW_UPLOAD_HOURS = 2_000_000, 8, 4
 SETTLED_UPLOAD = 1_000_000
@@ -47,7 +48,7 @@ LONG_LABEL, DNS_NAMES = 16, 20
 KINDS = ("out", "in", "failed", "admin", "logins", "sent")
 UNKNOWN = 10 ** 15  # more than can be exceeded
 ADDRESSES = ("out", "in", "failed", "admin")
-ADMIN_PORTS = SENSITIVE_PORTS | AUTH_PORTS
+ADMIN_PORTS = SENSITIVE_PORTS | AUTH_PORTS | {5555}  # 5555: Android debugging
 ADMIN_MIN, ADMIN_TIMES = 4, 2
 # A login that was refused is short and small, whatever the protocol.
 LOGIN_UP, LOGIN_DOWN, LOGIN_AGE, LOGINS_MIN, LOGINS_TIMES = 5000, 8000, 30, 20, 3
@@ -55,7 +56,7 @@ DEAD_CALLS, DEAD_ADDRESSES = 12, 4
 SLOW_MAIL = 6
 SLOW_PORTS = 8            # in a day; flow_rules.py looks for as many within two hours
 HABIT_CALLS, HABIT_SPAN = 16, HOUR
-SENT_MIN, SENT_TIMES = 50_000_000, 5
+SENT_MIN, SENT_TIMES = 500_000_000, 5  # videos and photos of a day are often 100 MB
 
 
 class _Contact:
@@ -130,6 +131,7 @@ class StealthRules:
         self.regulars: Capped = Capped(1024)  # service in use -> {device that calls it at even intervals: since when}
         self.regulars_from = self.rules.t     # habits as old as this table are not new
         self.callers: Capped = Capped(1024)   # outside address -> (time, port) of its last answered connection to us
+        self.knocks: Capped = Capped(1024)    # (outside address, local address) -> when its last unanswered connection began
         self.spreads: Capped = Capped(256)    # (device, day) -> the most it sent to new addresses in half a day
         self.zones: Capped = Capped(min(4096, 32 * cap))     # domain -> [first seen, the first few devices that asked]
 
@@ -141,6 +143,7 @@ class StealthRules:
             return []
         if f["ts"] < self.last - MAX_CLOCK_STEP:  # clock set back: the old time stamps would lie in the future
             self.callers.clear()
+            self.knocks.clear()
             for watched in self.devices.values():
                 for table in (watched.contacts, watched.pools, watched.uploads, watched.zones):
                     table.clear()
@@ -156,6 +159,9 @@ class StealthRules:
         if not inside:
             if not failed and f["proto"] == "TCP" and (port < 1024 or 8000 <= port < 9000):
                 self.callers.put(rules._id(src), (f["ts"], port))
+            # Not ICMP, which returns errors for what this device sent, nor the high UDP ports of file sharing and calls.
+            elif replies == 0 and (f["proto"] == "TCP" or f["proto"] == "UDP" and 0 < port < 1024):
+                self.knocks.put((rules._id(src), rules._id(dst)), f["ts"] - f["age"])
             return []
         device = rules._id(src)
         known = rules.devices.get(device)
@@ -255,6 +261,10 @@ class StealthRules:
                     f.get("app_proto") != "bittorrent" and port != 25):
                 say("c2_beacon", "T1571", 80, "connect_back", "An outside address connected to this network, and soon after "
                     f"this device opened a connection back to it on port {port}", {"inbound_port": called[1]})
+            knock = self.knocks.get((where, device))
+            if knock is not None and 0 <= ts - f["age"] - knock < KNOCK_SEC and f.get("app_proto") != "bittorrent" and port != 25:
+                say("c2_beacon", "T1205", 80, "knock_back", "An outside address sent this device something it did not answer, and within "
+                    f"a minute the device opened a connection to that address on port {port}, as a sleeping back door does", {})
 
         begun = ts - f["age"]
         visit = not contact.times or begun - contact.times[-1] >= VISIT_GAP
