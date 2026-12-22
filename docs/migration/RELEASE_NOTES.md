@@ -41,7 +41,7 @@ New since 1.5.2:
   unpacked gets a block page (Monitor mode only logs it).
 - Fixed on OPNsense: a request with a very long character reference was not checked by the web proxy filter.
 - Fixed on OPNsense: `karamazov-dpid` could not send the TCP resets of a blocking app rule, because the FreeBSD sandbox refuses
-  them. A small separate process now sends them and accepts nothing else. The ban itself was not affected.
+  them. A small separate process now sends them and accepts nothing else (checked on FreeBSD 15). The ban itself was not affected.
 - Fixed: a file rule took 75 ordinary Linux programs, `tar` and `vim` among them, for malware. None of 4,490 programs on a test system
   matches now. In exchange the rule no longer reports packed device malware that shows nothing but a shell name and `dup2`.
 - **False alarm marks end.** The first mark lasts 7 days, then 30, then 90 when it is given again. **Silenced** lists every mark
