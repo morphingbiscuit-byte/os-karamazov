@@ -593,7 +593,8 @@ class TestActiveAVPipeline(unittest.TestCase):
             # Oversize file (> max_scan_bytes) skipped cleanly and unlinked from spool
             big_file = spool_dir / ("c" * 64)
             big_file.write_bytes(b"Z" * 256)
-            verdicts = watcher.scan_once()
+            with patch("scanner.RECORD_WAIT_SEC", 0.0):
+                verdicts = watcher.scan_once()
             self.assertEqual(len(verdicts), 1)
             self.assertFalse(verdicts[0].malicious)
             self.assertEqual(verdicts[0].stage, "skipped_oversize")
