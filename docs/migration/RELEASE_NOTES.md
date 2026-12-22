@@ -98,6 +98,8 @@ Known limits:
 - The file scanner treats an archive that unpacks to more than 100 times its size as malicious, so an empty disk image or table can
   be stopped. The optional ICAP server refuses files above 25 MB, also when a page reaches this size only once unpacked, and
   downloads that a server sends as `br` or `zstd` although only gzip was asked for.
+- If Suricata writes the record of a stored file more than two seconds late, the file is still scanned but its sender is not known.
+- One of 4,162 ordinary Linux programs, a LibreOffice library, is still taken for a harmful file.
 - An XDP packet filter was measured and not added; the reasons are in [`docs/BENCHMARKS.md`](../BENCHMARKS.md).
 - Not tested on a physical router or an OPNsense appliance.
 
