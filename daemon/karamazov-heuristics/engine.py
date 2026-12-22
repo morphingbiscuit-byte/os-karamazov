@@ -714,8 +714,10 @@ class HeuristicEngine:
         self._next_marks_read = 0.0
         self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination)
         if db is not None:
+            self.read_marks()
             self.incidents.restore(
-                (f, row, count, incident, action.startswith(("kill_ban", "monitor_would_ban")), self._outside(f))
+                (f, row, count, incident, action.startswith(("kill_ban", "monitor_would_ban")), self._outside(f),
+                 self.responder.ban_target(f))
                 for f, row, count, incident, action in db.recent_findings(time.time() - REPEAT_SEC))
 
     def _outside(self, finding: Finding) -> bool:

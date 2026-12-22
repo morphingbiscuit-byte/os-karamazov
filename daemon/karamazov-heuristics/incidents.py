@@ -131,9 +131,11 @@ class Incidents:
         if old is not None:
             old.row = row
 
-    def restore(self, rows: Iterable[tuple[Any, int, int, str, bool, bool]]) -> None:
-        """(finding, row, count, incident, blocks, outside) of the last days, oldest first."""
-        for f, row, count, incident, blocks, outside in rows:
+    def restore(self, rows: Iterable[tuple[Any, int, int, str, bool, bool, str]]) -> None:
+        """(finding, row, count, incident, blocks, outside, target) of the last days, oldest first."""
+        for f, row, count, incident, blocks, outside, target in rows:
+            if incident and finding_key(f) not in self.excused:  # findings of 1.4 and older were judged by other rules
+                self._note(target, SOURCES.get(f.detector, "other"), f)
             self.seen.put(finding_key(f), _Seen(f.ts, row, count, 0.0, blocks))  # the mode may have changed
             if incident:
                 group = _group(f, outside)

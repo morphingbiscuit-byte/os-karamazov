@@ -227,7 +227,9 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "incident": _strip_surrogates(row.get("incident", "")),
         "repeats": int(row.get("repeats", 1)),
         "last_ts": max(float(row["ts"]), float(row.get("last_ts", 0))),
-        "block_held": _block_held(row["evidence_json"]),
+        # A later sighting may have been blocked after all; the reason is about the first one.
+        "block_held": "" if str(row["action"]).startswith(("kill_ban", "monitor_would_ban"))
+        else _block_held(row["evidence_json"]),
     }
 
 

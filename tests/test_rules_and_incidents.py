@@ -23,7 +23,7 @@ import query_db  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB, _atomic_write_text, protected_addresses  # noqa: E402
 from flow_rules import DAY, FlowRules  # noqa: E402
-from incidents import Incidents  # noqa: E402
+from incidents import Incidents, finding_key
 from responder import GraduatedResponder  # noqa: E402
 from zones import ZoneMap  # noqa: E402
 
@@ -230,9 +230,21 @@ class TestIncidents(unittest.TestCase):
         self.assertEqual((v.hold, v.write), ("", True))
         self.assertFalse(self.i.judge(finding("threat_intel_domain", "", ts=NOW + 4)).write)
         again = Incidents()
-        again.restore([(finding(ts=NOW + 5), 7, 3, "x", True, False)])
+        again.restore([(finding(ts=NOW + 5), 7, 3, "x", True, False, BAD)])
         v = again.judge(finding(ts=NOW + 6))
         self.assertEqual((v.row, v.count, v.hold, v.write), (7, 4, "", True))
+
+    def test_evidence_survives_a_restart_but_not_from_older_versions_or_false_alarms(self) -> None:
+        def after(incident: str, excused: bool = False) -> str:
+            i = Incidents()
+            if excused:
+                i.excused = {finding_key(finding()): 7}
+            i.restore([(finding(), 7, 3, incident, False, False, BAD)])
+            return i.judge(finding("threat_intel_domain", "", ts=NOW + 60)).hold
+
+        self.assertEqual(after("x"), "")
+        self.assertTrue(after(""))
+        self.assertTrue(after("x", excused=True))
 
     def test_two_judgements_of_the_same_name_count_once(self) -> None:
         self.i.judge(finding("nrd_nod", ""))
