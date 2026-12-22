@@ -22,7 +22,6 @@ MAX_ZONES = 64
 MAX_NETWORKS_PER_ZONE = 64
 
 Network = ipaddress.IPv4Network | ipaddress.IPv6Network
-_parse_ip = lru_cache(maxsize=8192)(ipaddress.ip_address)  # the same few hosts repeat on every flow
 
 
 def normalize_zone_name(raw: Any) -> str:
@@ -86,6 +85,7 @@ class ZoneMap:
             prefixes.extend((net, zone.name) for net in zone.networks)
         # Longest prefix first, so a /24 inside a /16 wins.
         self._prefixes = sorted(prefixes, key=lambda p: p[0].prefixlen, reverse=True)
+        self._zone_of = lru_cache(maxsize=8192)(self._find_zone)  # the same few hosts repeat on every flow
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> "ZoneMap":
@@ -130,8 +130,11 @@ class ZoneMap:
     def zone_for_ip(self, raw_ip: Any) -> str:
         if not isinstance(raw_ip, str) or not raw_ip or len(raw_ip) > 64 or not self._prefixes:
             return ""
+        return self._zone_of(raw_ip)
+
+    def _find_zone(self, raw_ip: str) -> str:
         try:
-            addr = _parse_ip(raw_ip.strip())
+            addr = ipaddress.ip_address(raw_ip.strip())
         except ValueError:
             return ""
         for net, name in self._prefixes:
