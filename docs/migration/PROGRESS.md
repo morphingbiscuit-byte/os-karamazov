@@ -246,6 +246,21 @@ Not verified:
 - The false-alarm target is a target. Ordinary changes on a network exceed it for a day.
 - The blind spots listed in `docs/SECURITY-MODEL.md` section 8 have no fix in this design.
 
+## Rules, model and incidents (1.5.0)
+
+`flow_rules.py` and `incidents.py` are described in `docs/ARCHITECTURE.md` section 4, their limits in
+`docs/SECURITY-MODEL.md` section 8. `tests/bench_rules_and_model.py SEED` repeats the simulated measurements;
+the results and what they do not show are in `RELEASE_NOTES.md`.
+
+- Tuning used seeds 1 to 4. Seeds 41 to 44 and the harder variants (51 to 54) were run afterwards.
+- Real recordings changed the rules four times: time servers looked like beacons, a dead control server was not
+  reported, peer-to-peer programs looked like port scans, and a slow name server made 37 devices look like
+  password guessing. The simulator had shown none of these.
+- One event cost 73 microseconds on the CTU-13 recording and 85 to 105 on simulated traffic, rules and model
+  together, on x86-64.
+- The worst case for the rules' memory, every device hostile and every table full, was 32 MB for 64 devices and
+  119 MB for 256.
+
 ## Decisions
 
 - Zero runtime dependencies in `karamazov-ml`, so the audit surface stays small and the crate
@@ -267,6 +282,9 @@ Not verified:
 - Rust and legacy backends coexist. The maintainer authorizes every merge and release.
 - The live device model is Python, like the rest of the behaviour engine. The packages ship no Rust, and the
   measured cost per event does not call for it.
+- Agreement between the rules and the device model does not allow a block, because both read the same connections.
+- No pretrained network model is shipped. The published ones that were examined were trained on public benchmark
+  sets or are too large for a router.
 - Device behaviour findings only alert. Doing more than that would need at least 21 days on a real network
   with the alert target met 7 days in a row, reviewed alerts at least 80% correct, and a manual switch.
   Blocking on the anomaly score alone stays off the table.

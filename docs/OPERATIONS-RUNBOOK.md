@@ -21,7 +21,7 @@ The global mode caps every zone. In **Monitor**, nothing is blocked anywhere. In
 1. Add your zones (Inspection), switch off modules you do not need (Dashboard), and enable Karamazov with the global mode on **Monitor**.
 2. Under Policy & Rollback, choose **Update now** to download the feeds.
 3. Open the **Setup check** on the Dashboard and work through anything marked Problem or Check.
-4. Review **Threats** daily, per zone. Look at recurring findings from `ja4_mismatch`, `beacon_c2`, `dga_dns`, `nrd_domain`, `exfil_asym` and `rogue_doh`.
+4. Read the "start-up" incident once after the first day: a device that was infected before Karamazov started shows up there and nowhere else. Then review **Threats** daily, per zone, and mark wrong findings with **False alarm**. A mark silences that check for that device and destination only.
 5. Allow legitimate scanners, backup jobs and known CDNs with an `allow` DPI rule (Active DPI) or add them to Protected networks.
 6. Check that `self_test.py --json` reports `ml_models.ok = true`.
 
@@ -31,6 +31,8 @@ The global mode caps every zone. In **Monitor**, nothing is blocked anywhere. In
 2. Set the zones that should block to `enforce`, then switch the global mode to **Enforce** and choose **Apply** (it validates before reloading).
 3. Optionally set **Block bad domains in DNS** to include the domain feeds. Devices that use the firewall's Unbound resolver then get NXDOMAIN for known malware, phishing and command-and-control names. Add any domain that must keep working to the DNS allowlist on the Heuristics page.
 4. Watch Dashboard and Threats closely for the next couple of hours.
+
+Since 1.5, Enforce blocks far less than before. A finding with a high score that did not block says why ("needs a second kind of evidence", "address in ordinary use here"). If you relied on earlier versions to block on behaviour alone, block the address by hand from the Threats page after you have looked at it.
 
 Automatic bans start at 15 minutes (or 24 hours for high scores) and grow four times for each return within 30 days of the previous ban ending, up to 30 days. Unbanning an address by hand also clears its history. Bans are saved to `/var/db/karamazov/enforcer/bans.json` and come back after a restart or reboot.
 
