@@ -166,6 +166,42 @@ class TestStealthRules(unittest.TestCase):
         self.assertNotIn("knock_back", server.see(flow(t, NAS, BAD, 80, pkts_in=0, down=0), flow(t + 5, BAD, NAS, 53), flow(t + 9, BAD, NAS, 25)))
         self.assertNotIn("knock_back", knock(9, app_proto="bittorrent"))
 
+    def test_a_ping_to_a_new_address_and_then_a_connection_to_it(self) -> None:
+        def ping(wait=12, port=4444, size=84, dst=BAD, **kw):
+            p = Pair()
+            return p.see(flow(p.t, dst, port=0, proto="ICMP", up=size, down=size, pkts_in=1), flow(p.t + wait, dst, port=port, **kw))
+        self.assertIn("ping_first", ping())
+        self.assertIn("ping_first", ping(3612, age=3600))
+        self.assertNotIn("ping_first", ping(300))
+        self.assertNotIn("ping_first", ping(proto="UDP"))
+        self.assertNotIn("ping_first", ping(dst=USUAL))
+        self.assertNotIn("ping_first", ping(port=443))  # used by every device here
+
+    def test_pings_that_watch_a_line_are_no_beacon(self) -> None:
+        def pings(size):
+            p = Pair()
+            found = set()
+            for i in range(1, 400):
+                f = flow(p.t + i * 300, port=0, proto="ICMP", up=size, down=size, pkts_in=1)
+                found |= {x["evidence"]["behaviour"] for x in p.rules.observe(f) + p.stealth.observe(f)}
+            return found
+        self.assertEqual(pings(84), set())
+        self.assertIn("beacon", pings(900))  # carries something
+
+    def test_a_lookup_that_wakes_a_device_which_is_no_name_server(self) -> None:
+        def ask(p, ts, **kw):
+            return flow(ts, NAS, PC, 53, up=90, proto="UDP", **{"down": 0, "pkts_in": 0, **kw})
+        def wake(*before, wait=5, port=4444):
+            p = Pair()
+            p.t += 7200
+            return during(p, 1, *(f(p) for f in before), ask(p, p.t), flow(p.t + wait, BAD, NAS, port))
+        self.assertIn("lookup_wake", wake())
+        self.assertIn("lookup_wake", wake(port=53))
+        self.assertNotIn("lookup_wake", wake(wait=60))
+        self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 900, down=200, pkts_in=1)))  # it is a name server
+        self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 90)))  # someone keeps asking
+        self.assertNotIn("lookup_wake", (p := Pair()).see(ask(p, p.t), flow(p.t + 5, USUAL, NAS)))
+
     def test_upload_over_many_addresses_or_many_hours(self) -> None:
         self.p.busy()
         t = self.p.t
