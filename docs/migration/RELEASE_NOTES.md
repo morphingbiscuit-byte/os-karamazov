@@ -2,6 +2,48 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 1.5.1
+
+Upgrade from 1.5.0 is recommended, above all on OPNsense with file scanning or app detection.
+
+- A security audit of the repository found ten issues, all fixed here. The report with severities and known
+  limits is [`docs/SECURITY-AUDIT-1.5.1.md`](../SECURITY-AUDIT-1.5.1.md).
+- Fixed: a crafted ZIP file could stop the file scanner until it was restarted.
+- Fixed: `karamazov-dpid` lost its connections to the enforcer and the behaviour engine a few seconds after start,
+  so its bans and reports did not arrive. It now also names the outside address, whichever way a packet travels.
+- **Changed: Monitor mode now covers the file scanner and the web proxy filter.** Before, they cut connections and
+  refused downloads in Monitor mode too. They now record what they would have stopped. Quarantine still works.
+- Fixed on OpenWrt: a taken-over service user could have become root through folders that it shared with root.
+- One bad or very slow feed no longer stops the update of the others.
+- The behaviour rules suit larger networks. A single upload, a sweep to the internet and a slow change are judged
+  by what is usual on the network, and a service that moves is one incident instead of one per device.
+- New check: the first use of an administration port (SSH, RPC, SMB, RDP, WinRM) from one zone to another. It
+  replaces a check that reported every use.
+- OpenWrt: the number of devices that are learned follows the memory of the router, 64 below 512 MB up to 1,024
+  at 4 GB. The option `max_devices` sets it by hand. LuCI says when there are more devices than the limit.
+
+Simulated company network, random seeds not used for tuning. 1.5.0 was measured on seeds 205 and 206, 1.5.1 on seeds
+205 to 207, all with 200 devices, and on seed 208 with 400:
+
+| | 1.5.0, 200 devices | 1.5.1, 200 devices | 1.5.1, 400 devices |
+| --- | --- | --- | --- |
+| Simulated attacks reported | 32 of 32 | 48 of 48 | 16 of 16 |
+| Notices on the first day | 74 | 1 | 1 |
+| Notices per ordinary day after learning | 39 to 48 | 2 to 5 | 7 |
+| Notices on the day of a new application | 39 and 72 | 6 to 13 | 7 |
+| Notices on the first day with another internet provider | 63 and 87 | 8 to 9 | 14 |
+| Ordinary traffic that qualified for a block | none | none | none |
+
+On the simulated home network of about 20 devices, 1.5.1 reported 52 of 52 attacks (seeds 61 to 64) with about two
+notices on an ordinary day. In slower and quieter versions of the same attacks it reported 45 of 52, one fewer than 1.5.0.
+
+- The simulated company was built by the same people who wrote the rules. The number of notices on a real company
+  network is not known.
+- Not tested on a physical router or an OPNsense appliance.
+
+Upgrade: what 1.5.0 learned is kept. On OpenWrt with app detection switched on, run `/etc/init.d/karamazov restart` after
+the upgrade: installing the package does not restart a running `karamazov-dpid`.
+
 ## New in 1.5.0
 
 - The behaviour rules now learn what each device normally talks to and judge only what is new. In 1.4.0 they
