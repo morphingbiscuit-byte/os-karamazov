@@ -304,14 +304,28 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - The default backend stays Python. The Rust scorer is opt-in and falls back silently on any
   failure, after the Python loader has already verified the model file.
 - Rust and legacy backends coexist. The maintainer authorizes every merge and release.
-- The live device model is Python, like the rest of the behaviour engine. The packages ship no Rust, and the
-  measured cost per event does not call for it.
+- The live device model is Python, like the rest of the behaviour engine. The packages shipped no Rust before 2.0.0, which
+  links the packet reader, and the measured cost per event does not call for it.
 - Agreement between the rules and the device model does not allow a block, because both read the same connections.
 - No pretrained network model is shipped. The published ones that were examined were trained on public benchmark
   sets or are too large for a router.
 - Device behaviour findings only alert. Doing more than that would need at least 21 days on a real network
   with the alert target met 7 days in a row, reviewed alerts at least 80% correct, and a manual switch.
   Blocking on the anomaly score alone stays off the table.
+
+## Joined version (2.0.0)
+
+- Four lines of work were merged and tested together: less delay, the packet reader in Rust, rules that follow new contacts, and
+  generated test cases with the fixes they led to. The first-day checks, the rule of three devices, false alarm marks that
+  end and the memory of confirmed attacks came on top.
+- 704 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- All figures of `README.md` were measured again on simulated traffic: 65 attacks at home (seeds 11 to 13, 61, 62), 52 slower and quieter
+  ones (seeds 61 to 64), 32 in a company of 200 devices (seeds 205, 206) and 31 in 13 months with 60 devices (seeds 301, 302).
+  The last run gives 12% and 20% more false notices than 1.5.2.
+- The public recording CTU-13, capture 44, was replayed on 1.5.2 and 2.0.0.
+- A review before the release found six faults, among them that a device with a public address could be blocked in place of its
+  attacker. All six are fixed, with tests in `tests/test_own_addresses.py` and `tests/test_feeds.py`.
+- Not verified: a physical router, an OPNsense appliance, a real company network.
 
 ## Next steps
 
