@@ -87,9 +87,10 @@ _PDF_ACTION_RE = re.compile(
     rb"/(?:JavaScript|JS|Launch|OpenAction|AA|EmbeddedFile|RichMedia)(?![A-Za-z0-9_])"
 )
 
+_PS_INVOKE_RE = re.compile(rb"(?i)\bInvoke-Expression\b")
 _SCRIPT_OBFUSCATION_PATTERNS = (
     re.compile(rb"(?i)-e(?:ncodedcommand|nc)?\s+[A-Za-z0-9+/=]{16,}"),
-    re.compile(rb"(?i)\b(?:IEX|Invoke-Expression)\b"),
+    _PS_INVOKE_RE,
     re.compile(rb"(?i)\bDownloadString[\"']?\s*\("),
     re.compile(rb"(?i)\bFromBase64String\s*\("),
     re.compile(rb"(?i)-w(?:in(?:dowstyle)?)?\s+Hidden\b"),
@@ -98,6 +99,11 @@ _SCRIPT_OBFUSCATION_PATTERNS = (
     re.compile(rb"(?i)\b(?:WScript\.Shell|ActiveXObject)\b"),
     re.compile(rb"(?i)\beval\s*\(\s*atob\s*\("),
 )
+
+# Three letters turn up by chance in packed data (about once in 4 MB), so there they must stand next to readable text.
+_IEX_RE = re.compile(rb"(?i)\bIEX\b")
+_IEX_IN_TEXT_RE = re.compile(rb"(?i)(?<=[\t\r\n\x20-\x7e]{8})\bIEX\b|\bIEX\b(?=[\t\r\n\x20-\x7e]{8})")
+_TEXT_TYPES = frozenset({"php", "script", "text", "hta"})
 
 _PS_ENCODED_CMD_RE = re.compile(rb"(?i)-e(?:ncodedcommand|nc)\s+[A-Za-z0-9+/=]{16,}")
 # PowerShell accepts every shortened form of -EncodedCommand, down to -e.
@@ -889,6 +895,8 @@ def analyze_bytes(
     text = _plain_text(buf, detected_type)
     pdf_action_hits = _pdf_actions(buf) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
     script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if pat.search(text))
+    if not _PS_INVOKE_RE.search(text) and (_IEX_RE if detected_type in _TEXT_TYPES else _IEX_IN_TEXT_RE).search(text):
+        script_hits += 1  # the short and the long name count once, as one command
     webshell_hits = sum(1 for pat in _WEBSHELL_PATTERNS if pat.search(text)) if b"(" in text else 0
     if b"<?" in text[:4096] and _PHP_VARIABLE_CALL_RE.search(text) and _PHP_COMMAND_NAME_RE.search(_PHP_JOINED_RE.sub(b"", text[:MAX_MEMBER_BYTES])):
         webshell_hits += 1

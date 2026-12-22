@@ -8,6 +8,7 @@ from __future__ import annotations
 import bz2
 import collections
 import gzip
+import importlib.util
 import os
 from pathlib import Path
 import random
@@ -56,6 +57,7 @@ class Files(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.scan = files.scanner.PipelineScanner(yara_rules_path=files.RULES)
+        cls.yara = importlib.util.find_spec("yara") is not None
 
     def test_disguises_that_went_unseen(self) -> None:
         for family, trick in (("injecting program", "two endings"), ("injecting program", "in a zip in a zip"),
@@ -65,6 +67,8 @@ class Files(unittest.TestCase):
                               ("download script", "in a zip as .js"), ("download script", "short option"),
                               ("web shell", "through a variable"), ("web shell", "comment inside the call"),
                               ("archive bomb", "zip, false size"), ("archive bomb", "bzip2 in tar")):
+            if family == "injecting program" and trick != "two endings" and not self.yara:
+                continue  # its rule is a YARA rule
             with self.subTest(family=family, trick=trick):
                 self.assertTrue(self.scan.scan_bytes(*sample(files.BAD, family, trick)).malicious)
         v = self.scan.scan_bytes(*sample(files.BAD, "active PDF", "names written in hex"))
@@ -75,6 +79,13 @@ class Files(unittest.TestCase):
             with self.subTest(family=family):
                 v = self.scan.scan_bytes(*sample(files.GOOD, family, ""))
                 self.assertFalse(v.malicious, v.details)
+
+    def test_three_letters_in_packed_data_are_no_script(self) -> None:
+        """Generated case 10565217: `iex` by chance in the packed bytes made a macro workbook 85 instead of 55."""
+        name, data = "a.xlsm", b"PK\x03\x04 xl/vbaProject.bin" + bytes(range(128, 256)) + b"\x01iEx\x9b" + bytes(range(128, 256))
+        self.assertNotIn("obfuscated_script:1", files.scanner.analyze_bytes(data, name).reasons)
+        for text in (b"iex $x", b"\x00\x01iex (New-Object Net.WebClient)\xff", b"\x01$code | iex\xff"):
+            self.assertIn("obfuscated_script:1", files.scanner.analyze_bytes(text, "a.ps1").reasons, text)
 
     def test_a_fresh_sample(self) -> None:
         count, _ = files.job((FRESH, FRESH + 1500))
