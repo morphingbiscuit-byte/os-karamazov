@@ -30,7 +30,10 @@ New since 1.5.2:
   with Undo.
 - **Real attack** button: a finding that was right can be confirmed. Similar behaviour is then reported earlier. This never
   blocks anything.
-- One device can no longer make its server count as ordinary by contacting it once. Three devices have to use an address first.
+- An outside address counts as ordinary only after three devices use it. Before, one device could make its server ordinary by
+  contacting it once and waiting a day.
+- **Common attacks are reported during the first day**, while Karamazov still learns. Suspicious contacts of that day are
+  checked again on the second day, which can add a few notices once. Nothing is blocked earlier than before.
 - Fixed: a server name in a later HTTP request of the same connection, with a final dot or with a port was not compared with the
   rules, and floods and uploads on port 53 were not judged.
 
@@ -47,6 +50,8 @@ Known limits:
 
 - All detection figures come from simulated traffic and compare versions. They do not predict a rate on a real network, and
   most notices in the long simulations are false alarms.
+- On open networks with much file sharing, expect more notices: on the public recording of a university network (CTU-13, 67
+  hours) the three days brought 15, 26 and 17 notices instead of 1, 11 and 4.
 - Still missed: connections inside a service that the network already uses, one connection a day, and much quiet botnet
   behaviour (25% reported in the simulation).
 - With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection.
