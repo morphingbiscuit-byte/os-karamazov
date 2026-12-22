@@ -32,8 +32,8 @@ LDLIBS += -lndpi -lpcap
 endif
 
 CORE_SRCS := flow_table.c packet_parse.c dpi_engine.c policy.c rst_inject.c
-# RUST_PARSER=/path/to/libkaramazov_packet_rs.a links the packet parser without unsafe code instead of packet_parse.c.
-# Build it with: cargo build --release -p karamazov-packet-ffi
+# rust-parser.a, made by deploy/build_rust_parser.sh, is the packet parser without unsafe code. It replaces packet_parse.c.
+RUST_PARSER ?= $(wildcard rust-parser.a)
 ifneq ($(RUST_PARSER),)
 CORE_SRCS := $(filter-out packet_parse.c,$(CORE_SRCS))
 LDLIBS += $(RUST_PARSER)
@@ -60,7 +60,7 @@ test:
 	@mkdir -p $(BUILD_DIR)
 	$(CC) $(WARN_CFLAGS) -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-I. $(if $(filter 1,$(HAVE_NDPI)),-DHAVE_NDPI $(NDPI_INC),) \
-		$(TEST_SRC) $(CORE_SRCS) \
+		$(TEST_SRC) $(CORE_SRCS) $(RUST_PARSER) \
 		$(if $(filter 1,$(HAVE_NDPI)),-lndpi -lpcap,) -lm -o $(TEST_BIN)
 	./$(TEST_BIN)
 

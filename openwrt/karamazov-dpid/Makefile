@@ -36,7 +36,8 @@ endef
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	$(CP) $(KARAMAZOV_SRC)/daemon/karamazov-dpid/*.c $(KARAMAZOV_SRC)/daemon/karamazov-dpid/*.h \
-		$(KARAMAZOV_SRC)/daemon/karamazov-dpid/Makefile $(PKG_BUILD_DIR)/
+		$(KARAMAZOV_SRC)/daemon/karamazov-dpid/Makefile \
+		$(wildcard $(KARAMAZOV_SRC)/daemon/karamazov-dpid/rust-parser.a) $(PKG_BUILD_DIR)/
 endef
 
 define Build/Configure

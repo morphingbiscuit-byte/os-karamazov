@@ -250,18 +250,24 @@ else
       EXTRA_DPID_LIBS="${NDPI_LIBS} -lpcap -lm"
     fi
 
+    PARSER="${DPID_DIR}/packet_parse.c"
+    if [[ -f "${DPID_DIR}/rust-parser.a" ]]; then
+      PARSER="${DPID_DIR}/rust-parser.a"
+    fi
+    echo "Packet parser: ${PARSER##*/}"
+
     if [[ "${WITH_DPI}" == "1" ]]; then
     # shellcheck disable=SC2086
     "${CC_BIN}" -std=c11 -Wall -Wextra -Werror \
       -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIE \
       ${EFFECTIVE_OPT} ${EXTRA_DPID_CFLAGS} -I"${DPID_DIR}" \
       "${DPID_DIR}/flow_table.c" \
-      "${DPID_DIR}/packet_parse.c" \
       "${DPID_DIR}/dpi_engine.c" \
       "${DPID_DIR}/policy.c" \
       "${DPID_DIR}/rst_inject.c" \
       "${DPID_DIR}/sandbox_linux.c" \
       "${DPID_DIR}/main.c" \
+      "${PARSER}" \
       -pie -Wl,-z,relro,-z,now ${EXTRA_DPID_LIBS} \
       -o "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
     chmod 0755 "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
