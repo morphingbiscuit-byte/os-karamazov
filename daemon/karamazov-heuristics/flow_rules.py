@@ -34,7 +34,8 @@ SESSION_WINDOW, SESSION_MIN_AGE, SESSION_MAX_RATE = 3 * 3600.0, 5400.0, 2000.0
 CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
 # In an office someone sends a large file to a new address every hour. A single transfer is only worth a
 # word when it is larger than what happens here about once a day.
-ONE_TRANSFER_MAX, TRANSFER_MEMORY = 1e9, 7 * DAY
+# At home it is rare, so there the fixed limit stays.
+ONE_TRANSFER_MAX, TRANSFER_MEMORY, TRANSFER_MIN_DEVICES = 1e9, 7 * DAY, 50
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
 BEACON_MIN, BEACON_SHARE = 5, 0.03
@@ -371,7 +372,9 @@ class FlowRules:
         first = int(max(0.0, self.t - TRANSFER_MEMORY) // DAY)
         others = sorted((v for (d, day), v in self.transfers.items() if day >= first and d != device), reverse=True)
         days = int(min(self.t, TRANSFER_MEMORY) // DAY) + 1
-        return min(ONE_TRANSFER_MAX, others[days]) if len(others) > days else 0.0
+        if len(self.devices) < TRANSFER_MIN_DEVICES or len(others) <= days:
+            return 0.0
+        return min(ONE_TRANSFER_MAX, others[days])
 
     def _shared_beacon(self, device: str) -> bool:
         """The first few devices with a new regular contact are told one by one. When many get one within an

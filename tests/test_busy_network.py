@@ -102,31 +102,39 @@ class TestLargeTransfers(unittest.TestCase):
     def upload(self, r: FlowRules, ts: float, src: str, dst: str, size: int) -> set[str]:
         return names(r.observe(flow(ts, src=src, dst=dst, up=size, down=9000)))
 
-    def busy(self) -> tuple[FlowRules, float]:
+    def quiet(self, devices: int = 60) -> tuple[FlowRules, float]:
         r = fresh()
         t = two_days(r)
+        for n in range(devices):
+            r.observe(flow(t - 60, src=f"10.1.1.{n + 1}"))
+        return r, t
+
+    def busy(self, devices: int = 60) -> tuple[FlowRules, float]:
+        r, t = self.quiet(devices)
         for n in range(12):  # several people send 60 MB to somewhere new every day
             self.upload(r, t + n * 600, f"10.1.0.{5 + n % 6}", f"203.0.113.{100 + n}", 60 * MB)
         return r, t + 7200
 
     def test_quiet_network_reports_every_large_upload_to_a_new_address(self) -> None:
-        r = fresh()
-        self.assertEqual(self.upload(r, two_days(r) + 60, OFFICE, BAD, 60 * MB), {"upload"})
+        r, t = self.quiet()
+        self.assertEqual(self.upload(r, t + 60, OFFICE, BAD, 60 * MB), {"upload"})
 
     def test_busy_network_reports_only_what_is_larger_than_usual(self) -> None:
         r, t = self.busy()
         self.assertEqual(self.upload(r, t, OFFICE, BAD, 40 * MB), set())
         self.assertEqual(self.upload(r, t + 60, "10.1.0.6", "203.0.113.77", 900 * MB), {"upload"})
 
+    def test_a_home_network_keeps_the_fixed_limit(self) -> None:
+        r, t = self.busy(devices=20)
+        self.assertEqual(self.upload(r, t, OFFICE, BAD, 40 * MB), {"upload"})
+
     def test_one_device_cannot_raise_the_limit_for_itself(self) -> None:
-        r = fresh()
-        t = two_days(r)
+        r, t = self.quiet()
         for n in range(20):
             self.assertEqual(self.upload(r, t + n * 700, OFFICE, f"203.0.113.{100 + n}", (n + 1) * 40 * MB), {"upload"}, n)
 
     def test_the_limit_never_passes_a_gigabyte(self) -> None:
-        r = fresh()
-        t = two_days(r)
+        r, t = self.quiet()
         for n in range(30):
             self.upload(r, t + n * 60, f"10.1.0.{5 + n % 6}", f"203.0.113.{100 + n}", 5000 * MB)
         self.assertEqual(self.upload(r, t + 3600, OFFICE, BAD, 1100 * MB), {"upload"})
