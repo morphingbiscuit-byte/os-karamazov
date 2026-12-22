@@ -156,7 +156,7 @@ The OpenWrt packages reuse the same Python daemons and the same C DPI engine. Wh
 | Part | OPNsense | OpenWrt |
 | --- | --- | --- |
 | Settings | `config.xml`, rendered by configd templates | `/etc/config/karamazov` (UCI), rendered by `karamazov render` into `/var/etc/karamazov/` |
-| Firewall | pf tables in the `karamazov` anchor | nftables table `inet karamazov`, hooks at priority -100 (before firewall4); sets `ban4/6`, `feed4/6`, `custom4/6`, `protect4/6` |
+| Firewall | pf tables in the `karamazov` anchor | nftables table `inet karamazov`, hooks before firewall4 (drops at priority -300, the rest at -100); sets `ban4/6`, `feed4/6` (networks), `feedip4/6` (single addresses), `custom4/6`, `protect4/6` |
 | Events | Suricata EVE | `sources.py`: `conntrack -E -e DESTROY` (finished flows with byte counts), `logread -f -e dnsmasq` (queries and NXDOMAIN answers), forwarded to `eve.sock` |
 | DPI | `karamazov-dpid` on nDPI 4.8/5.0 | same binary from the `karamazov-dpid` package, OpenWrt 23.05 and later |
 | DNS blocking | Unbound include file | `karamazov-dnsbl.conf` in dnsmasq's conf-dir (`local=/name/` lines packed to 1,000 characters), checked with `dnsmasq --test` before use |
