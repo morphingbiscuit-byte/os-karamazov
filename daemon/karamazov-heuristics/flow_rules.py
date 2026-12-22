@@ -11,6 +11,7 @@ from array import array
 from collections import OrderedDict, deque
 from functools import lru_cache
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -37,9 +38,19 @@ CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
 # word when it is larger than what happens here about once a day.
 # At home it is rare, so there the fixed limit stays.
 ONE_TRANSFER_MAX, TRANSFER_MEMORY, TRANSFER_MIN_DEVICES = 1e9, 7 * DAY, 50
+# Backup and file services change their address daily but stay in one block. From the day after an upload
+# to a block was told, others to that block are told only when they are more than twice as large. The level rises only
+# with a told upload, so it cannot be raised quietly step by step.
+UPLOAD_AGAIN, UPLOAD_MEMORY = 2.0, 90 * DAY
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
 BEACON_MIN, BEACON_SHARE = 5, 0.03
+
+
+def _block(ip: str) -> str:
+    """The neighbourhood of an address: /20 in IPv4, /48 in IPv6."""
+    addr = ipaddress.ip_address(ip)
+    return f"{addr.version}:{int(addr) >> (12 if addr.version == 4 else 80):x}"
 
 
 class Capped(OrderedDict):
@@ -132,6 +143,7 @@ class FlowRules:
         self.net_ports: Capped = Capped(1024)    # port -> first seen with an answer from outside
         self.crossed: Capped = Capped(512)       # (zone, other zone, administration port) -> first use
         self.transfers: Capped = Capped(256)     # (device, day) -> its largest single upload to a new address
+        self.told_uploads: Capped = Capped(512)  # address block -> [first told, last seen, size told, by which device and to where]
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
         self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
@@ -356,7 +368,7 @@ class FlowRules:
                 total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
             ratio = total_up / max(1.0, total_down)
             usual = self._usual_transfer(self._id(src), total_up) if len(sent) < 3 else 0.0
-            if total_up > usual:
+            if total_up > usual and self._upload_is_news(self._id(src), key[0], dst, total_up):
                 say("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", summary=f"This device sent "
                     f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
                     evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)
@@ -400,6 +412,19 @@ class FlowRules:
             return 0.0
         return min(ONE_TRANSFER_MAX, others[days])
 
+    def _upload_is_news(self, device: str, target: str, dst: str, size: float) -> bool:
+        try:
+            block = self._id(_block(dst))
+        except ValueError:
+            return True
+        told = self.told_uploads.get(block)
+        if told is None or self.t - told[1] >= UPLOAD_MEMORY:
+            told = [self.t, self.t, 0.0, []]
+        news = self.t - told[0] < DAY or size > UPLOAD_AGAIN * told[2] or told[3] == [device, target]
+        self.told_uploads.put(block, [told[0], self.t, max(size, told[2]), [device, target]] if news
+                              else [told[0], self.t, *told[2:]])
+        return news
+
     def _shared_beacon(self, device: str) -> bool:
         """The first few devices with a new regular contact are told one by one. When many get one within an
         hour, a service they share has moved, or many are infected: both are one story, not one per device."""
@@ -432,6 +457,7 @@ class FlowRules:
             "network": [[k, round(v)] for k, v in self.network.items()],
             "ports": [[k, round(v)] for k, v in self.net_ports.items()],
             "crossed": [[*k, round(v)] for k, v in self.crossed.items()],
+            "uploads": [[k, round(first), round(last), round(size), *who] for k, (first, last, size, who) in self.told_uploads.items()],
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
             "devices": [[k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]]
                         for k, d in self.devices.items()],
@@ -465,6 +491,10 @@ class FlowRules:
             if not math.isfinite(v) or v < 0:
                 raise ValueError("bad size")
             self.transfers.put((str(k), int(day)), float(v))
+        for k, first, last, size, device, target in st.get("uploads", ()):  # not in the state of 1.5.1
+            if not math.isfinite(size) or size < 0:
+                raise ValueError("bad size")
+            self.told_uploads.put(str(k), [when(first), when(last), float(size), [str(device), str(target)]])
         for k, born, known in st["devices"]:
             dev = _Device(when(born), self.max_known)
             dev.seen = self.t
