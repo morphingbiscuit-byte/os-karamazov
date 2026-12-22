@@ -831,7 +831,7 @@ class HeuristicEngine:
         self.marks_path = marks_path or (db.db_path.with_name(MARKS_FILE) if isinstance(db, TelemetryDB) else None)
         self._marks_stamp: tuple[int, ...] | None = None
         self._released_at = 0.0
-        self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination)
+        self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination, self.detectors.is_inside)
         self._take_over_marks()
         self.read_marks()
         self.read_attacks()

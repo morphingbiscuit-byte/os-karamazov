@@ -89,13 +89,14 @@ def _inside(ip: str) -> bool:
     return any(addr in net for net in INSIDE if net.version == addr.version)
 
 
-def _place(f: Any) -> tuple[str, str, int] | None:
+def _place(f: Any, own: Callable[[str], bool]) -> tuple[str, str, int] | None:
     """A service has many addresses next to each other: what one does with one of them it will do with the next."""
     ev = f.evidence
     if ev.get("known_attack") is True or "resembles_ts" in ev:
         return None
     if f.detector == MODEL and (ev.get("behaviour") in HABITS or (
-            ev.get("behaviour") == "repeated_login" and f.dst_port not in LOGIN_PORTS and not _inside(f.dst_ip))):
+            ev.get("behaviour") == "repeated_login" and f.dst_port not in LOGIN_PORTS and (
+                f.dst_port in SERVICE_PORTS or not own(f.dst_ip)))):
         return str(ev["behaviour"]), "", 0
     if ev.get("behaviour") not in CONTACT_STORIES:
         return None
@@ -121,8 +122,9 @@ class Incidents:
         self,
         is_protected: Callable[[str], bool] = lambda _ip: False,
         known_destination: Callable[[str], bool] = lambda _ip: False,
+        is_own: Callable[[str], bool] = _inside,
     ) -> None:
-        self.is_protected, self.known_destination = is_protected, known_destination
+        self.is_protected, self.known_destination, self.is_own = is_protected, known_destination, is_own
         self.open: Capped = Capped(1024)
         self.seen: Capped = Capped(8192)
         self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: (last time, size)}, size -1: not told
@@ -191,13 +193,13 @@ class Incidents:
         hold = self._hold(f, target)
         told = max(f.ts, mark.ts + 1.0) if mark is not None and again else f.ts  # after the mark, also for a late event
         self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, not hold, told, size_of(f),
-                                        f.ts if quiet and not (_place(f) or ("", ""))[1] else 0.0))
+                                        f.ts if quiet and not (_place(f, self.is_own) or ("", ""))[1] else 0.0))
         return Verdict(inc.id, news, hold)
 
     def _told_nearby(self, f: Any, news: bool = False) -> bool:
         """Whether this contact was told for the same device, or for several others, at a neighbouring address.
         news: it is told now, if this says no."""
-        place = _place(f)
+        place = _place(f, self.is_own)
         if place is None:
             return False
         near, known, told_before = self._many(f)
@@ -215,7 +217,7 @@ class Incidents:
 
     def _many(self, f: Any) -> tuple[dict[str, tuple[float, float]], bool, bool]:
         """Devices with the same story, whether one more is no news, and whether this device was told itself."""
-        place = _place(f) or ("", "", 0)
+        place = _place(f, self.is_own) or ("", "", 0)
         keep = REPEAT_SEC if place[1] else HABIT_SEC
         near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < keep}
         size, mine, alone = size_of(f), near.get(f.src_ip), place[0] == "transfer"
@@ -270,7 +272,7 @@ class Incidents:
                     inc = self.open.put(group, Incident(incident, f.ts))
                 inc.last = max(inc.last, f.ts)
                 if self._told_nearby(f, group == f.src_ip):
-                    self.seen[_told_key(f)].unsaid = 0.0 if (_place(f) or ("", ""))[1] else told[0] if told else f.ts
+                    self.seen[_told_key(f)].unsaid = 0.0 if (_place(f, self.is_own) or ("", ""))[1] else told[0] if told else f.ts
                 else:
                     inc.behaviours.add(str(f.evidence.get("behaviour") or f.detector))
 

@@ -587,6 +587,9 @@ class TestIncidents(unittest.TestCase):
         self.i.use_attacks([finding(dst="198.51.100.1")])
         self.assertEqual([news(n, "203.0.113.7") for n in (1, 2, 3, 4)], ["incident"] * 3 + [""])
         self.assertEqual((news(5, "10.9.0.254", 8080), news(6, "198.51.100.1")), ("incident", "incident"))
+        self.assertEqual(news(7, "10.9.0.254", 53), "")  # asking a name server again and again is no login
+        self.i.is_own = lambda ip: ip == "203.0.113.7"
+        self.assertEqual(news(8, "203.0.113.7", 8080), "incident")
 
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
