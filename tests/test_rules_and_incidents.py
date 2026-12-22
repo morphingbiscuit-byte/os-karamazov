@@ -503,6 +503,23 @@ class TestIncidents(unittest.TestCase):
         later = [self.i.judge(finding(ts=NOW + DAY + s, src=f"10.9.0.{n}", since_start=True, widespread=True)) for s in (0, 9) for n in range(2)]
         self.assertEqual([v.news for v in (shared, *later)], ["", "incident", "incident", "repeat", "repeat"])
 
+    def test_a_regular_contact_with_neighbouring_addresses_is_told_once(self) -> None:
+        def news(i: Incidents, *a: str, **kw: object) -> str:
+            return i.judge(finding(*a, **kw)).news
+
+        for a, b, far in (("198.51.100.1", "198.51.100.200", "203.0.113.1"), ("2001:db8:1:2::1", "2001:db8:1:2::ffff", "2001:db8:1:3::1")):
+            i = Incidents()
+            self.assertEqual(news(i, dst=a), "incident")
+            self.assertEqual(news(i, dst=b, ts=NOW + 2 * DAY), "")
+            self.assertEqual(news(i, dst=far, ts=NOW + 4 * DAY), "incident")
+            self.assertEqual(news(i, dst=b[:-1] + "1", ts=NOW + 12 * DAY), "incident")  # over a week later
+        i = Incidents()
+        self.assertEqual([news(i, src=f"10.9.0.{n}", dst=f"198.51.100.{n + 1}") for n in range(5)], ["incident"] * 3 + [""] * 2)
+        self.assertEqual(news(i, "exfil_asymmetry", "upload", src="10.9.0.9", dst="198.51.100.77"), "incident")
+        self.assertEqual(news(i, src="10.9.0.10", dst="198.51.100.78", known_attack=True), "incident")
+        i.use_attacks([finding(dst="198.51.100.80")])
+        self.assertEqual(news(i, src="10.9.0.11", dst="198.51.100.80"), "incident")
+
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
                   finding("threat_intel_domain", "", src=NAS, dst="203.0.113.9")):

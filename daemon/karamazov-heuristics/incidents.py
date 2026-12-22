@@ -4,6 +4,7 @@ and decides whether the evidence is good enough to block."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ipaddress
 import itertools
 import time
 from typing import Any, Callable, Iterable
@@ -15,6 +16,9 @@ QUIET_SEC = 86400.0        # an incident closes after a day without anything new
 REPEAT_SEC = 7 * 86400.0   # the same finding again within this time only raises its count
 REPEAT_WRITE_SEC = 300.0   # how often a raised count is written, to spare flash storage
 SIZE_STEP = 1.5            # a repeat this much larger than what is stored is written at once
+# A regular contact with a neighbouring address (/24 in IPv4, /64 in IPv6) on the same port is the same story when it
+# was told for the same device or for this many others within REPEAT_SEC.
+CONTACT_STORIES, PLACE_DEVICES = frozenset({"beacon", "lasting_contact"}), 3
 CLOCK_SLACK = 3600.0       # events of different sources arrive slightly out of order
 
 # What a finding is based on. Rules and the model read the same connections, so they agree too easily to
@@ -65,6 +69,18 @@ def _told_key(f: Any) -> tuple[str, ...]:
     return (*finding_key(f), "since the start") if f.evidence.get("since_start") is True else finding_key(f)
 
 
+def _place(f: Any) -> tuple[str, str, int] | None:
+    """A service has many addresses next to each other: what one does with one of them it will do with the next."""
+    ev = f.evidence
+    if ev.get("behaviour") not in CONTACT_STORIES or ev.get("known_attack") is True or "resembles_ts" in ev:
+        return None
+    try:
+        addr = ipaddress.ip_address(f.dst_ip)
+    except ValueError:
+        return None
+    return str(ev["behaviour"]), f"{addr.version}:{int(addr) >> (8 if addr.version == 4 else 64):x}", f.dst_port
+
+
 def _group(f: Any, outside: bool) -> str:
     """Day-one findings, changes that hit the whole network and probes from the internet are each one story."""
     ev = f.evidence
@@ -87,6 +103,7 @@ class Incidents:
         self.is_protected, self.known_destination = is_protected, known_destination
         self.open: Capped = Capped(1024)
         self.seen: Capped = Capped(8192)
+        self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: last time}
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
         self.marks = Marks()
         self.marked_rows: dict[tuple[str, ...], int] = {}  # marked findings that are still stored
@@ -126,6 +143,7 @@ class Incidents:
             f.evidence["shown_again"] = "ended" if f.ts >= mark.ends else "larger"
         if old is not None and -CLOCK_SLACK <= f.ts - old.last < REPEAT_SEC:
             self.seen.move_to_end(told_key)
+            self._told_nearby(f)  # it goes on, so it is remembered
             if not old.blocks and not self._hold(f, target):
                 old.blocks, old.written = True, 0.0  # act on it now, not at the next write
             return self._again(old, f, self._never(f, target) if old.blocks else "needs a second kind of evidence")
@@ -138,6 +156,8 @@ class Incidents:
         behaviour = str(f.evidence.get("behaviour") or f.detector)
         news = "" if f.evidence.get("shared") is True else "incident" if not inc.behaviours else "escalation" if (
             (behaviour not in inc.behaviours or again) and group == f.src_ip and f.evidence.get("slow") is not True) else ""
+        if self._told_nearby(f, bool(news) and group == f.src_ip) and not again:
+            news = ""  # listed, but no notice of its own
         inc.last = max(inc.last, f.ts)
         if len(inc.behaviours) < 64:
             inc.behaviours.add(behaviour)
@@ -145,6 +165,21 @@ class Incidents:
         told = max(f.ts, mark.ts + 1.0) if mark is not None and again else f.ts  # after the mark, also for a late event
         self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, not hold, told, size_of(f)))
         return Verdict(inc.id, news, hold)
+
+    def _told_nearby(self, f: Any, news: bool = False) -> bool:
+        """Whether this contact was told for the same device, or for several others, at a neighbouring address.
+        news: it is told now, if this says no."""
+        place = _place(f)
+        if place is None:
+            return False
+        told = {d: ts for d, ts in (self.places.get(place) or {}).items() if f.ts - ts < REPEAT_SEC}
+        mine = f.src_ip in told
+        known = (mine or len(told) >= PLACE_DEVICES) and f.dst_ip not in self.attackers
+        if mine or news and not known and len(told) < PLACE_DEVICES:
+            told[f.src_ip] = max(f.ts, told.get(f.src_ip, 0.0))
+        if told:
+            self.places.put(place, told)
+        return known
 
     @staticmethod
     def _again(old: _Seen, f: Any, hold: str) -> Verdict:
@@ -190,6 +225,7 @@ class Incidents:
                     inc = self.open.put(group, Incident(incident, f.ts))
                 inc.last = max(inc.last, f.ts)
                 inc.behaviours.add(str(f.evidence.get("behaviour") or f.detector))
+                self._told_nearby(f, group == f.src_ip)
 
     # Blocking -----------------------------------------------------------------------------------
 
