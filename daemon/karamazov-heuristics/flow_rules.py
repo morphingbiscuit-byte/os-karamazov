@@ -118,6 +118,7 @@ class FlowRules:
     ) -> None:
         self.is_internal, self.zone_of = is_internal, zone_of
         self.state_path = state_path
+        self.saved_with: list[Callable[[Callable[[Path, str], None]], None]] = []  # state that uses the same key
         self.max_known = max_known
         self.beacon_min = beacon_min_callbacks
         self.unanswered_ports = port_threshold  # when the source does not say whether anyone answered
@@ -462,6 +463,8 @@ class FlowRules:
             "devices": [[k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]]
                         for k, d in self.devices.items()],
         }, separators=(",", ":")))
+        for save in self.saved_with:
+            save(write)
 
     def _load(self, path: Path) -> None:
         if path.stat().st_size > MAX_STATE_BYTES:
