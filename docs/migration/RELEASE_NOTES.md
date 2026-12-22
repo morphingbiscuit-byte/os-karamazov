@@ -6,7 +6,9 @@
 
 Upgrade is recommended for everyone, above all on OpenWrt.
 
-- A second audit found nine issues; eight are fixed and one is reduced. Severities and known limits are in
+- **Fixed: app detection on OpenWrt 23.05 and 24.10 recognised nothing.** With the nDPI version of these releases every protocol
+  stayed switched off, so rules for applications had no effect. This was the case in every earlier version.
+- A second audit found ten issues; nine are fixed and one is reduced. Severities and known limits are in
   [`docs/SECURITY-AUDIT-1.5.2.md`](../SECURITY-AUDIT-1.5.2.md).
 - Fixed: a full disk or a damaged findings database stopped the behaviour engine. It now goes on without storing, or with a
   new database.

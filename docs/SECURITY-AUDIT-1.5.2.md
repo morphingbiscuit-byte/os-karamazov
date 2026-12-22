@@ -8,28 +8,31 @@ attack surface; what that report lists as checked is not repeated here.
 
 | No. | Severity | Finding | Present in 1.5.1 | State |
 |---|---|---|---|---|
-| 1 | High | A damaged findings database (after a power cut, for example) stopped the behaviour engine at every start. A full disk stopped it at the next cleanup, and before that a finding that could not be stored prevented the evaluation of later findings from the same event. | yes | fixed |
-| 2 | Medium | An address that appeared in a threat feed or on the own list was blocked for new connections only. A connection that was already open and handled by flow offloading went on. | yes | fixed |
-| 3 | Medium | On OpenWrt the settings asked for `no_new_privs`, but procd applies it only to services that it starts through `ujail`, so it had no effect. The enforcer and the event collector had every right of root. | yes | fixed |
-| 4 | Medium | The findings database deleted its oldest rows first. A flood of alerts, which an outside address can cause, could therefore push out the evidence of a real incident. | yes | fixed |
-| 5 | Medium | Made-up source addresses could fill the table of learned devices and push out settled ones, which then had to be learned again. | yes | fixed |
-| 6 | Low | `karamazov-dpid` had no limit on its system calls on Linux. A flaw in it or in nDPI would have had every call of the service user. | yes | reduced |
-| 7 | Low | On an interface without traffic `karamazov-dpid` never wrote its status, so the status page could not tell it from a stopped service. | yes | fixed |
-| 8 | Low | Installing a new `karamazov-dpid` package on OpenWrt left the old program running. | yes | fixed |
-| 9 | Low | Loading a large list into nftables could take longer than the five seconds the enforcer allowed. | yes | fixed |
+| 1 | High | With nDPI before version 5, which OpenWrt 23.05 and 24.10 use, `karamazov-dpid` recognised no application and no server name. These nDPI versions start with every protocol switched off, and the program never switched them on. Rules for applications had no effect there. | yes | fixed |
+| 2 | High | A damaged findings database (after a power cut, for example) stopped the behaviour engine at every start. A full disk stopped it at the next cleanup, and before that a finding that could not be stored prevented the evaluation of later findings from the same event. | yes | fixed |
+| 3 | Medium | An address that appeared in a threat feed or on the own list was blocked for new connections only. A connection that was already open and handled by flow offloading went on. | yes | fixed |
+| 4 | Medium | On OpenWrt the settings asked for `no_new_privs`, but procd applies it only to services that it starts through `ujail`, so it had no effect. The enforcer and the event collector had every right of root. | yes | fixed |
+| 5 | Medium | The findings database deleted its oldest rows first. A flood of alerts, which an outside address can cause, could therefore push out the evidence of a real incident. | yes | fixed |
+| 6 | Medium | Made-up source addresses could fill the table of learned devices and push out settled ones, which then had to be learned again. | yes | fixed |
+| 7 | Low | `karamazov-dpid` had no limit on its system calls on Linux. A flaw in it or in nDPI would have had every call of the service user. | yes | reduced |
+| 8 | Low | On an interface without traffic `karamazov-dpid` never wrote its status, so the status page could not tell it from a stopped service. | yes | fixed |
+| 9 | Low | Installing a new `karamazov-dpid` package on OpenWrt left the old program running. | yes | fixed |
+| 10 | Low | Loading a large list into nftables could take longer than the five seconds the enforcer allowed. | yes | fixed |
 
 How each was handled:
 
-1. A damaged database is renamed and a new one started. With a full disk, or without any database, detection and
+1. All protocols are switched on. A new test in the continuous integration sends plain TLS, HTTP and DNS through the real
+   nDPI library and requires the name; the older tests used a small engine without nDPI and could not see the fault.
+2. A damaged database is renamed and a new one started. With a full disk, or without any database, detection and
    blocking go on, and the log says that findings are not stored.
-2. When a list changes, the enforcer deletes the tracked connections of newly listed addresses, at most 512
+3. When a list changes, the enforcer deletes the tracked connections of newly listed addresses, at most 512
    per change. The next packet meets the block.
-3. Each service has a list of rights in `/etc/capabilities/`. The enforcer keeps two (network administration and
+4. Each service has a list of rights in `/etc/capabilities/`. The enforcer keeps two (network administration and
    changing the owner of a file). The program that reads connection and DNS log lines keeps none and runs as the
    service user; only the two small readers it starts keep root.
-4. The most frequent kind of finding loses its rows first. Blocks and false-alarm marks go last.
-5. A device with a history is kept over an address seen only briefly.
-6. A seccomp filter allows about 50 system calls and refuses new programs, network sockets and executable memory. It
+5. The most frequent kind of finding loses its rows first. Blocks and false-alarm marks go last.
+6. A device with a history is kept over an address seen only briefly.
+7. A seccomp filter allows about 50 system calls and refuses new programs, network sockets and executable memory. It
    limits what an attacker gains. It does not prevent the flaw itself.
 
 ## Tests
