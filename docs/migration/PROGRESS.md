@@ -326,6 +326,13 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - A review before the release found six faults, among them that a device with a public address could be blocked in place of its
   attacker, and a second code audit seven more in the web proxy scan, the file scanner, two sets of rules and the FreeBSD resets. All are fixed, with
   tests in `tests/test_own_addresses.py`, `tests/test_feeds.py`, `tests/test_scan_gaps.py` and `tests/test_rst_helper.c`.
+- 11.6 million different generated cases (packets, log records, files, botnets, zone setups) were run on the candidate for this
+  release or on parts that did not change afterwards. Nothing crashed, no ordinary file out of 300,658 and no own address was
+  blocked. 85.9% of the harmful stand-in files were blocked and 8.1% called suspicious. 92.1% of loud and 24.9% of quiet botnet
+  cases were noticed. Of 4,162 ordinary Linux programs, one was blocked, a LibreOffice library.
+- The packages were installed over 1.5.2 on OpenWrt 23.05.6 (x86-64, emulated): settings kept, learning, block after a second kind of
+  evidence, refusal to block own addresses, false alarm and real attack with undo, stop and start.
+- The full and lite OPNsense packages build on FreeBSD 15, and `tests/freebsd_rst.sh` passes there.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
 
 ## Next steps
