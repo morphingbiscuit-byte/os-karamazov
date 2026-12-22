@@ -32,7 +32,7 @@ workspace lives in `rust/` and is additive.
 | 7 | Admin feedback learning | Done as a library (`feedback.rs`). No UI or daemon hook calls it yet. |
 | 8 | Component migration | Started. The Python scorer can use the Rust library through `rust_backend.py`, opt-in. No daemon, enforcer or packaging component was rewritten. |
 | 9 | Budgets, benchmarks, 9A, 9B, 9C | 9A and 9B done as a library with tests. 9C is only the run-time CPU probe: no SIMD kernel was written, so the scalar kernel always runs. Benchmarks ran on one Windows desktop only. |
-| 10 | Release material | Done. 1.3.0 was merged, tagged and published with 38 release files. The device behaviour model came after it and is not in a release yet. |
+| 10 | Release material | Done. 1.3.0 was merged, tagged and published with 38 release files. The device behaviour model ships in 1.4.0. |
 
 ## Phase 2 detail
 
