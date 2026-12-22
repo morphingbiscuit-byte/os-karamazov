@@ -16,7 +16,7 @@ Both versions install switched off and start in Monitor mode, where they only re
 | --- | --- |
 | Known attackers, botnets and scanners | Drops their traffic in both directions using 12 public IP blocklists (Spamhaus, FireHOL, DShield, blocklist.de, Feodo Tracker and others), checked before your own firewall rules. |
 | Malware, phishing and scam domains | Can make your DNS server answer "does not exist" for known-bad domains, so devices never connect. |
-| Malware calling home | Spots a device contacting the same server on a regular timer (command-and-control beaconing), cuts the connection and bans the server. |
+| Malware calling home | Spots a device contacting the same server on a regular timer (command-and-control beaconing), once it knows which servers your network normally uses. In Enforce mode it blocks the server only when a threat list, a virus match or a severe intrusion rule points at the same address. |
 | Data smuggled out | Flags data hidden in DNS lookups, random-looking generated domain names and unusually large uploads. |
 | Attacks inside your network | Reports port scans and one device probing many others. It can also isolate an infected internal device if you allow that. |
 | Malicious downloads (OPNsense) | Scans files in five steps (hash lists, similarity to known malware, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
@@ -38,12 +38,14 @@ Both versions install switched off and start in Monitor mode, where they only re
 2. Firewall blocks. Banned addresses, the IP feeds and your own IP list sit at the very top: OPNsense checks them before any other rule, and OpenWrt keeps them in an nftables table of their own that runs before firewall4.
 3. Suricata (OPNsense only). Your existing intrusion detection runs inline, with Karamazov's feed rules and any rules you add.
 4. Watching. The checks look at copies of the traffic and at events (Suricata on OPNsense; finished connections and DNS lookups on OpenWrt), so a slow check never slows your connection.
-5. Response. Depending on the score and the zone's mode, a finding is logged, its connection is cut, or the remote address is banned. One small privileged part, the enforcer, is the only one allowed to change the firewall, and it refuses to ban anything protected.
+5. Response. Findings about one device are put together into one incident, and repeats only raise a counter. Depending on the evidence, the score and the zone's mode, a finding is logged, its connection is cut, or the remote address is banned. One small privileged part, the enforcer, is the only one allowed to change the firewall, and it refuses to ban anything protected.
 
 ## Built-in safety
 
 - It installs switched off, and the first mode is Monitor, which blocks nothing. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
 - The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
+- Unusual behaviour alone never blocks. An automatic block needs two different kinds of evidence about the same address within a day, one of them a threat list, an exact virus match or a severe intrusion rule. There are two exceptions: a domain you listed yourself, and an outside address that touches a decoy.
+- Addresses your network has used for more than a day are not blocked automatically, and neither is anything during the first 24 hours of learning.
 - Private addresses are not banned automatically unless you turn on internal isolation.
 - Each feed keeps a last good copy. If a download fails, does not parse, or suddenly shrinks, the last good copy stays in use and the feed list marks it "Last good copy", next to its licence and when it last updated.
 - Bans survive a restart. When the enforcer starts it rebuilds the ban list from what it saved, so no ban outlives its time.
@@ -55,15 +57,23 @@ What it does not do: it does not decrypt HTTPS (OPNsense can scan files through 
 
 This model watches devices, not single connections. For each device on your network it sums up the last 10 minutes and the last 2 hours: how many places the device contacted, how many of them were new, how much it sent, how regularly it called out, and so on. It compares that with the same device's own past and keeps learning as your network changes. A new device is compared with the network's average until it has a past of its own.
 
-It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, then aims for about two alerts a day for the whole network. That number is a target for how many alerts you get. It says nothing about how many of them are real attacks.
+It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, then aims for about one alert a day for the whole network. That number is a target for how many alerts you get. It says nothing about how many of them are real attacks.
 
 Findings from this model only raise alerts, in every mode. They never cut a connection or ban anything by themselves. Its saved state holds salted hashes instead of addresses.
 
-What we measured, on our own simulated traffic only: it caught 75 of 78 simulated attacks and raised about 1.4 false alarms a day on a steady simulated network, using random seeds that were not used for tuning. The three misses were a slow upload, a bulk upload and a regular call home. Changing internet provider or adding new devices raised more, up to 17 false alarms on the first day. We have no figures from a real network yet, so expect yours to differ.
+The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they only note which servers and ports each device uses, and afterwards they judge only what is new.
+
+What we measured for rules and model together:
+
+- On our own simulated traffic, with random seeds that were not used for tuning, 52 of 52 simulated attacks were reported, with about 1.2 notices on an ordinary day. A change of internet provider brought about 3 on the first day. With slower and quieter versions of the same attacks, 46 of 52 were reported.
+- On a public recording of a university network with one infected computer (CTU-13, 67 hours), the infected computer was reported after 31 hours. Nothing qualified for a block. The same recording produced about 140 notices on the second day, because it covers a whole public address range with peer-to-peer programs and scans.
+
+These figures compare versions. They do not predict what you will see on your network.
 
 What it cannot see:
 
-- A device that was already infected during the first 24 hours looks normal to it.
+- A device that was already infected during the first 24 hours looks normal to it. What the rules find on that first day is listed in one "start-up" incident, so read that one.
+- A server that an infected device has used for a day counts as known to the rules.
 - An attacker who changes a device's behaviour slowly enough can stay under the alarm level. Limits on how far the model may drift each week make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
 - Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.
@@ -162,10 +172,11 @@ uci set karamazov.main.enabled=1 && uci commit karamazov
 service karamazov restart
 karamazov status          # services, counts, feeds, learning state (JSON)
 karamazov threats         # recent findings
+karamazov false-alarm 12  # silence this finding for this device and destination; add "no" to undo
 karamazov bans            # active bans; karamazov unban <address> lifts one
 ```
 
-Notes for routers: findings and feeds are kept in RAM (`/var`) so flash is not worn by constant writes, and the findings database is capped at 16 MB by default. Bans are copied to flash every hour and when the service stops. Stopping the service removes its firewall table and DNS block list, so a stopped Karamazov never blocks.
+Notes for routers: findings, false alarm marks and feeds are kept in RAM (`/var`), so flash is not worn by constant writes and they are lost on a reboot. The findings database is capped at 16 MB by default. Bans are copied to flash every hour and when the service stops. Stopping the service removes its firewall table and DNS block list, so a stopped Karamazov never blocks.
 
 ## Threat feeds
 
@@ -223,7 +234,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-1.4.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-1.5.0.tar.gz   # on the firewall
 ```
 
 | Option | Effect |

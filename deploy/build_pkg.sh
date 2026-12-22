@@ -308,7 +308,7 @@ cp "${REPO_ROOT}/daemon/karamazov-enforcer/karamazov_enforcer.py" \
 chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov_enforcer.py"
 
 if [[ "${WITH_HEUR}" == "1" ]]; then
-for mod in detectors.py engine.py responder.py zones.py intel.py sources.py; do
+for mod in detectors.py engine.py flow_rules.py incidents.py responder.py zones.py intel.py sources.py; do
   cp "${REPO_ROOT}/daemon/karamazov-heuristics/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"

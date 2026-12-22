@@ -5,6 +5,8 @@ These run offline: no sockets, no services, no attack traffic.
 
 from __future__ import annotations
 
+import dataclasses
+import itertools
 import importlib.util
 import os
 from pathlib import Path
@@ -25,6 +27,7 @@ if str(HEURISTICS_DIR) not in sys.path:
 
 import engine as engine_mod  # noqa: E402
 from detectors import Finding  # noqa: E402
+from flow_rules import FlowRules  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB  # noqa: E402
 
 
@@ -135,7 +138,14 @@ class _BatchReader:
         return []
 
 
-class _NoFindings:
+class _Stub:
+    flow_rules = FlowRules(lambda _ip: True)
+
+    def is_inside(self, _ip: str) -> bool:
+        return True
+
+
+class _NoFindings(_Stub):
     def process_event(self, _event: dict) -> list:
         return []
 
@@ -161,22 +171,36 @@ class _CountingDB:
         self.size_checks = 0
         self.inserts = 0
 
-    def insert_finding(self, _finding, action: str = "alert", enforced: bool | None = None) -> int:
+    def insert_finding(self, _finding, action: str = "alert", enforced: bool | None = None, incident: str = "") -> int:
         self.inserts += 1
         return self.inserts
+
+    def recent_findings(self, _since: float) -> list:
+        return []
+
+    def marked_false(self) -> list:
+        return []
 
     def enforce_size_cap(self, max_bytes: int) -> int:
         self.size_checks += 1
         return 0
 
 
-class _AlwaysFinds:
+class _AlwaysFinds(_Stub):
+    def __init__(self) -> None:
+        self.ports = itertools.count(1)
+
     def process_event(self, _event: dict) -> list:
-        return [_finding("LAB")]
+        return [dataclasses.replace(_finding("LAB"), dst_port=next(self.ports))]
 
 
 class _Responder:
-    def handle_finding(self, _finding) -> dict:
+    short_ban_threshold = 70
+
+    def ban_target(self, finding) -> str:
+        return finding.dst_ip
+
+    def handle_finding(self, _finding, **_options) -> dict:
         return {"action": "alert"}
 
 

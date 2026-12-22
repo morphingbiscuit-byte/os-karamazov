@@ -518,8 +518,23 @@
         if (withControls) {
             tr.appendChild(el("td", "karamazov-summary", item.sni || "-"));
         }
-        tr.appendChild(el("td", "karamazov-summary", item.summary || "-"));
-        tr.appendChild(el("td", "", item.action || "-"));
+        var sumTd = el("td", "karamazov-summary", item.summary || "-");
+        var notes = [];
+        if (Number(item.repeats) > 1) {
+            notes.push("Seen " + String(item.repeats) + " times, last " + formatUtcTimestamp(item.last_ts));
+        }
+        if (item.incident) {
+            notes.push("Incident " + String(item.incident));
+        }
+        if (notes.length) {
+            sumTd.appendChild(el("div", "text-muted", notes.join(". ")));
+        }
+        tr.appendChild(sumTd);
+        var actTd = el("td", "", item.action || "-");
+        if (item.block_held) {
+            actTd.appendChild(el("div", "text-muted", "Not blocked: " + String(item.block_held)));
+        }
+        tr.appendChild(actTd);
 
         if (withControls) {
             var ctrlTd = document.createElement("td");
@@ -545,7 +560,7 @@
                     marked ? "Not a false alarm" : "False alarm");
                 faBtn.type = "button";
                 faBtn.setAttribute("aria-pressed", marked ? "true" : "false");
-                faBtn.title = "Tell Karamazov this finding was wrong. Enough of these on machine-learning findings roll back a noisy model.";
+                faBtn.title = "Tell Karamazov this finding was wrong. The same check stays quiet for this device and destination until you take the mark back.";
                 faBtn.addEventListener("click", function () {
                     markFalseAlarm(item, !marked).then(function (res) {
                         if (res && res.ok) {

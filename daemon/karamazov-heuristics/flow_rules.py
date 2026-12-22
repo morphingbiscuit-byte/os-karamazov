@@ -1,0 +1,383 @@
+"""Behaviour rules that first learn what each device normally talks to.
+
+A (device, destination, port) seen for more than a day is ordinary and no longer judged, and so is a
+destination any device has used for a day when the question is a beacon or an upload. Every table has a
+cap, so a hostile device can only push out its own history.
+"""
+
+from __future__ import annotations
+
+from array import array
+from collections import OrderedDict, deque
+from functools import lru_cache
+import hashlib
+import json
+import logging
+import math
+from pathlib import Path
+import secrets
+import statistics
+from typing import Any, Callable
+
+LOGGER = logging.getLogger("karamazov-heuristics.flow_rules")
+
+STATE_FILE = "flow-rules.json"
+STATE_VERSION = 1
+MAX_STATE_BYTES = 32 * 1024 * 1024
+DAY = 86400.0
+LEARN_SEC = DAY  # findings of the first day are a start-up summary, never a reason to block
+MAX_CLOCK_STEP = 3600.0
+AUTH_PORTS = frozenset({21, 22, 23, 445, 3389, 5900})
+SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
+SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
+SESSION_WINDOW, SESSION_MIN_AGE, SESSION_MAX_RATE = 3 * 3600.0, 5400.0, 2000.0
+CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
+# When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
+MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
+
+
+class Capped(OrderedDict):
+    """Dict that forgets its least recently used entry when full."""
+
+    def __init__(self, cap: int) -> None:
+        super().__init__()
+        self.cap = cap
+
+    def put(self, key: Any, value: Any) -> Any:
+        self[key] = value
+        self.move_to_end(key)
+        if len(self) > self.cap:
+            self.popitem(last=False)
+        return value
+
+
+class _Device:
+    __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered")
+
+    def __init__(self, t: float, max_known: int) -> None:
+        self.born = t
+        self.known: Capped = Capped(max_known)   # (destination, port) -> first seen
+        self.ports: Capped = Capped(32)          # destination -> {port: time} of connections that failed
+        self.hosts: Capped = Capped(32)          # port -> {destination: time} of connections that failed
+        self.flows: Capped = Capped(128)         # (destination, port) -> times of the last connections
+        self.sent: Capped = Capped(128)          # destination -> [five-minute slot, sent, received, connections]
+        self.dns: Capped = Capped(32)            # domain -> {name below it: time}
+        self.admin: OrderedDict = OrderedDict()  # new (destination, port) on remote-administration ports
+        self.sessions: Capped = Capped(32)       # (destination, port) -> recent (time, duration, bytes)
+        self.silent: Capped = Capped(64)         # (destination, port) that never answers -> [since, last, tries]
+        self.novel, self.answered = 0.0, 0       # share of its connections that go to unusual addresses
+
+
+def _distinct(table: OrderedDict, key: Any, t: float, window: float, cap: int = 64) -> int:
+    """How many different keys were seen within the window, this one included."""
+    table.pop(key, None)
+    table[key] = t
+    while table:
+        oldest = next(iter(table))
+        if table[oldest] >= t - window and len(table) <= cap:
+            break
+        del table[oldest]
+    return len(table)
+
+
+class FlowRules:
+    """Feed it extracted fields; it returns what stands out as dicts, repeats included."""
+
+    def __init__(
+        self,
+        is_internal: Callable[[str], bool],
+        *,
+        zone_of: Callable[[str], str] = lambda _ip: "",
+        state_path: Path | None = None,
+        max_devices: int = 256,
+        max_known: int = 512,
+        beacon_min_callbacks: int = 10,
+        port_threshold: int = 15,
+        host_threshold: int = 8,
+        exfil_ratio: float = 5.0,
+        exfil_bytes: int = 10 * 1024 * 1024,
+    ) -> None:
+        self.is_internal, self.zone_of = is_internal, zone_of
+        self.state_path = state_path
+        self.max_known = max_known
+        self.beacon_min = beacon_min_callbacks
+        self.unanswered_ports = port_threshold  # when the source does not say whether anyone answered
+        self.failed_ports = max(4, round(port_threshold * 8 / 15))
+        self.failed_hosts = host_threshold
+        self.exfil_ratio, self.exfil_bytes = exfil_ratio, exfil_bytes
+        self._reset(max_devices)
+        if state_path is not None and state_path.is_file():
+            try:
+                self._load(state_path)
+            except Exception as exc:  # noqa: BLE001 - any damage means relearn, never a dead daemon
+                LOGGER.warning("Learned destinations unusable (%s: %s); learning starts over", type(exc).__name__, exc)
+                self._reset(max_devices)
+
+    def _reset(self, max_devices: int) -> None:
+        self.t = 0.0      # time this has been learning; a jump of the wall clock moves it one step at most
+        self.last = 0.0   # time stamp of the newest event
+        self.salt = secrets.token_bytes(16)
+        self._id = lru_cache(maxsize=16384)(self._hash)
+        self.devices: Capped = Capped(max_devices)
+        self.network: Capped = Capped(8192)      # (destination, port) -> first seen by any device
+        self.net_ports: Capped = Capped(1024)    # port -> first seen with an answer from outside
+        self.outside: Capped = Capped(512)       # outside address -> ports it tried here
+        self.ignored_devices = 0
+
+    def _hash(self, text: str) -> str:
+        return hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=6, key=self.salt).hexdigest()
+
+    @property
+    def learning(self) -> bool:
+        return self.t < LEARN_SEC
+
+    @property
+    def network_moved(self) -> bool:
+        """Counted in devices, so one or two hostile ones cannot bring it about."""
+        active = [d for d in self.devices.values() if d.answered >= ACTIVE_FLOWS and self.t - d.born >= DAY]
+        moved = sum(d.novel > MOVED_SHARE for d in active)
+        return not self.learning and moved >= max(MOVED_MIN_DEVICES, len(active) / 2)
+
+    def known_destination(self, dst: str) -> bool:
+        """True when some device has used this address for more than a day."""
+        key = self._id(dst)
+        seen = self.network.get(key)
+        return seen is not None and self.t - seen >= DAY
+
+    def _tick(self, ts: float) -> None:
+        step = ts - self.last
+        if self.last and step > 0:
+            self.t += min(step, MAX_CLOCK_STEP)
+        if step < -MAX_CLOCK_STEP:  # clock set back: old time stamps would never leave the windows
+            for d in self.devices.values():
+                for table in (d.ports, d.hosts, d.flows, d.sent, d.dns, d.admin, d.sessions, d.silent):
+                    table.clear()
+            self.outside.clear()
+            self.last = ts
+        self.last = max(self.last, ts)
+
+    def _device(self, src: str) -> _Device | None:
+        key = self._id(src)
+        dev = self.devices.get(key)
+        if dev is None:
+            if len(self.devices) >= self.devices.cap:
+                # Made-up source addresses must not push out devices that are in use.
+                oldest = next(iter(self.devices.values()))
+                if self.t - max(oldest.known.values(), default=oldest.born) < DAY:
+                    self.ignored_devices += 1
+                    return None
+            dev = _Device(self.t, self.max_known)
+        return self.devices.put(key, dev)
+
+    # Rules ------------------------------------------------------------------------------------
+
+    def observe(self, f: dict[str, Any]) -> list[dict[str, Any]]:
+        src, dst, port, ts = f["src_ip"], f["dst_ip"], f["dst_port"], f["ts"]
+        if not src:
+            return []
+        self._tick(ts)
+        inside = self.is_internal(src) or bool(self.zone_of(src))
+        if f["dns_query"]:
+            dev = self._device(src) if inside else None
+            return self._dns(dev, f) if dev is not None and f.get("dns_type") not in ("answer", "response") else []
+        if f["event_type"] != "flow" or not dst or port == 53 or dst == "255.255.255.255":
+            return []
+        if not inside:
+            return self._from_outside(f)
+        dev = self._device(src)
+        return [] if dev is None else self._flow(dev, f)
+
+    def _from_outside(self, f: dict[str, Any]) -> list[dict[str, Any]]:
+        tried = self.outside.get(f["src_ip"])
+        if tried is None:
+            tried = OrderedDict()
+        self.outside.put(f["src_ip"], tried)
+        n = _distinct(tried, f["dst_port"], f["ts"], 60.0, max(64, self.unanswered_ports)) if f["dst_port"] else 0
+        if n < self.unanswered_ports:
+            return []
+        return [self._found("lateral_recon", "T1046", 80, "outside_scan", f,
+                            f"An outside address tried {n} ports here within a minute", {"unique_dst_ports": n}, about="")]
+
+    def _dns(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
+        parts = [p for p in f["dns_query"].strip().lower().rstrip(".").split(".") if p]
+        if len(parts) < 3 or parts[-1] in ("arpa", "local", "lan"):
+            return []
+        zone, below = ".".join(parts[-2:]), ".".join(parts[:-2])
+        names = dev.dns.get(zone)
+        if names is None:
+            names = OrderedDict()
+        dev.dns.put(zone, names)
+        n = _distinct(names, self._id(below) + f":{len(below)}", f["ts"], DNS_WINDOW)
+        volume = sum(int(k.rsplit(":", 1)[1]) for k in names)
+        # Content networks also use long random names, but few different ones per domain and window.
+        if volume <= 600 or n < 5:
+            return []
+        return [self._found("dga_dns_tunnel", "T1071.004", 78, "dns_volume", f,
+                            f"{n} different long names under {zone} within ten minutes",
+                            {"dns_query": zone, "different_names": n, "characters": volume}, about=zone)]
+
+    def _flow(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
+        src, dst, port, ts, t = f["src_ip"], f["dst_ip"], f["dst_port"], f["ts"], self.t
+        up, down, replies = f["bytes_out"], f["bytes_in"], f.get("pkts_in")
+        inside = self.is_internal(dst) or bool(self.zone_of(dst))
+        # None: the source does not count packets, so nobody can say whether the other side answered.
+        failed = None if replies is None else replies == 0 or (f["proto"] == "TCP" and replies <= 1 and down < 100)
+        ntp = port == 123 and f["proto"] == "UDP" and up < 2000  # clocks ask many servers, at fixed intervals
+        key = (self._id(dst), port)
+        first = dev.known.get(key)
+        fresh = first is None
+        if fresh:
+            first = t
+        if not failed:  # an address that never answers is not part of ordinary use
+            dev.known.put(key, first)
+        shared = self.network.get(key[0])
+        common = shared is not None and t - shared >= DAY
+        if not failed and not inside:
+            dev.answered += 1
+            dev.novel += 0.02 * ((not common) - dev.novel)
+        if t - first >= DAY:
+            return []
+        out: list[dict[str, Any]] = []
+        if not failed and not inside:
+            self.network.put(key[0], t if shared is None else shared)
+            if port:
+                usual = self.net_ports.get(port)
+                self.net_ports.put(port, t if usual is None else usual)
+        say = lambda *a, **kw: out.append(self._found(*a, f=f, **kw))  # noqa: E731
+
+        # Peer-to-peer programs, calls and games try many high UDP ports of many addresses as a matter of course.
+        chatter = f["proto"] == "UDP" and port >= 1024 and not inside
+        if port and failed is not False and not ntp and not chatter:
+            ports = dev.ports.get(key[0]) or OrderedDict()
+            dev.ports.put(key[0], ports)
+            hosts = dev.hosts.get(port) or OrderedDict()
+            dev.hosts.put(port, hosts)
+            window, limit = (SCAN_PORT_WINDOW, self.failed_ports) if failed else (60.0, self.unanswered_ports)
+            n = _distinct(ports, port, ts, window, max(64, limit))
+            if n >= limit:
+                say("lateral_recon", "T1046", 80, "port_scan", summary=f"This device tried {n} ports of one address, "
+                    "nearly all without an answer", evidence={"unique_dst_ports": n}, about=dst)
+            if failed or inside:
+                n = _distinct(hosts, key[0], ts, SCAN_HOST_WINDOW if failed else 60.0,
+                              max(64, self.failed_hosts))
+                if n >= self.failed_hosts:
+                    say("lateral_recon", "T1046", 82, "host_sweep", summary=f"This device tried port {port} on {n} "
+                        "addresses, nearly all without an answer", evidence={"unique_hosts": n}, about=str(port))
+
+        recent = dev.flows.get(key) or array("d")
+        dev.flows.put(key, recent)
+        recent.append(ts)
+        if len(recent) > 64:
+            del recent[0]
+        if inside:
+            if port in AUTH_PORTS and len(recent) >= 10 and ts - recent[-10] < 600:
+                say("lateral_recon", "T1110", 78, "repeated_login", summary=f"This device opened port {port} of one "
+                    "local address ten times within ten minutes", evidence={"connections": len(recent)})
+            if port in SENSITIVE_PORTS and fresh:
+                n = _distinct(dev.admin, key, ts, LATERAL_WINDOW)
+                if n >= 4:
+                    say("lateral_recon", "T1021", 80, "lateral_movement", summary=f"This device reached for remote "
+                        f"administration on {n} local addresses it had not used before", evidence={"new_targets": n}, about="")
+            return out
+        if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
+            say("lateral_recon", "T1498", 78, "flood", summary="This device sends one address a flood of traffic "
+                "that is not answered", evidence={"flows_per_minute": 64})
+        if failed and not common and not ntp:
+            calls = dev.silent.get(key)
+            if calls is None or ts - calls[1] > 3600:
+                calls = dev.silent.put(key, [ts, ts, 0])
+            calls[1:] = ts, calls[2] + 1
+            if calls[2] >= CALLS_MIN and ts - calls[0] >= 3600:
+                say("c2_beacon", "T1071", 65, "calls_dead_address", summary=f"This device tried a new address "
+                    f"{calls[2]} times and never got an answer", evidence={"tries": calls[2]})
+        if failed or common or ntp:
+            return out
+        if len(recent) >= self.beacon_min and ts - recent[0] > 1800:
+            times = sorted(recent)
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            mid = statistics.median(gaps)
+            spread = statistics.median(abs(g - mid) for g in gaps)
+            if mid >= 20 and spread / mid < 0.35:
+                steady = 1 - spread / mid
+                say("c2_beacon", "T1071", 70 + int(18 * steady), "beacon", summary=f"This device contacts a new "
+                    f"address about every {mid:.0f} seconds", evidence={
+                        "callbacks": len(recent), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3)})
+        sent = dev.sent.get(key[0]) or deque()
+        dev.sent.put(key[0], sent)
+        slot = int(ts // 300)
+        if not sent or sent[-1][0] < slot:
+            sent.append([slot, 0, 0, 0])
+        while sent[0][0] < slot - 12:
+            sent.popleft()
+        sent[-1][1:] = sent[-1][1] + up, sent[-1][2] + down, sent[-1][3] + 1
+        total_up, total_down, count = (sum(x[i] for x in sent) for i in (1, 2, 3))
+        if total_up > self.exfil_ratio * total_down and (
+                total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
+            ratio = total_up / max(1.0, total_down)
+            say("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", summary=f"This device sent "
+                f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
+                evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)
+        if port and t - self.net_ports.get(port, t) < DAY:
+            open_for = dev.sessions.get(key) or deque(maxlen=32)
+            dev.sessions.put(key, open_for)
+            open_for.append((ts, f.get("age") or 0, up + down))
+            while open_for[0][0] < ts - SESSION_WINDOW:
+                open_for.popleft()
+            total = sum(x[1] for x in open_for)
+            if total >= SESSION_MIN_AGE and sum(x[2] for x in open_for) / total < SESSION_MAX_RATE:
+                say("c2_beacon", "T1496", 60, "lasting_contact", summary=f"This device stays connected to a new "
+                    f"address on port {port}, which nothing else here uses", evidence={
+                        "minutes_connected": round(total / 60), "connections": len(open_for)})
+        return out
+
+    def _found(self, detector: str, mitre: str, score: int, behaviour: str, f: dict[str, Any], summary: str = "",
+               evidence: dict[str, Any] | None = None, about: str | None = None) -> dict[str, Any]:
+        """about: what repeats of this are told apart by; the destination and port unless given."""
+        wide = behaviour in ("beacon", "upload", "lasting_contact") and self.network_moved
+        return {
+            "detector": detector, "mitre_id": mitre, "score": score, "summary": summary,
+            "evidence": {"behaviour": behaviour, **(evidence or {}), **({"learning": True} if self.learning else {}),
+                         **({"widespread": True} if wide else {})},
+            "about": f"{f['dst_ip']}|{f['dst_port']}" if about is None else about,
+        }
+
+    # State ------------------------------------------------------------------------------------
+
+    def save(self, write: Callable[[Path, str], None]) -> None:
+        if self.state_path is None:
+            return
+        write(self.state_path, json.dumps({
+            "version": STATE_VERSION, "t": round(self.t, 1), "salt": self.salt.hex(),
+            "network": [[k, round(v)] for k, v in self.network.items()],
+            "ports": [[k, round(v)] for k, v in self.net_ports.items()],
+            "devices": [[k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]]
+                        for k, d in self.devices.items()],
+        }, separators=(",", ":")))
+
+    def _load(self, path: Path) -> None:
+        if path.stat().st_size > MAX_STATE_BYTES:
+            raise ValueError("file too large")
+        st = json.loads(path.read_text(encoding="utf-8"))
+        if st["version"] != STATE_VERSION:
+            raise ValueError("made by another version")
+
+        def when(v: Any) -> float:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                raise ValueError("bad time")
+            return min(float(v), self.t)
+
+        self.t = float(st["t"])
+        when(st["t"])
+        self.salt = bytes.fromhex(st["salt"])
+        if len(self.salt) != 16:
+            raise ValueError("bad header")
+        self._id = lru_cache(maxsize=16384)(self._hash)
+        for k, v in st["network"]:
+            self.network.put(str(k), when(v))
+        for k, v in st["ports"]:
+            self.net_ports.put(int(k), when(v))
+        for k, born, known in st["devices"]:
+            dev = _Device(when(born), self.max_known)
+            for a, p, v in known:
+                dev.known.put((str(a), int(p)), when(v))
+            self.devices.put(str(k), dev)

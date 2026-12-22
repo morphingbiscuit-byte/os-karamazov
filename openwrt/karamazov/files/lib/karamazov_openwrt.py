@@ -34,7 +34,7 @@ DB_PATH = Path("/var/db/karamazov/karamazov.db")
 FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 Runner = Callable[[list[str]], str]
 
@@ -516,6 +516,10 @@ def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
     return qdb.query_events(DB_PATH, limit=limit, offset=0, search=search)
 
 
+def cmd_false_alarm(finding_id: int, value: bool) -> dict[str, Any]:
+    return _import("false_alarms").mark(DB_PATH, finding_id, value)
+
+
 def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run) -> dict[str, Any]:
     script = LIB_DIR / "scripts" / "update_feeds.py"
     argv = [sys.executable, str(script),
@@ -552,6 +556,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("bans", help="active bans as JSON")
     p_un = sub.add_parser("unban", help="lift a ban")
     p_un.add_argument("target")
+    p_fa = sub.add_parser("false-alarm", help="mark a finding as a false alarm, or take the mark back")
+    p_fa.add_argument("id", type=int)
+    p_fa.add_argument("set", nargs="?", choices=("yes", "no"), default="yes")
     sub.add_parser("update-feeds", help="download feeds now and refresh the firewall and DNS lists")
     sub.add_parser("learn", help="one self-learning attempt (normally run daily by cron)")
     args = parser.parse_args(argv)
@@ -566,6 +573,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = enforcer_call({"action": "list"})
     elif args.cmd == "unban":
         res = enforcer_call({"action": "unban", "ip": args.target})
+    elif args.cmd == "false-alarm":
+        res = cmd_false_alarm(args.id, args.set == "yes")
     elif args.cmd == "update-feeds":
         res = cmd_update_feeds()
     else:

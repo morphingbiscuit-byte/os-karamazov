@@ -1,6 +1,50 @@
-# Release notes: Rust migration and adaptive model
+# Release notes
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
+
+## New in 1.5.0
+
+- The behaviour rules now learn what each device normally talks to and judge only what is new. In 1.4.0 they
+  raised about 29,700 findings a day on a simulated network of 20 devices with ordinary traffic. The rules and
+  the model together now raise 1 to 2 notices on an ordinary simulated day.
+- Findings about one device are put together into one incident. Repeats raise a counter instead of adding rows.
+- **Changed: Enforce mode blocks less.** An automatic block needs two different kinds of evidence about the same
+  address within a day, one of them a threat list, an exact virus match or a severe Suricata alert. Exceptions:
+  a domain on your own list, and an outside address that touches a decoy. Addresses in use for more than a day
+  are exempt. A high score that did not block shows the reason.
+- Suricata alerts of severity 1, antivirus verdicts and high packet inspection risk join the incident. A single
+  bad file no longer blocks the server it came from while the behaviour engine runs; the connection is still cut
+  and the file quarantined.
+- The False alarm button silences one check for one device and one destination, and can be taken back. It is new
+  in LuCI and as `karamazov false-alarm` on OpenWrt.
+- Fixed on OpenWrt: a changed mode, zone, threshold or protected network now takes effect when the settings are
+  saved. Before, the running services kept the old settings until they were restarted by hand.
+- New checks: an address that is called again and again and never answers, long contact on a port nothing else
+  uses, new remote-administration targets, and connection floods.
+- The device model aims for one alert a day instead of two. The isolation forest is skipped while the device model
+  is on and self-learning is off, because it reported none of 78 simulated attacks.
+
+How it was tested, and what is not known:
+
+| Check | Result |
+|---|---|
+| Simulated attacks, seeds 41 to 44, not used for tuning | 52 of 52 reported; the model alone reported 48 |
+| Slower and quieter versions of the attacks, seeds 51 to 54 | 46 of 52 reported |
+| Ordinary simulated day, seeds 41 to 44 | 1.2 notices a day on average; 1.7 on seeds 41 to 43 after a last change to the model |
+| Changed internet provider (simulated) | 2.8 to 3.0 notices on the first day |
+| CTU-13 capture 44, a real recording: 2.4 million connections, 67 hours, one infected computer | Infected computer reported after 31 hours; nothing qualified for a block, against 325,226 findings with a blocking score in 1.4.0; one notice on day 1, about 140 on day 2 |
+| Five IoT-23 connection logs, each shorter than the learning day | The infected device is in the start-up incident in all three infected captures; nothing qualified for a block |
+
+- The number of notices on a real home or office network is not known. The CTU-13 recording is a university
+  network with public addresses, peer-to-peer programs and constant scans.
+- The simulated attacks and the rules were written by the same people.
+- No attack in these tests met the bar for an automatic block. Without threat lists, file scanning or Suricata,
+  expect alerts, not blocks.
+- A device infected before or during the first day is learned as normal. Read the start-up incident.
+- Not tested on a physical router or an OPNsense appliance.
+
+Upgrade: nothing to do. The rules learn for 24 hours after the upgrade. The findings database gains three columns
+and keeps its content.
 
 ## New in 1.4.0
 

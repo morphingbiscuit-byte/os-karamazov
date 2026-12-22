@@ -11,10 +11,12 @@ import hashlib
 import ipaddress
 import logging
 import math
+from pathlib import Path
 import re
 import time
 from typing import Any, Callable, Sequence
 
+from flow_rules import FlowRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
 
@@ -118,6 +120,12 @@ _DEFAULT_DNS_ALLOWLIST = frozenset(
 )
 
 _DEFAULT_CANARY_PORTS = frozenset({31337})
+
+# What the adaptive model reports when addresses are new, as they all are after a change of provider.
+ADDRESS_BEHAVIOURS = frozenset({"transfer", "steady_contact", "spread", "rare_port", "connections"})
+
+# nDPI adds up points per flow: 100 for a self-signed certificate, 150 for a severe risk.
+DPI_RISK_MIN = 150
 
 # Web UI detector groups (heuristics.json "detectors" keys) and the findings each one controls.
 # Findings outside every group (port_proto_mismatch, ml_zeroday_flow) always run.
@@ -251,12 +259,6 @@ def _parse_int(raw_val: Any) -> int:
         return 0
 
 
-def _mean_std(values: Sequence[float]) -> tuple[float, float]:
-    """Mean and population deviation in floats; the statistics module's exact fractions cost 20x more per flow."""
-    mean = math.fsum(values) / len(values)
-    return mean, math.sqrt(math.fsum((v - mean) ** 2 for v in values) / len(values))
-
-
 @lru_cache(maxsize=8192)
 def _is_internal_ip(raw_ip: str) -> bool:
     if not raw_ip:
@@ -268,6 +270,13 @@ def _is_internal_ip(raw_ip: str) -> bool:
     if any(addr in doc for doc in _INTERNAL_DOC_NETS):
         return False
     return bool(addr.is_private or addr.is_link_local or addr.is_loopback)
+
+
+def _is_external(raw_ip: str) -> bool:
+    try:
+        return ipaddress.ip_address(raw_ip).is_global
+    except ValueError:
+        return False
 
 
 def _normalize_domain(raw_domain: str) -> str:
@@ -502,6 +511,8 @@ class HeuristicDetectors:
         exfil_ratio: float = 5.0,
         zone_map: ZoneMap | None = None,
         domain_intel: DomainIntel | None = None,
+        flow_rules_state: Path | None = None,
+        max_rule_devices: int = 256,
     ) -> None:
         # Without a zone map (tests, ad-hoc use) only explicit vlan_zone tags place an event.
         self.zone_map = zone_map if zone_map is not None else ZoneMap()
@@ -542,16 +553,25 @@ class HeuristicDetectors:
         self.exfil_threshold_bytes = int(exfil_threshold_bytes)
         self.nod_novelty_window_sec = max(0.0, float(nod_novelty_window_sec))
 
-        self._beacon_flows: _BoundedLRU = _BoundedLRU(max_tracked_flows)
+        self.flow_rules = FlowRules(
+            _is_internal_ip,
+            zone_of=self.zone_map.zone_for_ip,
+            state_path=flow_rules_state,
+            max_devices=max_rule_devices,
+            beacon_min_callbacks=self.beacon_min_callbacks,
+            port_threshold=self.recon_port_threshold,
+            host_threshold=self.recon_host_threshold,
+            exfil_ratio=self.exfil_ratio,
+            exfil_bytes=self.exfil_threshold_bytes,
+        )
         self._nxdomain_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._dga_names: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._txt_null_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._nod_seen_cache: _BoundedLRU = _BoundedLRU(max_nod_cache)
         self._http_post_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._ja4l_baselines: _BoundedLRU = _BoundedLRU(max_tracked_flows)
-        self._lateral_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._exfil_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._ai_agent_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._ai_agent_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
 
@@ -639,6 +659,8 @@ class HeuristicDetectors:
             "dns_type": str(dns_obj.get("type") or "")[:16].lower(),
             "is_nrd": bool(event.get("is_nrd", False)),
             "canary_hit": bool(event.get("canary_hit", False)),
+            # Verdicts other parts of the system already reached; only the matching event types carry them.
+            "verdict": next((event[k] for k in ("alert", "av", "dpi") if isinstance(event.get(k), dict)), {}),
             "ml_features": event.get("ml_features"),
             "ndpi_risk_score": ndpi_risk,
         }
@@ -673,63 +695,48 @@ class HeuristicDetectors:
             evidence_snippet=evidence_snippet or summary,
         )
 
-    def _detect_c2_beacon(self, f: dict[str, Any]) -> Finding | None:
-        if not f["src_ip"] or not f["dst_ip"] or f["dst_port"] <= 0:
-            return None
-        if f["event_type"] == "dns":
-            return None
+    def _detect_flow_rules(self, f: dict[str, Any]) -> list[Finding]:
+        """Beacons, uploads, scans, logins, lateral movement and DNS volume, judged against what is usual here."""
+        return [
+            self._mk_finding(
+                f, r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
+            for r in self.flow_rules.observe(f)
+            if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
+        ]
 
-        key = (f["src_ip"], f["dst_ip"], f["dst_port"])
-        history: deque[tuple[float, int]] = self._beacon_flows.get_or_create(
-            key, lambda: deque(maxlen=64)
-        )
-        history.append((f["ts"], f["bytes_out"]))
+    def _detect_verdict(self, f: dict[str, Any]) -> Finding | None:
+        """A Suricata alert, an antivirus verdict or a high packet inspection risk, so that it joins the incident."""
+        v, kind = f["verdict"], f["event_type"]
+        if kind == "alert":
+            # Severity 1 only: the lower ones are mostly policy and information rules.
+            if _parse_int(v.get("severity")) != 1:
+                return None
+            sid = _parse_int(v.get("signature_id"))
+            return self._mk_finding(
+                f, "ids_alert", "T1071", 75, f"Intrusion rule matched: {str(v.get('signature') or sid)[:160]}",
+                {"behaviour": "signature", "signature_id": sid, "category": str(v.get("category") or "")[:64],
+                 "about": f"{sid}|{f['dst_ip']}"})
+        if kind == "av":
+            # Told from the device's side: Suricata names the sender of a file first.
+            inside = f["src_ip"] if self.is_inside(f["src_ip"]) else f["dst_ip"]
+            other = f["dst_ip"] if inside == f["src_ip"] else f["src_ip"]
+            name, sha = str(v.get("signature") or "")[:96], str(v.get("sha256") or "")[:64]
+            return self._mk_finding(
+                {**f, "src_ip": inside, "dst_ip": other,
+                 "vlan_zone": self.zone_map.zone_for_ip(inside) or f["vlan_zone"]},
+                "av_verdict", "T1105", _parse_int(v.get("score")), f"Malicious file stopped: {name}",
+                {"behaviour": "malicious_file", "signature": name, "stage": str(v.get("stage") or "")[:16],
+                 "exact": v.get("stage") in ("sha256", "yara", "clamav"), "sha256": sha, "about": f"{sha}|{other}"})
+        if kind == "dpi" and f["ndpi_risk_score"] >= DPI_RISK_MIN:
+            app = f["app_proto"] or "unknown"
+            return self._mk_finding(
+                f, "dpi_verdict", "T1071", 55, f"Packet inspection sees high risk in {app} traffic",
+                {"behaviour": "risky_traffic", "risk": round(f["ndpi_risk_score"]), "app": app,
+                 "about": f"{app}|{f['dst_ip']}"})
+        return None
 
-        if len(history) < self.beacon_min_callbacks:
-            return None
-
-        ordered = sorted(history, key=lambda item: item[0])
-        iats = [ordered[i][0] - ordered[i - 1][0] for i in range(1, len(ordered))]
-        positive_iats = [dt for dt in iats if dt >= 0.0]
-        if len(positive_iats) < self.beacon_min_callbacks - 1:
-            return None
-
-        iat_mean, iat_std = _mean_std(positive_iats)
-        if iat_mean < 1.0:
-            return None
-        iat_cv = iat_std / iat_mean
-
-        sizes = [item[1] for item in ordered]
-        size_mean, size_std = _mean_std(sizes)
-        size_cv = 0.0 if size_mean <= 0.0 else size_std / size_mean
-
-        low_jitter = iat_cv < 0.15 and size_cv < 0.25
-        mod_jitter = (
-            len(history) >= self.beacon_min_callbacks + 2
-            and not _is_internal_ip(f["dst_ip"])
-            and 0.15 <= iat_cv < 0.30
-            and size_cv < 0.15
-        )
-        if not (low_jitter or mod_jitter):
-            return None
-
-        if low_jitter:
-            score = max(75, min(90, 75 + int((0.15 - iat_cv) * 100.0)))
-        else:
-            score = max(72, min(82, 72 + int((0.30 - iat_cv) * 60.0)))
-        return self._mk_finding(
-            f,
-            detector="c2_beacon",
-            mitre_id="T1071",
-            score=score,
-            summary=f"RITA C2 beacon pattern ({len(history)} callbacks, mean={iat_mean:.2f}s, cv={iat_cv:.3f})",
-            evidence={
-                "callbacks": len(history),
-                "iat_mean_sec": round(iat_mean, 4),
-                "iat_cv": round(iat_cv, 4),
-                "size_cv": round(size_cv, 4),
-            },
-        )
+    def is_inside(self, ip: str) -> bool:
+        return _is_internal_ip(ip) or bool(self.zone_map.zone_for_ip(ip))
 
     def _detect_threat_intel_domain(self, f: dict[str, Any]) -> Finding | None:
         """A DNS name, TLS SNI or HTTP host on a threat feed or on the admin's own domain list."""
@@ -768,20 +775,20 @@ class HeuristicDetectors:
 
         if qname and not _is_domain_allowlisted(qname, self.dns_allowlist):
             labels = [lbl for lbl in qname.split(".") if lbl]
-            max_label_len = max((len(lbl) for lbl in labels), default=0)
-            sub_prefix = ".".join(labels[:-2]) if len(labels) > 2 else (labels[0] if labels else "")
-            if max_label_len > 50 or len(sub_prefix) > 50:
-                reasons.append(f"tunnel_label_len={max(max_label_len, len(sub_prefix))}")
-                mitre_id = "T1071.004"
-                score = max(score, 82)
-
             candidate_labels = labels[:-1] if len(labels) >= 2 else labels
             longest_lbl = max(candidate_labels, key=len, default="")
-            if len(longest_lbl) >= 12:
+            # Content networks use random-looking names as well, but theirs exist. Generated ones mostly do not.
+            if len(longest_lbl) >= 12 and f["src_ip"] and f["dns_rcode"] == "NXDOMAIN":
                 ent = shannon_entropy(longest_lbl)
                 if ent > 3.8 and _has_dga_char_skew(longest_lbl):
-                    reasons.append(f"dga_entropy={ent:.2f}")
-                    score = max(score, 76 if ent < 4.2 else 85)
+                    missing: OrderedDict[str, float] = self._dga_names.get_or_create(f["src_ip"], OrderedDict)
+                    missing[qname] = ts
+                    missing.move_to_end(qname)
+                    while len(missing) > 64 or ts - next(iter(missing.values())) > 600.0:
+                        missing.popitem(last=False)
+                    if len(missing) >= 4:
+                        reasons.append(f"dga_names={len(missing)}")
+                        score = max(score, 76 if len(missing) < 10 else 85)
 
             hex_labels = [lbl for lbl in candidate_labels if _HEX_OOB_LABEL_RE.fullmatch(lbl)]
             if hex_labels:
@@ -836,7 +843,8 @@ class HeuristicDetectors:
             mitre_id=mitre_id,
             score=score,
             summary=f"DGA/DNS tunnel indicators for {qname or 'unknown'}: {', '.join(reasons)}",
-            evidence={"dns_query": qname, "reasons": reasons},
+            evidence={"behaviour": "dns_names", "dns_query": qname, "reasons": reasons,
+                      "about": f"{_extract_apex(qname) if qname else ''}|{reasons[0].split('=', 1)[0]}"},
         )
 
     def _detect_nrd_nod(self, f: dict[str, Any]) -> Finding | None:
@@ -1048,20 +1056,8 @@ class HeuristicDetectors:
         reasons: list[str] = []
         mitre_id = "T1046"
         score = 0
-        unique_ports: set[int] = set()
-        unique_internal_ips: set[str] = set()
 
         if src_ip and dst_ip:
-            win: deque[tuple[float, str, int, str]] = self._lateral_windows.get_or_create(
-                src_ip, lambda: deque(maxlen=512)
-            )
-            win.append((ts, dst_ip, dst_port, f["dst_vlan_zone"]))
-            while win and (ts - win[0][0]) > 60.0:
-                win.popleft()
-
-            unique_ports = {item[2] for item in win if item[2] > 0}
-            unique_internal_ips = {item[1] for item in win if _is_internal_ip(item[1])}
-
             cross_vlan_probe = (
                 dst_port in _SENSITIVE_LATERAL_PORTS
                 and bool(f["dst_vlan_zone"])
@@ -1070,12 +1066,6 @@ class HeuristicDetectors:
                 and _is_internal_ip(dst_ip)
             )
 
-            if len(unique_ports) >= self.recon_port_threshold:
-                reasons.append(f"unique_dst_ports={len(unique_ports)}")
-                score = max(score, 80)
-            if len(unique_internal_ips) >= self.recon_host_threshold:
-                reasons.append(f"unique_internal_ips={len(unique_internal_ips)}")
-                score = max(score, 82)
             if cross_vlan_probe:
                 reasons.append(f"cross_vlan_probe={f['vlan_zone']}->{f['dst_vlan_zone']}:{dst_port}")
                 mitre_id = "T1021"
@@ -1107,50 +1097,8 @@ class HeuristicDetectors:
             detector="lateral_recon",
             mitre_id=mitre_id,
             score=score,
-            summary=f"Lateral/recon velocity from {src_ip}: {', '.join(reasons)}",
-            evidence={
-                "unique_dst_ports": len(unique_ports),
-                "unique_internal_ips": len(unique_internal_ips),
-                "reasons": reasons,
-            },
-        )
-
-    def _detect_exfil_asymmetry(self, f: dict[str, Any]) -> Finding | None:
-        # Any zone: what matters is an internal host sending far more than it receives.
-        if not _is_internal_ip(f["src_ip"]):
-            return None
-        if f["bytes_out"] <= 0 and f["bytes_in"] <= 0:
-            return None
-
-        ts = f["ts"]
-        win: deque[tuple[float, int, int]] = self._exfil_windows.get_or_create(
-            f["src_ip"], lambda: deque(maxlen=512)
-        )
-        win.append((ts, f["bytes_out"], f["bytes_in"]))
-        while win and (ts - win[0][0]) > 600.0:
-            win.popleft()
-
-        total_out = sum(item[1] for item in win)
-        total_in = sum(item[2] for item in win)
-        ratio = total_out / float(max(total_in, 1))
-        if total_out <= self.exfil_threshold_bytes or ratio <= self.exfil_ratio:
-            return None
-
-        score = max(70, min(88, 72 + int(min(16.0, ratio))))
-        return self._mk_finding(
-            f,
-            detector="exfil_asymmetry",
-            mitre_id="T1041",
-            score=score,
-            summary=(
-                f"Exfiltration asymmetry in {f['vlan_zone']}: "
-                f"out={total_out}B in={total_in}B ratio={ratio:.1f}x"
-            ),
-            evidence={
-                "bytes_out_600s": total_out,
-                "bytes_in_600s": total_in,
-                "ratio": round(ratio, 2),
-            },
+            summary=f"Probing from {src_ip}: {', '.join(reasons)}",
+            evidence={"behaviour": "probe", "reasons": reasons, "about": "|".join(r.split("=", 1)[0] for r in reasons)},
         )
 
     def _detect_rogue_doh_dot(self, f: dict[str, Any]) -> Finding | None:
@@ -1285,7 +1233,8 @@ class HeuristicDetectors:
         )
 
     def _detect_deception_canary(self, f: dict[str, Any]) -> Finding | None:
-        if not f["canary_hit"] and f["dst_port"] not in self.canary_ports:
+        # A decoy port means something on this network only; elsewhere it is somebody else's service.
+        if not f["canary_hit"] and (f["dst_port"] not in self.canary_ports or _is_external(f["dst_ip"])):
             return None
 
         return self._mk_finding(
@@ -1363,6 +1312,7 @@ class HeuristicDetectors:
 
     def _detect_adaptive(self, f: dict[str, Any]) -> list[Finding]:
         """Alerts of the per-device model; one may be about another device than this event's."""
+        moved = {"widespread": True} if self.flow_rules.network_moved else {}
         try:
             return [
                 self._mk_finding(
@@ -1372,7 +1322,7 @@ class HeuristicDetectors:
                     mitre_id=a["mitre_id"],
                     score=a["score"],
                     summary=a["summary"],
-                    evidence=a["evidence"],
+                    evidence={**a["evidence"], **(moved if a["evidence"].get("behaviour") in ADDRESS_BEHAVIOURS else {})},
                 )
                 for a in self.adaptive.observe(f)
             ]
@@ -1403,18 +1353,17 @@ class HeuristicDetectors:
         f = self._extract_fields(event)
         pipeline = (
             ("threat_intel_domain", self._detect_threat_intel_domain),
-            ("c2_beacon", self._detect_c2_beacon),
             ("dga_dns_tunnel", self._detect_dga_dns_tunnel),
             ("nrd_nod", self._detect_nrd_nod),
             ("ja4_anomaly", self._detect_ja4_anomaly),
             ("ech_tls_downgrade", self._detect_ech_tls_downgrade),
             ("port_proto_mismatch", self._detect_port_proto_mismatch),
             ("lateral_recon", self._detect_lateral_recon),
-            ("exfil_asymmetry", self._detect_exfil_asymmetry),
             ("rogue_doh_dot", self._detect_rogue_doh_dot),
             ("ai_agent_recon", self._detect_ai_agent_recon),
             ("deception_canary", self._detect_deception_canary),
             ("ml_zeroday_flow", self._detect_ml_fusion),
+            ("verdict", self._detect_verdict),
         )
         # A disabled group is skipped entirely, so it neither alerts nor keeps tracking state.
         candidates = [
@@ -1423,6 +1372,7 @@ class HeuristicDetectors:
             if _DETECTOR_TO_GROUP.get(name) not in self.disabled_groups
         ]
         findings = [finding for finding in candidates if finding is not None]
+        findings += self._detect_flow_rules(f)
         if self.adaptive is not None:
             findings += self._detect_adaptive(f)
         # Self-learning only ever sees flows that nothing flagged.

@@ -182,11 +182,24 @@ def _findings_select_columns(conn: sqlite3.Connection) -> str:
     hash_expr = "evidence_hash" if "evidence_hash" in cols else "'' AS evidence_hash"
     false_expr = "false_alarm" if "false_alarm" in cols else "0 AS false_alarm"
     enforced_expr = "enforced" if "enforced" in cols else "-1 AS enforced"
+    new = [name if name in cols else f"{empty} AS {name}"
+           for name, empty in (("incident", "''"), ("repeats", "1"), ("last_ts", "0"))]
     return (
         "id, ts, detector, mitre_id, score, src_ip, dst_ip, dst_port, "
         "proto, vlan_zone, sni, ja4, summary, action, evidence_json, "
-        f"{snippet_expr}, {hash_expr}, {false_expr}, {enforced_expr}"
+        f"{snippet_expr}, {hash_expr}, {false_expr}, {enforced_expr}, {', '.join(new)}"
     )
+
+
+def _block_held(evidence_json: Any) -> str:
+    """Why a finding that scored high enough was not allowed to block, or ""."""
+    if "block_held" not in str(evidence_json):
+        return ""
+    try:
+        evidence = json.loads(evidence_json)
+        return _strip_surrogates(str(evidence.get("block_held") or ""))[:80]
+    except (ValueError, AttributeError):
+        return ""
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -211,6 +224,12 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "evidence_hash": _strip_surrogates(row.get("evidence_hash", "")),
         "false_alarm": bool(row.get("false_alarm", 0)),
         "enforced": int(row.get("enforced", -1)),
+        "incident": _strip_surrogates(row.get("incident", "")),
+        "repeats": int(row.get("repeats", 1)),
+        "last_ts": max(float(row["ts"]), float(row.get("last_ts", 0))),
+        # A later sighting may have been blocked after all; the reason is about the first one.
+        "block_held": "" if str(row["action"]).startswith(("kill_ban", "monitor_would_ban"))
+        else _block_held(row["evidence_json"]),
     }
 
 

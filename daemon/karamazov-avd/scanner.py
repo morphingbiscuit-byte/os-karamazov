@@ -40,6 +40,7 @@ ML_CORROBORATION_SCORE = 40
 
 DEFAULT_FILESTORE_DIR = "/var/spool/karamazov/filestore"
 DEFAULT_ENFORCER_SOCK = Path("/var/run/karamazov/enforcer.sock")
+DEFAULT_ENGINE_SOCK = Path("/var/run/karamazov/eve.sock")
 DEFAULT_MAX_SCAN_BYTES = 25 * 1024 * 1024
 DEFAULT_TLSH_THRESHOLD = 35
 DEFAULT_YARA_TIMEOUT_SEC = 5
@@ -545,6 +546,25 @@ def default_enforcer_sender(
     return None
 
 
+def default_verdict_sender(
+    event: dict[str, Any],
+    sock_path: str | os.PathLike[str] = DEFAULT_ENGINE_SOCK,
+    timeout_sec: float = 2.0,
+) -> bool:
+    """Hand a verdict to the behaviour engine; False when it is not running."""
+    if not hasattr(socket, "AF_UNIX") or not Path(sock_path).exists():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(timeout_sec)
+            conn.connect(str(sock_path))
+            conn.sendall((json.dumps(event, separators=(",", ":")) + "\n").encode("utf-8"))
+        return True
+    except OSError as exc:
+        LOGGER.warning("Behaviour engine unreachable: %s", exc)
+        return False
+
+
 class FilestoreWatcher:
     """Watch Suricata file-store v2 tmpfs directory, scan, quarantine, and notify enforcer."""
 
@@ -554,6 +574,7 @@ class FilestoreWatcher:
         scanner: PipelineScanner | None = None,
         quarantine: QuarantineVault | None = None,
         enforcer_sender: Callable[[dict[str, Any]], Any] | None = None,
+        verdict_sender: Callable[[dict[str, Any]], bool] | None = None,
         max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
         ban_ttl: int = DEFAULT_BAN_TTL_SEC,
         allow_internal_ban: bool = False,
@@ -562,6 +583,7 @@ class FilestoreWatcher:
         self.scanner = scanner or PipelineScanner(max_scan_bytes=max_scan_bytes)
         self.quarantine = quarantine
         self.enforcer_sender = enforcer_sender
+        self.verdict_sender = verdict_sender
         self.max_scan_bytes = max(1, min(DEFAULT_MAX_SCAN_BYTES, int(max_scan_bytes)))
         self.ban_ttl = int(ban_ttl)
         self.allow_internal_ban = bool(allow_internal_ban)
@@ -698,6 +720,13 @@ class FilestoreWatcher:
                         src_ip=src_ip,
                         dst_ip=dst_ip,
                     )
+                # With the engine running, it weighs the verdict with everything else known about the
+                # address, so one bad file does not block a server many people use.
+                told = self.verdict_sender is not None and self.verdict_sender({
+                    "event_type": "av", "timestamp": time.time(), "src_ip": src_ip, "dest_ip": dst_ip,
+                    "av": {"stage": verdict.stage, "signature": verdict.signature, "score": verdict.score,
+                           "sha256": verdict.sha256},
+                })
                 if self.enforcer_sender is not None:
                     kill_ip = src_ip or dst_ip
                     if kill_ip:
@@ -711,7 +740,7 @@ class FilestoreWatcher:
                     elif self.allow_internal_ban and (src_ip or dst_ip):
                         ban_ip = src_ip or dst_ip
                         allow_int = True
-                    if ban_ip:
+                    if ban_ip and not told:
                         self.enforcer_sender({
                             "action": "ban",
                             "ip": ban_ip,
@@ -909,6 +938,7 @@ def main(argv: list[str] | None = None) -> int:
         scanner=scanner,
         quarantine=quarantine,
         enforcer_sender=default_enforcer_sender,
+        verdict_sender=default_verdict_sender,
         max_scan_bytes=max_scan_bytes,
         ban_ttl=_cfg_int(cfg, "ban_ttl", DEFAULT_BAN_TTL_SEC, 60, 86400),
         allow_internal_ban=cfg.get("allow_internal_ban", False) is True,
