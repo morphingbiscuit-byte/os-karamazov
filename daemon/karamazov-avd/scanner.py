@@ -541,7 +541,7 @@ def default_enforcer_sender(
             resp = conn.recv(4096)
         if resp:
             return json.loads(resp.decode("utf-8", errors="replace").splitlines()[0])
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         LOGGER.warning("Enforcer IPC error: %s", exc)
     return None
 
@@ -563,6 +563,11 @@ def default_verdict_sender(
     except OSError as exc:
         LOGGER.warning("Behaviour engine unreachable: %s", exc)
         return False
+
+
+def enforcing(cfg: dict[str, Any]) -> bool:
+    """Whether the global mode allows blocking. Anything but "enforce", or no mode at all, does not."""
+    return str(cfg.get("mode", "")).strip().lower() == "enforce"
 
 
 class FilestoreWatcher:
@@ -587,6 +592,7 @@ class FilestoreWatcher:
         self.max_scan_bytes = max(1, min(DEFAULT_MAX_SCAN_BYTES, int(max_scan_bytes)))
         self.ban_ttl = int(ban_ttl)
         self.allow_internal_ban = bool(allow_internal_ban)
+        self.file_errors = 0
 
     def _safe_read_regular(
         self,
@@ -648,7 +654,7 @@ class FilestoreWatcher:
                     k, v = line.split(":", 1)
                     out[k.strip().lower().replace(" ", "_")] = v.strip()
             return out
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return {}
 
     def process_file(self, file_path: Path) -> ScanVerdict | None:
@@ -711,15 +717,19 @@ class FilestoreWatcher:
 
             if verdict.malicious:
                 if self.quarantine is not None:
-                    self.quarantine.quarantine_bytes(
-                        data,
-                        filename=filename,
-                        reason=verdict.signature,
-                        stage=verdict.stage,
-                        score=verdict.score,
-                        src_ip=src_ip,
-                        dst_ip=dst_ip,
-                    )
+                    try:
+                        self.quarantine.quarantine_bytes(
+                            data,
+                            filename=filename,
+                            reason=verdict.signature,
+                            stage=verdict.stage,
+                            score=verdict.score,
+                            src_ip=src_ip,
+                            dst_ip=dst_ip,
+                        )
+                    except (OSError, ValueError) as exc:
+                        # A full disk must not keep the verdict from being acted on.
+                        LOGGER.error("Could not store %s in quarantine: %s", verdict.sha256, exc)
                 # With the engine running, it weighs the verdict with everything else known about the
                 # address, so one bad file does not block a server many people use.
                 told = self.verdict_sender is not None and self.verdict_sender({
@@ -787,7 +797,13 @@ class FilestoreWatcher:
                 candidates.append(entry)
 
         for file_path in candidates:
-            verdict = self.process_file(file_path)
+            try:
+                verdict = self.process_file(file_path)
+            except Exception:  # noqa: BLE001 - one crafted file must not end file scanning
+                self.file_errors += 1
+                if self.file_errors <= 10 or self.file_errors % 1000 == 0:
+                    LOGGER.exception("A file could not be scanned (%d so far)", self.file_errors)
+                continue
             if verdict is not None:
                 verdicts.append(verdict)
         return verdicts
@@ -816,7 +832,7 @@ def load_avd_config(config_path: Path) -> dict[str, Any]:
     try:
         parsed = json.loads(config_path.read_text(encoding="utf-8"))
         return parsed if isinstance(parsed, dict) else {}
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         LOGGER.warning("Failed to parse %s (%s); using defaults", config_path, exc)
         return {}
 
@@ -937,7 +953,8 @@ def main(argv: list[str] | None = None) -> int:
         filestore_dir=str(cfg.get("filestore_dir", DEFAULT_FILESTORE_DIR)),
         scanner=scanner,
         quarantine=quarantine,
-        enforcer_sender=default_enforcer_sender,
+        # Without a sender nothing is cut or banned. Monitor mode still scans, quarantines and reports.
+        enforcer_sender=default_enforcer_sender if enforcing(cfg) else None,
         verdict_sender=default_verdict_sender,
         max_scan_bytes=max_scan_bytes,
         ban_ttl=_cfg_int(cfg, "ban_ttl", DEFAULT_BAN_TTL_SEC, 60, 86400),

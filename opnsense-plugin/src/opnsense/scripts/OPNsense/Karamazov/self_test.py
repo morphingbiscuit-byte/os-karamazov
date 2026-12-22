@@ -71,7 +71,7 @@ def _check_config_files(
                 errors.append("karamazov.json root must be object")
             else:
                 details["mode"] = parsed.get("general", {}).get("mode", "unknown")
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             errors.append(f"Invalid karamazov.json: {exc}")
 
     if not protected_nets_path.is_file():
@@ -143,7 +143,7 @@ def _check_feeds_and_yarc(feeds_dir: Path) -> dict[str, Any]:
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             if isinstance(meta, dict):
                 hashes["feeds_metadata.json"] = _sha256_file(meta_path)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             errors.append(f"Corrupt feeds_metadata.json: {exc}")
 
     return {"ok": len(errors) == 0, "errors": errors, "hashes": hashes}

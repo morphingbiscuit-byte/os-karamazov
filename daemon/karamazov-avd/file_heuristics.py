@@ -530,7 +530,12 @@ def _inspect_zip_bytes(data: bytes, depth: int, state: dict[str, object]) -> Non
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(data), "r")
-    except (zipfile.BadZipFile, OSError, struct.error, ValueError, EOFError):
+    except NotImplementedError:
+        # The directory asks for a ZIP version no program has. Real archives do not do that, but one
+        # built to stop a scanner does, so this is a reason for suspicion and not a clean result.
+        state["unreadable"] = True
+        return
+    except (zipfile.BadZipFile, OSError, struct.error, ValueError, EOFError, RuntimeError):
         return
 
     with zf:
@@ -741,6 +746,7 @@ def analyze_bytes(
             "nested_bomb": False,
             "has_macro": False,
             "dangerous_member": False,
+            "unreadable": False,
             "visited_offsets": set(),
             "probe_count": 0,
             "probe_bytes": 0,
@@ -756,6 +762,9 @@ def analyze_bytes(
             macro_hits += 1
             reasons.append("ole2_ooxml_macro")
             score += 55
+        if bool(zip_state["unreadable"]):
+            reasons.append("archive_built_to_be_unreadable")
+            score += 40
         if bool(zip_state["dangerous_member"]):
             reasons.append("archive_executable_member")
             score += 25

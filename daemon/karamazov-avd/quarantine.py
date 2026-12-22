@@ -174,7 +174,7 @@ class QuarantineVault:
                     parsed = json.loads(m_path.read_text(encoding="utf-8"))
                     if isinstance(parsed, dict) and isinstance(parsed.get("order_ns"), int):
                         order_ns = parsed["order_ns"]
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError, RecursionError):
                     pass
             entries.append(
                 (order_ns, st.st_mtime_ns, digest, entry, m_path if m_path.exists() else None, st.st_size)
@@ -216,7 +216,7 @@ class QuarantineVault:
                     meta = json.loads(entry.read_text(encoding="utf-8"))
                     if isinstance(meta, dict):
                         items.append(meta)
-                except (OSError, json.JSONDecodeError):
+                except (OSError, ValueError, RecursionError):
                     continue
         items.sort(key=lambda item: int(item.get("order_ns", 0)), reverse=True)
         return items

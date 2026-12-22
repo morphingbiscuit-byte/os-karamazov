@@ -604,13 +604,15 @@ class KaramazovEnforcer:
                 repeat = self._next_level_locked(target_str, ts)
                 clamped_ttl = min(MAX_TTL_SEC, clamped_ttl * (ESCALATION_FACTOR ** repeat))
 
+            # A failure below undoes this call only: an earlier ban of the same address stays.
             ok_add, err_add = self._run_all(self._backend.add_cmds(target_str))
             if not ok_add:
                 return {"ok": False, "status": "command_failed", "error": err_add}
 
             ok_kill, err_kill = self._kill_states(net)
             if not ok_kill:
-                self._rollback_pf_ban(target_str)
+                if not already_banned:
+                    self._rollback_pf_ban(target_str)
                 return {"ok": False, "status": "command_failed", "error": err_kill}
 
             if crowdsec_sync:
@@ -631,13 +633,15 @@ class KaramazovEnforcer:
                     ]
                 )
                 if not ok_cs:
-                    self._rollback_pf_ban(target_str)
+                    if not already_banned:
+                        self._rollback_pf_ban(target_str)
                     return {"ok": False, "status": "command_failed", "error": err_cs}
 
             if target_str not in self._active_bans and len(self._active_bans) >= self.max_active_bans:
                 ok_evict, err_evict = self._evict_if_full_locked(ts)
                 if not ok_evict:
-                    self._rollback_pf_ban(target_str)
+                    if not already_banned:
+                        self._rollback_pf_ban(target_str)
                     return {"ok": False, "status": "ban_table_full", "error": err_evict}
 
             expires_at = ts + clamped_ttl
@@ -962,7 +966,7 @@ class KaramazovEnforcer:
 
         try:
             parsed = json.loads(text)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             return {"ok": False, "status": "invalid_json"}
 
         return self.handle_command(parsed, now=now)

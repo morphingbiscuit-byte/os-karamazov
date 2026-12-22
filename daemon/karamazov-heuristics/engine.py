@@ -82,7 +82,7 @@ def _consume_buffer_lines(
                 parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
                 if isinstance(parsed, dict):
                     pending.append(parsed)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 continue
         else:
             if len(buf) > max_line_bytes:
@@ -933,7 +933,7 @@ def _load_heuristics_config(config_path: Path) -> dict[str, Any]:
     try:
         parsed = json.loads(config_path.read_text(encoding="utf-8"))
         return parsed if isinstance(parsed, dict) else {}
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         LOGGER.warning("Failed to parse %s (%s); using defaults", config_path, exc)
         return {}
 

@@ -960,7 +960,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
             def __init__(self) -> None:
                 self._chunks = [b"A" * 30, b"B" * 30, b""]
 
-            def read(self, _n: int) -> bytes:
+            def read1(self, _n: int) -> bytes:
                 return self._chunks.pop(0)
 
             def __enter__(self) -> "_FakeResp":
