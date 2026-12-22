@@ -9,7 +9,7 @@ import time
 from typing import Any, Callable, Iterable
 
 from flow_rules import Capped
-from marks import Marks, _network, finding_key, size_field, size_of
+from marks import MODEL, Marks, _network, finding_key, size_field, size_of
 
 QUIET_SEC = 86400.0        # an incident closes after a day without anything new
 REPEAT_SEC = 7 * 86400.0   # the same finding again within this time only raises its count
@@ -22,6 +22,10 @@ CONTACT_STORIES, PLACE_DEVICES = frozenset({"beacon", "lasting_contact", "steady
 # A quiet contact uses up nothing: the device's next finding elsewhere is still news. When many devices follow, that is
 # told again at these numbers, because an outbreak looks like a new program at first.
 MANY_FOLLOW = frozenset({8, 16, 32, 64})
+# What the model says about a device as a whole, without naming a destination that explains it. A busy hour or an outage
+# brings it for many devices within a day, so it is told in the same way.
+HABITS, HABIT_SEC = frozenset({"connections", "unanswered", "spread"}), 86400.0
+LOGIN_PORTS = frozenset({21, 22, 23, 25, 110, 139, 143, 389, 445, 465, 587, 636, 993, 995, 1433, 3306, 3389, 5432, 5555, 5900, 5985, 5986})
 CLOCK_SLACK = 3600.0       # events of different sources arrive slightly out of order
 
 # What a finding is based on. Rules and the model read the same connections, so they agree too easily to
@@ -75,6 +79,9 @@ def _told_key(f: Any) -> tuple[str, ...]:
 def _place(f: Any) -> tuple[str, str, int] | None:
     """A service has many addresses next to each other: what one does with one of them it will do with the next."""
     ev = f.evidence
+    if f.detector == MODEL and (ev.get("behaviour") in HABITS or (
+            ev.get("behaviour") == "repeated_login" and f.dst_port not in LOGIN_PORTS)):
+        return str(ev["behaviour"]), "", 0
     if ev.get("behaviour") not in CONTACT_STORIES or ev.get("known_attack") is True or "resembles_ts" in ev:
         return None
     near = _network(f.dst_ip)
@@ -174,7 +181,8 @@ class Incidents:
         place = _place(f)
         if place is None:
             return False
-        near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < REPEAT_SEC}
+        keep = REPEAT_SEC if place[1] else HABIT_SEC
+        near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < keep}
         size, mine, alone = size_of(f), near.get(f.src_ip), place[0] == "transfer"
         told_before = mine is not None and mine[1] >= 0 and not (alone and size > SIZE_STEP * mine[1])
         followed = not alone and sum(x[1] >= 0 for x in near.values()) >= PLACE_DEVICES and not (

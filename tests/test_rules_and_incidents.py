@@ -545,6 +545,17 @@ class TestIncidents(unittest.TestCase):
         self.i.use_attacks([finding(dst="198.51.100.1")])
         self.assertEqual(self.i.judge(finding(dst="198.51.100.2", ts=NOW + 2 * DAY)).news, "incident")
 
+    def test_a_habit_that_many_devices_change_on_one_day_is_told_as_it_spreads(self) -> None:
+        def news(n: int, ts: float = NOW, behaviour: str = "unanswered", **kw: object) -> str:
+            f = finding("ml_adaptive_device", behaviour, dst="", src=f"10.9.0.{n}", ts=ts)
+            f.dst_port = int(str(kw.get("port", 0)))
+            return self.i.judge(f).news
+
+        self.assertEqual([n for n in range(1, 20) if news(n)], [1, 2, 3, 8, 16])
+        self.assertEqual(news(30, NOW + 1.1 * DAY), "incident")  # another day
+        self.assertEqual([n for n in range(40, 50) if news(n, NOW + 5 * DAY, "repeated_login", port=80)], [40, 41, 42, 47])
+        self.assertEqual(len([n for n in range(50, 60) if news(n, NOW + 9 * DAY, "repeated_login", port=22)]), 10)
+
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
                   finding("threat_intel_domain", "", src=NAS, dst="203.0.113.9")):
