@@ -76,6 +76,9 @@ Measured on one shared computer. The figures are for comparison only.
   on an appliance.
 - A false-alarm mark has no end date, and a mark on a finding of the behaviour model that names no address covers any
   strength. A mark made by mistake therefore hides that behaviour of that device until it is taken back.
+- On OpenWrt the reader of ended connections loses events when many connections expire at once. In an emulated router with
+  20 new connections a second, 246 of 600 were lost, so detection there is less complete than in the simulations. A reader
+  with a larger queue is planned for the next version.
 - Feed updates on OpenWrt run as root with every right.
 - C code of this project still reads packets. Moving it to Rust is planned; nDPI and libpcap would remain C.
 - `karamazov-dpid` sends resets on IPv4 only.
