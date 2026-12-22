@@ -718,7 +718,7 @@ class FlowRules:
             return f["proto"] == "TCP" and f["dst_port"] not in USUAL_PORTS
         if behaviour == "repeated_login":
             return f["dst_port"] != 445  # programs open file shares again and again
-        return behaviour in ("port_scan", "host_sweep", "login_sweep", "flood", "dns_volume", "mail_burst")
+        return behaviour in ("port_scan", "host_sweep", "login_sweep", "flood", "dns_volume")  # not mail_burst: a mail server looks the same on its first day
 
     def _found(self, detector: str, mitre: str, score: int, behaviour: str, f: dict[str, Any], summary: str = "",
                evidence: dict[str, Any] | None = None, about: str | None = None) -> dict[str, Any]:

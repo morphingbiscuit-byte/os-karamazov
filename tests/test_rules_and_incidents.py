@@ -285,6 +285,9 @@ class TestFlowRules(unittest.TestCase):
             self.assertTrue(found and not any(e.get("known_attack") for e in found), kw)
         r = rules()
         self.assertFalse(any(x["evidence"].get("known_attack") for i in range(40) for x in r.observe(flow(1000 + i, dst=NAS, port=445))))
+        # the network's own mail server
+        self.assertFalse(any(x["evidence"].get("known_attack") for i in range(30)
+                             for x in r.observe(flow(1000 + i * 60, dst=f"203.0.113.{i + 1}", port=25))))
         # a device that lost its name server
         self.assertFalse(any(x["evidence"].get("known_attack") for i in range(99)
                              for x in r.observe(flow(9000 + i * .5, dst=BAD, port=53, proto="UDP", down=0, pkts_in=0))))
