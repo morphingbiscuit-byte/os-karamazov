@@ -108,7 +108,7 @@ class Incidents:
         self.open.put(group, inc)
         behaviour = str(f.evidence.get("behaviour") or f.detector)
         news = "incident" if not inc.behaviours else "escalation" if (
-            behaviour not in inc.behaviours and group == f.src_ip) else ""
+            behaviour not in inc.behaviours and group == f.src_ip and f.evidence.get("slow") is not True) else ""
         inc.last = max(inc.last, f.ts)
         if len(inc.behaviours) < 64:
             inc.behaviours.add(behaviour)

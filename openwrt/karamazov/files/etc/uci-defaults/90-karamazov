@@ -2,5 +2,9 @@
 # Leave the service stopped until it is turned on; enabling the init script just makes it
 # start at boot once option enabled is 1.
 mkdir -p /etc/karamazov/state/models
-chown -R karamazov:karamazov /etc/karamazov/state 2>/dev/null
+# Root keeps the active bans here, so only the models folder is shared with the service user.
+chown -h root:root /etc/karamazov/state
+chown -h root:karamazov /etc/karamazov/state/models 2>/dev/null
+chmod 0755 /etc/karamazov/state
+chmod 1770 /etc/karamazov/state/models
 exit 0

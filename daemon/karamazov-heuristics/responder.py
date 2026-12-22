@@ -107,7 +107,7 @@ def default_enforcer_sender(
             resp = conn.recv(4096)
         if resp:
             return json.loads(resp.decode("utf-8", errors="replace").splitlines()[0])
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         LOGGER.warning("Enforcer IPC error: %s", exc)
     return None
 

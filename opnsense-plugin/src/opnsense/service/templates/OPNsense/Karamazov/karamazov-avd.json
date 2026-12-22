@@ -1,4 +1,5 @@
 {
+  "mode": "{{ OPNsense.Karamazov.general.mode|default('monitor') }}",
   "filestore_dir": "/var/spool/karamazov/filestore",
   "quarantine_dir": "/var/db/karamazov/quarantine",
   "quarantine_max_bytes": {{ (OPNsense.Karamazov.antivirus.quarantineMaxMb|default('500')|int) * 1048576 }},

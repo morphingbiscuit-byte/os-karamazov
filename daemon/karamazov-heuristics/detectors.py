@@ -34,7 +34,6 @@ _INTERNAL_DOC_NETS = (
     ipaddress.ip_network("2001:db8::/32"),
 )
 
-_SENSITIVE_LATERAL_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 _OFFENSIVE_SCANNER_UA_RE = re.compile(
     r"(?:\bffuf\b|fuzz faster u fool|\bnuclei\b|\bsqlmap/|\bbbot\b|\bnikto\b)",
     re.IGNORECASE,
@@ -799,11 +798,14 @@ class HeuristicDetectors:
                     score = max(score, 82)
                 else:
                     apex = _extract_apex(qname)
-                    hex_seen: set[str] = self._hex_oob_subdomains.get_or_create(
-                        (f["src_ip"] or "_any_", apex), set
+                    hex_seen: OrderedDict[str, float] = self._hex_oob_subdomains.get_or_create(
+                        (f["src_ip"] or "_any_", apex), OrderedDict
                     )
-                    if len(hex_seen) < 32:
-                        hex_seen.add(hex_labels[0])
+                    hex_seen[hex_labels[0]] = ts
+                    hex_seen.move_to_end(hex_labels[0])
+                    # A burst, not three names spread over weeks.
+                    while len(hex_seen) > 32 or ts - next(iter(hex_seen.values())) > 600.0:
+                        hex_seen.popitem(last=False)
                     if len(hex_seen) >= 3:
                         reasons.append(f"oob_hex_burst={len(hex_seen)}")
                         mitre_id = "T1071.004"
@@ -1049,27 +1051,11 @@ class HeuristicDetectors:
 
     def _detect_lateral_recon(self, f: dict[str, Any]) -> Finding | None:
         src_ip = f["src_ip"]
-        dst_ip = f["dst_ip"]
-        dst_port = f["dst_port"]
         ts = f["ts"]
 
         reasons: list[str] = []
         mitre_id = "T1046"
         score = 0
-
-        if src_ip and dst_ip:
-            cross_vlan_probe = (
-                dst_port in _SENSITIVE_LATERAL_PORTS
-                and bool(f["dst_vlan_zone"])
-                and f["dst_vlan_zone"] != f["vlan_zone"]
-                and _is_internal_ip(src_ip)
-                and _is_internal_ip(dst_ip)
-            )
-
-            if cross_vlan_probe:
-                reasons.append(f"cross_vlan_probe={f['vlan_zone']}->{f['dst_vlan_zone']}:{dst_port}")
-                mitre_id = "T1021"
-                score = max(score, 86)
 
         if f["user_agent"] and _OFFENSIVE_SCANNER_UA_RE.search(f["user_agent"]):
             reasons.append("scanner_user_agent")

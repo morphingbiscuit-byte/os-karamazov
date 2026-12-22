@@ -170,7 +170,7 @@ def _read_snapshot_manifest(snap_dir: Path, expected_id: str) -> dict[str, Any] 
         return None
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -465,7 +465,7 @@ def validate_config_bundle(
             if not isinstance(cfg, dict):
                 errors.append("karamazov.json root must be a JSON object")
                 cfg = {}
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             errors.append(f"Invalid JSON in {config_path}: {exc}")
             cfg = {}
 
@@ -767,7 +767,7 @@ def _send_enforcer_ipc(sock_path: Path, payload: dict[str, Any]) -> dict[str, An
             return {"ok": False, "status": "empty_response"}
         parsed = json.loads(line)
         return parsed if isinstance(parsed, dict) else {"ok": False, "status": "invalid_response"}
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         return {"ok": False, "status": f"ipc_error: {exc}"}
     finally:
         sock.close()
@@ -1180,7 +1180,7 @@ def main(argv: list[str] | None = None) -> int:
             if actual_sha != expected_sha:
                 _print_json({"ok": False, "error": "Profile SHA-256 mismatch"})
                 return 1
-        except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
             _print_json({"ok": False, "error": f"Invalid profile bundle: {exc}"})
             return 1
 

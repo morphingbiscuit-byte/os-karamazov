@@ -69,6 +69,7 @@ STORM_SEC = 6 * 3600
 MUTE_MIN_SEC = 3600.0
 MUTE_MAX_SEC = 6 * 3600.0
 PORT_COUNT_LIMIT = 50_000
+SETTLED_USE_SEC = 6 * 3600
 YOUNG_SEC = 86400  # a destination counts as new for this long
 
 MAX_NEW_DSTS = 512  # per device and window
@@ -549,9 +550,11 @@ class AdaptiveModel:
         score = sum(e for e, _ in top)
         total = max(0.0, b.c + min(score, scale.cutoff) - scale.reference)
         # Unknown devices teach only their own baseline for a day: made-up ones must not move the cut-off.
-        settled = self.t <= WARMUP_SEC or b.n * WINDOWS[self.scales.index(scale)] >= 86400
+        # A day since it was first seen, not a day of use: an office PC is on for ten hours a day.
+        settled = self.t <= WARMUP_SEC or (self.t >= b.due if not b.am else True) and (
+            b.n * WINDOWS[self.scales.index(scale)] >= SETTLED_USE_SEC)
         told = False
-        if (score > scale.cutoff or total > scale.slow_cutoff) and self.t > WARMUP_SEC:
+        if (score > scale.cutoff or settled and total > scale.slow_cutoff) and self.t > WARMUP_SEC:
             told = self._alert(scale, host, w, top, score, total, settled, alerts)
         if not final:
             return

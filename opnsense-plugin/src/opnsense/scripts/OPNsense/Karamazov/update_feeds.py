@@ -61,6 +61,7 @@ DEFAULT_BASE_YARA_PATH = Path("/usr/local/etc/karamazov/karamazov-malware.yar")
 DEFAULT_CA_BUNDLE = Path("/usr/local/share/certs/ca-root-nss.crt")
 
 DEFAULT_TIMEOUT_SEC = 20.0
+MAX_DOWNLOAD_SEC = 600.0
 DEFAULT_MAX_FEED_BYTES = 32 * 1024 * 1024
 MAX_ALLOWED_FEED_BYTES = 128 * 1024 * 1024
 MAX_REDIRECTS = 3
@@ -510,8 +511,12 @@ def default_https_fetcher(
                     pass
 
             buf = bytearray()
+            # The socket timeout restarts with every byte, so a server that trickles needs this too.
+            give_up_at = time.monotonic() + MAX_DOWNLOAD_SEC
             while True:
-                chunk = resp.read(DOWNLOAD_CHUNK_BYTES)
+                if time.monotonic() > give_up_at:
+                    raise FeedDownloadError(f"Download took longer than {MAX_DOWNLOAD_SEC:.0f} s for {url}")
+                chunk = resp.read1(DOWNLOAD_CHUNK_BYTES)
                 if not chunk:
                     break
                 if len(buf) + len(chunk) > max_bytes:
@@ -524,7 +529,7 @@ def default_https_fetcher(
         raise
     except urllib.error.URLError as exc:
         raise FeedDownloadError(f"HTTPS download failed for {url}: {exc}") from exc
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         raise FeedDownloadError(f"Network error downloading {url}: {exc}") from exc
 
 
@@ -985,7 +990,7 @@ def parse_otx_json(raw_text: str) -> tuple[list[str], list[str], list[str]]:
     _check_not_html_or_empty(raw_text, "AlienVault OTX JSON")
     try:
         data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise FeedValidationError(f"Invalid OTX JSON payload: {exc}") from exc
     if not isinstance(data, dict):
         raise FeedValidationError("OTX payload must be a JSON object")
@@ -1020,7 +1025,7 @@ def parse_misp_json(raw_text: str) -> tuple[list[str], list[str], list[str]]:
     _check_not_html_or_empty(raw_text, "MISP JSON")
     try:
         data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise FeedValidationError(f"Invalid MISP JSON payload: {exc}") from exc
 
     events: list[dict[str, Any]] = []
@@ -1659,7 +1664,7 @@ class FeedUpdater:
                     }
                     if fid in pending_cache:
                         feed_records[fid]["entries"] = len(pending_cache[fid][0])
-                except FeedUpdateError as exc:
+                except Exception as exc:  # noqa: BLE001 - whatever one feed sends, the others go on
                     # One unreachable or invalid feed must not block the others (database.clamav.net,
                     # for example, answers 403 to anything that is not freshclam). Its artifacts stay out
                     # of this swap; previous/ still holds the last good copy for rollback.
@@ -1881,7 +1886,7 @@ def load_custom_feeds(config_path: Path | None) -> list[dict[str, Any]]:
         return []
     try:
         parsed = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return []
     feeds_cfg = parsed.get("feeds", {}) if isinstance(parsed, dict) else {}
     return custom_feeds_to_manifest(feeds_cfg.get("custom") if isinstance(feeds_cfg, dict) else None)
@@ -1893,7 +1898,7 @@ def load_karamazov_feed_config(config_path: Path | None) -> tuple[bool, set[str]
         return False, set()
     try:
         parsed = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return False, set()
     if not isinstance(parsed, dict):
         return False, set()

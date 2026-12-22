@@ -44,9 +44,13 @@ karamazov_dpid_prestart()
         echo "${name}: no capture interface configured; set the DPI interface in Services > Karamazov > Inspection" >&2
         return 1
     fi
-    install -d -m 0750 /var/run/karamazov /var/db/karamazov
+    # Root-owned and sticky: a service user can add files here, but not swap one of root's for a link.
+    install -d -m 1770 /var/run/karamazov /var/db/karamazov
     if pw usershow _karamazov >/dev/null 2>&1; then
-        chown _karamazov:_karamazov /var/run/karamazov
+        chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
+    fi
+    if [ -L "${pidfile}" ]; then
+        rm -f "${pidfile}"
     fi
 }
 

@@ -1,15 +1,23 @@
+#if !defined(__FreeBSD__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "dpi_engine.h"
 #include "flow_table.h"
 #include "packet_parse.h"
 #include "policy.h"
 #include "rst_inject.h"
 
+#include <arpa/inet.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
+#include <unistd.h>
 
 static int g_failures = 0;
 static int g_checks = 0;
@@ -941,6 +949,234 @@ static void test_rst_build_and_enforcer_json(void) {
                                    "evil", json, sizeof(json)) == -1);
 }
 
+/* A listener that behaves like the enforcer: accepts, reads one line, then hangs up. */
+static int listen_unix(const char *path) {
+    struct sockaddr_un addr;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    (void)unlink(path);
+    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0) {
+        return -1;
+    }
+    return fd;
+}
+
+static int read_one_and_hang_up(int listener, char *buf, size_t cap) {
+    int conn = accept(listener, NULL, NULL);
+    ssize_t n;
+
+    if (conn < 0) {
+        return -1;
+    }
+    n = read(conn, buf, cap - 1u);
+    close(conn);
+    buf[n > 0 ? n : 0] = '\0';
+    return n > 0 ? 0 : -1;
+}
+
+static void test_ipc_link_repairs_itself(void) {
+    char dir[] = "/tmp/kz-ipc-XXXXXX";
+    char path[64];
+    char got[64];
+    ipc_link_t link;
+    int srv;
+
+    CHECK(mkdtemp(dir) != NULL);
+    snprintf(path, sizeof(path), "%s/s.sock", dir);
+
+    /* Nobody listens yet: the line is lost, and the next attempt waits its turn. */
+    ipc_link_init(&link, -1, path);
+    CHECK(link.fd == -1);
+    CHECK(ipc_link_send(&link, "a\n", 1000u) == -1);
+    srv = listen_unix(path);
+    CHECK(srv >= 0);
+    CHECK(ipc_link_send(&link, "b\n", 1000u + KARAMAZOV_IPC_RETRY_MS - 1u) == -1);
+    CHECK(ipc_link_send(&link, "c\n", 1000u + KARAMAZOV_IPC_RETRY_MS) == 0);
+    CHECK(read_one_and_hang_up(srv, got, sizeof(got)) == 0 && strcmp(got, "c\n") == 0);
+
+    /* The receiver closed the idle connection: the next line still arrives. */
+    CHECK(ipc_link_send(&link, "d\n", 20000u) == 0);
+    CHECK(read_one_and_hang_up(srv, got, sizeof(got)) == 0 && strcmp(got, "d\n") == 0);
+
+    /* The receiver restarted. */
+    close(srv);
+    srv = listen_unix(path);
+    CHECK(srv >= 0);
+    CHECK(ipc_link_send(&link, "e\n", 40000u) == 0);
+    CHECK(read_one_and_hang_up(srv, got, sizeof(got)) == 0 && strcmp(got, "e\n") == 0);
+
+    /* A receiver that never reads must not block the caller. */
+    {
+        size_t lost = 0u;
+        for (int i = 0; i < 100000 && lost == 0u; i++) {
+            lost += ipc_link_send(&link, "ffffffffffffffffffffffffffffffff\n", 60000u) != 0 ? 1u : 0u;
+        }
+        CHECK(lost == 1u);
+        CHECK(link.fd >= 0);
+    }
+
+    ipc_link_close(&link);
+    CHECK(link.fd == -1);
+    close(srv);
+    unlink(path);
+    rmdir(dir);
+}
+
+static void set_addresses(parsed_packet_t *pkt, int family, const char *src, uint16_t sport,
+                          const char *dst, uint16_t dport) {
+    memset(pkt, 0, sizeof(*pkt));
+    pkt->ip_version = family == AF_INET ? 4u : 6u;
+    pkt->l4_proto = 6u;
+    pkt->src_port = sport;
+    pkt->dst_port = dport;
+    CHECK(inet_pton(family, src, pkt->src_ip) == 1);
+    CHECK(inet_pton(family, dst, pkt->dst_ip) == 1);
+}
+
+static void test_flow_actions(void) {
+    parsed_packet_t pkt;
+    flow_entry_t flow;
+
+    /* Ban the outside address, whichever way the packet goes. */
+    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u);
+    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
+    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
+    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
+    /* Devices with public IPv6 addresses: the server's side, never the device. */
+    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 443u);
+    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
+    set_addresses(&pkt, AF_INET6, "2001:db8:2::9", 443u, "2001:db8:1::5", 50000u);
+    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
+    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 51413u);
+    CHECK(policy_ban_address(&pkt) == NULL);
+    /* Local traffic and shared provider addresses are nobody to ban. */
+    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u);
+    CHECK(policy_ban_address(&pkt) == NULL);
+    set_addresses(&pkt, AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u);
+    CHECK(policy_ban_address(&pkt) == NULL);
+    set_addresses(&pkt, AF_INET6, "fd00::5", 50000u, "fe80::1", 443u);
+    CHECK(policy_ban_address(&pkt) == NULL);
+
+    /* One report per flow and action, then one a minute. */
+    memset(&flow, 0, sizeof(flow));
+    CHECK(policy_should_report(&flow, KARAMAZOV_ACT_ALLOW, 5u) == 0);
+    CHECK(policy_should_report(&flow, KARAMAZOV_ACT_ALERT, 10u) == 1);
+    CHECK(policy_should_report(&flow, KARAMAZOV_ACT_ALERT, 20u) == 0);
+    CHECK(policy_should_report(&flow, KARAMAZOV_ACT_BAN, 30u) == 1);
+    CHECK(policy_should_report(&flow, KARAMAZOV_ACT_BAN, 30u + KARAMAZOV_REPORT_AGAIN_MS - 1u) == 0);
+    CHECK(policy_should_report(&flow, KARAMAZOV_ACT_BAN, 30u + KARAMAZOV_REPORT_AGAIN_MS) == 1);
+
+    /* A reset is never answered with a reset: the capture also sees the ones we send. */
+    pkt.tcp_flags = 0x18u;
+    CHECK(policy_should_reset(&pkt, KARAMAZOV_ACT_DROP_RST) == 1);
+    CHECK(policy_should_reset(&pkt, KARAMAZOV_ACT_ALERT) == 0);
+    pkt.tcp_flags = 0x14u;
+    CHECK(policy_should_reset(&pkt, KARAMAZOV_ACT_DROP_RST) == 0);
+    CHECK(policy_should_reset(&pkt, KARAMAZOV_ACT_BAN) == 0);
+
+    /* Skip the bulk of an identified encrypted flow, but not one that must be cut. */
+    memset(&flow, 0, sizeof(flow));
+    flow.master_proto = 91u;
+    flow.detection_done = 1u;
+    flow.packets = KARAMAZOV_INSPECT_PACKETS;
+    CHECK(policy_needs_inspection(&flow) == 1);
+    flow.packets++;
+    CHECK(policy_needs_inspection(&flow) == 0);
+    flow.action = (uint8_t)KARAMAZOV_ACT_DROP_RST;
+    CHECK(policy_needs_inspection(&flow) == 1);
+    flow.action = 0u;
+    flow.master_proto = 7u; /* HTTP can name another host in every request */
+    CHECK(policy_needs_inspection(&flow) == 1);
+}
+
+static void test_packet_parse_fragments(void) {
+    uint8_t v4[14u + 20u + 24u];
+    uint8_t v6[14u + 40u + 8u + 24u];
+    parsed_packet_t out;
+
+    memset(v4, 0, sizeof(v4));
+    v4[12] = 0x08u;
+    v4[14] = 0x45u;
+    v4[17] = 44u;
+    v4[23] = 6u;
+    v4[14u + 20u + 12u] = 0x50u;
+    v4[20] = 0x20u; /* first fragment: more to come */
+    CHECK(parse_l2_l3_l4(v4, sizeof(v4), &out) == 0);
+    v4[21] = 1u;    /* a later one: its data is not a TCP header */
+    CHECK(parse_l2_l3_l4(v4, sizeof(v4), &out) == -1);
+
+    memset(v6, 0, sizeof(v6));
+    v6[12] = 0x86u;
+    v6[13] = 0xDDu;
+    v6[14] = 0x60u;
+    v6[19] = 32u;
+    v6[20] = 44u;
+    v6[54] = 6u;
+    v6[57] = 1u; /* offset 0, more fragments */
+    v6[14u + 40u + 8u + 12u] = 0x50u;
+    CHECK(parse_l2_l3_l4(v6, sizeof(v6), &out) == 0);
+    v6[57] = 8u;
+    CHECK(parse_l2_l3_l4(v6, sizeof(v6), &out) == -1);
+}
+
+/* Random and mutated frames through the whole chain; the sanitizers catch any bad access. */
+static void test_random_frames_through_the_chain(void) {
+    static const uint8_t hello[] = {
+        0x16, 0x03, 0x01, 0x00, 0x43, 0x01, 0x00, 0x00, 0x3F, 0x03, 0x03 };
+    uint32_t x = 2463534242u;
+    flow_table_t *ft = flow_table_create(64u);
+    dpi_engine_t *eng = dpi_engine_create();
+    size_t parsed = 0u;
+
+    CHECK(ft != NULL && eng != NULL);
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+    for (int round = 0; round < 60000; round++) {
+        size_t len = 14u + (size_t)(round % 180);
+        uint8_t *frame = malloc(len); /* exact size, so one byte too far is seen */
+        parsed_packet_t pkt;
+
+        CHECK(frame != NULL);
+        for (size_t i = 0u; i < len; i++) {
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            frame[i] = (uint8_t)x;
+        }
+        if (round % 4 != 0 && len >= 54u) { /* mostly plausible IPv4 TCP or UDP */
+            uint16_t total = (uint16_t)(len - 14u);
+            frame[12] = 0x08u; frame[13] = 0x00u;
+            frame[14] = 0x45u;
+            frame[16] = (uint8_t)(total >> 8); frame[17] = (uint8_t)total;
+            frame[20] = 0u; frame[21] = 0u;
+            frame[23] = (round % 2) != 0 ? 6u : 17u;
+            if ((round % 2) != 0) {
+                frame[46] = 0x50u;
+                if (len >= 54u + sizeof(hello)) {
+                    memcpy(frame + 54u, hello, sizeof(hello));
+                    frame[54u + (x % sizeof(hello))] ^= (uint8_t)(x >> 8);
+                }
+            } else {
+                uint16_t ulen = (uint16_t)(total - 20u);
+                frame[37] = 53u; frame[36] = 0u;
+                frame[38] = (uint8_t)(ulen >> 8); frame[39] = (uint8_t)ulen;
+            }
+        }
+        if (parse_l2_l3_l4(frame, (uint32_t)len, &pkt) == 0) {
+            dpi_result_t res;
+            flow_entry_t *flow = flow_table_get_or_insert(ft, &pkt.key, (uint64_t)round, NULL);
+            parsed++;
+            CHECK(flow != NULL);
+            (void)dpi_engine_inspect(eng, flow, &pkt, frame, (uint64_t)round, &res);
+            (void)policy_ban_address(&pkt);
+        }
+        free(frame);
+    }
+    CHECK(parsed > 10000u);
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+}
+
 int main(void) {
     test_flow_table_capacity_and_lru_eviction();
     test_flow_table_lru_refresh();
@@ -953,6 +1189,10 @@ int main(void) {
     test_dpi_engine_inspect();
     test_policy_load_and_match();
     test_rst_build_and_enforcer_json();
+    test_ipc_link_repairs_itself();
+    test_flow_actions();
+    test_packet_parse_fragments();
+    test_random_frames_through_the_chain();
     run_flow_table_benchmark();
 
     printf("Summary: %d checks, %d failures\n", g_checks, g_failures);

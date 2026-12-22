@@ -84,6 +84,11 @@ static int parse_ipv4(const uint8_t *frame,
         return -1;
     }
 
+    /* Only the first fragment carries the TCP or UDP header; later ones are plain data. */
+    if ((read_be16(frame + offset + 6u) & 0x1FFFu) != 0u) {
+        return -1;
+    }
+
     out->ip_version = 4u;
     out->l3_len = total_len;
     memcpy(out->src_ip, frame + offset + 12u, 4u);
@@ -143,6 +148,9 @@ static int parse_ipv6(const uint8_t *frame,
         if (next_hdr == PROTO_FRAGMENT) {
             if (cursor + IPV6_FRAG_HDR_LEN > l3_end) {
                 return -1;
+            }
+            if ((read_be16(frame + cursor + 2u) & 0xFFF8u) != 0u) {
+                return -1; /* not the first fragment */
             }
             next_hdr = frame[cursor];
             cursor += IPV6_FRAG_HDR_LEN;

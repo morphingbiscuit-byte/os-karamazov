@@ -25,7 +25,15 @@ start_precmd="karamazov_enforcer_prestart"
 
 karamazov_enforcer_prestart()
 {
-    install -d -m 0750 /var/run/karamazov /var/db/karamazov /usr/local/etc/karamazov
+    # Root-owned and sticky: a service user can add files here, but not swap one of root's for a link.
+    install -d -m 1770 /var/run/karamazov /var/db/karamazov
+    if pw usershow _karamazov >/dev/null 2>&1; then
+        chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
+    fi
+    if [ -L "${pidfile}" ]; then
+        rm -f "${pidfile}"
+    fi
+    install -d -m 0750 /usr/local/etc/karamazov
 }
 
 run_rc_command "$1"

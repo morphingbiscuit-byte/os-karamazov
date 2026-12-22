@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -74,15 +76,16 @@ def _read_cache(path: Path, generation: list[int]) -> dict[str, Any] | None:
 
 
 def _write_cache(path: Path, generation: list[int], counts: dict[str, Any]) -> None:
-    tmp = path.with_name(path.name + ".tmp")
+    # Runs as root in a folder that a service user can write to: never follow a planted link.
+    tmp = ""
     try:
-        tmp.write_text(json.dumps({"generation": generation, "counts": counts}), encoding="utf-8")
-        tmp.replace(path)
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump({"generation": generation, "counts": counts}, fh)
+        os.replace(tmp, path)
     except OSError:
-        try:
-            tmp.unlink()
-        except OSError:
-            pass
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
 
 
 def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
@@ -375,7 +378,7 @@ def feed_catalog(records: dict[str, Any], manifest_path: Path = FEEDS_MANIFEST_P
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         feeds = manifest.get("feeds", []) if isinstance(manifest, dict) else []
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         feeds = []
     out: list[dict[str, Any]] = []
     for feed in feeds:
@@ -404,7 +407,7 @@ def query_feeds(feeds_dir: Path) -> dict[str, Any]:
         try:
             loaded = json.loads(meta_path.read_text(encoding="utf-8"))
             data = loaded if isinstance(loaded, dict) else {}
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
             return {"ok": False, "error": str(exc), "catalog": feed_catalog({})}
     base = {"active_feed_count": 0, "suricata_rule_count": 0, "feeds": {}}
     merged = {"ok": True, **base, **data}

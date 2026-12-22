@@ -54,6 +54,27 @@ policy_action_t policy_match(const policy_set_t *ps,
                              const dpi_result_t *res,
                              int *matched_rule_id);
 
+/* A matched flow is reported at once, when its action changes, and then once per interval. */
+#define KARAMAZOV_REPORT_AGAIN_MS 60000ULL
+/* Encrypted flows show nothing new after the handshake. */
+#define KARAMAZOV_INSPECT_PACKETS 64ULL
+
+/* 1 if this result should be reported now; records that it was. */
+int policy_should_report(flow_entry_t *flow, policy_action_t act, uint64_t now_ms);
+
+/* 0 once an encrypted flow is identified and needs no reset or ban, so its packets can be skipped. */
+int policy_needs_inspection(const flow_entry_t *flow);
+
+/* 1 if a reset should be sent for this packet. Never for a reset: the capture sees our own. */
+int policy_should_reset(const parsed_packet_t *pkt, policy_action_t act);
+
+/*
+ * The address a ban rule is about: the one outside address of the packet, or the server's side
+ * when both are public. Returns 16 bytes inside *pkt, or NULL when there is no clear answer
+ * (both addresses are local, or neither side looks like the server).
+ */
+const uint8_t *policy_ban_address(const parsed_packet_t *pkt);
+
 /* Return lowercase string representation of a policy_action_t. */
 const char *policy_action_name(policy_action_t act);
 

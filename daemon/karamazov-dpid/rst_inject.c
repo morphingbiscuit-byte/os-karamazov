@@ -192,7 +192,25 @@ int enforcer_format_ban_json(const char *ip_str,
     return 0;
 }
 
-int enforcer_connect_unix(const char *sock_path) {
+#if KARAMAZOV_HAVE_UNIX_SOCK
+/* Inside the FreeBSD sandbox only connectat() on an already open directory is allowed. */
+static int unix_connect(int dir_fd, int fd, struct sockaddr_un *addr) {
+#ifdef __FreeBSD__
+    if (dir_fd >= 0) {
+        const char *slash = strrchr(addr->sun_path, '/');
+        if (slash != NULL) {
+            memmove(addr->sun_path, slash + 1, strlen(slash + 1) + 1u);
+        }
+        return connectat(dir_fd, fd, (struct sockaddr *)addr, sizeof(*addr));
+    }
+#else
+    (void)dir_fd;
+#endif
+    return connect(fd, (struct sockaddr *)addr, sizeof(*addr));
+}
+#endif
+
+static int ipc_connect(int dir_fd, const char *sock_path) {
 #if KARAMAZOV_HAVE_UNIX_SOCK
     int fd;
     int flags;
@@ -221,22 +239,65 @@ int enforcer_connect_unix(const char *sock_path) {
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, sock_path, path_len + 1u);
 
-    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(fd);
-        return -1;
-    }
-
+    /* Non-blocking first, so a busy receiver can never stop packet capture. */
     flags = fcntl(fd, F_GETFL, 0);
-    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0 ||
+        unix_connect(dir_fd, fd, &addr) != 0) {
         close(fd);
         return -1;
     }
 
     return fd;
 #else
+    (void)dir_fd;
     (void)sock_path;
     return -1;
 #endif
+}
+
+void ipc_link_init(ipc_link_t *link, int dir_fd, const char *sock_path) {
+    if (link == NULL) {
+        return;
+    }
+    link->dir_fd = dir_fd;
+    link->path = sock_path;
+    link->retry_at_ms = 0u;
+    link->fd = ipc_connect(-1, sock_path); /* called before the sandbox closes */
+}
+
+void ipc_link_close(ipc_link_t *link) {
+#if KARAMAZOV_HAVE_UNIX_SOCK
+    if (link != NULL && link->fd >= 0) {
+        close(link->fd);
+        link->fd = -1;
+    }
+#else
+    (void)link;
+#endif
+}
+
+int ipc_link_send(ipc_link_t *link, const char *json_line, uint64_t now_ms) {
+    if (link == NULL || json_line == NULL) {
+        return -1;
+    }
+    if (link->fd >= 0) {
+        int rc = enforcer_send_line(link->fd, json_line);
+        if (rc >= 0) {
+            return rc == 0 ? 0 : -1; /* busy: drop this line, keep the connection */
+        }
+    }
+    /* The receiver closed an idle connection, restarted, or was not there yet. */
+    ipc_link_close(link);
+    if (now_ms < link->retry_at_ms) {
+        return -1;
+    }
+    link->fd = ipc_connect(link->dir_fd, link->path);
+    if (link->fd >= 0 && enforcer_send_line(link->fd, json_line) == 0) {
+        return 0;
+    }
+    ipc_link_close(link);
+    link->retry_at_ms = now_ms + KARAMAZOV_IPC_RETRY_MS;
+    return -1;
 }
 
 int enforcer_send_line(int fd, const char *json_line) {
@@ -260,7 +321,7 @@ int enforcer_send_line(int fd, const char *json_line) {
             if (errno == EINTR) {
                 continue;
             }
-            return -1;
+            return (sent == 0u && (errno == EAGAIN || errno == EWOULDBLOCK)) ? 1 : -1;
         }
         if (n == 0) {
             return -1;

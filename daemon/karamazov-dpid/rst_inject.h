@@ -37,15 +37,31 @@ int enforcer_format_ban_json(const char *ip_str,
                              char *buf,
                              size_t buf_cap);
 
+/* How long to wait after a failed connection attempt before the next one. */
+#define KARAMAZOV_IPC_RETRY_MS 5000ULL
+
 /*
- * Open and connect a non-blocking AF_UNIX SOCK_STREAM client socket to sock_path.
- * Returns fd >= 0 on success, or -1 on error.
+ * A connection to one of the other Karamazov services that repairs itself. The receivers close
+ * idle connections and can restart at any time, so a single connection made at start is not enough.
  */
-int enforcer_connect_unix(const char *sock_path);
+typedef struct ipc_link {
+    int fd;
+    int dir_fd;        /* directory that holds the socket; used to reconnect inside the sandbox */
+    const char *path;  /* must outlive the link */
+    uint64_t retry_at_ms;
+} ipc_link_t;
+
+/* Connect now if possible; a missing receiver is retried when there is something to send. */
+void ipc_link_init(ipc_link_t *link, int dir_fd, const char *sock_path);
+void ipc_link_close(ipc_link_t *link);
+
+/* Send one JSON line, reconnecting once if needed. Never blocks. Returns 0 on success, -1 if it was lost. */
+int ipc_link_send(ipc_link_t *link, const char *json_line, uint64_t now_ms);
 
 /*
  * Write a complete JSON line to a connected Unix socket fd.
- * Returns 0 on success, -1 on error or partial/blocked write.
+ * Returns 0 on success, 1 when the receiver is busy and nothing was written, -1 on any other
+ * error (including a line that was only partly written).
  */
 int enforcer_send_line(int fd, const char *json_line);
 

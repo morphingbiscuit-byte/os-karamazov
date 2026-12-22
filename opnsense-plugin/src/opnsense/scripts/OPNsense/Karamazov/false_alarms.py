@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
+import tempfile
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -108,11 +110,16 @@ def _load_state(model_dir: Path) -> dict[str, Any]:
 
 def _save_state(model_dir: Path, state: dict[str, Any]) -> None:
     path = model_dir / STATE_FILE
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = ""
     try:
-        tmp.write_text(json.dumps(state), encoding="utf-8")
-        tmp.replace(path)
+        # Runs as root in a folder that a service user can write to: never follow a planted link.
+        fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, path)
     except OSError as exc:
+        if tmp:
+            Path(tmp).unlink(missing_ok=True)
         LOGGER.error("Could not record the automatic rollback: %s", exc)
 
 

@@ -26,6 +26,7 @@ try:
         ScanVerdict,
         build_scanner_from_config,
         default_enforcer_sender,
+        enforcing,
         load_avd_config,
     )
 except ImportError:  # pragma: no cover
@@ -36,6 +37,7 @@ except ImportError:  # pragma: no cover
         ScanVerdict,
         build_scanner_from_config,
         default_enforcer_sender,
+        enforcing,
         load_avd_config,
     )
 
@@ -337,8 +339,11 @@ def _extract_filename_and_mime(req_hdr: bytes, res_hdr: bytes) -> tuple[str, str
         first_line = req_hdr.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
         parts = first_line.split()
         if len(parts) >= 2:
-            parsed_url = urllib.parse.urlsplit(parts[1])
-            path_part = urllib.parse.unquote(parsed_url.path or "")
+            try:
+                url_path = urllib.parse.urlsplit(parts[1]).path
+            except ValueError:  # for example an unclosed "[" in the host
+                url_path = parts[1].split("?", 1)[0]
+            path_part = urllib.parse.unquote(url_path or "")
             leaf = path_part.rstrip("/").rsplit("/", 1)[-1]
             if leaf:
                 filename = leaf
@@ -536,6 +541,7 @@ class KaramazovICAPServer:
         quarantine: QuarantineVault | None = None,
         enforcer_sender: Callable[[dict[str, Any]], Any] | None = None,
         cdr_lite_block: bool = False,
+        block: bool = True,
         preview_size: int = DEFAULT_PREVIEW_SIZE,
         max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
         max_workers: int = DEFAULT_MAX_WORKERS,
@@ -553,6 +559,8 @@ class KaramazovICAPServer:
         self.quarantine = quarantine
         self.enforcer_sender = enforcer_sender
         self.cdr_lite_block = bool(cdr_lite_block)
+        # False in Monitor mode: scan, quarantine and log, but let everything through.
+        self.block = bool(block)
         self.preview_size = int(preview_size)
         # AV invariant: never buffer more than 25 MiB per request, whatever avd.json says.
         self.max_body_bytes = max(1, min(DEFAULT_MAX_BODY_BYTES, int(max_body_bytes)))
@@ -742,21 +750,29 @@ class KaramazovICAPServer:
         tokens = {tok.strip() for tok in raw_allow.split(",") if tok.strip()}
         return "204" in tokens
 
-    def _handle_reqmod(self, msg: _ICAPMessage) -> bytes:
-        rule_hit = detect_reqmod_exploit(msg.req_hdr, msg.body)
-        if rule_hit is not None:
-            client_ip = msg.headers.get("x-client-ip", "")
-            self._notify_kill_state(client_ip)
-            filename, _ = _extract_filename_and_mime(msg.req_hdr, b"")
-            return _build_403_icap_response(
-                filename=filename or msg.uri,
-                signature=rule_hit,
-                reason=f"Blocked by Karamazov REQMOD ({rule_hit})",
-            )
-
+    def _pass(self, msg: _ICAPMessage, kind: str, header: bytes) -> bytes:
+        """Let the message through unchanged."""
         if self._allow_204(msg):
             return _build_204_response()
-        return _build_echo_200_response("req-hdr", msg.req_hdr, msg.body_kind, msg.body)
+        return _build_echo_200_response(kind, header, msg.body_kind, msg.body)
+
+    def _refuse(self, msg: _ICAPMessage, kind: str, header: bytes, filename: str, signature: str, reason: str) -> bytes:
+        """Answer with the block page and cut the client's connections; in Monitor mode only log it."""
+        client_ip = _normalize_valid_ip(msg.headers.get("x-client-ip", "")) or ""
+        if not self.block:
+            LOGGER.warning("Monitor mode, would have blocked for %s: %r (%s)", client_ip or "unknown", filename[:200], signature)
+            return self._pass(msg, kind, header)
+        if client_ip:
+            self._notify_kill_state(client_ip)
+        return _build_403_icap_response(filename=filename, signature=signature, reason=reason)
+
+    def _handle_reqmod(self, msg: _ICAPMessage) -> bytes:
+        rule_hit = detect_reqmod_exploit(msg.req_hdr, msg.body)
+        if rule_hit is None:
+            return self._pass(msg, "req-hdr", msg.req_hdr)
+        filename, _ = _extract_filename_and_mime(msg.req_hdr, b"")
+        return self._refuse(msg, "req-hdr", msg.req_hdr, filename or msg.uri, rule_hit,
+                            f"Blocked by Karamazov REQMOD ({rule_hit})")
 
     def _handle_respmod(self, msg: _ICAPMessage) -> bytes:
         filename, declared_mime = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
@@ -765,44 +781,27 @@ class KaramazovICAPServer:
             filename=filename,
             declared_mime=declared_mime,
         )
+        if verdict.malicious:
+            if self.quarantine is not None:
+                try:
+                    self.quarantine.quarantine_bytes(
+                        msg.body,
+                        filename=filename,
+                        reason=verdict.signature,
+                        stage=verdict.stage,
+                        score=verdict.score,
+                        src_ip=_normalize_valid_ip(msg.headers.get("x-client-ip", "")) or "",
+                    )
+                except (OSError, ValueError) as exc:
+                    LOGGER.error("Quarantine write failed (verdict still applies): %s", exc)
+            return self._refuse(msg, "res-hdr", msg.res_hdr, filename, verdict.signature,
+                                f"Malware detected at stage {verdict.stage}")
 
-        cdr_reason = _cdr_lite_reason(verdict) if (self.cdr_lite_block and not verdict.malicious) else None
-        if verdict.malicious or cdr_reason is not None:
-            valid_client_ip = _normalize_valid_ip(msg.headers.get("x-client-ip", "")) or ""
-
-            if verdict.malicious:
-                if self.quarantine is not None:
-                    try:
-                        self.quarantine.quarantine_bytes(
-                            msg.body,
-                            filename=filename,
-                            reason=verdict.signature,
-                            stage=verdict.stage,
-                            score=verdict.score,
-                            src_ip=valid_client_ip,
-                        )
-                    except OSError as exc:
-                        LOGGER.error("Quarantine write failed (still blocking): %s", exc)
-                if valid_client_ip:
-                    self._notify_kill_state(valid_client_ip)
-                return _build_403_icap_response(
-                    filename=filename,
-                    signature=verdict.signature,
-                    reason=f"Malware detected at stage {verdict.stage}",
-                )
-
-            if valid_client_ip:
-                self._notify_kill_state(valid_client_ip)
-            assert cdr_reason is not None
-            return _build_403_icap_response(
-                filename=filename,
-                signature=f"CDRLite.{cdr_reason}",
-                reason=f"Blocked by CDR-Lite policy ({cdr_reason})",
-            )
-
-        if self._allow_204(msg):
-            return _build_204_response()
-        return _build_echo_200_response("res-hdr", msg.res_hdr, msg.body_kind, msg.body)
+        cdr_reason = _cdr_lite_reason(verdict) if self.cdr_lite_block else None
+        if cdr_reason is not None:
+            return self._refuse(msg, "res-hdr", msg.res_hdr, filename, f"CDRLite.{cdr_reason}",
+                                f"Blocked by CDR-Lite policy ({cdr_reason})")
+        return self._pass(msg, "res-hdr", msg.res_hdr)
 
     def _handle_client(self, conn: socket.socket) -> None:
         try:
@@ -860,8 +859,22 @@ class KaramazovICAPServer:
                             "\r\n"
                         ).encode("ascii")
                     )
-        except (OSError, TimeoutError):
+        except OSError:
             pass
+        except Exception:  # noqa: BLE001 - tell the proxy instead of hanging up, and keep the reason
+            LOGGER.exception("A web proxy request could not be scanned")
+            try:
+                conn.settimeout(self.idle_timeout)
+                conn.sendall(
+                    (
+                        "ICAP/1.0 500 Server Error\r\n"
+                        f"ISTag: {ISTAG_VALUE}\r\n"
+                        "Encapsulated: null-body=0\r\n"
+                        "\r\n"
+                    ).encode("ascii")
+                )
+            except OSError:
+                pass
         finally:
             with self._conns_lock:
                 self._active_conns.discard(conn)
@@ -960,7 +973,8 @@ def main(argv: list[str] | None = None) -> int:
         port=port,
         scanner=scanner,
         quarantine=quarantine,
-        enforcer_sender=default_enforcer_sender,
+        enforcer_sender=default_enforcer_sender if enforcing(cfg) else None,
+        block=enforcing(cfg),
         cdr_lite_block=bool(cfg.get("cdr_lite_enabled", True)),
         preview_size=int(cfg.get("icap_preview_size", DEFAULT_PREVIEW_SIZE)),
         max_body_bytes=int(cfg.get("max_scan_bytes", DEFAULT_MAX_BODY_BYTES)),

@@ -20,17 +20,26 @@ log() {
 }
 
 prepare_dirs() {
+	local m
 	mkdir -p /var/run/karamazov /var/db/karamazov/feeds /var/db/karamazov/custom \
 		/var/db/karamazov/staging /var/db/karamazov/enforcer "$RUN_ETC" "$STATE/models"
 	# Models and the learning sample live on flash; findings and feeds live in RAM.
-	[ -f "$STATE/models/factory-default.karamazovml" ] || \
-		cp /usr/share/karamazov/factory-default.karamazovml "$STATE/models/"
-	[ -f "$STATE/models/active.karamazovml" ] || \
-		cp "$STATE/models/factory-default.karamazovml" "$STATE/models/active.karamazovml"
+	for m in factory-default active; do
+		m="$STATE/models/$m.karamazovml"
+		[ -f "$m" ] && [ ! -L "$m" ] && continue
+		rm -f "$m"
+		cp /usr/share/karamazov/factory-default.karamazovml "$m"
+	done
 	# Bans are written often, so they are kept in RAM and copied to flash hourly and at stop.
 	[ -f "$RUNTIME_BANS" ] || { [ -f "$STATE/bans.json" ] && cp "$STATE/bans.json" "$RUNTIME_BANS"; }
-	chown -R "$SVC_USER:$SVC_USER" /var/run/karamazov /var/db/karamazov "$STATE/models" "$RUN_ETC"
-	chmod 0750 /var/run/karamazov "$RUN_ETC"
+	# Root writes in these folders too. They belong to root and are sticky, so the service user can
+	# add its own files but cannot swap one of root's for a link. Settings are read-only for it.
+	chown -h "root:$SVC_USER" /var/run/karamazov /var/db/karamazov "$STATE/models"
+	chmod 1770 /var/run/karamazov /var/db/karamazov "$STATE/models"
+	chown -hR "root:$SVC_USER" "$RUN_ETC" /var/db/karamazov/feeds /var/db/karamazov/custom \
+		/var/db/karamazov/staging /var/db/karamazov/enforcer
+	chmod 0750 "$RUN_ETC" /var/db/karamazov/feeds /var/db/karamazov/custom \
+		/var/db/karamazov/staging /var/db/karamazov/enforcer
 }
 
 save_state() {
@@ -40,22 +49,23 @@ save_state() {
 }
 
 update_cron() {
-	local hours="$1" want=""
+	local hours="$1" want="" tmp
+	tmp="$(mktemp /tmp/karamazov.cron.XXXXXX)" || return 1
 	[ -n "$hours" ] && want=1
 	touch /etc/crontabs/root
-	grep -v "$CRON_TAG" /etc/crontabs/root > /tmp/karamazov.cron.$$
+	grep -v "$CRON_TAG" /etc/crontabs/root > "$tmp"
 	if [ -n "$want" ]; then
-		cat >> /tmp/karamazov.cron.$$ <<-EOF
+		cat >> "$tmp" <<-EOF
 		11 */$hours * * * /usr/sbin/karamazov update-feeds >/dev/null 2>&1 $CRON_TAG
 		17 3 * * * /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
 		41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
 		EOF
 	fi
-	if ! cmp -s /tmp/karamazov.cron.$$ /etc/crontabs/root; then
-		cat /tmp/karamazov.cron.$$ > /etc/crontabs/root
+	if ! cmp -s "$tmp" /etc/crontabs/root; then
+		cat "$tmp" > /etc/crontabs/root
 		/etc/init.d/cron reload 2>/dev/null
 	fi
-	rm -f /tmp/karamazov.cron.$$
+	rm -f "$tmp"
 }
 
 # dnsmasq block list: written by the feed updater; applied (or removed) here when settings change.

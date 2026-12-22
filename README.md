@@ -96,7 +96,7 @@ Every finding says what happened, how often, and why it was or was not blocked (
   <sub><b>Fig. 5.</b> Length of an automatic ban with the default settings, for an address that returns within 30 days of its last ban.</sub>
 </p>
 
-- It installs switched off, and the first mode is Monitor, which blocks nothing. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
+- It installs switched off, and the first mode is Monitor, which blocks nothing. That includes the file scanner and the web proxy filter, which only record what they would have refused. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
 - The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
 - Addresses your network has used for more than a day are not blocked automatically, and neither is anything during the first 24 hours of learning.
 - Private addresses are not banned automatically unless you turn on internal isolation.
@@ -115,10 +115,11 @@ These figures compare versions. They do not predict what you will see on your ne
 
 | Test | Result |
 | --- | --- |
-| Simulated attacks, on our own simulated traffic with random seeds not used for tuning | 52 of 52 reported |
-| Slower and quieter versions of the same simulated attacks | 46 of 52 reported |
-| Notices on an ordinary simulated day | About 1.2 |
-| First day after a simulated change of internet provider | About 3 notices |
+| Simulated attacks on a home network of about 20 devices, random seeds not used for tuning | 52 of 52 reported |
+| Slower and quieter versions of the same simulated attacks | 45 of 52 reported |
+| Notices on an ordinary simulated day at home | About 2 |
+| The same on a simulated company network of 200 devices | 48 of 48 attacks reported, 2 to 5 notices on an ordinary day |
+| First day after a simulated change of internet provider | About 3 notices at home, 8 to 9 in the company of 200 |
 | Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours. Nothing qualified for a block. About 140 notices on the second day. |
 
 The recording is noisy because it covers a whole public address range with peer-to-peer programs and scans. The [release notes](docs/migration/RELEASE_NOTES.md) list all figures, and [`tests/bench_rules_and_model.py`](tests/bench_rules_and_model.py) repeats the simulated ones.
@@ -243,6 +244,8 @@ You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at lea
 3. To include DNS lookups in the checks, tick DNS questions on the What to watch tab and turn on Log queries under Network > DHCP and DNS.
 4. Watch the Overview page for a few days. When the findings look right, switch to Enforce, either for everything or only for a zone (a guest network, say).
 
+The router's memory decides how many devices are learned: 64 below 512 MB, up to 1,024 with 4 GB. Overview says when your network has more, and Settings > Most devices to learn changes the limit.
+
 <details>
 <summary><b>Command line</b></summary>
 
@@ -329,7 +332,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-1.5.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-1.5.1.tar.gz   # on the firewall
 ```
 
 | Option | Effect |
@@ -360,6 +363,7 @@ On Linux, `make test` runs the full test suite without building anything.
 | [Architecture](docs/ARCHITECTURE.md) | How the parts fit together, memory use and file layout |
 | [Security model](docs/SECURITY-MODEL.md) | Trust boundaries, rule order, DNS blocking, ban persistence and feed handling |
 | [Operations runbook](docs/OPERATIONS-RUNBOOK.md) | Moving from Monitor to Enforce, feeds, rollback and troubleshooting |
+| [Security audit](docs/SECURITY-AUDIT-1.5.1.md) | Findings, fixes and known limits of the audit for 1.5.1 |
 | [Web UI guide](docs/UI-GUIDE.md) | Every page under Services > Karamazov NGFW, and the LuCI pages |
 | [Development](docs/DEVELOPMENT.md) | Repository layout, tests and coding rules |
 

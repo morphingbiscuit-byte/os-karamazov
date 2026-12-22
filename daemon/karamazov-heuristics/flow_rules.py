@@ -32,8 +32,13 @@ SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
 SESSION_WINDOW, SESSION_MIN_AGE, SESSION_MAX_RATE = 3 * 3600.0, 5400.0, 2000.0
 CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
+# In an office someone sends a large file to a new address every hour. A single transfer is only worth a
+# word when it is larger than what happens here about once a day.
+# At home it is rare, so there the fixed limit stays.
+ONE_TRANSFER_MAX, TRANSFER_MEMORY, TRANSFER_MIN_DEVICES = 1e9, 7 * DAY, 50
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
+BEACON_MIN, BEACON_SHARE = 5, 0.03
 
 
 class Capped(OrderedDict):
@@ -52,7 +57,7 @@ class Capped(OrderedDict):
 
 
 class _Device:
-    __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered")
+    __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good")
 
     def __init__(self, t: float, max_known: int) -> None:
         self.born = t
@@ -65,6 +70,7 @@ class _Device:
         self.admin: OrderedDict = OrderedDict()  # new (destination, port) on remote-administration ports
         self.sessions: Capped = Capped(32)       # (destination, port) -> recent (time, duration, bytes)
         self.silent: Capped = Capped(64)         # (destination, port) that never answers -> [since, last, tries]
+        self.good: Capped = Capped(64)           # port -> [time, answered connections to outside, fading]
         self.novel, self.answered = 0.0, 0       # share of its connections that go to unusual addresses
 
 
@@ -121,7 +127,10 @@ class FlowRules:
         self.devices: Capped = Capped(max_devices)
         self.network: Capped = Capped(8192)      # (destination, port) -> first seen by any device
         self.net_ports: Capped = Capped(1024)    # port -> first seen with an answer from outside
+        self.crossed: Capped = Capped(512)       # (zone, other zone, administration port) -> first use
+        self.transfers: Capped = Capped(256)     # (device, day) -> its largest single upload to a new address
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
+        self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
 
     def _hash(self, text: str) -> str:
@@ -150,7 +159,7 @@ class FlowRules:
             self.t += min(step, MAX_CLOCK_STEP)
         if step < -MAX_CLOCK_STEP:  # clock set back: old time stamps would never leave the windows
             for d in self.devices.values():
-                for table in (d.ports, d.hosts, d.flows, d.sent, d.dns, d.admin, d.sessions, d.silent):
+                for table in (d.good, d.ports, d.hosts, d.flows, d.sent, d.dns, d.admin, d.sessions, d.silent):
                     table.clear()
             self.outside.clear()
             self.last = ts
@@ -233,17 +242,25 @@ class FlowRules:
         shared = self.network.get(key[0])
         common = shared is not None and t - shared >= DAY
         if not failed and not inside:
+            dev.good.put(port, [ts, self._good(dev, port, ts) + 1])
             dev.answered += 1
             dev.novel += 0.02 * ((not common) - dev.novel)
         if t - first >= DAY:
             return []
         out: list[dict[str, Any]] = []
+        here, there = f.get("vlan_zone") or self.zone_of(src), f.get("dst_vlan_zone") or self.zone_of(dst)
+        crosses = inside and port in SENSITIVE_PORTS and self._crosses(here, there, port, bool(failed))
         if not failed and not inside:
             self.network.put(key[0], t if shared is None else shared)
             if port:
                 usual = self.net_ports.get(port)
                 self.net_ports.put(port, t if usual is None else usual)
         say = lambda *a, **kw: out.append(self._found(*a, f=f, **kw))  # noqa: E731
+
+        if crosses:
+            say("lateral_recon", "T1021", 86, "zone_crossing", summary=f"This device reached for port {port} in "
+                f"{there}, which nothing in {here or 'its network'} has used there before",
+                evidence={"zones": f"{here}->{there}"})
 
         # Peer-to-peer programs, calls and games try many high UDP ports of many addresses as a matter of course.
         chatter = f["proto"] == "UDP" and port >= 1024 and not inside
@@ -260,7 +277,7 @@ class FlowRules:
             if failed or inside:
                 n = _distinct(hosts, key[0], ts, SCAN_HOST_WINDOW if failed else 60.0,
                               max(64, self.failed_hosts))
-                if n >= self.failed_hosts:
+                if n >= self.failed_hosts and (inside or n > self._good(dev, port, ts)):
                     say("lateral_recon", "T1046", 82, "host_sweep", summary=f"This device tried port {port} on {n} "
                         "addresses, nearly all without an answer", evidence={"unique_hosts": n}, about=str(port))
 
@@ -314,9 +331,11 @@ class FlowRules:
         if total_up > self.exfil_ratio * total_down and (
                 total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
             ratio = total_up / max(1.0, total_down)
-            say("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", summary=f"This device sent "
-                f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
-                evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)
+            usual = self._usual_transfer(self._id(src), total_up) if len(sent) < 3 else 0.0
+            if total_up > usual:
+                say("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", summary=f"This device sent "
+                    f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
+                    evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)
         if port and t - self.net_ports.get(port, t) < DAY:
             open_for = dev.sessions.get(key) or deque(maxlen=32)
             dev.sessions.put(key, open_for)
@@ -330,10 +349,48 @@ class FlowRules:
                         "minutes_connected": round(total / 60), "connections": len(open_for)})
         return out
 
+    def _crosses(self, here: str, there: str, port: int, failed: bool) -> bool:
+        """Whether this is the first use of an administration port from one zone to another."""
+        if not there or here == there:
+            return False
+        use = (here, there, port)
+        seen = self.crossed.get(use)
+        if not failed:  # an attempt that nobody answers does not make it ordinary
+            self.crossed.put(use, self.t if seen is None else seen)
+        return seen is None
+
+    @staticmethod
+    def _good(dev: _Device, port: int, ts: float) -> float:
+        """Answered connections to outside addresses on this port lately; a busy browser has failures too."""
+        since, count = dev.good.get(port, (ts, 0.0))
+        return count * 0.5 ** (max(0.0, ts - since) / SCAN_HOST_WINDOW)
+
+    def _usual_transfer(self, device: str, size: float) -> float:
+        """The size that single uploads to new addresses pass about once a day on this network."""
+        key = (device, int(self.t // DAY))  # one entry per device and day, so no device can raise it alone
+        self.transfers.put(key, max(size, self.transfers.get(key, 0.0)))
+        first = int(max(0.0, self.t - TRANSFER_MEMORY) // DAY)
+        others = sorted((v for (d, day), v in self.transfers.items() if day >= first and d != device), reverse=True)
+        days = int(min(self.t, TRANSFER_MEMORY) // DAY) + 1
+        if len(self.devices) < TRANSFER_MIN_DEVICES or len(others) <= days:
+            return 0.0
+        return min(ONE_TRANSFER_MAX, others[days])
+
+    def _shared_beacon(self, device: str) -> bool:
+        """The first few devices with a new regular contact are told one by one. When many get one within an
+        hour, a service they share has moved, or many are infected: both are one story, not one per device."""
+        first, shared = self.beacons.get(device, (-DAY, False))
+        if self.t - first >= DAY:  # decided once a day, so that repeats stay with the story they began in
+            others = sum(self.t - since < 3600 for since, _ in self.beacons.values())
+            first, shared = self.t, not self.learning and others >= max(BEACON_MIN, BEACON_SHARE * len(self.devices))
+        self.beacons.put(device, (first, shared))
+        return shared
+
     def _found(self, detector: str, mitre: str, score: int, behaviour: str, f: dict[str, Any], summary: str = "",
                evidence: dict[str, Any] | None = None, about: str | None = None) -> dict[str, Any]:
         """about: what repeats of this are told apart by; the destination and port unless given."""
-        wide = behaviour in ("beacon", "upload", "lasting_contact") and self.network_moved
+        wide = behaviour in ("beacon", "upload", "lasting_contact") and self.network_moved or (
+            behaviour == "beacon" and self._shared_beacon(self._id(f["src_ip"])))
         return {
             "detector": detector, "mitre_id": mitre, "score": score, "summary": summary,
             "evidence": {"behaviour": behaviour, **(evidence or {}), **({"learning": True} if self.learning else {}),
@@ -350,6 +407,8 @@ class FlowRules:
             "version": STATE_VERSION, "t": round(self.t, 1), "salt": self.salt.hex(),
             "network": [[k, round(v)] for k, v in self.network.items()],
             "ports": [[k, round(v)] for k, v in self.net_ports.items()],
+            "crossed": [[*k, round(v)] for k, v in self.crossed.items()],
+            "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
             "devices": [[k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]]
                         for k, d in self.devices.items()],
         }, separators=(",", ":")))
@@ -376,6 +435,12 @@ class FlowRules:
             self.network.put(str(k), when(v))
         for k, v in st["ports"]:
             self.net_ports.put(int(k), when(v))
+        for zone, a, p, v in st.get("crossed", ()):  # not in the state of 1.5.0
+            self.crossed.put((str(zone), str(a), int(p)), when(v))
+        for k, day, v in st.get("transfers", ()):
+            if not math.isfinite(v) or v < 0:
+                raise ValueError("bad size")
+            self.transfers.put((str(k), int(day)), float(v))
         for k, born, known in st["devices"]:
             dev = _Device(when(born), self.max_known)
             for a, p, v in known:

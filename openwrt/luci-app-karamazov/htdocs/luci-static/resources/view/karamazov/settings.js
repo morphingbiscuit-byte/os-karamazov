@@ -42,6 +42,11 @@ return view.extend({
 			_('Reads each finished connection from conntrack: beaconing, scanning and large uploads show up here.'));
 		o.default = '1';
 
+		o = s.taboption('watch', form.Value, 'max_devices', _('Most devices to learn'),
+			_('0 chooses from the RAM: 64 below 512 MB, up to 1024 at 4 GB. Devices beyond the limit are still checked against threat lists, but not for unusual behaviour.'));
+		o.datatype = 'range(0,1024)';
+		o.placeholder = '0';
+
 		o = s.taboption('watch', form.Flag, 'dns_events', _('DNS questions'),
 			_('Reads the dnsmasq query log for random-looking or very long names. Also turn on "Log queries" under Network > DHCP and DNS.'));
 

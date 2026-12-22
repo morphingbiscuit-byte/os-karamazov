@@ -261,6 +261,18 @@ the results and what they do not show are in `RELEASE_NOTES.md`.
 - The worst case for the rules' memory, every device hostile and every table full, was 32 MB for 64 devices and
   119 MB for 256.
 
+## Audit and larger networks (1.5.1)
+
+`docs/SECURITY-AUDIT-1.5.1.md` holds the audit. `tests/office_sim.py` simulates a company of about 200 devices in
+six zones with 16 attacks and ordinary events such as backups, a new application, new devices, work from home and a
+change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the measurements.
+
+- Tuning used seeds 101, 102 and 202 to 204. Seeds 205 to 208 were run afterwards; `RELEASE_NOTES.md` has the results.
+- The limit for a single upload follows the network only from 50 devices on. On a small network the busiest device
+  would hide a slow theft, which the harder home variants (seeds 52 and 53) showed.
+- One quiet DNS tunnel (seed 52) that 1.5.0 reported is no longer a notice. The finding is recorded, but a slow
+  finding of the model no longer raises an incident that is already open.
+
 ## Decisions
 
 - Zero runtime dependencies in `karamazov-ml`, so the audit surface stays small and the crate

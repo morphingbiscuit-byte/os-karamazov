@@ -1,8 +1,10 @@
 #include "flow_table.h"
 
 #include <limits.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define FLOW_SLOT_EMPTY (-1)
 
@@ -21,6 +23,7 @@ struct flow_table {
     size_t bucket_mask;
     size_t count;
     uint64_t evictions;
+    uint64_t seed;
     int32_t free_head;
     int32_t lru_head;
     int32_t lru_tail;
@@ -39,8 +42,23 @@ static uint64_t load_u64_unaligned(const uint8_t *p) {
     return v;
 }
 
-static uint64_t flow_key_hash(const flow_key_t *k) {
-    uint64_t h = 0x243f6a8885a308d3ULL;
+/* Unpredictable seed. The fallback is weaker but still differs per start and per table. */
+static uint64_t random_seed(const void *table) {
+    uint64_t seed = 0u;
+    FILE *f = fopen("/dev/urandom", "rb");
+
+    if (f != NULL) {
+        size_t got = fread(&seed, sizeof(seed), 1u, f);
+        (void)fclose(f);
+        if (got == 1u) {
+            return seed;
+        }
+    }
+    return splitmix64((uint64_t)time(NULL) ^ (uint64_t)(uintptr_t)table);
+}
+
+static uint64_t flow_key_hash(const flow_table_t *ft, const flow_key_t *k) {
+    uint64_t h = ft->seed;
     uint64_t meta = ((uint64_t)k->src_port) |
                     ((uint64_t)k->dst_port << 16) |
                     ((uint64_t)k->vlan_id << 32) |
@@ -147,7 +165,7 @@ static void hash_remove_slot(flow_table_t *ft, uint32_t slot) {
         }
 
         int32_t cand_idx = ft->buckets[j];
-        size_t r = (size_t)flow_key_hash(&ft->entries[cand_idx].key) & mask;
+        size_t r = (size_t)flow_key_hash(ft, &ft->entries[cand_idx].key) & mask;
 
         if (((j - r) & mask) >= ((j - i) & mask)) {
             ft->buckets[i] = cand_idx;
@@ -201,6 +219,7 @@ flow_table_t *flow_table_create(size_t capacity) {
         return NULL;
     }
 
+    ft->seed = random_seed(ft);
     ft->buckets = (int32_t *)malloc(bucket_count * sizeof(int32_t));
     if (ft->buckets == NULL) {
         free(ft);
@@ -291,7 +310,7 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
     }
 
     mask = ft->bucket_mask;
-    h = flow_key_hash(key);
+    h = flow_key_hash(ft, key);
     slot = (size_t)h & mask;
 
     while (ft->buckets[slot] != FLOW_SLOT_EMPTY) {
