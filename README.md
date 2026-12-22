@@ -119,6 +119,7 @@ These figures compare versions. They do not predict what you will see on your ne
 | Slower and quieter versions of the same simulated attacks | 45 of 52 reported |
 | Notices on an ordinary simulated day at home | About 2 |
 | The same on a simulated company network of 200 devices | 48 of 48 attacks reported, 2 to 5 notices on an ordinary day |
+| A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, about 3 false notices a day, no ordinary traffic qualified for a block |
 | First day after a simulated change of internet provider | About 3 notices at home, 8 to 9 in the company of 200 |
 | Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours. Nothing qualified for a block. About 140 notices on the second day. |
 
