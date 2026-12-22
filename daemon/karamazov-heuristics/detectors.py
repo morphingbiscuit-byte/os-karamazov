@@ -168,6 +168,9 @@ _PORT_EXPLICIT_CONTRADICTION: dict[int, frozenset[str]] = {
     22: frozenset({"http", "tls", "https", "socks", "socks4", "socks5", "dns"}),
     53: frozenset({"ssh", "http", "https", "tls", "socks", "socks4", "socks5", "ftp", "rdp"}),
 }
+# Only these names say something about the port. Suricata's "failed" (not recognised) and nDPI's names of
+# applications ("youtube") do not.
+_PORT_JUDGED_PROTO = frozenset().union(*_PORT_EXPECTED_PROTO.values(), *_PORT_EXPLICIT_CONTRADICTION.values()) - {"unknown", ""}
 
 _VOWELS = frozenset("aeiouyAEIOUY")
 _MAX_VALID_TS = 4102444800.0  # 2100-01-01T00:00:00Z
@@ -1045,7 +1048,7 @@ class HeuristicDetectors:
     def _detect_port_proto_mismatch(self, f: dict[str, Any]) -> Finding | None:
         port = f["dst_port"]
         app_proto = f["app_proto"]
-        if not port or not app_proto or app_proto == "unknown":
+        if not port or app_proto not in _PORT_JUDGED_PROTO:
             return None
 
         contradict = _PORT_EXPLICIT_CONTRADICTION.get(port)

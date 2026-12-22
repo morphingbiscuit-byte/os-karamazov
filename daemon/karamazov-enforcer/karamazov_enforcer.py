@@ -24,6 +24,7 @@ CmdRunner = Callable[[list[str]], Any]
 # KARAMAZOV_ETC_DIR moves the config directory (OpenWrt keeps it in /etc/karamazov).
 ETC_DIR = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/usr/local/etc/karamazov")
 DEFAULT_PROTECTED_NETS_PATH = ETC_DIR / "protected-nets.conf"
+DEFAULT_ZONES_PATH = ETC_DIR / "heuristics.json"
 DEFAULT_SOCKET_PATH = Path("/var/run/karamazov/enforcer.sock")
 # Active bans and repeat-offender history, so a restart or reboot neither forgets a ban
 # nor leaves an untracked entry in the pf table that would never expire.
@@ -173,6 +174,23 @@ def load_protected_nets(
     return frozenset(loaded)
 
 
+def load_own_nets(path: str | os.PathLike[str] = DEFAULT_ZONES_PATH) -> frozenset[IPNetwork]:
+    """Networks of the configured zones. Devices in them can have public addresses and still are not strangers."""
+    own: set[IPNetwork] = set()
+    try:
+        zones = json.loads(Path(path).read_text(encoding="utf-8")).get("zones")
+        for zone in zones if isinstance(zones, list) else []:
+            for raw in zone.get("networks") or []:
+                net = ipaddress.ip_network(str(raw).strip(), strict=False)
+                if net.prefixlen >= (8 if net.version == 4 else 16):  # wider means "everything", not a network of one's own
+                    own.add(net)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, AttributeError, TypeError, RecursionError) as exc:
+        LOGGER.warning("Zone networks not read from %s: %s", path, exc)
+    return frozenset(own)
+
+
 def validate_target_network(raw_target: Any) -> IPNetwork:
     """Strictly validate an IP/CIDR string and enforce minimum prefix bounds."""
     if not isinstance(raw_target, str):
@@ -232,6 +250,7 @@ def classify_target_block(
     net: IPNetwork,
     allow_internal: bool = False,
     site_protected_nets: frozenset[IPNetwork] = frozenset(),
+    own_nets: frozenset[IPNetwork] = frozenset(),
 ) -> str | None:
     """Return block reason ('blocked_protected' or 'blocked_internal_default') or None."""
     protected = IMMUTABLE_BASE_PROTECTED_NETS | PUBLIC_RESOLVER_NETS | site_protected_nets
@@ -251,6 +270,8 @@ def classify_target_block(
         if mapped_v4 is not None:
             candidates.append(mapped_v4)
         for cand in candidates:
+            if any(own.version == cand.version and cand.overlaps(own) for own in own_nets):
+                return "blocked_internal_default"
             is_doc = any(cand.overlaps(doc) for doc in _DOC_TEST_NETS)
             if not is_doc and (
                 cand.is_private
@@ -271,6 +292,7 @@ def is_protected_target(
     net: IPNetwork,
     allow_internal: bool = False,
     site_protected_nets: frozenset[IPNetwork] = frozenset(),
+    own_nets: frozenset[IPNetwork] = frozenset(),
 ) -> bool:
     """Return True if target network is protected by anti-lockout or default internal guard."""
     return (
@@ -278,6 +300,7 @@ def is_protected_target(
             net,
             allow_internal=allow_internal,
             site_protected_nets=site_protected_nets,
+            own_nets=own_nets,
         )
         is not None
     )
@@ -476,11 +499,13 @@ class KaramazovEnforcer:
         ban_table: str = KARAMAZOV_BAN_TABLE,
         state_path: str | os.PathLike[str] | None = None,
         backend: PfBackend | NftBackend | None = None,
+        zones_path: str | os.PathLike[str] | None = None,
     ) -> None:
         if max_active_bans < 1:
             raise ValueError("max_active_bans must be >= 1")
         self._backend = backend if backend is not None else PfBackend(pf_anchor, ban_table)
         self._site_protected_nets: frozenset[IPNetwork] = load_protected_nets(protected_nets_path)
+        self._own_nets = load_own_nets(zones_path) if zones_path is not None else frozenset()
         self._protected_nets: frozenset[IPNetwork] = (
             IMMUTABLE_BASE_PROTECTED_NETS | PUBLIC_RESOLVER_NETS | self._site_protected_nets
         )
@@ -556,7 +581,7 @@ class KaramazovEnforcer:
         return is_protected_target(
             net,
             allow_internal=allow_internal,
-            site_protected_nets=self._site_protected_nets,
+            site_protected_nets=self._site_protected_nets, own_nets=self._own_nets,
         )
 
     def _run_cmd(self, argv: list[str]) -> tuple[bool, str]:
@@ -626,7 +651,7 @@ class KaramazovEnforcer:
         block_reason = classify_target_block(
             net,
             allow_internal=bool(allow_internal),
-            site_protected_nets=self._site_protected_nets,
+            site_protected_nets=self._site_protected_nets, own_nets=self._own_nets,
         )
         if block_reason is not None:
             LOGGER.warning("Rejected ban target %s (%s)", net, block_reason)
@@ -817,7 +842,7 @@ class KaramazovEnforcer:
                 continue
             allow_internal = bool(meta.get("allow_internal", False))
             if classify_target_block(net, allow_internal=allow_internal,
-                                     site_protected_nets=self._site_protected_nets) is not None:
+                                     site_protected_nets=self._site_protected_nets, own_nets=self._own_nets) is not None:
                 dropped_protected += 1
                 continue
             if len(kept) >= self.max_active_bans:
@@ -1171,6 +1196,7 @@ def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Karamazov enforcer")
     parser.add_argument("--backend", choices=("auto", "pf", "nft"), default="auto")
     parser.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
+    parser.add_argument("--zones", default=str(DEFAULT_ZONES_PATH))
     parser.add_argument("--state", default=str(DEFAULT_STATE_PATH))
     parser.add_argument("--socket", default=str(DEFAULT_SOCKET_PATH))
     args = parser.parse_args(argv)
@@ -1180,7 +1206,8 @@ def main(argv: list[str] | None = None) -> None:
     )
     kind = detect_backend() if args.backend == "auto" else args.backend
     backend = NftBackend() if kind == "nft" else PfBackend()
-    enforcer = KaramazovEnforcer(protected_nets_path=args.protected_nets, state_path=args.state, backend=backend)
+    enforcer = KaramazovEnforcer(protected_nets_path=args.protected_nets, state_path=args.state, backend=backend,
+                                 zones_path=args.zones)
     LOGGER.info("Firewall backend: %s", enforcer.backend_name)
     enforcer.restore()
     if kind == "nft":

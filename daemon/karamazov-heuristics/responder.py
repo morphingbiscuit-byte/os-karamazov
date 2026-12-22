@@ -70,12 +70,15 @@ def _select_ban_target(
     src_ip: str,
     dst_ip: str,
     allow_internal_ban: bool,
+    is_inside: Callable[[str], bool] = lambda _ip: False,
 ) -> tuple[str | None, bool]:
-    """Select malicious target IP, preferring external IP over internal RFC 1918."""
-    if _is_external_ip(dst_ip):
-        return dst_ip, False
-    if _is_external_ip(src_ip):
-        return src_ip, False
+    """Select malicious target IP, preferring external IP over internal RFC 1918.
+
+    is_inside: true for an address of the network's own zones. Own devices can have public addresses.
+    """
+    for ip in (dst_ip, src_ip):
+        if _is_external_ip(ip) and not is_inside(ip):
+            return ip, False
     if allow_internal_ban and src_ip:
         return src_ip, True
     return None, False
@@ -269,6 +272,7 @@ class GraduatedResponder:
         self.syslog_host = str(syslog_host)
         self.syslog_port = int(syslog_port)
         self._syslog_sender: SyslogSender = syslog_sender or default_syslog_sender
+        self.is_inside: Callable[[str], bool] = lambda _ip: False  # the engine sets this from the zones
 
     def _ship_syslog(self, finding: Finding, action: str, mode: str, crowdsec_push: bool) -> None:
         if not self.syslog_host.strip():
@@ -285,7 +289,7 @@ class GraduatedResponder:
 
     def ban_target(self, finding: Finding) -> str:
         """The address a block for this finding would hit, "" when there is none."""
-        return _select_ban_target(finding.src_ip, finding.dst_ip, self.allow_internal_ban)[0] or ""
+        return _select_ban_target(finding.src_ip, finding.dst_ip, self.allow_internal_ban, self.is_inside)[0] or ""
 
     def handle_finding(self, finding: Finding, hold: str = "", ship: bool = True) -> dict[str, Any]:
         """Apply VLAN zone policy and graduated score thresholds to a Finding.
@@ -350,6 +354,7 @@ class GraduatedResponder:
             finding.src_ip,
             finding.dst_ip,
             allow_internal_ban=self.allow_internal_ban,
+            is_inside=self.is_inside,
         )
         enforced = False
         if target_ip is not None:

@@ -23,6 +23,12 @@ New since 1.5.2:
   disguise a script. Scanning a mixed set of ordinary files takes about twice the processor time.
 - Fixed: the file scanner could block an ordinary Office file with macros, because three letters of a script command
   occurred by chance in its compressed data.
+- Fixed: with public addresses on your own devices, an attack from outside could block the attacked device instead of the
+  attacker, both by the behaviour engine and by an app rule with the action Ban. The enforcer now refuses automatic blocks of
+  addresses inside your zones.
+- Fixed on OPNsense: when Suricata restarted, the behaviour engine read its whole log file again and lost what it was following.
+- Fixed: a port and protocol mismatch was reported for traffic that Suricata had not recognised and for application names such
+  as "youtube" on port 443.
 - Fixed: IPv6 packets with a HIP or Shim6 header inside a TLS connection made nDPI lose about 2 KB of memory for each
   connection. Someone who can send IPv6 traffic through the firewall could use up its memory over time. 1.5.2 and
   earlier versions with app detection switched on are affected.
@@ -44,14 +50,31 @@ Since 1.5.0, in short:
 - App detection works on OpenWrt 23.05 and 24.10, where it recognised nothing before 1.5.2.
 - Monitor mode covers the file scanner and the web proxy filter (1.5.1).
 - Each OpenWrt service has only the rights it needs, and listed addresses are dropped before connection tracking (1.5.2).
-- About 14% fewer false notices in 13 simulated months of a company network than 1.5.1 (1.5.2).
+
+Simulated company network of 60 devices over 13 months (396 days, about 17.9 million events for each seed), the same traffic for
+both versions:
+
+| | 1.5.2, seed 301 | 2.0.0, seed 301 | 1.5.2, seed 302 | 2.0.0, seed 302 |
+| --- | --- | --- | --- | --- |
+| Simulated attacks reported | 15 of 15 | 15 of 15 | 16 of 16 | 16 of 16 |
+| False notices | 1,035 | 1,160 | 1,159 | 1,395 |
+| False notices per day after the first month | 2.6 | 2.9 | 3.0 | 3.6 |
+| Days without a false notice | 73 | 55 | 88 | 64 |
+| Share of all notices that concern an attack | 3.5% | 3.8% | 2.9% | 3.1% |
+| Ordinary traffic that qualified for a block | none | none | none | none |
+| Highest memory use of the test program | 203 MB | 247 MB | 218 MB | 267 MB |
+
+**2.0.0 gives 12% and 20% more false notices than 1.5.2 in this simulation**, about as many as 1.5.1 did. This is the price of the
+new rules, which find more of the slow and hidden attacks. With 200 devices (seeds 205 and 206) 32 of 32 attacks were
+reported, with 5 and 9 notices in two ordinary days (3 and 9 with 1.5.2).
 
 Known limits:
 
 - All detection figures come from simulated traffic and compare versions. They do not predict a rate on a real network, and
   most notices in the long simulations are false alarms.
-- On open networks with much file sharing, expect more notices: on the public recording of a university network (CTU-13, 67
-  hours) the three days brought 15, 26 and 17 notices instead of 1, 11 and 4.
+- On open networks with much file sharing, expect more notices: on the public recording of a university network (CTU-13, 67 hours),
+  2.0.0 gave 71, 219 and 96 new incidents and escalations on the three days, 1.5.2 gave 1, 138 and 71. Nothing qualified for a block, and
+  the infected computer was reported at the same hour (31).
 - Still missed: connections inside a service that the network already uses, one connection a day, and much quiet botnet
   behaviour (25% reported in the simulation).
 - With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection.

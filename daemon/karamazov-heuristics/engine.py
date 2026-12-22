@@ -238,6 +238,18 @@ class RotatingJsonFileTailer:
                 pass
             self._fh = None
 
+    def skip_to_end(self) -> None:
+        """Leave out what the file holds now. A file that appears later is read from its start."""
+        self.close()
+        self._skipping_oversized = False
+        try:
+            st = os.stat(self.file_path)
+        except OSError:
+            self._dev = self._ino = -1
+            self._offset = 0
+            return
+        self._dev, self._ino, self._offset = int(st.st_dev), int(st.st_ino), st.st_size
+
     def _drain_current_handle(self, max_lines: int = 256) -> None:
         if self._fh is None:
             return
@@ -339,6 +351,7 @@ class DualEveReader:
     ) -> None:
         self.listener = UnixEveListener(sock_path=sock_path, bind_socket=bind_socket)
         self.tailer = RotatingJsonFileTailer(file_path=eve_json_path)
+        self.tailer.skip_to_end()
 
     @property
     def active_source(self) -> str:
@@ -349,6 +362,7 @@ class DualEveReader:
     def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
         sock_events = self.listener.poll_events(max_events=max_events)
         if sock_events or self.listener.has_active_stream:
+            self.tailer.skip_to_end()  # the same events are in the file; do not read them again when the stream ends
             return sock_events
         return self.tailer.poll_events(max_events=max_events)
 
@@ -804,6 +818,7 @@ class HeuristicEngine:
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
+        self.responder.is_inside = self.detectors.zone_map.is_own
         self.db = db
         self.reader = reader
         self.max_db_bytes = int(max_db_bytes)

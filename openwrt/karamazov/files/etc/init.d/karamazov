@@ -139,7 +139,7 @@ start_service() {
 		--protected-nets "$RUN_ETC/protected-nets.conf" --state "$RUNTIME_BANS"
 	procd_set_param env PATH="$PATH" KARAMAZOV_GROUP="$SVC_USER" KARAMAZOV_ETC_DIR="$RUN_ETC"
 	# The daemons read these files at start only: restart them when a reload changed the content.
-	procd_set_param file "$RUN_ETC/protected-nets.conf"
+	procd_set_param file "$RUN_ETC/protected-nets.conf" "$RUN_ETC/heuristics.json"
 	confine karamazov-enforcer
 	procd_set_param respawn 3600 5 5
 	procd_set_param stderr 1
