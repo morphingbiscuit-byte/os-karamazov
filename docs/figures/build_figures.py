@@ -1,187 +1,222 @@
 #!/usr/bin/env python3
-"""Build the README figures (SVG) from one description.
+"""Build the README figures (SVG).
 
 Run from anywhere:  python3 docs/figures/build_figures.py
 The SVGs are committed; a test fails when they differ from what this script writes.
 
-Rules for these figures:
+The figures follow the look of IEEE papers:
+  * Black lines and text on white, in both GitHub themes. No grey, no colour, no shadows.
+  * Thin lines. Dashes, markers and shapes carry the meaning that colour would carry elsewhere.
+  * A serif font. The caption ("Fig. 1. ...") is text in the README, not part of the picture.
   * No version number in a picture, so a release never has to redraw one.
-  * The opening board carries its own dark ground and serves both GitHub themes. The other
-    figures come in a light and a dark file for <picture>. The GitHub mobile app ignores
-    theme-specific sources and shows the light file, which has its own ground.
-  * Canvases are narrow (720 to 880 units) and essential text is 20 units or more, so the
-    figures can still be read on a phone.
-  * Plain shapes and system fonts only: no scripts, no outside resources, no filters.
-  * Red means stopped and blue means passed, everywhere.
+  * The canvas is 720 units wide and text is 20 units, so a phone can still show it. Boxes leave
+    room for the wider serif fonts some phones use.
+  * Plain shapes only: no scripts, no outside resources, no filters.
 """
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from xml.sax.saxutils import escape
 
 OUT = Path(__file__).resolve().parent
-
-SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', 'Liberation Sans', Helvetica, Arial, sans-serif"
-
-HERO = {"bg": "#161B3D", "panel": "#212852", "ink": "#FFFFFF", "soft": "#B9C2EA", "line": "#4A5488",
-        "pass": "#8FB2FF", "stop": "#FF6B4A", "on_stop": "#161B3D"}
-THEMES = {
-    "light": {"bg": "#F5F7FD", "panel": "#FFFFFF", "ink": "#161B3D", "soft": "#4C5580", "line": "#C3CBE8",
-              "pass": "#2F5BD0", "stop": "#C93A1B", "on_stop": "#FFFFFF"},
-    "dark": {"bg": "#12162F", "panel": "#1D2347", "ink": "#F2F4FF", "soft": "#B0B9E0", "line": "#48528A",
-             "pass": "#8FB2FF", "stop": "#FF6B4A", "on_stop": "#12162F"},
-}
+FONT = "'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif"
+WIDTH, SIZE, THIN = 720, 20, 1.2
 
 
 class Fig:
-    """A small SVG writer: every helper adds one group of plain shapes."""
+    """A small SVG writer: every helper adds plain shapes."""
 
-    def __init__(self, width: int, height: int, theme: dict[str, str], title: str, desc: str) -> None:
-        self.w, self.h, self.t, self.title, self.desc = width, height, theme, title, desc
+    def __init__(self, height: int, title: str, desc: str) -> None:
+        self.h, self.title, self.desc = height, title, desc
         self.parts: list[str] = []
 
-    def add(self, markup: str) -> None:
-        self.parts.append(markup)
+    def text(self, x: float, y: float, words: str, anchor: str = "middle", italic: bool = False) -> None:
+        style = ' font-style="italic"' if italic else ""
+        self.parts.append(f'<text x="{x:g}" y="{y:g}" text-anchor="{anchor}"{style}>{escape(words)}</text>')
 
-    def text(self, x: float, y: float, words: str, size: int = 21, color: str = "ink", weight: int = 400,
-             anchor: str = "start") -> None:
-        self.add(f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" text-anchor="{anchor}" '
-                 f'fill="{self.t[color]}">{escape(words)}</text>')
-
-    def lines(self, x: float, y: float, rows: list[str], leading: int = 28, **style) -> None:
+    def middle(self, x: float, y: float, rows: tuple[str, ...]) -> None:
+        """Rows of text centred on a point."""
         for i, row in enumerate(rows):
-            self.text(x, y + i * leading, row, **style)
+            self.text(x, y + 7 + (i - (len(rows) - 1) / 2) * 23, row)
 
-    def box(self, x: float, y: float, w: float, h: float, fill: str = "panel", stroke: str = "line",
-            radius: int = 10) -> None:
-        self.add(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="{self.t[fill]}" '
-                 f'stroke="{self.t[stroke]}" stroke-width="2"/>')
+    def path(self, d: str, dash: bool = False, fill: str = "none") -> None:
+        dashed = ' stroke-dasharray="6 4"' if dash else ""
+        self.parts.append(f'<path d="{d}" fill="{fill}"{dashed}/>')
 
-    def path(self, d: str, color: str = "pass", width: int = 5, dash: str = "") -> None:
-        dashed = f' stroke-dasharray="{dash}"' if dash else ""
-        self.add(f'<path d="{d}" fill="none" stroke="{self.t[color]}" stroke-width="{width}" '
-                 f'stroke-linecap="round" stroke-linejoin="round"{dashed}/>')
+    def box(self, x: float, y: float, w: float, h: float, *rows: str, dash: bool = False, radius: float = 0) -> None:
+        dashed = ' stroke-dasharray="6 4"' if dash else ""
+        self.parts.append(f'<rect x="{x:g}" y="{y:g}" width="{w:g}" height="{h:g}" rx="{radius:g}"{dashed}/>')
+        self.middle(x + w / 2, y + h / 2, rows)
 
-    def arrow_head(self, x: float, y: float, towards: str, color: str = "pass") -> None:
-        d = {"right": f"M {x - 11} {y - 9} L {x} {y} L {x - 11} {y + 9}",
-             "down": f"M {x - 9} {y - 11} L {x} {y} L {x + 9} {y - 11}"}[towards]
-        self.path(d, color)
+    def diamond(self, x: float, y: float, half_w: float, half_h: float, *rows: str) -> None:
+        self.path(f"M {x:g} {y - half_h:g} L {x + half_w:g} {y:g} L {x:g} {y + half_h:g} L {x - half_w:g} {y:g} Z")
+        self.middle(x, y, rows)
 
-    def stop_mark(self, x: float, y: float) -> None:
-        self.add(f'<circle cx="{x}" cy="{y}" r="17" fill="{self.t["stop"]}"/>')
-        self.path(f"M {x - 6} {y - 6} L {x + 6} {y + 6} M {x + 6} {y - 6} L {x - 6} {y + 6}", "on_stop", 4)
+    def dot(self, x: float, y: float, r: float = 3, fill: str = "#000") -> None:
+        self.parts.append(f'<circle cx="{x:g}" cy="{y:g}" r="{r:g}" fill="{fill}"/>')
+
+    def arrow(self, *points: tuple[float, float], dash: bool = False) -> None:
+        """A thin line through the points with a small solid head at the end."""
+        self.path("M " + " L ".join(f"{x:g} {y:g}" for x, y in points), dash)
+        (x0, y0), (x1, y1) = points[-2:]
+        a = math.atan2(y1 - y0, x1 - x0)
+        wing = [(x1 - 10 * math.cos(a + s), y1 - 10 * math.sin(a + s)) for s in (0.32, -0.32)]
+        self.path(f"M {x1:g} {y1:g} L {wing[0][0]:.1f} {wing[0][1]:.1f} L {wing[1][0]:.1f} {wing[1][1]:.1f} Z",
+                  fill="#000")
 
     def svg(self) -> str:
-        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.w}" height="{self.h}" '
-                f'viewBox="0 0 {self.w} {self.h}" role="img" aria-labelledby="t d" font-family="{SANS}">\n'
+        shapes = "\n".join(p for p in self.parts if not p.startswith("<text"))
+        words = "\n".join(p for p in self.parts if p.startswith("<text"))
+        # Attributes on the root reach every shape; text turns the outline off again.
+        words = words.replace("<text ", '<text stroke="none" fill="#000" ')
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{self.h}" '
+                f'viewBox="0 0 {WIDTH} {self.h}" role="img" aria-labelledby="t d" font-family="{FONT}" '
+                f'font-size="{SIZE}" fill="#FFF" stroke="#000" stroke-width="{THIN}">\n'
                 f'<title id="t">{escape(self.title)}</title>\n<desc id="d">{escape(self.desc)}</desc>\n'
-                f'<rect width="{self.w}" height="{self.h}" rx="18" fill="{self.t["bg"]}"/>\n'
-                + "\n".join(self.parts) + "\n</svg>\n")
+                f'<rect width="{WIDTH}" height="{self.h}" stroke="none"/>\n{shapes}\n{words}\n</svg>\n')
 
 
-def hero() -> str:
-    """Name, promise, and four kinds of traffic meeting the three places where Karamazov acts."""
-    f = Fig(880, 520, HERO, "Karamazov",
-            "Next-generation firewall features for OPNsense and OpenWrt. Four kinds of traffic meet three "
-            "checks: a phishing domain stops at DNS, a known botnet address stops at the firewall, regular "
-            "calls to a new server pass and are reported, and everyday traffic passes.")
-    f.text(48, 104, "Karamazov", size=84, weight=800)
-    f.text(50, 152, "Next-generation firewall features for OPNsense and OpenWrt.", size=26, color="soft")
-
-    gates = ((436, "DNS"), (554, "Firewall"), (680, "Watch"))
-    top, step = 262, 62
-    for x, name in gates:
-        f.text(x, top - 44, name, size=21, weight=700, anchor="middle")
-        f.add(f'<rect x="{x - 7}" y="{top - 28}" width="14" height="{step * 3 + 56}" rx="7" fill="{HERO["line"]}"/>')
-    lanes = (("Phishing domain", 436, "stopped"), ("Known botnet address", 554, "stopped"),
-             ("Regular calls, new server", 0, "reported"), ("Everyday traffic", 0, "passes"))
-    for i, (label, stop_at, result) in enumerate(lanes):
-        y = top + i * step
-        f.text(48, y + 7, label, size=22, weight=600)
-        if stop_at:
-            f.path(f"M 350 {y} H {stop_at - 22}", "stop")
-            f.stop_mark(stop_at, y)
-        else:
-            f.path(f"M 350 {y} H 728", "pass")
-            f.arrow_head(730, y, "right")
-        if result == "reported":
-            f.add(f'<circle cx="680" cy="{y}" r="14" fill="{HERO["bg"]}" stroke="{HERO["pass"]}" stroke-width="5"/>')
-        f.text(748, y + 7, result, size=22, weight=600, color="stop" if stop_at else "pass")
+def system() -> str:
+    """Where Karamazov sits: checks in the path, and a second path that works on copies."""
+    f = Fig(424, "Where Karamazov sits in the network",
+            "Connections from your devices pass DNS lists, firewall lists and Suricata inside the firewall or "
+            "router before they reach the internet. A copy goes to the background checks. Their findings are "
+            "joined into one incident per device, which is reported to you. In Enforce mode the enforcer can "
+            "add an address to the firewall lists.")
+    f.box(134, 20, 452, 292, dash=True)
+    f.text(360, 50, "Firewall or router", italic=True)
+    f.box(8, 86, 96, 64, "Your", "devices")
+    f.box(616, 86, 96, 64, "Internet")
+    for x, rows in ((160, ("DNS", "lists")), (300, ("Firewall", "lists")), (440, ("Suricata",))):
+        f.box(x, 86, 104, 64, *rows)
+    for x0, x1 in ((104, 160), (264, 300), (404, 440), (544, 616)):
+        f.arrow((x0, 118), (x1, 118))
+    f.dot(566, 118)
+    f.arrow((566, 118), (566, 222), dash=True)
+    f.text(556, 192, "copy", "end", italic=True)
+    f.box(440, 222, 134, 64, "Background", "checks")
+    f.box(300, 222, 104, 64, "Incident", "record")
+    f.box(160, 222, 104, 64, "Enforcer")
+    f.arrow((440, 254), (404, 254))
+    f.arrow((300, 254), (264, 254))
+    f.arrow((212, 222), (212, 186), (352, 186), (352, 150))
+    f.text(282, 178, "ban", italic=True)
+    f.arrow((352, 286), (352, 348))
+    f.box(272, 348, 160, 50, "Report to you")
     return f.svg()
 
 
-def connection_flow(theme: str) -> str:
-    """The order of the checks, top to bottom, with every way out on the right."""
-    f = Fig(720, 960, THEMES[theme], "How Karamazov checks a connection",
-            "A connection passes three checks in order: a DNS block list, the firewall block lists (bans, "
-            "threat feeds and your own list) and, on OPNsense, Suricata. A match stops it. Otherwise it goes "
-            "through at full speed while a copy goes to the background checks: behaviour rules, app "
-            "detection, the models and file scanning. In Monitor mode, the default, findings are only "
-            "recorded. In Enforce mode the connection can be cut or the address banned.")
-    x = 72
-    f.text(40, 52, "A device opens a connection", size=24, weight=700)
-    f.path(f"M {x} 72 V 502")
-    checks = ((130, "1  DNS block list", "optional", "no such name"),
-              (244, "2  Firewall block lists", "bans, threat feeds, your own list", "dropped"),
-              (358, "3  Suricata", "OPNsense only", "dropped"))
-    for y, name, note, outcome in checks:
-        f.box(40, y - 38, 400, 80)
-        f.text(62, y - 3, name, size=23, weight=700)
-        f.text(62, y + 26, note, size=20, color="soft")
-        f.path(f"M 442 {y + 2} H 474", "stop")
-        f.stop_mark(494, y + 2)
-        f.text(522, y + 9, outcome, size=20, color="stop", weight=600)
-    f.text(96, 440, "no match", size=20, color="soft")
-    f.arrow_head(x, 502, "down")
-    f.text(40, 540, "It goes through at full speed", size=24, weight=700, color="pass")
-    f.path(f"M {x} 562 V 610", dash="3 12")
-    f.arrow_head(x, 614, "down")
-    f.text(96, 596, "a copy, so checks never slow it down", size=20, color="soft")
-    f.box(40, 630, 640, 118)
-    f.text(62, 667, "4  Background checks", size=23, weight=700)
-    f.lines(62, 699, ["behaviour rules, device and connection models,", "app detection, file scanning on OPNsense"],
-            size=20, color="soft")
-    f.path(f"M {x + 128} 750 V 792 M 520 750 V 792")
-    f.arrow_head(x + 128, 794, "down")
-    f.arrow_head(520, 794, "down")
-    f.box(40, 808, 312, 112)
-    f.text(62, 846, "Monitor (default)", size=23, weight=700)
-    f.lines(62, 876, ["record the finding,", "block nothing"], leading=27, size=20, color="soft")
-    f.box(368, 808, 312, 112, stroke="stop")
-    f.text(390, 846, "Enforce", size=23, weight=700, color="stop")
-    f.lines(390, 876, ["cut the connection or ban,", "if the evidence is enough"], leading=27, size=20, color="soft")
+def connection_flow() -> str:
+    """The order of the checks as a flow chart."""
+    f = Fig(1010, "How a connection is checked",
+            "Flow chart. A connection on a DNS block list is answered with name not found. One on a firewall "
+            "block list is dropped, and so is one that matches a Suricata rule. Everything else passes at full "
+            "speed, and a copy goes to the background checks. A finding is only reported, unless the evidence "
+            "is enough and Enforce mode is on: then the connection is cut or the address is banned.")
+    x, right = 230, 500
+    f.box(110, 16, 240, 46, "Connection opened", radius=23)
+    steps = ((150, ("On a DNS", "block list?"), ("Name", "not found")),
+             (306, ("On a firewall", "block list?"), ("Dropped",)),
+             (462, ("Suricata", "rule matches?"), ("Dropped",)))
+    above = 62
+    for y, question, outcome in steps:
+        f.arrow((x, above), (x, y - 58))
+        f.diamond(x, y, 170, 58, *question)
+        f.arrow((x + 170, y), (right, y))
+        f.text(450, y - 9, "yes", italic=True)
+        f.box(right, y - 32, 190, 64, *outcome)
+        f.text(x + 12, y + 82, "no", "start", italic=True)
+        above = y + 58
+    f.arrow((x, above), (x, 560))
+    f.box(90, 560, 280, 50, "Passes at full speed")
+    f.arrow((x, 610), (x, 668), dash=True)
+    f.text(x + 12, 645, "copy", "start", italic=True)
+    f.box(90, 668, 280, 50, "Background checks")
+    f.arrow((x, 718), (x, 762))
+    f.diamond(x, 836, 200, 74, "Enough evidence,", "and Enforce mode?")
+    f.arrow((x + 200, 836), (right, 836))
+    f.text(464, 827, "yes", italic=True)
+    f.box(right, 804, 190, 64, "Connection cut", "or IP banned")
+    f.arrow((x, 910), (x, 950))
+    f.text(x + 12, 936, "no", "start", italic=True)
+    f.box(110, 950, 240, 46, "Reported only", radius=23)
     return f.svg()
 
 
-def evidence(theme: str) -> str:
-    """Why unusual behaviour alone never blocks: a block needs two kinds of evidence."""
-    f = Fig(720, 404, THEMES[theme], "What an automatic block needs",
-            "An automatic block needs two kinds of evidence about the same outside address within 24 hours. "
-            "One must be a threat list, an exact virus match or a severe intrusion rule. The other must be "
-            "of a different kind, for example unusual behaviour. One kind alone is only reported.")
-    f.text(40, 54, "A block needs both, on one address, within 24 hours", size=24, weight=700)
-    f.box(40, 84, 296, 152)
-    f.text(62, 122, "A known threat", size=23, weight=700)
-    f.lines(62, 156, ["threat list,", "exact virus match or", "severe intrusion rule"], size=21, color="soft")
-    f.text(360, 176, "+", size=46, weight=700, anchor="middle")
-    f.box(384, 84, 296, 152)
-    f.text(406, 122, "Another kind", size=23, weight=700)
-    f.lines(406, 156, ["for example a device", "that starts calling it", "on a regular timer"], size=21, color="soft")
-    f.path("M 188 238 V 266 H 532 V 238 M 360 266 V 290", "stop")
-    f.arrow_head(360, 294, "down", "stop")
-    f.box(210, 308, 300, 58, fill="stop", stroke="stop")
-    f.text(360, 345, "Blocked, in Enforce mode", size=22, weight=700, color="on_stop", anchor="middle")
+def evidence() -> str:
+    """The conditions for an automatic block, as a logic diagram."""
+    f = Fig(392, "What an automatic block needs",
+            "Logic diagram. An automatic block needs all of these: a known threat, which is a threat list, an "
+            "exact virus match or a severe intrusion rule; a different kind of evidence about the same address "
+            "within 24 hours; an address that is neither protected nor long in use; and Enforce mode.")
+    for y, words in ((44, "Threat list"), (84, "Exact virus match"), (124, "Severe intrusion rule")):
+        f.text(222, y + 7, words, "end")
+        f.path(f"M 234 {y} H {316 if y == 84 else 309}")
+    # OR gate: curved back, pointed front.
+    f.path("M 300 24 Q 332 84 300 144 Q 372 144 408 84 Q 372 24 300 24 Z")
+    f.text(350, 91, "OR")
+    f.path("M 408 84 H 456 V 176 H 500")
+    for y, rows in ((222, ("Another kind of evidence,", "same address, within 24 h")),
+                    (290, ("Address neither protected", "nor long in use")), (350, ("Enforce mode",))):
+        for i, row in enumerate(rows):
+            f.text(284, y + 7 + (i - (len(rows) - 1) / 2) * 23, row, "end")
+    f.path("M 296 222 H 500 M 296 290 H 476 V 256 H 500 M 296 350 H 488 V 290 H 500")
+    # AND gate: flat back, round front.
+    f.path("M 500 156 H 536 A 77 77 0 0 1 536 310 H 500 Z")
+    f.text(552, 240, "AND")
+    f.arrow((613, 233), (656, 233))
+    f.text(686, 240, "Block")
+    return f.svg()
+
+
+def ban_length() -> str:
+    """How long an address stays banned each time it comes back: four times longer, 30 days at most."""
+    f = Fig(452, "Length of a ban",
+            "Plot with a logarithmic time axis. For a finding with a score from 70 to 89 the first ban lasts 15 "
+            "minutes and each return multiplies it by four: 1 hour, 4 hours, 16 hours, then 64 hours, about "
+            "11 days and at most 30 days. From a score of 90 it starts at 1 day: then 4 days, 16 days and 30 days.")
+    left, right, top, bottom = 118, 700, 20, 372
+    lo, hi = math.log10(10), math.log10(100000)
+
+    def px(n: float) -> float:
+        return left + (n - 0.5) / 7 * (right - left)
+
+    def py(minutes: float) -> float:
+        return round(bottom - (math.log10(minutes) - lo) / (hi - lo) * (bottom - top), 1)
+
+    f.box(left, top, right - left, bottom - top)
+    for minutes, label in ((15, "15 min"), (60, "1 h"), (240, "4 h"), (1440, "1 day"), (5760, "4 days"), (43200, "30 days")):
+        y = py(minutes)
+        f.path(f"M {left} {y:g} h 8 M {right} {y:g} h -8")
+        f.text(left - 10, y + 7, label, "end")
+    for n in range(1, 8):
+        f.path(f"M {px(n):.1f} {bottom} v -8 M {px(n):.1f} {top} v 8")
+        f.text(round(px(n), 1), bottom + 26, str(n))
+    f.text((left + right) / 2, bottom + 62, "Number of times the same address was banned")
+    for start, dash in ((15, False), (1440, True)):
+        pts = [(round(px(n), 1), py(min(43200, start * 4 ** (n - 1)))) for n in range(1, 8)]
+        f.path("M " + " L ".join(f"{x:g} {y:g}" for x, y in pts), dash)
+        for x, y in pts:
+            if dash:
+                f.box(x - 5, y - 5, 10, 10)
+            else:
+                f.dot(x, y, 5, "#FFF")
+    f.box(436, 282, 250, 74)
+    f.path("M 450 304 h 44")
+    f.dot(472, 304, 5, "#FFF")
+    f.path("M 450 334 h 44", True)
+    f.box(467, 329, 10, 10)
+    f.text(504, 311, "Score 70 to 89", "start")
+    f.text(504, 341, "Score 90 or more", "start")
     return f.svg()
 
 
 def figures() -> dict[str, str]:
     """File name to SVG text, for everything this script writes."""
-    out = {"hero.svg": hero()}
-    for theme in THEMES:
-        out[f"connection-flow-{theme}.svg"] = connection_flow(theme)
-        out[f"evidence-{theme}.svg"] = evidence(theme)
-    return out
+    return {"system.svg": system(), "connection-flow.svg": connection_flow(), "evidence.svg": evidence(),
+            "ban-length.svg": ban_length()}
 
 
 def main() -> None:

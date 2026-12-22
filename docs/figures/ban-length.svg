@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="452" viewBox="0 0 720 452" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
+<title id="t">Length of a ban</title>
+<desc id="d">Plot with a logarithmic time axis. For a finding with a score from 70 to 89 the first ban lasts 15 minutes and each return multiplies it by four: 1 hour, 4 hours, 16 hours, then 64 hours, about 11 days and at most 30 days. From a score of 90 it starts at 1 day: then 4 days, 16 days and 30 days.</desc>
+<rect width="720" height="452" stroke="none"/>
+<rect x="118" y="20" width="582" height="352" rx="0"/>
+<path d="M 118 356.5 h 8 M 700 356.5 h -8" fill="none"/>
+<path d="M 118 303.5 h 8 M 700 303.5 h -8" fill="none"/>
+<path d="M 118 250.5 h 8 M 700 250.5 h -8" fill="none"/>
+<path d="M 118 182.1 h 8 M 700 182.1 h -8" fill="none"/>
+<path d="M 118 129.1 h 8 M 700 129.1 h -8" fill="none"/>
+<path d="M 118 52.1 h 8 M 700 52.1 h -8" fill="none"/>
+<path d="M 159.6 372 v -8 M 159.6 20 v 8" fill="none"/>
+<path d="M 242.7 372 v -8 M 242.7 20 v 8" fill="none"/>
+<path d="M 325.9 372 v -8 M 325.9 20 v 8" fill="none"/>
+<path d="M 409.0 372 v -8 M 409.0 20 v 8" fill="none"/>
+<path d="M 492.1 372 v -8 M 492.1 20 v 8" fill="none"/>
+<path d="M 575.3 372 v -8 M 575.3 20 v 8" fill="none"/>
+<path d="M 658.4 372 v -8 M 658.4 20 v 8" fill="none"/>
+<path d="M 159.6 356.5 L 242.7 303.5 L 325.9 250.5 L 409 197.6 L 492.1 144.6 L 575.3 91.6 L 658.4 52.1" fill="none"/>
+<circle cx="159.6" cy="356.5" r="5" fill="#FFF"/>
+<circle cx="242.7" cy="303.5" r="5" fill="#FFF"/>
+<circle cx="325.9" cy="250.5" r="5" fill="#FFF"/>
+<circle cx="409" cy="197.6" r="5" fill="#FFF"/>
+<circle cx="492.1" cy="144.6" r="5" fill="#FFF"/>
+<circle cx="575.3" cy="91.6" r="5" fill="#FFF"/>
+<circle cx="658.4" cy="52.1" r="5" fill="#FFF"/>
+<path d="M 159.6 182.1 L 242.7 129.1 L 325.9 76.1 L 409 52.1 L 492.1 52.1 L 575.3 52.1 L 658.4 52.1" fill="none" stroke-dasharray="6 4"/>
+<rect x="154.6" y="177.1" width="10" height="10" rx="0"/>
+<rect x="237.7" y="124.1" width="10" height="10" rx="0"/>
+<rect x="320.9" y="71.1" width="10" height="10" rx="0"/>
+<rect x="404" y="47.1" width="10" height="10" rx="0"/>
+<rect x="487.1" y="47.1" width="10" height="10" rx="0"/>
+<rect x="570.3" y="47.1" width="10" height="10" rx="0"/>
+<rect x="653.4" y="47.1" width="10" height="10" rx="0"/>
+<rect x="436" y="282" width="250" height="74" rx="0"/>
+<path d="M 450 304 h 44" fill="none"/>
+<circle cx="472" cy="304" r="5" fill="#FFF"/>
+<path d="M 450 334 h 44" fill="none" stroke-dasharray="6 4"/>
+<rect x="467" y="329" width="10" height="10" rx="0"/>
+<text stroke="none" fill="#000" x="108" y="363.5" text-anchor="end">15 min</text>
+<text stroke="none" fill="#000" x="108" y="310.5" text-anchor="end">1 h</text>
+<text stroke="none" fill="#000" x="108" y="257.5" text-anchor="end">4 h</text>
+<text stroke="none" fill="#000" x="108" y="189.1" text-anchor="end">1 day</text>
+<text stroke="none" fill="#000" x="108" y="136.1" text-anchor="end">4 days</text>
+<text stroke="none" fill="#000" x="108" y="59.1" text-anchor="end">30 days</text>
+<text stroke="none" fill="#000" x="159.6" y="398" text-anchor="middle">1</text>
+<text stroke="none" fill="#000" x="242.7" y="398" text-anchor="middle">2</text>
+<text stroke="none" fill="#000" x="325.9" y="398" text-anchor="middle">3</text>
+<text stroke="none" fill="#000" x="409" y="398" text-anchor="middle">4</text>
+<text stroke="none" fill="#000" x="492.1" y="398" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="575.3" y="398" text-anchor="middle">6</text>
+<text stroke="none" fill="#000" x="658.4" y="398" text-anchor="middle">7</text>
+<text stroke="none" fill="#000" x="409" y="434" text-anchor="middle">Number of times the same address was banned</text>
+<text stroke="none" fill="#000" x="504" y="311" text-anchor="start">Score 70 to 89</text>
+<text stroke="none" fill="#000" x="504" y="341" text-anchor="start">Score 90 or more</text>
+</svg>

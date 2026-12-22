@@ -1,11 +1,11 @@
-<h1 align="center">
-  <img src="docs/figures/hero.svg" width="100%" alt="Karamazov: next-generation firewall features for OPNsense and OpenWrt. A phishing domain is stopped at DNS, a known botnet address at the firewall, regular calls to a new server are reported, and everyday traffic passes.">
-</h1>
+<h1 align="center">Karamazov</h1>
+
+<p align="center"><i>Next-generation firewall features for OPNsense and OpenWrt</i></p>
 
 <p align="center">
-  <a href="https://github.com/morphingbiscuit-byte/os-karamazov/releases/latest"><img src="https://img.shields.io/github/v/release/morphingbiscuit-byte/os-karamazov?label=release&color=2F5BD0" alt="Latest release"></a>
-  <a href="https://github.com/morphingbiscuit-byte/os-karamazov/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/morphingbiscuit-byte/os-karamazov/ci.yml?branch=main&label=tests" alt="Test status of the main branch"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--2--Clause-2F5BD0" alt="License: BSD 2-Clause"></a>
+  <a href="https://github.com/morphingbiscuit-byte/os-karamazov/releases/latest"><img src="https://img.shields.io/github/v/release/morphingbiscuit-byte/os-karamazov?label=release&color=black&style=flat-square" alt="Latest release"></a>
+  <a href="https://github.com/morphingbiscuit-byte/os-karamazov/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/morphingbiscuit-byte/os-karamazov/ci.yml?branch=main&label=tests&style=flat-square&color=black" alt="Test status of the main branch"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-BSD--2--Clause-black?style=flat-square" alt="License: BSD 2-Clause"></a>
 </p>
 
 <p align="center">
@@ -19,10 +19,12 @@
 Karamazov watches what crosses your network: which servers your devices talk to, which domains they look up, how often and how much. It blocks what is known to be bad and tells you when a device starts to behave unlike itself. Everything runs on your own firewall or router, from open-source parts, with no cloud service and no subscription.
 
 <p align="center">
-  <img src="docs/figures/luci-overview.png" width="100%" alt="Recent findings in the OpenWrt web interface. One device sent 40 MB to a new address, one tried 8 ports of another device, and one contacts a new address every 60 seconds. Each row says what happened, how often, why it was not blocked, and has a False alarm button.">
+  <img src="docs/figures/system.svg" width="640" alt="Block diagram. Connections from your devices pass DNS lists, firewall lists and Suricata inside the firewall or router before the internet. A copy goes to the background checks. Findings become one incident record per device, which is reported to you, and in Enforce mode the enforcer can add a ban to the firewall lists.">
   <br>
-  <sub>The findings list on OpenWrt 23.05.6, with simulated traffic and documentation addresses. Every row says what happened and why it was or was not blocked.</sub>
+  <sub><b>Fig. 1.</b> Where Karamazov sits. Solid lines: checks in the path of a connection. Dashed line: a copy, so slow checks do not slow the connection. Bans happen only in Enforce mode. Suricata is used on OPNsense only.</sub>
 </p>
+
+<p align="center"><sub>TABLE I<br>SUPPORTED PLATFORMS</sub></p>
 
 | | OPNsense | OpenWrt |
 | --- | --- | --- |
@@ -35,6 +37,8 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 
 ## What it protects against
 
+<p align="center"><sub>TABLE II<br>THREATS AND RESPONSES</sub></p>
+
 | Threat | What Karamazov does |
 | --- | --- |
 | Known attackers, botnets and scanners | Drops their traffic in both directions using 12 public IP blocklists (Spamhaus, FireHOL, DShield, blocklist.de, Feodo Tracker and others), checked before your own firewall rules. |
@@ -44,16 +48,17 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 | Attacks inside your network | Reports port scans and one device probing many others. It can also isolate an infected internal device if you allow that. |
 | Malicious downloads (OPNsense) | Scans files in five steps (hash lists, similarity to known malware, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
 | Unwanted applications | Recognises apps such as Tor, BitTorrent or remote-desktop tools even on unusual ports, and can log, reset or ban them per rule. |
-| Attackers who keep coming back | Each return makes the ban longer: 15 minutes, then 1 hour, 4 hours, 16 hours, up to 30 days. |
+| Attackers who keep coming back | Each return makes the ban four times longer, up to 30 days (Fig. 5). |
 | Threats nobody has listed yet | One small model learns how each of your devices behaves and alerts when a device departs from its own past; see [Device behaviour model](#device-behaviour-model). A second scores every finished connection; see [Self-learning model](#self-learning-model). |
 
 ## How a connection is checked
 
+Every connection goes through the steps in Fig. 2.
+
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/figures/connection-flow-dark.svg">
-    <img src="docs/figures/connection-flow-light.svg" width="560" alt="How a connection is checked: 1 DNS block lists, 2 firewall block lists (bans, threat feeds and your own list), 3 Suricata on OPNsense. A match stops the connection. Otherwise it goes through at full speed while 4 background checks look at a copy. In Monitor mode findings are only recorded; in Enforce mode the connection can be cut or the address banned when the evidence is enough.">
-  </picture>
+  <img src="docs/figures/connection-flow.svg" width="460" alt="Flow chart. A connection on a DNS block list is answered with name not found. One on a firewall block list, or one that matches a Suricata rule, is dropped. Everything else passes at full speed and a copy goes to the background checks. A finding is only reported, unless the evidence is enough and Enforce mode is on: then the connection is cut or the address is banned.">
+  <br>
+  <sub><b>Fig. 2.</b> Order of the checks. DNS blocking is optional, and Suricata runs on OPNsense only.</sub>
 </p>
 
 <details>
@@ -69,14 +74,27 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 
 ## Built to stay out of your way
 
+Unusual behaviour alone never blocks. An automatic block needs every condition in Fig. 3. There are two exceptions: a domain you listed yourself, and an outside address that touches a decoy.
+
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/figures/evidence-dark.svg">
-    <img src="docs/figures/evidence-light.svg" width="560" alt="An automatic block needs a known threat (threat list, exact virus match or severe intrusion rule) and another kind of evidence about the same address within 24 hours, and it happens only in Enforce mode.">
-  </picture>
+  <img src="docs/figures/evidence.svg" width="560" alt="Logic diagram. An automatic block needs all of these: a threat list, an exact virus match or a severe intrusion rule; another kind of evidence about the same address within 24 hours; an address that is neither protected nor long in use; and Enforce mode.">
+  <br>
+  <sub><b>Fig. 3.</b> Conditions for an automatic block. An address counts as long in use after one day.</sub>
 </p>
 
-Unusual behaviour alone never blocks. There are two exceptions to the picture: a domain you listed yourself, and an outside address that touches a decoy.
+Every finding says what happened, how often, and why it was or was not blocked (Fig. 4). An address that comes back after a ban is banned for longer (Fig. 5).
+
+<p align="center">
+  <img src="docs/figures/luci-overview.png" width="100%" alt="Recent findings in the OpenWrt web interface. One device sent 40 MB to a new address, one tried 8 ports of another device, and one contacts a new address every 60 seconds. Each row says what happened, how often, why it was not blocked, and has a False alarm button.">
+  <br>
+  <sub><b>Fig. 4.</b> The findings list on OpenWrt 23.05.6, with simulated traffic and documentation addresses.</sub>
+</p>
+
+<p align="center">
+  <img src="docs/figures/ban-length.svg" width="560" alt="Plot with a logarithmic time axis. With a score from 70 to 89 the first ban lasts 15 minutes and each return multiplies it by four, up to 30 days at the seventh ban. From a score of 90 it starts at 1 day and reaches 30 days at the fourth ban.">
+  <br>
+  <sub><b>Fig. 5.</b> Length of an automatic ban with the default settings, for an address that returns within 30 days of its last ban.</sub>
+</p>
 
 - It installs switched off, and the first mode is Monitor, which blocks nothing. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
 - The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
@@ -92,6 +110,8 @@ Unusual behaviour alone never blocks. There are two exceptions to the picture: a
 ## Measured results
 
 These figures compare versions. They do not predict what you will see on your network.
+
+<p align="center"><sub>TABLE III<br>MEASURED RESULTS</sub></p>
 
 | Test | Result |
 | --- | --- |
@@ -164,6 +184,8 @@ sh /tmp/karamazov-install.sh          # full package
 sh /tmp/karamazov-install.sh --lite   # or the lite package
 ```
 
+<p align="center"><sub>TABLE IV<br>OPNSENSE PACKAGES</sub></p>
+
 | Package | Includes | Good for |
 | --- | --- | --- |
 | full | Everything | Firewalls with 8 GiB of RAM or more |
@@ -186,6 +208,8 @@ Traffic outside every zone shows as `UNZONED` and is only monitored unless you c
 ## Install on OpenWrt
 
 You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at least 256 MB of RAM and about 25 MB of free storage, mostly for Python. App detection (karamazov-dpid) needs OpenWrt 23.05 or later and is best on routers with 512 MB of RAM or more.
+
+<p align="center"><sub>TABLE V<br>OPENWRT PACKAGES</sub></p>
 
 | OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid |
 | --- | --- | --- | --- |
@@ -246,6 +270,8 @@ Findings, false alarm marks and feeds are kept in RAM (`/var`), so flash is not 
 
 34 feeds are built in. 20 are on by default and 14 are opt-in; some opt-in feeds need a free account key from the provider.
 
+<p align="center"><sub>TABLE VI<br>BUILT-IN THREAT FEEDS</sub></p>
+
 | Type | On by default | Opt-in | OpenWrt |
 | --- | --- | --- | --- |
 | IP blocklists | 12 | 6 (Tor exit nodes, AbuseIPDB, HaGeZi IPs and others) | yes |
@@ -260,6 +286,8 @@ Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports
 ## Your own rules and feeds
 
 On OPNsense, the Rules & Lists page holds four lists you can type into or fill from a text file:
+
+<p align="center"><sub>TABLE VII<br>YOUR OWN LISTS</sub></p>
 
 | List | Used by |
 | --- | --- |

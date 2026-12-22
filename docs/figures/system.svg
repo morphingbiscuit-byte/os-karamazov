@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="424" viewBox="0 0 720 424" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
+<title id="t">Where Karamazov sits in the network</title>
+<desc id="d">Connections from your devices pass DNS lists, firewall lists and Suricata inside the firewall or router before they reach the internet. A copy goes to the background checks. Their findings are joined into one incident per device, which is reported to you. In Enforce mode the enforcer can add an address to the firewall lists.</desc>
+<rect width="720" height="424" stroke="none"/>
+<rect x="134" y="20" width="452" height="292" rx="0" stroke-dasharray="6 4"/>
+<rect x="8" y="86" width="96" height="64" rx="0"/>
+<rect x="616" y="86" width="96" height="64" rx="0"/>
+<rect x="160" y="86" width="104" height="64" rx="0"/>
+<rect x="300" y="86" width="104" height="64" rx="0"/>
+<rect x="440" y="86" width="104" height="64" rx="0"/>
+<path d="M 104 118 L 160 118" fill="none"/>
+<path d="M 160 118 L 150.5 114.9 L 150.5 121.1 Z" fill="#000"/>
+<path d="M 264 118 L 300 118" fill="none"/>
+<path d="M 300 118 L 290.5 114.9 L 290.5 121.1 Z" fill="#000"/>
+<path d="M 404 118 L 440 118" fill="none"/>
+<path d="M 440 118 L 430.5 114.9 L 430.5 121.1 Z" fill="#000"/>
+<path d="M 544 118 L 616 118" fill="none"/>
+<path d="M 616 118 L 606.5 114.9 L 606.5 121.1 Z" fill="#000"/>
+<circle cx="566" cy="118" r="3" fill="#000"/>
+<path d="M 566 118 L 566 222" fill="none" stroke-dasharray="6 4"/>
+<path d="M 566 222 L 569.1 212.5 L 562.9 212.5 Z" fill="#000"/>
+<rect x="440" y="222" width="134" height="64" rx="0"/>
+<rect x="300" y="222" width="104" height="64" rx="0"/>
+<rect x="160" y="222" width="104" height="64" rx="0"/>
+<path d="M 440 254 L 404 254" fill="none"/>
+<path d="M 404 254 L 413.5 257.1 L 413.5 250.9 Z" fill="#000"/>
+<path d="M 300 254 L 264 254" fill="none"/>
+<path d="M 264 254 L 273.5 257.1 L 273.5 250.9 Z" fill="#000"/>
+<path d="M 212 222 L 212 186 L 352 186 L 352 150" fill="none"/>
+<path d="M 352 150 L 348.9 159.5 L 355.1 159.5 Z" fill="#000"/>
+<path d="M 352 286 L 352 348" fill="none"/>
+<path d="M 352 348 L 355.1 338.5 L 348.9 338.5 Z" fill="#000"/>
+<rect x="272" y="348" width="160" height="50" rx="0"/>
+<text stroke="none" fill="#000" x="360" y="50" text-anchor="middle" font-style="italic">Firewall or router</text>
+<text stroke="none" fill="#000" x="56" y="113.5" text-anchor="middle">Your</text>
+<text stroke="none" fill="#000" x="56" y="136.5" text-anchor="middle">devices</text>
+<text stroke="none" fill="#000" x="664" y="125" text-anchor="middle">Internet</text>
+<text stroke="none" fill="#000" x="212" y="113.5" text-anchor="middle">DNS</text>
+<text stroke="none" fill="#000" x="212" y="136.5" text-anchor="middle">lists</text>
+<text stroke="none" fill="#000" x="352" y="113.5" text-anchor="middle">Firewall</text>
+<text stroke="none" fill="#000" x="352" y="136.5" text-anchor="middle">lists</text>
+<text stroke="none" fill="#000" x="492" y="125" text-anchor="middle">Suricata</text>
+<text stroke="none" fill="#000" x="556" y="192" text-anchor="end" font-style="italic">copy</text>
+<text stroke="none" fill="#000" x="507" y="249.5" text-anchor="middle">Background</text>
+<text stroke="none" fill="#000" x="507" y="272.5" text-anchor="middle">checks</text>
+<text stroke="none" fill="#000" x="352" y="249.5" text-anchor="middle">Incident</text>
+<text stroke="none" fill="#000" x="352" y="272.5" text-anchor="middle">record</text>
+<text stroke="none" fill="#000" x="212" y="261" text-anchor="middle">Enforcer</text>
+<text stroke="none" fill="#000" x="282" y="178" text-anchor="middle" font-style="italic">ban</text>
+<text stroke="none" fill="#000" x="352" y="380" text-anchor="middle">Report to you</text>
+</svg>
