@@ -25,7 +25,7 @@ from detectors import (
     sanitize_telemetry_text,
 )
 from flow_rules import STATE_FILE as FLOW_RULES_FILE
-from incidents import REPEAT_SEC, Incidents, finding_key
+from incidents import REPEAT_SEC, Incidents, excuses
 from responder import GraduatedResponder
 from sources import normalize_dpid_event
 from intel import DomainIntel
@@ -775,7 +775,9 @@ class HeuristicEngine:
         """Findings marked as false alarms: the same rule, device and destination stays quiet until unmarked."""
         if self.db is not None:
             try:
-                self.incidents.excused = {finding_key(f): row for f, row, *_ in self.db.marked_false()}
+                marked = self.db.marked_false()
+                self.incidents.excused = excuses((f, row) for f, row, *_ in marked)
+                self.detectors.flow_rules.clear(f.dst_ip for f, *_ in marked)
             except sqlite3.Error as exc:
                 self._db_failed("read the false-alarm marks", exc)
 

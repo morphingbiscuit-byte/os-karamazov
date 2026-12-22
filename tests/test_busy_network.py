@@ -93,7 +93,8 @@ class TestZones(unittest.TestCase):
             good = json.loads(path.read_text(encoding="utf-8"))
             for key, bad in (("crossed", [["OFFICE"]]), ("crossed", 7), ("transfers", [["x", 1, -5]]),
                              ("transfers", [["x", "y", 5]]), ("transfers", None),
-                             ("uploads", [["x", 1, 1, -5, "a", "b"]]), ("uploads", [["x"]])):
+                             ("uploads", [["x", 1, 1, -5, "a", "b"]]), ("uploads", [["x"]]),
+                             ("reported", [["x", -1]]), ("reported", [["x"]])):
                 path.write_text(json.dumps({**good, key: bad}), encoding="utf-8")
                 with self.subTest(key=key, bad=bad):
                     self.assertEqual(len(fresh(state_path=path).devices), 0)
