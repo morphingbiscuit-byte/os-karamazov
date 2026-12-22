@@ -526,6 +526,10 @@
         if (item.incident) {
             notes.push("Incident " + String(item.incident));
         }
+        if (item.shown_again) {
+            notes.push("Marked as a false alarm on " + formatUtcTimestamp(item.marked_before) + (item.shown_again === "ended"
+                ? "; that mark has ended and this still happens" : "; it is now much larger"));
+        }
         if (notes.length) {
             sumTd.appendChild(el("div", "text-muted", notes.join(". ")));
         }
@@ -560,16 +564,32 @@
                     marked ? "Not a false alarm" : "False alarm");
                 faBtn.type = "button";
                 faBtn.setAttribute("aria-pressed", marked ? "true" : "false");
-                faBtn.title = "Tell Karamazov this finding was wrong. The same check stays quiet for this device and destination until you take the mark back.";
+                faBtn.title = "Tell Karamazov this finding was wrong. The same check stays quiet for this device and destination for a week, unless it grows to more than twice its size. Mark it again after that and it stays quiet for a month.";
                 faBtn.addEventListener("click", function () {
                     markFalseAlarm(item, !marked).then(function (res) {
                         if (res && res.ok) {
                             item.false_alarm = !marked;
+                            item.confirmed = item.confirmed === true && marked;
                             tr.parentNode && tr.parentNode.replaceChild(buildThreatRow(item, true), tr);
                         }
                     });
                 });
                 ctrlTd.appendChild(faBtn);
+                var real = item.confirmed === true;
+                var realBtn = el("button", "btn btn-default btn-xs karamazov-confirm", real ? "Not confirmed" : "Real attack");
+                realBtn.type = "button";
+                realBtn.setAttribute("aria-pressed", real ? "true" : "false");
+                realBtn.title = "Tell Karamazov this was a real attack. Similar behaviour is then reported earlier. This does not block anything.";
+                realBtn.addEventListener("click", function () {
+                    confirmAttack(item, !real).then(function (res) {
+                        if (res && res.ok) {
+                            item.confirmed = !real;
+                            item.false_alarm = item.false_alarm === true && real;
+                            tr.parentNode && tr.parentNode.replaceChild(buildThreatRow(item, true), tr);
+                        }
+                    });
+                });
+                ctrlTd.appendChild(realBtn);
             }
             if (!ctrlTd.firstChild) {
                 ctrlTd.textContent = "-";
@@ -580,6 +600,111 @@
             tr.classList.add("karamazov-false-alarm-row");
         }
         return tr;
+    }
+
+    /** What a false-alarm mark just did, in one or two sentences. */
+    function falseAlarmText(res, id) {
+        var text = "Marked finding " + String(id) + " as a false alarm.";
+        if (res.silence) {
+            text += " Quiet until " + formatUtcTimestamp(res.silence.until) + ": " + silencedWhat(res.silence) + ".";
+        }
+        (Array.isArray(res.learned) ? res.learned : []).forEach(function (s) {
+            text += " Learned from " + String(s.devices) + " devices: " + silencedWhat(s) + " is quiet too.";
+        });
+        return text + " Undo it under Silenced.";
+    }
+
+    function silencedWhat(s) {
+        var what = String(s.behaviour || s.detector).replace(/_/g, " ");
+        var port = s.port ? " port " + String(s.port) : "";
+        if (s.kind === "destination") {
+            return what + " to " + String(s.destination) + port + ", from any device";
+        }
+        if (s.kind === "zone") {
+            return what + port + " in zone " + String(s.zone || "-") + ", device model only";
+        }
+        return what + " of " + String(s.device) + (s.destination ? " to " + String(s.destination) + port : port ? "," + port : "");
+    }
+
+    function silencedLimit(s) {
+        if (!(Number(s.largest) > 0)) {
+            return "-";
+        }
+        if (s.size_of === "bytes_out") {
+            return (Number(s.largest) / 1e6).toFixed(1) + " MB";
+        }
+        if (s.size_of === "level") {
+            return "strength " + String(Math.round(Number(s.largest) * 10) / 10);
+        }
+        return String(Math.round(Number(s.largest) * 10) / 10) + " " + String(s.size_of || "").replace(/_/g, " ");
+    }
+
+    /** The "Silenced" list. An answer that is no longer the newest is dropped. */
+    var silencedAsk = 0;
+    var afterUndo = function () {};  // the findings page shows its rows again
+    function loadSilenced() {
+        var tbody = document.getElementById("karamazov-silenced-tbody");
+        if (!tbody) {
+            return Promise.resolve();
+        }
+        var ask = silencedAsk += 1;
+        function note(text) {
+            var tr = document.createElement("tr");
+            var td = el("td", "text-muted", text);
+            td.setAttribute("colspan", "5");
+            tr.appendChild(td);
+            tbody.replaceChildren(tr);
+        }
+        return apiGet("/api/karamazov/threats/silenced").then(function (res) {
+            if (ask !== silencedAsk) {
+                return;
+            }
+            var items = res && Array.isArray(res.items) ? res.items : [];
+            if (!res || !res.ok) {
+                note(formatApiError(res, "Could not load the list."));
+                return;
+            }
+            if (!items.length) {
+                note("Nothing is silenced.");
+                return;
+            }
+            tbody.replaceChildren.apply(tbody, items.map(function (s) {
+                var tr = document.createElement("tr");
+                var whatTd = el("td", "", silencedWhat(s));
+                whatTd.appendChild(el("div", "text-muted", s.kind === "mark" ? String(s.summary || "")
+                    : "Learned from marks on " + String(s.devices) + " devices"));
+                tr.appendChild(whatTd);
+                tr.appendChild(el("td", "karamazov-mono", formatUtcTimestamp(s.until)));
+                tr.appendChild(el("td", "", silencedLimit(s)));
+                tr.appendChild(el("td", "karamazov-num", s.kind === "mark" ? "-" : String(Number(s.hidden) || 0)));
+                var td = el("td", "karamazov-actions", "");
+                var btn = el("button", "btn btn-default btn-xs", "Undo");
+                btn.type = "button";
+                btn.setAttribute("aria-label", "Undo: " + silencedWhat(s));
+                btn.addEventListener("click", function () {
+                    btn.disabled = true;
+                    apiPost("/api/karamazov/threats/unsilence", { id: String(s.id) }).then(function (r) {
+                        if (r && r.ok) {
+                            showBanner("success", "No longer silenced: " + silencedWhat(s) + ".");
+                            afterUndo();
+                        } else {
+                            showBanner("danger", formatApiError(r, "Could not undo it."));
+                        }
+                        loadSilenced();
+                    }).catch(function (err) {
+                        btn.disabled = false;
+                        showBanner("danger", err.message || "Could not undo it.");
+                    });
+                });
+                td.appendChild(btn);
+                tr.appendChild(td);
+                return tr;
+            }));
+        }).catch(function () {
+            if (ask === silencedAsk) {
+                note("Could not load the list.");
+            }
+        });
     }
 
     function markFalseAlarm(item, value) {
@@ -593,14 +718,33 @@
                 if (rb && rb.rollback_triggered) {
                     showBanner("warning", "Marked. Zone " + String(rb.zone || "") + " passed the false-alarm limit, so the previous machine-learning model is active again.");
                 } else {
-                    showBanner("success", value ? "Marked finding " + String(id) + " as a false alarm." : "Cleared the false-alarm mark on finding " + String(id) + ".");
+                    showBanner("success", value ? falseAlarmText(res, id) : "Cleared the false-alarm mark on finding " + String(id) + ".");
                 }
+                loadSilenced();
             } else {
                 showBanner("danger", formatApiError(res, "Could not update the finding."));
             }
             return res;
         }).catch(function (err) {
             showBanner("danger", err.message || "False-alarm request failed.");
+        });
+    }
+
+    function confirmAttack(item, value) {
+        var id = Number(item.id);
+        if (!Number.isInteger(id) || id <= 0) {
+            return Promise.resolve(null);
+        }
+        return apiPost("/api/karamazov/threats/confirm", { id: String(id), value: value ? "1" : "0" }).then(function (res) {
+            if (res && res.ok) {
+                showBanner("success", value ? "Finding " + String(id) + " is confirmed as a real attack. Similar behaviour is reported earlier from now on."
+                    : "Finding " + String(id) + " is no longer confirmed.");
+            } else {
+                showBanner("danger", formatApiError(res, "Could not update the finding."));
+            }
+            return res;
+        }).catch(function (err) {
+            showBanner("danger", err.message || "The request failed.");
         });
     }
 
@@ -1027,6 +1171,7 @@
     }
 
     function initThreatsPage() {
+        loadSilenced();
         fillZoneFilter();
         var currentOffset = 0;
         var tbody = document.getElementById("karamazov-threats-tbody");
@@ -1175,6 +1320,7 @@
             }
         }
 
+        afterUndo = runQuery;
         runQuery();
 
         var searchBtn = document.getElementById("btn-threat-search");

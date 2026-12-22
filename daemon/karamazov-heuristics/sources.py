@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+import errno
+from functools import lru_cache
 import ipaddress
 import json
 import logging
@@ -26,6 +28,7 @@ import re
 import select
 import signal
 import socket
+import struct
 import subprocess
 import time
 from typing import Any, Callable, Optional
@@ -34,15 +37,33 @@ LOGGER = logging.getLogger("karamazov-collect")
 
 _PROTO_NAMES = {1: "ICMP", 6: "TCP", 17: "UDP", 58: "IPV6-ICMP", 132: "SCTP"}
 MAX_LINE_BYTES = 4096
+MAX_ADDRESS_CHARS = 64  # longer than any address with a zone name; keeps the memory of addresses small
 DNS_PENDING_MAX = 4096
+# Lines that arrive within this time are handled together: one wakeup instead of one per line.
+BATCH_SEC = 0.1
+MAX_BATCH_EVENTS = 256
+EVENT_BUFFER_BYTES = 2 << 20  # what the kernel may hold for us while forwarding goes first (it doubles this)
+MAX_EVENT_AGE_SEC = 300.0
 DNS_PENDING_TTL_SEC = 10.0
 
 
-def _clean_ip(raw: Any) -> str:
+@lru_cache(maxsize=4096)
+def _address(text: str | bytes) -> tuple[str, bool]:
+    """Text or raw bytes -> (address in its usual spelling, is it loopback); ("", False) if it is not an address.
+
+    Remembered, because the same devices and services come back in nearly every line.
+    """
+    if len(text) > MAX_ADDRESS_CHARS:
+        return "", False
     try:
-        return str(ipaddress.ip_address(str(raw).strip()))
+        addr = ipaddress.ip_address(text)
     except ValueError:
-        return ""
+        return "", False
+    return str(addr), addr.is_loopback
+
+
+def _clean_ip(raw: Any) -> str:
+    return _address(str(raw).strip())[0]
 
 
 def _port(raw: Any) -> int:
@@ -128,10 +149,9 @@ def parse_conntrack_line(line: str, now: Callable[[], float] = time.time) -> Opt
             (orig if key not in orig else reply).setdefault(key, val)
         else:
             extra.setdefault(key, val)
-    src, dst = _clean_ip(orig.get("src")), _clean_ip(orig.get("dst"))
-    if not src or not dst:
-        return None
-    if ipaddress.ip_address(src).is_loopback or ipaddress.ip_address(dst).is_loopback:
+    src, src_loopback = _address(orig.get("src", ""))
+    dst, dst_loopback = _address(orig.get("dst", ""))
+    if not src or not dst or src_loopback or dst_loopback:
         return None
 
     # A counter the kernel did not report is left out: zero would read as "nobody answered".
@@ -262,7 +282,7 @@ class CommandLineSource:
             return -1
         return self._proc.stdout.fileno()
 
-    def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
+    def poll_events(self, max_events: int = MAX_BATCH_EVENTS) -> list[dict[str, Any]]:
         if not self._ensure_running():
             return []
         try:
@@ -317,6 +337,150 @@ CONNTRACK_ARGV = ["conntrack", "-E", "-e", "DESTROY", "-o", "timestamp"]
 LOGREAD_ARGV = ["logread", "-f", "-e", "dnsmasq"]
 
 
+# Linux numbers from linux/netfilter/nfnetlink*.h; Python has no names for them.
+_NETLINK_NETFILTER = 12
+_SO_RCVBUFFORCE, _SO_MEMINFO, _MEMINFO_DROPS = 33, 55, 8
+_GROUP_DESTROY = 1 << 2  # NFNLGRP_CONNTRACK_DESTROY
+_MSG_DESTROY = (1 << 8) | 2  # NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE
+_TUPLE_ORIG, _COUNTERS_ORIG, _COUNTERS_REPLY, _TIMESTAMP = 1, 9, 10, 20
+_FLOW_PROTOS = {1: "ICMP", 6: "TCP", 17: "UDP", 33: "DCCP", 58: "IPV6-ICMP", 132: "SCTP", 136: "UDPLITE"}
+_ATTR = struct.Struct("=HH")
+_NLMSG = struct.Struct("=IHHII")
+
+
+def _attrs(buf: bytes, pos: int, end: int) -> dict[int, tuple[int, int]]:
+    """Netlink attributes between two offsets: type -> (start, end) of the value. Stops at a bad length."""
+    out: dict[int, tuple[int, int]] = {}
+    while pos + 4 <= end:
+        size, kind = _ATTR.unpack_from(buf, pos)
+        if size < 4 or pos + size > end:
+            break
+        out[kind & 0x3FFF] = (pos + 4, pos + size)  # without the "nested" and "byte order" bits
+        pos += (size + 3) & ~3
+    return out
+
+
+def _number(buf: bytes, attrs: dict[int, tuple[int, int]], kind: int) -> Optional[int]:
+    span = attrs.get(kind)
+    return int.from_bytes(buf[span[0]:span[1]], "big") if span and span[1] - span[0] <= 8 else None
+
+
+def parse_conntrack_message(buf: bytes, now: Callable[[], float] = time.time) -> list[dict[str, Any]]:
+    """Kernel messages about ended connections -> the same events as parse_conntrack_line.
+
+    The time is when the connection ended, not when it was read, if the kernel reports it
+    (net.netfilter.nf_conntrack_timestamp, which OpenWrt 23.05 leaves out), otherwise the time of reading.
+    """
+    events: list[dict[str, Any]] = []
+    pos = 0
+    while pos + 16 <= len(buf):
+        size, kind, _flags, _seq, _pid = _NLMSG.unpack_from(buf, pos)
+        if size < 16 or pos + size > len(buf):
+            break
+        if kind == _MSG_DESTROY and size >= 20:
+            event = _finished_flow(buf, _attrs(buf, pos + 20, pos + size), now)
+            if event is not None:
+                events.append(event)
+        pos += (size + 3) & ~3
+    return events
+
+
+def _finished_flow(buf: bytes, top: dict[int, tuple[int, int]], now: Callable[[], float]) -> Optional[dict[str, Any]]:
+    if _TUPLE_ORIG not in top:
+        return None
+    tuple_ = _attrs(buf, *top[_TUPLE_ORIG])
+    if 1 not in tuple_ or 2 not in tuple_:
+        return None
+    ip, l4 = _attrs(buf, *tuple_[1]), _attrs(buf, *tuple_[2])
+    src_at, dst_at = ip.get(1) or ip.get(3), ip.get(2) or ip.get(4)  # IPv4 or IPv6
+    proto = _FLOW_PROTOS.get(_number(buf, l4, 1) or 0)
+    if not proto or not src_at or not dst_at:
+        return None
+    src, src_loopback = _address(buf[src_at[0]:src_at[1]])
+    dst, dst_loopback = _address(buf[dst_at[0]:dst_at[1]])
+    if not src or not dst or src_loopback or dst_loopback:
+        return None
+    # A counter the kernel did not report is left out: zero would read as "nobody answered".
+    flow: dict[str, Any] = {}
+    for kind, side in ((_COUNTERS_ORIG, "toserver"), (_COUNTERS_REPLY, "toclient")):
+        if kind in top:
+            counters = _attrs(buf, *top[kind])
+            for number, name in ((1, "pkts_"), (2, "bytes_")):
+                value = _number(buf, counters, number)
+                if value is not None:
+                    flow[name + side] = value
+    ts = now()
+    if _TIMESTAMP in top:
+        times = _attrs(buf, *top[_TIMESTAMP])
+        start, stop = _number(buf, times, 1), _number(buf, times, 2)
+        if start and stop:
+            flow["age"] = max(0, stop - start) // 1_000_000_000
+            if abs(ts - stop / 1e9) < MAX_EVENT_AGE_SEC:  # a clock that was just set can be far off
+                ts = stop / 1e9
+    return {
+        "event_type": "flow",
+        "source": "conntrack",
+        "timestamp": ts,
+        "src_ip": src,
+        "src_port": _number(buf, l4, 2) or 0,
+        "dest_ip": dst,
+        "dest_port": _number(buf, l4, 3) or 0,
+        "proto": proto,
+        "flow": flow,
+    }
+
+
+class ConntrackSocket:
+    """Reads ended connections straight from the kernel; opened as root, read without any rights.
+
+    `conntrack -E` prints one line for each, wakes up for every one, and its -b option does not reach the
+    socket that receives events (version 1.4.8), so a busy router loses all but the last 200 KB.
+    """
+
+    def __init__(self) -> None:
+        self._sock = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, _NETLINK_NETFILTER)
+        try:
+            self._sock.setblocking(False)
+            self._sock.setsockopt(socket.SOL_SOCKET, _SO_RCVBUFFORCE, EVENT_BUFFER_BYTES)
+            self._sock.bind((0, _GROUP_DESTROY))
+        except OSError:
+            self._sock.close()
+            raise
+        self.lost = 0
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def poll_events(self, max_events: int = MAX_BATCH_EVENTS) -> list[dict[str, Any]]:
+        events: list[dict[str, Any]] = []
+        for _ in range(max_events):
+            try:
+                data, sender = self._sock.recvfrom(65536)
+            except BlockingIOError:
+                break
+            except OSError as exc:
+                if exc.errno != errno.ENOBUFS:
+                    raise
+                self._report_loss()
+                continue
+            if sender[0] == 0:  # the kernel, not another program
+                events.extend(parse_conntrack_message(data))
+        return events
+
+    def _report_loss(self) -> None:
+        info = self._sock.getsockopt(socket.SOL_SOCKET, _SO_MEMINFO, 64)
+        lost = struct.unpack_from("=I", info, 4 * _MEMINFO_DROPS)[0] if len(info) > 4 * _MEMINFO_DROPS else self.lost + 1
+        if self.lost == 0 or lost - self.lost >= 1000:
+            LOGGER.warning("The router is too busy: %d finished connections were not analysed so far", lost)
+            self.lost = lost
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def keep_running_as_root(self) -> None:
+        """Nothing to do: the open socket needs no rights."""
+
+
 class EveForwarder:
     """Sends events to the engine's EVE socket, reconnecting when the engine restarts."""
 
@@ -369,9 +533,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
-    sources: list[CommandLineSource] = []
+    sources: list[ConntrackSocket | CommandLineSource] = []
     if args.conntrack:
-        sources.append(CommandLineSource(CONNTRACK_ARGV, parse_conntrack_line))
+        try:
+            sources.append(ConntrackSocket())
+        except OSError as exc:
+            LOGGER.warning("Cannot read connections from the kernel (%s), using the conntrack command", exc)
+            sources.append(CommandLineSource(CONNTRACK_ARGV, parse_conntrack_line))
     if args.dnsmasq:
         sources.append(CommandLineSource(LOGREAD_ARGV, DnsmasqLogParser().parse))
     if not sources:
@@ -404,7 +572,8 @@ def main(argv: Optional[list[str]] = None) -> int:
             if not batch:
                 fds = [s.fileno() for s in sources if s.fileno() >= 0]
                 if fds:
-                    select.select(fds, [], [], 1.0)
+                    if select.select(fds, [], [], 1.0)[0]:
+                        time.sleep(BATCH_SEC)
                 else:
                     time.sleep(1.0)
     finally:

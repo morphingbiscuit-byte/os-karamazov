@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from flow_rules import FlowRules
+from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
 
@@ -136,7 +137,7 @@ DETECTOR_GROUPS: dict[str, tuple[str, ...]] = {
     "exfil": ("exfil_asymmetry",),
     "doh": ("rogue_doh_dot",),
     "deception": ("deception_canary",),
-    "recon": ("lateral_recon", "ai_agent_recon"),
+    "recon": ("lateral_recon", "automated_recon"),
 }
 # Sensitivity at which a group's scores stay exactly as designed (the Web UI defaults).
 DEFAULT_GROUP_SENSITIVITY: dict[str, int] = {
@@ -167,6 +168,9 @@ _PORT_EXPLICIT_CONTRADICTION: dict[int, frozenset[str]] = {
     22: frozenset({"http", "tls", "https", "socks", "socks4", "socks5", "dns"}),
     53: frozenset({"ssh", "http", "https", "tls", "socks", "socks4", "socks5", "ftp", "rdp"}),
 }
+# Only these names say something about the port. Suricata's "failed" (not recognised) and nDPI's names of
+# applications ("youtube") do not.
+_PORT_JUDGED_PROTO = frozenset().union(*_PORT_EXPECTED_PROTO.values(), *_PORT_EXPLICIT_CONTRADICTION.values()) - {"unknown", ""}
 
 _VOWELS = frozenset("aeiouyAEIOUY")
 _MAX_VALID_TS = 4102444800.0  # 2100-01-01T00:00:00Z
@@ -552,7 +556,7 @@ class HeuristicDetectors:
             ("port_proto_mismatch", self._detect_port_proto_mismatch),
             ("lateral_recon", self._detect_lateral_recon),
             ("rogue_doh_dot", self._detect_rogue_doh_dot),
-            ("ai_agent_recon", self._detect_ai_agent_recon),
+            ("automated_recon", self._detect_automated_recon),
             ("deception_canary", self._detect_deception_canary),
             ("ml_zeroday_flow", self._detect_ml_fusion),
             ("verdict", self._detect_verdict),
@@ -595,6 +599,8 @@ class HeuristicDetectors:
             exfil_ratio=self.exfil_ratio,
             exfil_bytes=self.exfil_threshold_bytes,
         )
+        self.stealth_rules = StealthRules(
+            self.flow_rules, state_path=flow_rules_state and flow_rules_state.with_name(STEALTH_RULES_FILE))
         self._nxdomain_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._dga_names: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._txt_null_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
@@ -603,8 +609,8 @@ class HeuristicDetectors:
         self._ja4l_baselines: _BoundedLRU = _BoundedLRU(max_tracked_flows)
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._ai_agent_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._ai_agent_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._automated_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._automated_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
 
     def _extract_fields(self, event: dict[str, Any]) -> dict[str, Any]:
         """Every field the detectors read. Most events are plain connections, so the rest is filled only on demand."""
@@ -715,7 +721,7 @@ class HeuristicDetectors:
         return [
             self._mk_finding(
                 f, r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
-            for r in self.flow_rules.observe(f)
+            for r in (*self.flow_rules.observe(f), *self.stealth_rules.observe(f))
             if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
         ]
 
@@ -981,7 +987,7 @@ class HeuristicDetectors:
                             mitre_id = "T1090.004"
                             score = max(score, 70)
                     rtt_win.append(rtt)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
 
         if f["ja4ssh"] and f["dst_port"] not in (22, 2222):
@@ -1042,7 +1048,7 @@ class HeuristicDetectors:
     def _detect_port_proto_mismatch(self, f: dict[str, Any]) -> Finding | None:
         port = f["dst_port"]
         app_proto = f["app_proto"]
-        if not port or not app_proto or app_proto == "unknown":
+        if not port or app_proto not in _PORT_JUDGED_PROTO:
             return None
 
         contradict = _PORT_EXPLICIT_CONTRADICTION.get(port)
@@ -1144,8 +1150,8 @@ class HeuristicDetectors:
             },
         )
 
-    def _detect_ai_agent_recon(self, f: dict[str, Any]) -> Finding | None:
-        """Detect autonomous AI pentest agents via multi-JA4 egress switching or slow 403/404 scans."""
+    def _detect_automated_recon(self, f: dict[str, Any]) -> Finding | None:
+        """Detect automated scanning tools via multi-JA4 egress switching or slow 403/404 scans."""
         src_ip = f["src_ip"]
         if not src_ip:
             return None
@@ -1161,17 +1167,17 @@ class HeuristicDetectors:
 
         ja4_map: OrderedDict[str, float] | None
         if ja4:
-            ja4_map = self._ai_agent_ja4_windows.get_or_create(src_ip, OrderedDict)
+            ja4_map = self._automated_ja4_windows.get_or_create(src_ip, OrderedDict)
             ja4_map[ja4] = ts
             ja4_map.move_to_end(ja4)
             while len(ja4_map) > 64:
                 ja4_map.popitem(last=False)
         else:
-            ja4_map = self._ai_agent_ja4_windows.get(src_ip)
+            ja4_map = self._automated_ja4_windows.get(src_ip)
 
         uri_map: OrderedDict[bytes, float] | None
         if is_4xx and norm_uri:
-            uri_map = self._ai_agent_4xx_uri_windows.get_or_create(src_ip, OrderedDict)
+            uri_map = self._automated_4xx_uri_windows.get_or_create(src_ip, OrderedDict)
             uri_key = hashlib.blake2s(
                 norm_uri.encode("utf-8", errors="replace"),
                 digest_size=8,
@@ -1181,7 +1187,7 @@ class HeuristicDetectors:
             while len(uri_map) > 64:
                 uri_map.popitem(last=False)
         else:
-            uri_map = self._ai_agent_4xx_uri_windows.get(src_ip)
+            uri_map = self._automated_4xx_uri_windows.get(src_ip)
 
         # Prune expired entries (5-min JA4 window, 15-min 403/404 URI window)
         if ja4_map is not None:
@@ -1220,10 +1226,10 @@ class HeuristicDetectors:
         )
         return self._mk_finding(
             f,
-            detector="ai_agent_recon",
+            detector="automated_recon",
             mitre_id="T1595.002",
             score=score,
-            summary=f"Autonomous AI agent recon from {src_ip}: {', '.join(reasons)}",
+            summary=f"Automated recon from {src_ip}: {', '.join(reasons)}",
             evidence={
                 "mitre_tactic": "TA0043",
                 "mitre_technique": "T1595.002",

@@ -9,17 +9,18 @@ import time
 from typing import Any, Callable, Iterable
 
 from flow_rules import Capped
+from marks import Marks, finding_key, size_field, size_of
 
 QUIET_SEC = 86400.0        # an incident closes after a day without anything new
 REPEAT_SEC = 7 * 86400.0   # the same finding again within this time only raises its count
 REPEAT_WRITE_SEC = 300.0   # how often a raised count is written, to spare flash storage
-MARK_GROWTH = 2            # a false-alarm mark covers up to this many times the addresses or ports of the marked finding
+SIZE_STEP = 1.5            # a repeat this much larger than what is stored is written at once
 CLOCK_SLACK = 3600.0       # events of different sources arrive slightly out of order
 
 # What a finding is based on. Rules and the model read the same connections, so they agree too easily to
 # confirm each other; the sources in CONFIRMING know something about the address or the file itself.
 SOURCES = {
-    "c2_beacon": "traffic", "lateral_recon": "traffic", "exfil_asymmetry": "traffic", "ai_agent_recon": "traffic",
+    "c2_beacon": "traffic", "lateral_recon": "traffic", "exfil_asymmetry": "traffic", "automated_recon": "traffic",
     "ml_adaptive_device": "traffic", "ml_zeroday_flow": "traffic",
     "threat_intel_domain": "threat list", "nrd_nod": "name", "dga_dns_tunnel": "name", "rogue_doh_dot": "name",
     "ja4_anomaly": "fingerprint", "ech_tls_downgrade": "fingerprint", "port_proto_mismatch": "fingerprint",
@@ -44,6 +45,8 @@ class Verdict:
     row: int = 0     # for a repeat: the finding already stored
     count: int = 1
     write: bool = True
+    silence: str = ""  # the false-alarm mark, or what marks taught, that keeps it quiet
+    larger: str = ""   # for a repeat: the evidence that grew since the finding was stored
 
 
 @dataclass(slots=True)
@@ -53,37 +56,24 @@ class _Seen:
     count: int
     written: float
     blocks: bool = False  # it was once good enough to block, so it may block again when the ban ran out
+    told: float = 0.0     # when it became a finding of its own
+    size: float = 0.0     # as the stored finding says
 
 
-def finding_key(f: Any) -> tuple[str, ...]:
-    """What makes two findings the same: rule, device and what it is about."""
-    ev = f.evidence
-    return (f.detector, f.src_ip, str(ev.get("behaviour") or ""),
-            str(ev["about"] if "about" in ev else f"{f.dst_ip}|{f.dst_port}|{f.sni}"))
-
-
-def reach(f: Any) -> int:
-    """How many addresses or ports a scan or a spread has reached, 0 for findings without such a number."""
-    return next((n for k in ("new_targets", "unique_hosts", "unique_dst_ports")
-                 if type(n := f.evidence.get(k)) is int and n > 0), 0)
-
-
-def excuses(marked: Iterable[tuple[Any, int]]) -> dict[tuple[str, ...], tuple[int, int]]:
-    """(finding, row) marked as false alarms -> what stays quiet, with its row and reach. The widest one counts."""
-    out: dict[tuple[str, ...], tuple[int, int]] = {}
-    for f, row in marked:
-        key = finding_key(f)
-        if key not in out or reach(f) >= out[key][1]:
-            out[key] = row, reach(f)
-    return out
+def _told_key(f: Any) -> tuple[str, ...]:
+    """The start-up summary is not enough: what goes on since then is told once more. A mark covers both."""
+    return (*finding_key(f), "since the start") if f.evidence.get("since_start") is True else finding_key(f)
 
 
 def _group(f: Any, outside: bool) -> str:
     """Day-one findings, changes that hit the whole network and probes from the internet are each one story."""
     ev = f.evidence
-    if ev.get("learning") is True:
+    if ev.get("learning") is True and ev.get("known_attack") is not True:
         return "start-up"
-    if ev.get("widespread") is True or ev.get("behaviour") == "network_change":
+    if ev.get("shared") is True:
+        return "shared since the start"  # several devices use it: worth listing, not worth a notice
+    # What goes on since the first day is no change, although right after that day most addresses still count as new.
+    if ev.get("since_start") is not True and (ev.get("widespread") is True or ev.get("behaviour") == "network_change"):
         return "network change"
     return "internet" if outside else f.src_ip
 
@@ -98,27 +88,44 @@ class Incidents:
         self.open: Capped = Capped(1024)
         self.seen: Capped = Capped(8192)
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
-        self.excused: dict[tuple[str, ...], tuple[int, int]] = {}  # marked as false alarms -> (row, reach)
+        self.marks = Marks()
+        self.marked_rows: dict[tuple[str, ...], int] = {}  # marked findings that are still stored
+        self.attacks: frozenset[tuple[str, ...]] = frozenset()  # confirmed by the administrator
+        self.attackers: frozenset[str] = frozenset()            # their destinations
+        self.quiet: Capped = Capped(4096)       # findings kept quiet -> the same record as in seen
         self._run = f"{int(time.time()):x}"
         self._n = itertools.count(1)
 
     def judge(self, f: Any, target: str | None = None, outside: bool = False) -> Verdict:
         """target: the address a block would hit. outside: the finding is about an address on the internet."""
         target = f.dst_ip if target is None else target
-        key = finding_key(f)
-        row, reached = self.excused.get(key, (0, 0))
-        old = self.seen.get(key)
-        grown = key in self.excused and reach(f) > MARK_GROWTH * reached > 0
-        if key in self.excused and not grown:
-            if old is None or not old.row:
-                old = self.seen.put(key, _Seen(f.ts, row, 1, 0.0))
-            return self._again(old, f, "marked as a false alarm")
-        if grown and old is not None and old.row == row:
-            del self.seen[key]  # tell it once more, as a finding of its own
-        self._note(target, SOURCES.get(f.detector, "other"), f)
-        old = self.seen.get(key)
+        key, told_key = finding_key(f), _told_key(f)
+        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f)
+        if silence is not None and silence.kind != "mark" and f.dst_ip in self.attackers:
+            silence = None  # what others taught about this destination is wrong
+        if silence is None or source not in CONFIRMING:  # quiet, but still evidence for something else
+            self._note(target, source, f)
+        if silence is not None:
+            old = self.quiet.get(key)
+            if old is None:
+                before = self.seen.get(told_key)
+                row = 0
+                if silence.kind == "mark":  # the label in the database is set a moment after the mark
+                    row = self.marked_rows.get(key) or (before.row if before is not None and before.told <= silence.since else 0)
+                old = _Seen(f.ts, row, before.count if before is not None and row else 0, 0.0)
+            v = self._again(self.quiet.put(key, old), f, "marked as a false alarm" if silence.kind == "mark"
+                            else "others like it were marked as false alarms")
+            v.silence = silence.id
+            return v
+        old, mark = self.seen.get(told_key), self.marks.get(key)
+        again = mark is not None and (old is None or old.told <= mark.ts)
+        if again:  # the mark has ended or it outgrew the mark: a finding of its own, told once
+            self.seen.pop(told_key, None)
+            old = None
+            f.evidence["marked_before"] = round(mark.ts)
+            f.evidence["shown_again"] = "ended" if f.ts >= mark.ends else "larger"
         if old is not None and -CLOCK_SLACK <= f.ts - old.last < REPEAT_SEC:
-            self.seen.move_to_end(key)
+            self.seen.move_to_end(told_key)
             if not old.blocks and not self._hold(f, target):
                 old.blocks, old.written = True, 0.0  # act on it now, not at the next write
             return self._again(old, f, self._never(f, target) if old.blocks else "needs a second kind of evidence")
@@ -129,36 +136,53 @@ class Incidents:
             inc = Incident(f"{self._run}-{next(self._n)}", f.ts)
         self.open.put(group, inc)
         behaviour = str(f.evidence.get("behaviour") or f.detector)
-        news = "incident" if not inc.behaviours else "escalation" if (
-            (behaviour not in inc.behaviours or grown) and group == f.src_ip and f.evidence.get("slow") is not True) else ""
+        news = "" if f.evidence.get("shared") is True else "incident" if not inc.behaviours else "escalation" if (
+            (behaviour not in inc.behaviours or again) and group == f.src_ip and f.evidence.get("slow") is not True) else ""
         inc.last = max(inc.last, f.ts)
         if len(inc.behaviours) < 64:
             inc.behaviours.add(behaviour)
         hold = self._hold(f, target)
-        self.seen.put(key, _Seen(f.ts, 0, 1, f.ts, not hold))
+        told = max(f.ts, mark.ts + 1.0) if mark is not None and again else f.ts  # after the mark, also for a late event
+        self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, not hold, told, size_of(f)))
         return Verdict(inc.id, news, hold)
 
     @staticmethod
     def _again(old: _Seen, f: Any, hold: str) -> Verdict:
         old.last = max(old.last, f.ts)
         old.count += 1
-        write = not 0 <= f.ts - old.written < REPEAT_WRITE_SEC
+        size = size_of(f)
+        write = not 0 <= f.ts - old.written < REPEAT_WRITE_SEC or size > SIZE_STEP * old.size > 0
+        larger = ""
         if write:
             old.written = f.ts
-        return Verdict("", "repeat", hold, old.row, old.count, write)
+            if size > old.size > 0:  # the administrator must see how large it is before marking it
+                old.size, larger = size, size_field(f)
+        return Verdict("", "repeat", hold, old.row, old.count, write, larger=larger)
 
-    def stored(self, f: Any, row: int) -> None:
+    def use_marks(self, marks: Marks, rows: dict[tuple[str, ...], int]) -> None:
+        """rows: where the marked findings are stored, for those that still are."""
+        self.marks, self.marked_rows = marks, rows
+        self.quiet.clear()
+
+    def use_attacks(self, findings: list[Any]) -> None:
+        self.attacks = frozenset(finding_key(f) for f in findings)
+        self.attackers = frozenset(f.dst_ip for f in findings if f.dst_ip)
+
+    def stored(self, f: Any, row: int, silence: str = "") -> None:
         """Remember where a new finding was written, so repeats can update it."""
-        old = self.seen.get(finding_key(f))
+        old = self.quiet.get(finding_key(f)) if silence else self.seen.get(_told_key(f))
         if old is not None:
             old.row = row
 
-    def restore(self, rows: Iterable[tuple[Any, int, int, str, bool, bool, str]]) -> None:
-        """(finding, row, count, incident, blocks, outside, target) of the last days, oldest first."""
-        for f, row, count, incident, blocks, outside, target in rows:
-            if incident and finding_key(f) not in self.excused:  # findings of 1.4 and older were judged by other rules
-                self._note(target, SOURCES.get(f.detector, "other"), f)
-            self.seen.put(finding_key(f), _Seen(f.ts, row, count, 0.0, blocks))  # the mode may have changed
+    def restore(self, rows: Iterable[tuple[Any, ...]]) -> None:
+        """(finding, row, count, incident, blocks, outside, target, first seen) of the last days, oldest first."""
+        for f, row, count, incident, blocks, outside, target, *told in rows:
+            source = SOURCES.get(f.detector, "other")
+            # Findings of 1.4 and older were judged by other rules.
+            if incident and not (source in CONFIRMING and self.marks.covering(f)):
+                self._note(target, source, f)
+            self.seen.put(_told_key(f), _Seen(f.ts, row, count, 0.0, blocks,  # the mode may have changed
+                                                told[0] if told else f.ts, size_of(f)))
             if incident:
                 group = _group(f, outside)
                 inc = self.open.get(group)

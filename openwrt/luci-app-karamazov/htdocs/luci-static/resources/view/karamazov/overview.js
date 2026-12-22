@@ -7,9 +7,12 @@
 
 var callStatus = rpc.declare({ object: 'luci.karamazov', method: 'status', expect: { '': {} } });
 var callFalseAlarm = rpc.declare({ object: 'luci.karamazov', method: 'false_alarm', params: [ 'id', 'value' ], expect: { '': {} } });
+var callConfirm = rpc.declare({ object: 'luci.karamazov', method: 'confirm_attack', params: [ 'id', 'value' ], expect: { '': {} } });
 var callThreats = rpc.declare({ object: 'luci.karamazov', method: 'threats', params: [ 'limit', 'search' ], expect: { '': {} } });
 var callBans = rpc.declare({ object: 'luci.karamazov', method: 'bans', expect: { '': {} } });
 var callUnban = rpc.declare({ object: 'luci.karamazov', method: 'unban', params: [ 'target' ], expect: { '': {} } });
+var callSilenced = rpc.declare({ object: 'luci.karamazov', method: 'silenced', expect: { '': {} } });
+var callUnsilence = rpc.declare({ object: 'luci.karamazov', method: 'unsilence', params: [ 'id' ], expect: { '': {} } });
 var callUpdateFeeds = rpc.declare({ object: 'luci.karamazov', method: 'update_feeds', expect: { '': {} } });
 
 var SERVICE_NAMES = {
@@ -107,7 +110,7 @@ function renderStatus(st) {
 	]);
 }
 
-function threatsTable(data, onMark) {
+function threatsTable(data, onMark, onConfirm) {
 	var rows = (data && data.items) || [];
 	var table = E('table', { 'class': 'table', 'id': 'k-threats' }, [
 		E('tr', { 'class': 'tr table-titles' }, [
@@ -139,6 +142,9 @@ function threatsTable(data, onMark) {
 			E('td', { 'class': 'td' }, [
 				r.summary,
 				r.repeats > 1 ? E('div', {}, E('small', {}, [ _('Seen %d times, last %s').format(r.repeats, fmtTime(r.last_ts)) ])) : '',
+				r.shown_again ? E('div', {}, E('small', {}, [ (r.shown_again === 'ended'
+					? _('Marked as a false alarm on %s; that mark has ended and this still happens')
+					: _('Marked as a false alarm on %s; it is now much larger')).format(fmtTime(r.marked_before)) ])) : '',
 				r.incident ? E('div', {}, E('small', {}, [ _('Incident') + ' ' + r.incident ])) : ''
 			]),
 			E('td', { 'class': 'td' }, [
@@ -147,10 +153,73 @@ function threatsTable(data, onMark) {
 				E('div', {}, E('button', {
 					'class': 'btn cbi-button',
 					'aria-pressed': r.false_alarm ? 'true' : 'false',
-					'title': _('The same check stays quiet for this device and destination until you take the mark back.'),
+					'title': _('The same check stays quiet for this device and destination for a week, unless it grows to more than twice its size. Mark it again after that and it stays quiet for a month.'),
 					'click': ui.createHandlerFn(this, function() { return onMark(r.id, !r.false_alarm); })
-				}, r.false_alarm ? _('Not a false alarm') : _('False alarm')))
+				}, r.false_alarm ? _('Not a false alarm') : _('False alarm'))),
+				E('div', {}, E('button', {
+					'class': 'btn cbi-button',
+					'aria-pressed': r.confirmed ? 'true' : 'false',
+					'title': _('Similar behaviour is then reported earlier. This does not block anything.'),
+					'click': ui.createHandlerFn(this, function() { return onConfirm(r.id, !r.confirmed); })
+				}, r.confirmed ? _('Not confirmed') : _('Real attack')))
 			])
+		]));
+	});
+	return table;
+}
+
+function silencedWhat(s) {
+	var what = String(s.behaviour || s.detector).replace(/_/g, ' ');
+	var port = s.port ? ' ' + _('port %d').format(s.port) : '';
+	if (s.kind === 'destination')
+		return _('%s to %s, from any device').format(what, s.destination + port);
+	if (s.kind === 'zone')
+		return _('%s in zone %s, device model only').format(what + port, s.zone || '-');
+	return s.destination ? _('%s of %s to %s').format(what, s.device, s.destination + port) : _('%s of %s').format(what + port, s.device);
+}
+
+function silencedLimit(s) {
+	if (!(s.largest > 0))
+		return '-';
+	if (s.size_of === 'bytes_out')
+		return (s.largest / 1e6).toFixed(1) + ' MB';
+	if (s.size_of === 'level')
+		return _('strength %s').format(String(Math.round(s.largest * 10) / 10));
+	return String(Math.round(s.largest * 10) / 10) + ' ' + String(s.size_of || '').replace(/_/g, ' ');
+}
+
+function silencedTable(data, onUndo) {
+	var items = (data && data.items) || [];
+	var table = E('table', { 'class': 'table', 'id': 'k-silenced' }, [
+		E('tr', { 'class': 'tr table-titles' }, [
+			E('th', { 'class': 'th' }, _('What is quiet')),
+			E('th', { 'class': 'th' }, _('Until')),
+			E('th', { 'class': 'th' }, _('Largest size covered')),
+			E('th', { 'class': 'th' }, _('Times hidden on other devices')),
+			E('th', { 'class': 'th cbi-section-actions' }, '')
+		])
+	]);
+	if (!items.length) {
+		table.appendChild(E('tr', { 'class': 'tr placeholder' }, [
+			E('td', { 'class': 'td', 'colspan': 5 }, E('em', {},
+				data && data.ok === false ? _('The list could not be read.') : _('Nothing is silenced.')))
+		]));
+		return table;
+	}
+	items.forEach(function(s) {
+		table.appendChild(E('tr', { 'class': 'tr' }, [
+			E('td', { 'class': 'td' }, [
+				silencedWhat(s),
+				E('div', {}, E('small', {}, [ s.kind === 'mark' ? s.summary : _('Learned from marks on %d devices').format(s.devices) ]))
+			]),
+			E('td', { 'class': 'td' }, [ fmtTime(s.until) ]),
+			E('td', { 'class': 'td' }, [ silencedLimit(s) ]),
+			E('td', { 'class': 'td' }, [ s.kind === 'mark' ? '-' : String(s.hidden || 0) ]),
+			E('td', { 'class': 'td cbi-section-actions' }, E('button', {
+				'class': 'btn cbi-button',
+				'aria-label': _('Undo') + ': ' + silencedWhat(s),
+				'click': ui.createHandlerFn(this, function() { return onUndo(s.id); })
+			}, _('Undo')))
 		]));
 	});
 	return table;
@@ -198,7 +267,8 @@ return view.extend({
 		return Promise.all([
 			L.resolveDefault(callStatus(), {}),
 			L.resolveDefault(callThreats(50, ''), {}),
-			L.resolveDefault(callBans(), {})
+			L.resolveDefault(callBans(), {}),
+			L.resolveDefault(callSilenced(), {})
 		]);
 	},
 
@@ -207,19 +277,38 @@ return view.extend({
 		return Promise.all([
 			L.resolveDefault(callStatus(), {}),
 			L.resolveDefault(callThreats(50, ''), {}),
-			L.resolveDefault(callBans(), {})
+			L.resolveDefault(callBans(), {}),
+			L.resolveDefault(callSilenced(), {})
 		]).then(function(res) {
 			dom.content(document.getElementById('k-status'), renderStatus(res[0]));
-			dom.content(document.getElementById('k-threats-wrap'), threatsTable(res[1], self.mark.bind(self)));
+			dom.content(document.getElementById('k-threats-wrap'), threatsTable(res[1], self.mark.bind(self), self.confirm.bind(self)));
 			dom.content(document.getElementById('k-bans-wrap'), bansTable(res[2], self.unban.bind(self)));
+			dom.content(document.getElementById('k-silenced-wrap'), silencedTable(res[3], self.unsilence.bind(self)));
 		});
 	},
 
-	mark: function(id, value) {
+	mark: function(id, value) { return this.set(callFalseAlarm, id, value); },
+	confirm: function(id, value) { return this.set(callConfirm, id, value); },
+
+	set: function(call, id, value) {
 		var self = this;
-		return callFalseAlarm(id, value ? 1 : 0).then(function(res) {
+		return call(id, value ? 1 : 0).then(function(res) {
 			if (!res || !res.ok)
 				ui.addNotification(null, E('p', {}, _('Could not update the finding.')), 'warning');
+			else if (res.silence)
+				ui.addNotification(null, E('p', {}, [ _('Quiet until %s: %s. Undo it under Silenced.').format(fmtTime(res.silence.until), silencedWhat(res.silence)) ]
+					.concat((res.learned || []).map(function(s) {
+						return ' ' + _('Learned from %d devices: %s is quiet too.').format(s.devices, silencedWhat(s));
+					}))), 'info');
+			return self.refresh();
+		});
+	},
+
+	unsilence: function(id) {
+		var self = this;
+		return callUnsilence(id).then(function(res) {
+			if (!res || !res.ok)
+				ui.addNotification(null, E('p', {}, _('Could not undo it.')), 'warning');
 			return self.refresh();
 		});
 	},
@@ -259,7 +348,10 @@ return view.extend({
 				}, _('Update feeds now'))
 			]),
 			E('h3', {}, _('Recent findings')),
-			E('div', { 'id': 'k-threats-wrap' }, threatsTable(res[1], this.mark.bind(this))),
+			E('div', { 'id': 'k-threats-wrap' }, threatsTable(res[1], this.mark.bind(this), this.confirm.bind(this))),
+			E('h3', {}, _('Silenced')),
+			E('p', {}, _('What your false alarm marks keep quiet, until when, and up to which size.')),
+			E('div', { 'id': 'k-silenced-wrap' }, silencedTable(res[3], this.unsilence.bind(this))),
 			E('h3', {}, _('Blocked addresses')),
 			E('div', { 'id': 'k-bans-wrap' }, bansTable(res[2], this.unban.bind(this)))
 		]);

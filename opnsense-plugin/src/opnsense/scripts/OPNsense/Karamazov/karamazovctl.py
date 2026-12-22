@@ -95,6 +95,7 @@ SAFE_PATH_RE = re.compile(r"^[^\x00-\x1f\x7f]{1,512}\Z")
 SNAPSHOT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}\Z")
 SNAPSHOT_LABEL_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}\Z")
 SHA256_HEX_RE = re.compile(r"^[a-f0-9]{64}\Z")
+SILENCE_ID_RE = re.compile(r"^[a-f0-9]{16}\Z")
 ZONE_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,15}\Z")
 
 
@@ -882,6 +883,18 @@ def main(argv: list[str] | None = None) -> int:
     p_fa.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
     p_fa.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
 
+    for name in ("silenced", "unsilence"):
+        p_si = sub.add_parser(name)
+        p_si.add_argument("--db", default=str(false_alarms.DEFAULT_DB_PATH))
+        p_si.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
+        if name == "unsilence":
+            p_si.add_argument("--id", required=True)
+    p_ca = sub.add_parser("confirm-attack")
+    p_ca.add_argument("--id", required=True)
+    p_ca.add_argument("--set", default="yes", choices=["yes", "no"])
+    p_ca.add_argument("--db", default=str(false_alarms.DEFAULT_DB_PATH))
+    p_ca.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
+
     p_ql = sub.add_parser("quarantine-list")
     p_ql.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
 
@@ -1093,12 +1106,20 @@ def main(argv: list[str] | None = None) -> int:
         _print_json(payload)
         return rc
 
+    if args.command == "confirm-attack":
+        raw_id = str(args.id).strip()
+        res = (false_alarms.confirm(Path(args.db), int(raw_id), args.set == "yes",
+                                    model_dir=Path(args.model_dir)) if raw_id.isdigit() and len(raw_id) <= 18
+               else {"ok": False, "error": "Finding id must be a positive integer"})
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+
     if args.command == "false-alarm":
         raw_id = str(args.id).strip()
         if not raw_id.isdigit() or len(raw_id) > 18:
             _print_json({"ok": False, "error": "Finding id must be a positive integer"})
             return 1
-        res = false_alarms.mark(Path(args.db), int(raw_id), args.set == "yes")
+        res = false_alarms.mark(Path(args.db), int(raw_id), args.set == "yes", model_dir=Path(args.model_dir))
         if res.get("ok") and args.set == "yes":
             # A new mark may tip a zone over the false-alarm limit: check now, not at the next cycle.
             cfg_data = _load_cfg_or_none(Path(args.config)) or {}
@@ -1107,6 +1128,19 @@ def main(argv: list[str] | None = None) -> int:
                                                               model_dir=Path(args.model_dir))
             except (OSError, ValueError) as exc:
                 res["rollback_check"] = {"checked": False, "reason": str(exc)}
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "silenced":
+        res = false_alarms.silenced(Path(args.db), model_dir=Path(args.model_dir))
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "unsilence":
+        if not SILENCE_ID_RE.match(args.id):
+            _print_json({"ok": False, "error": "Invalid id"})
+            return 1
+        res = false_alarms.unsilence(Path(args.db), args.id, model_dir=Path(args.model_dir))
         _print_json(res)
         return 0 if res.get("ok") else 1
 

@@ -45,7 +45,7 @@ class Engine:
                                       max_rule_devices=self.limit, flow_rules_state=self.folder / "flow-rules.json")
         self.inc = Incidents(lambda ip: ip == real(GATEWAY), self.det.flow_rules.known_destination)
         self.inc.restore((f, row, count, incident, False, self.outside(f), f.dst_ip)
-                         for f, row, count, incident, _ in self.db.recent_findings(NOW[0] - REPEAT_SEC))
+                         for f, row, count, incident, *_ in self.db.recent_findings(NOW[0] - REPEAT_SEC))
 
     def outside(self, f):
         return bool(f.src_ip) and not self.det.is_inside(f.src_ip)

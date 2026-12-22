@@ -11,6 +11,7 @@ versions on the same traffic. They do not predict how many notices a real networ
 | The same for a company | `tests/bench_office.py SEED DEVICES` | 200 or 400 devices, 16 kinds of attack, days with a new application, a new provider, a large backup |
 | What changes over a long time? | `tests/bench_year.py SEED DEVICES` | 13 months in one stream, with a restart each month |
 | Can hostile traffic make the engine slow, large or blind? | `tests/bench_worst.py` | 11 scenarios, each on an engine that has learned two ordinary days |
+| Are attacks reported that no rule or list names? | `tests/bench_zero_day.py --networks SEEDS --attacks N` | Generated attacks of 22 families, each different, and harmless look-alikes. Eight families are held out of the tuning |
 | Can a packet crash the packet inspection? | `tests/fuzz/run.sh SECONDS` | Generated packets and policy files, with memory and undefined behaviour checks |
 
 ## Rules for a measurement
@@ -56,6 +57,56 @@ sites and no adversary who adapts to the engine. Only 60 devices were used for t
 - Packet throughput of a complete firewall is a different measurement. RFC 9411 [8] describes it: phases for ramp up,
   sustained load and ramp down, a stated traffic mix, and a repetition with security functions switched on and attacks
   in the traffic. **It was not done for Karamazov**, because it needs two physical test machines and a router.
+- Delay added to other traffic is measured from outside the router: 128 small UDP packets a second, as a game sends,
+  make a round trip while other devices fill the line and open connections. Run it with Karamazov off as well, with the
+  processor full and not full, and compare the 99th percentile and the lost packets, not only the median.
+
+Delay and missed connections, measured on 2026-12-22 on an **emulated** router: the official OpenWrt 23.05.6 x86-64
+image (Linux 5.15) in QEMU without hardware acceleration, one processor, 256 MB. Three runs of 25 s per row and 3,200
+game packets per run; nothing was measured on a physical router. "Before" is 1.5.2 during development, "after" adds the
+low priority of the analysis and the direct reader of kernel events.
+
+| Load | | Round trips over 16 ms | Packets lost | 99th percentile per run | Connections the engine received |
+| --- | --- | --- | --- | --- | --- |
+| Processor full: 40 Mbit/s UDP, 250 connections/s | Karamazov off | 0.4% | 0 | 6.6, 6.8, 18.2 ms | |
+| | before | 45.8% | 2.8% | 227, 439, 602 ms | 41% of 25,500 |
+| | after | 0.7% | 0 | 5.8, 7.2, 26.1 ms | 82% of 25,500 |
+| Light: 50 connections/s | Karamazov off | 0 | 0 | 2.1, 2.3, 2.3 ms | |
+| | before | 0 | 0 | 2.9, 3.3, 6.6 ms | see below |
+| | after | 0 | 0 | 2.5, 2.5, 2.6 ms | see below |
+
+The kernel reports expired connections in bursts, so events were also lost without load. Events the kernel dropped,
+sum of three runs:
+
+| Load | Before | After |
+| --- | --- | --- |
+| 50 connections/s for 34 s, UDP timeout lowered to 5 s | 3,230 of 5,100 | 0 |
+| 20 connections/s for 30 s, standard UDP timeout of 60 s | 794 of 1,800 | 0 |
+
+## Where to drop listed addresses
+
+Measured on 2026-12-22 on the same emulated router, with 60-byte UDP packets from one address at up to
+1,000,000 packets a second and 29,715 addresses in the set. The XDP program is a test program with one hash table and one
+prefix table; it is not part of Karamazov. The absolute rates belong to the emulator, only the ratios are of interest.
+
+| Place of the drop | Packets a second at full load, each run | Idle processor time at 15,000 packets a second |
+| --- | --- | --- |
+| nftables, prerouting before connection tracking (used since 1.5.2) | 138,000 and 166,000 | 80% |
+| nftables, ingress hook of the interface | 198,000 and 220,000 | 88% |
+| XDP, generic mode | 230,000 (one run) | 88% |
+| XDP in the network driver | 549,000 and 591,000 | 92% |
+| Address not listed, dropped by the ordinary firewall | 42,000 and 52,000 | 67% |
+| No packets | | 95% |
+
+Decision for 2.0.0: Karamazov keeps nftables and ships no XDP program.
+
+- XDP in the driver handled about 3.7 times as many packets from **listed** addresses. A flood from addresses that are on no
+  list gains nothing: with the XDP program loaded the router handled 54,000 of those packets a second, without it 52,000.
+- Generic mode, the only one without support in the network driver, was close to the ingress hook of nftables.
+- Loading XDP programs needs a further right for the enforcer and a second copy of every list in the kernel. That enlarges
+  what an attacker can reach, for a case in which the internet line is usually the limit first.
+- The ingress hook would check every packet a second time, and with a PPPoE line it has to be attached again after each
+  reconnection. It remains the next step if a measurement on a physical router shows a need.
 
 ## Sources
 

@@ -98,6 +98,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Build the packet parser in Rust
+        env:
+          PKGARCH: ${{ matrix.arch }}
+        run: deploy/build_rust_parser.sh "$PKGARCH"
+
       - name: Build with the OpenWrt SDK
         # openwrt/gh-action-sdk v9, pinned to a full commit.
         uses: openwrt/gh-action-sdk@7fc2640243284ecc44f4a9c3f749a61746ee02cb

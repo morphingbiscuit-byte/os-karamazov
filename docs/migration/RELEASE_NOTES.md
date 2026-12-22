@@ -2,6 +2,107 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.0.0
+
+This version brings together the work since 1.5.0. The sections for 1.5.1 and 1.5.2 below hold the details of those steps.
+No setting has to be changed for the upgrade.
+
+New since 1.5.2:
+
+- **Less delay on a busy router.** On OpenWrt the router now forwards packets before Karamazov analyses them. On an
+  emulated router with a full processor, 0.7% of the round trips of a simulated game took longer than 16 ms (45.8%
+  before), and no game packet was lost (2.8% before).
+- **Fewer missed connections.** Karamazov reads finished connections straight from the kernel. At light load no
+  event was lost any more (794 of 1,800 before). With the processor full, 82% of the connections were analysed (41% before).
+- **Memory-safe packet reader.** The part of `karamazov-dpid` that reads network packets is written in Rust in the packages
+  for x86-64, ARM and OPNsense. MIPS packages keep the C version. nDPI and libpcap are still C code.
+- **New contacts are followed for up to seven days.** New rules report slow regular contact, contact that moves between
+  addresses, connections back to an address that has just connected in, and uploads split into small parts. Of 10,000
+  simulated attacks 79.7% were reported (57.4% before). These rules only report.
+- **The file scanner looks inside archives** (zip, tar, gzip, bzip2, xz) with fixed limits, and recognises more ways to
+  disguise a script. Scanning a mixed set of ordinary files takes about twice the processor time.
+- Fixed: the file scanner could block an ordinary Office file with macros, because three letters of a script command
+  occurred by chance in its compressed data.
+- Fixed: with public addresses on your own devices, an attack from outside could block the attacked device instead of the
+  attacker, both by the behaviour engine and by an app rule with the action Ban. The enforcer now refuses automatic blocks of
+  addresses inside your zones.
+- Fixed on OPNsense: when Suricata restarted, the behaviour engine read its whole log file again and lost what it was following.
+- Fixed: a port and protocol mismatch was reported for traffic that Suricata had not recognised and for application names such
+  as "youtube" on port 443.
+- Fixed: one list that failed its check, for example because Suricata needed more than 30 seconds to test its rules, held back
+  every other list. Each list is now checked and replaced on its own.
+- Fixed: after all feeds of a kind were switched off, their old entries stayed blocked.
+- Fixed: domains from the optional OTX and MISP feeds were not compared with the list of domains that must never be blocked.
+- Fixed: IPv6 packets with a HIP or Shim6 header inside a TLS connection made nDPI lose about 2 KB of memory for each
+  connection. Someone who can send IPv6 traffic through the firewall could use up its memory over time. 1.5.2 and
+  earlier versions with app detection switched on are affected.
+- Fixed on OPNsense: the web proxy scan did not unpack downloads sent with `Content-Encoding: deflate`, `br` or `zstd` and called
+  them clean. gzip and deflate are now unpacked and scanned, the proxy asks servers for gzip only, and a download that cannot be
+  unpacked gets a block page (Monitor mode only logs it).
+- Fixed on OPNsense: the scanner for files that Suricata stores never learned who sent a harmful file, and could remove a slow
+  download half written, so that it was not recognised. Harmful files are now reported with their addresses. **In Enforce mode
+  this scanner can therefore now block the sender**, which it never did before.
+- Fixed on OPNsense: Suricata refused four of the supplied rules (command injection in a request body) because of a character that
+  was not escaped. They work now.
+- Fixed on OPNsense: a request with a very long character reference was not checked by the web proxy filter.
+- Fixed on OPNsense: `karamazov-dpid` could not send the TCP resets of a blocking app rule, because the FreeBSD sandbox refuses
+  them. A small separate process now sends them and accepts nothing else (checked on FreeBSD 15). The ban itself was not affected.
+- Fixed: a file rule took 75 ordinary Linux programs, `tar` and `vim` among them, for malware. None of 4,490 programs on a test system
+  matches now. In exchange the rule no longer reports packed device malware that shows nothing but a shell name and `dup2`.
+- **False alarm marks end.** The first mark lasts 7 days, then 30, then 90 when it is given again. **Silenced** lists every mark
+  with Undo.
+- **Real attack** button: a finding that was right can be confirmed. Similar behaviour is then reported earlier. This never
+  blocks anything.
+- An outside address counts as ordinary only after three devices use it. Before, one device could make its server ordinary by
+  contacting it once and waiting a day.
+- **Common attacks are reported during the first day**, while Karamazov still learns. Suspicious contacts of that day are
+  checked again later, mostly on the second day, which can add a few notices. Nothing is blocked earlier than before.
+- Fixed: a server name in a later HTTP request of the same connection, with a final dot or with a port was not compared with the
+  rules, and floods and uploads on port 53 were not judged.
+
+Since 1.5.0, in short:
+
+- Two security audits with 22 findings; 19 are fixed and three are reduced ([1.5.1](../SECURITY-AUDIT-1.5.1.md),
+  [1.5.2](../SECURITY-AUDIT-1.5.2.md)).
+- App detection works on OpenWrt 23.05 and 24.10, where it recognised nothing before 1.5.2.
+- Monitor mode covers the file scanner and the web proxy filter (1.5.1).
+- Each OpenWrt service has only the rights it needs, and listed addresses are dropped before connection tracking (1.5.2).
+
+Simulated company network of 60 devices over 13 months (396 days, about 17.9 million events for each seed), the same traffic for
+both versions:
+
+| | 1.5.2, seed 301 | 2.0.0, seed 301 | 1.5.2, seed 302 | 2.0.0, seed 302 |
+| --- | --- | --- | --- | --- |
+| Simulated attacks reported | 15 of 15 | 15 of 15 | 16 of 16 | 16 of 16 |
+| False notices | 1,035 | 1,160 | 1,159 | 1,395 |
+| False notices per day after the first month | 2.6 | 2.9 | 3.0 | 3.6 |
+| Days without a false notice | 73 | 55 | 88 | 64 |
+| Share of all notices that concern an attack | 3.5% | 3.8% | 2.9% | 3.1% |
+| Ordinary traffic that qualified for a block | none | none | none | none |
+| Highest memory use of the test program | 203 MB | 247 MB | 218 MB | 267 MB |
+
+**2.0.0 gives 12% and 20% more false notices than 1.5.2 in this simulation**, about as many as 1.5.1 did. This is the price of the
+new rules, which find more of the slow and hidden attacks. With 200 devices (seeds 205 and 206) 32 of 32 attacks were
+reported, with 5 and 9 notices in two ordinary days (3 and 9 with 1.5.2).
+
+Known limits:
+
+- All detection figures come from simulated traffic and compare versions. They do not predict a rate on a real network, and
+  most notices in the long simulations are false alarms.
+- On open networks with much file sharing, expect more notices: on the public recording of a university network (CTU-13, 67 hours),
+  2.0.0 gave 71, 219 and 96 new incidents and escalations on the three days, 1.5.2 gave 1, 138 and 71. Nothing qualified for a block, and
+  the infected computer was reported at the same hour (31).
+- Still missed: connections inside a service that the network already uses, one connection a day, and much quiet botnet
+  behaviour (25% reported in the simulation).
+- With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection.
+- The file scanner treats an archive that unpacks to more than 100 times its size as malicious, so an empty disk image or table can
+  be stopped. The optional ICAP server refuses files above 25 MB, also when a page reaches this size only once unpacked, and
+  downloads that a server sends as `br` or `zstd` although only gzip was asked for.
+- If Suricata writes the record of a stored file more than two seconds late, the file is still scanned but its sender is not known.
+- One of 4,162 ordinary Linux programs, a LibreOffice library, is still taken for a harmful file.
+- An XDP packet filter was measured and not added; the reasons are in [`docs/BENCHMARKS.md`](../BENCHMARKS.md).
+- Not tested on a physical router or an OPNsense appliance.
+
 ## New in 1.5.2
 
 Upgrade is recommended for everyone, above all on OpenWrt.

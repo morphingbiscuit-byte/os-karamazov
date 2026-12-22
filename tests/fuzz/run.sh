@@ -31,3 +31,14 @@ fi
     -artifact_prefix="$work/crash-dpid-" "$work/dpid"
 "$work/fuzz_policy" -max_total_time="$secs" -max_len=8192 -timeout=5 -print_final_stats=1 \
     -artifact_prefix="$work/crash-policy-" "$work/policy"
+# With cargo installed: the C and the Rust packet parser must agree on every frame.
+if command -v cargo >/dev/null; then
+    (cd "$here/../../rust" && cargo build -q --release --locked -p karamazov-packet-ffi)
+    # shellcheck disable=SC2086
+    clang $flags -fsanitize=fuzzer-no-link -fno-sanitize=fuzzer -I"$src" -Dparse_l2_l3_l4=c_parse -c "$src/packet_parse.c" -o "$work/c_parse.o"
+    # shellcheck disable=SC2086
+    clang $flags -I"$src" "$here/fuzz_parity.c" "$work/c_parse.o" "$here/../../rust/target/release/libkaramazov_packet_rs.a" \
+        -o "$work/fuzz_parity"
+    "$work/fuzz_parity" -max_total_time="$secs" -max_len=4096 -timeout=5 -print_final_stats=1 \
+        -artifact_prefix="$work/crash-parity-" "$work/dpid"
+fi

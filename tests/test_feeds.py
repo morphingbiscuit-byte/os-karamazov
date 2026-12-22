@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import tempfile
 import time
@@ -595,7 +596,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         self.assertFalse(res_all.ok)
         self.assertIn("203.0.113.77/32", (self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8"))
 
-    def test_validation_failures_abort_swap_and_preserve_existing_feeds(self) -> None:
+    def test_a_list_that_fails_its_check_stays_and_the_others_are_replaced(self) -> None:
         import update_feeds  # noqa: E402
 
         manifest_path = self._mini_manifest()
@@ -606,9 +607,10 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         good_yarc = b"GOOD_ACTIVE_YARC"
         good_rules = 'alert ip any any -> any any (msg:"GOOD"; sid:9200099; rev:1;)\n'
 
-        (self.feeds_dir / "karamazov-blocklist.txt").write_text(good_blocklist, encoding="utf-8")
-        (self.feeds_dir / "karamazov-compiled.yarc").write_bytes(good_yarc)
-        (self.rules_dir / "karamazov-feeds.rules").write_text(good_rules, encoding="utf-8")
+        def put_good() -> None:
+            (self.feeds_dir / "karamazov-blocklist.txt").write_text(good_blocklist, encoding="utf-8")
+            (self.feeds_dir / "karamazov-compiled.yarc").write_bytes(good_yarc)
+            (self.rules_dir / "karamazov-feeds.rules").write_text(good_rules, encoding="utf-8")
 
         payloads = {
             "https://feeds.example.org/blocklist.txt": b"203.0.113.55\n",
@@ -625,11 +627,14 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
             "https://feeds.example.org/hashes.txt": ("b" * 64 + "\n").encode("utf-8"),
         }
 
-        for fail_tool in ("suricata", "yarac", "pfctl"):
+        for fail_tool in ("suricata", "yarac", "pfctl", "slow suricata"):
+            put_good()
             calls: list[list[str]] = []
 
             def failing_runner(argv: list[str], target: str = fail_tool) -> object:
                 calls.append(list(argv))
+                if target == f"slow {argv[0]}":
+                    raise subprocess.TimeoutExpired(argv, 300)
                 if argv[0] == target:
                     return type("Proc", (), {"returncode": 1, "stdout": "", "stderr": f"{target} syntax error"})()
                 if argv[0] == "yarac":
@@ -647,13 +652,17 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
                 dns_resolver=lambda host: ["203.0.113.10"],
             )
             res = updater.run(reload_suricata=True)
-            self.assertFalse(res.ok, f"Expected failure when {fail_tool} fails")
-            self.assertFalse(any(c[0] == "configctl" for c in calls), "Suricata must NOT reload on failure")
-
-            # Existing known-good files preserved untouched
-            self.assertEqual((self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8"), good_blocklist)
-            self.assertEqual((self.feeds_dir / "karamazov-compiled.yarc").read_bytes(), good_yarc)
-            self.assertEqual((self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8"), good_rules)
+            self.assertTrue(res.ok, res.errors)
+            self.assertEqual(len(res.errors), 1, res.errors)
+            kept = {"blocklist": (self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8") == good_blocklist,
+                    "yarc": (self.feeds_dir / "karamazov-compiled.yarc").read_bytes() == good_yarc,
+                    "rules": (self.rules_dir / "karamazov-feeds.rules").read_text(encoding="utf-8") == good_rules}
+            failed = {"suricata": "rules", "slow suricata": "rules", "yarac": "yarc", "pfctl": "blocklist"}[fail_tool]
+            self.assertEqual({k for k, v in kept.items() if v}, {failed}, fail_tool)
+            self.assertEqual(any(c[0] == "configctl" for c in calls), failed != "rules", "Suricata reloads only for new rules")
+            self.assertEqual(res.metadata["feeds"][{"rules": "test_suri_rules", "yarc": "test_yara_rules",
+                                                    "blocklist": "test_ip_list"}[failed]]["status"], "failed")
+        put_good()
 
         # Mid-swap OSError triggers automatic rollback to previous working files
         def ok_runner(argv: list[str]) -> object:
@@ -676,8 +685,8 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
 
         def flaky_replace(src: object, dst: object) -> None:
             nonlocal replace_count
-            replace_count += 1
-            if Path(str(dst)).name == "karamazov-compiled.yarc" and replace_count <= 4:
+            if Path(str(dst)) == self.feeds_dir / "karamazov-compiled.yarc" and not replace_count:
+                replace_count += 1
                 raise OSError("Simulated disk full mid-swap")
             real_replace(src, dst)
 
@@ -1385,6 +1394,34 @@ class TestFeedGuards(unittest.TestCase):
 
     def _big_ip_list(self, n: int) -> bytes:
         return "".join(f"45.{i // 250}.{i % 250}.1\n" for i in range(n)).encode()
+
+    def test_switched_off_feeds_leave_an_empty_list_and_failed_ones_keep_theirs(self) -> None:
+        self.payloads = {"https://feeds.example.org/ips.txt": b"45.1.2.3\n", "https://feeds.example.org/empty.txt": b"",
+                         "https://feeds.example.org/doms.txt": b"bad-login.example\n"}
+        self.assertTrue(self._run().ok)
+        domains = self.feeds_dir / "karamazov-domains.txt"
+        self.assertTrue(self._run(disabled_feeds={"doms"}).ok)
+        self.assertEqual((self._ips(), domains.read_text(encoding="utf-8").strip()), ({"45.1.2.3/32"}, ""))
+        self.assertTrue(self._run(feed_ids={"doms"}).ok)  # an update of one feed says nothing about the others
+        self.assertEqual(self._ips(), {"45.1.2.3/32"})
+        self.assertTrue(self._run(disabled_feeds={"ips", "doms", "maybe_empty"}, targets={"domain_list"}).ok)
+        self.assertEqual((self._ips(), domains.read_text(encoding="utf-8").strip()), ({"45.1.2.3/32"}, ""))
+        self.payloads.clear()
+        self._run(disabled_feeds={"doms"})
+        self.assertEqual(self._ips(), {"45.1.2.3/32"})
+        self.assertTrue(self._run(disabled_feeds={"ips", "doms", "maybe_empty"}).ok)
+        self.assertEqual(self._ips(), set())
+
+    def test_domains_of_ioc_feeds_pass_the_same_safety_list(self) -> None:
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["feeds"] = [{"id": "ioc", "target": "ioc_feed", "format": "otx_json", "enabled": True,
+                              "url": "https://feeds.example.org/otx.json", "max_bytes": 1048576}]
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        self.payloads = {"https://feeds.example.org/otx.json": json.dumps({"results": [{"indicators": [
+            {"type": "domain", "indicator": d} for d in ("google.com", "bad-login.example")]}]}).encode()}
+        res = self._run()
+        self.assertTrue(res.ok, res.errors)
+        self.assertEqual((self.feeds_dir / "karamazov-domains.txt").read_text(encoding="utf-8").split(), ["bad-login.example"])
 
     def test_resolvers_bogons_and_critical_domains_never_get_through(self) -> None:
         self.payloads = {

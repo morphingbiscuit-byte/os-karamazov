@@ -3,6 +3,7 @@
 
 #include "flow_table.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define KARAMAZOV_MAX_VLAN_DEPTH 2u
@@ -25,6 +26,10 @@ typedef struct parsed_packet {
     uint8_t dst_ip[16];
     flow_key_t key;
 } parsed_packet_t;
+
+/* The Rust parser (rust/crates/karamazov-packet-ffi) fills this struct: change both together. */
+_Static_assert(sizeof(flow_key_t) == 40 && sizeof(parsed_packet_t) == 94 && offsetof(parsed_packet_t, src_ip) == 21 &&
+               offsetof(parsed_packet_t, key) == 54, "layout shared with Rust");
 
 /*
  * Strictly bounds-checked L2/VLAN/L3/L4 parser.

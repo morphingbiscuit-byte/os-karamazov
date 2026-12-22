@@ -53,6 +53,8 @@ def frames():
     yield "ip6", [eth(0x86DD, ip6(6, tcp(hello(b"v6.example")))), eth(0x86DD, ip6(17, udp(dns)))]
     yield "ip6ext", [eth(0x86DD, ip6(6, tcp(http), ext=bytes([60, 0]) + b"\0" * 6 + bytes([44, 0]) + b"\0" * 6 +
                                      bytes([6, 0, 0, 1, 0, 0, 0, 9]), first=0))]
+    yield "ip6hip", [eth(0x86DD, ip6(6, tcp(b"", flags=2))), eth(0x86DD, ip6(6, tcp(hello(b"v6.example")[:40]))),
+                     eth(0x86DD, ip6(6, tcp(b""), ext=bytes([6, 0]) + b"\0" * 6, first=139))]
     yield "esp", [eth(0x86DD, ip6(50, b"z" * 40)), eth(0x0800, ip4(51, b"z" * 40))]
     yield "many", [eth(0x0800, ip4(17, udp(dns, sport=1000 + n))) for n in range(12)]
 

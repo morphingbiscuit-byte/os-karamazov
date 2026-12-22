@@ -144,7 +144,7 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
                 {failed_sql} AS failed_cnt,
                 {false_sql} AS false_cnt,
                 COALESCE(SUM(CASE WHEN action LIKE 'monitor_would_ban%' THEN 1 ELSE 0 END), 0) AS would_cnt
-            FROM findings;
+            FROM findings WHERE action != 'silenced';
             """,
             (70, 40, 70, *DIRECT_BLOCK_ACTIONS),
         ).fetchone()
@@ -159,13 +159,13 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
             counts["would_block"] = int(row["would_cnt"])
 
         zone_rows = conn.execute(
-            "SELECT vlan_zone, COUNT(*) AS cnt FROM findings GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",
+            "SELECT vlan_zone, COUNT(*) AS cnt FROM findings WHERE action != 'silenced' GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",
             (20,),
         ).fetchall()
         counts["by_zone"] = {str(r["vlan_zone"]): int(r["cnt"]) for r in zone_rows}
 
         det_rows = conn.execute(
-            "SELECT detector, COUNT(*) AS cnt FROM findings GROUP BY detector ORDER BY cnt DESC LIMIT ?;",
+            "SELECT detector, COUNT(*) AS cnt FROM findings WHERE action != 'silenced' GROUP BY detector ORDER BY cnt DESC LIMIT ?;",
             (10,),
         ).fetchall()
         counts["top_detectors"] = [
@@ -184,13 +184,14 @@ def _findings_select_columns(conn: sqlite3.Connection) -> str:
     snippet_expr = "evidence_snippet" if "evidence_snippet" in cols else "'' AS evidence_snippet"
     hash_expr = "evidence_hash" if "evidence_hash" in cols else "'' AS evidence_hash"
     false_expr = "false_alarm" if "false_alarm" in cols else "0 AS false_alarm"
+    confirmed_expr = "confirmed" if "confirmed" in cols else "0 AS confirmed"
     enforced_expr = "enforced" if "enforced" in cols else "-1 AS enforced"
     new = [name if name in cols else f"{empty} AS {name}"
            for name, empty in (("incident", "''"), ("repeats", "1"), ("last_ts", "0"))]
     return (
         "id, ts, detector, mitre_id, score, src_ip, dst_ip, dst_port, "
         "proto, vlan_zone, sni, ja4, summary, action, evidence_json, "
-        f"{snippet_expr}, {hash_expr}, {false_expr}, {enforced_expr}, {', '.join(new)}"
+        f"{snippet_expr}, {hash_expr}, {false_expr}, {confirmed_expr}, {enforced_expr}, {', '.join(new)}"
     )
 
 
@@ -203,6 +204,18 @@ def _block_held(evidence_json: Any) -> str:
         return _strip_surrogates(str(evidence.get("block_held") or ""))[:80]
     except (ValueError, AttributeError):
         return ""
+
+
+def _shown_again(evidence_json: Any) -> dict[str, Any]:
+    """For a finding that came back after a false-alarm mark: when it was marked, and why it is back."""
+    if "shown_again" not in str(evidence_json):
+        return {}
+    try:
+        evidence = json.loads(evidence_json)
+        return {"marked_before": int(evidence["marked_before"]),
+                "shown_again": "ended" if evidence["shown_again"] == "ended" else "larger"}
+    except (ValueError, TypeError, KeyError):
+        return {}
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -226,6 +239,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "evidence_snippet": _strip_surrogates(row.get("evidence_snippet", "")),
         "evidence_hash": _strip_surrogates(row.get("evidence_hash", "")),
         "false_alarm": bool(row.get("false_alarm", 0)),
+        "confirmed": row.get("confirmed", 0) == 1,
         "enforced": int(row.get("enforced", -1)),
         "incident": _strip_surrogates(row.get("incident", "")),
         "repeats": int(row.get("repeats", 1)),
@@ -233,6 +247,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         # A later sighting may have been blocked after all; the reason is about the first one.
         "block_held": "" if str(row["action"]).startswith(("kill_ban", "monitor_would_ban"))
         else _block_held(row["evidence_json"]),
+        **_shown_again(row["evidence_json"]),
     }
 
 
@@ -284,7 +299,8 @@ def query_events(
         return {"ok": True, "total": 0, "total_exact": True, "has_more": False, "max_id": 0,
                 "limit": safe_limit, "offset": safe_offset, "items": []}
 
-    clauses: list[str] = ["score >= ?"]
+    # Kept quiet by what marks taught: only the "Silenced" list counts these.
+    clauses: list[str] = ["action != 'silenced'", "score >= ?"]
     params: list[Any] = [safe_min_score]
 
     if zone_clean:
@@ -359,7 +375,7 @@ def query_stream_once(db_path: Path, since_id: int = 0, limit: int = 100) -> dic
     try:
         select_cols = _findings_select_columns(conn)
         rows = conn.execute(
-            f"SELECT {select_cols} FROM findings WHERE id > ? ORDER BY id ASC LIMIT ?;",
+            f"SELECT {select_cols} FROM findings WHERE id > ? AND action != 'silenced' ORDER BY id ASC LIMIT ?;",
             (safe_since, safe_limit),
         ).fetchall()
         items = [_row_to_dict(r) for r in rows]

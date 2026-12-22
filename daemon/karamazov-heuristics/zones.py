@@ -132,6 +132,16 @@ class ZoneMap:
             return ""
         return self._zone_of(raw_ip)
 
+    def is_own(self, raw_ip: str) -> bool:
+        """True for an address in a zone's network. A zone that covers everything says nothing about who owns an address."""
+        try:
+            addr = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        addr = getattr(addr, "ipv4_mapped", None) or addr  # ::ffff:203.0.113.5
+        return any(net.version == addr.version and addr in net and net.prefixlen >= (8 if addr.version == 4 else 16)
+                   for net, _name in self._prefixes)
+
     def _find_zone(self, raw_ip: str) -> str:
         try:
             addr = ipaddress.ip_address(raw_ip.strip())

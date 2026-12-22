@@ -904,15 +904,16 @@ class TestResponderEngineAndDB(unittest.TestCase):
             rotated_path = tmp_path / "eve.json.1"
             absent_sock = tmp_path / "missing_dir" / "eve.sock"
 
-            eve_path.write_text(
-                json.dumps({"timestamp": 1000.0, "event_type": "flow", "src_ip": "172.16.20.1"})
-                + "\n"
-                + json.dumps({"timestamp": 1001.0, "event_type": "flow", "src_ip": "172.16.20.2"})
-                + "\n",
-                encoding="utf-8",
-            )
-
+            old = json.dumps({"timestamp": 900.0, "event_type": "flow", "src_ip": "172.16.20.9"}) + "\n"
+            eve_path.write_text(old, encoding="utf-8")
             reader = DualEveReader(sock_path=absent_sock, eve_json_path=eve_path)
+            with eve_path.open("a", encoding="utf-8") as fh:  # what was there before is not read again
+                fh.write(
+                    json.dumps({"timestamp": 1000.0, "event_type": "flow", "src_ip": "172.16.20.1"})
+                    + "\n"
+                    + json.dumps({"timestamp": 1001.0, "event_type": "flow", "src_ip": "172.16.20.2"})
+                    + "\n"
+                )
             try:
                 self.assertEqual(reader.active_source, "file_tail")
                 batch1 = reader.poll_events()
@@ -1112,10 +1113,12 @@ class TestResponderEngineAndDB(unittest.TestCase):
                         finally:
                             client.close()
 
-                        # After client disconnect, reader drains and seamlessly fails over to eve.json
-                        failover_ev = reader.poll_events()
+                        # After the disconnect the reader follows eve.json, without what the stream has covered
+                        self.assertEqual(reader.poll_events(), [])
                         self.assertEqual(reader.active_source, "file_tail")
-                        self.assertEqual([e["src_ip"] for e in failover_ev], ["172.16.20.200"])
+                        with eve_path.open("a", encoding="utf-8") as fh:
+                            fh.write('{"timestamp":1006.0,"event_type":"flow","src_ip":"172.16.20.211"}\n')
+                        self.assertEqual([e["src_ip"] for e in reader.poll_events()], ["172.16.20.211"])
                 finally:
                     reader.close()
 

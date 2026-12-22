@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=karamazov-dpid
-PKG_VERSION:=1.5.2
+PKG_VERSION:=2.0.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=BSD-2-Clause
@@ -36,7 +36,8 @@ endef
 define Build/Prepare
 	mkdir -p $(PKG_BUILD_DIR)
 	$(CP) $(KARAMAZOV_SRC)/daemon/karamazov-dpid/*.c $(KARAMAZOV_SRC)/daemon/karamazov-dpid/*.h \
-		$(KARAMAZOV_SRC)/daemon/karamazov-dpid/Makefile $(PKG_BUILD_DIR)/
+		$(KARAMAZOV_SRC)/daemon/karamazov-dpid/Makefile \
+		$(wildcard $(KARAMAZOV_SRC)/daemon/karamazov-dpid/rust-parser.a) $(PKG_BUILD_DIR)/
 endef
 
 define Build/Configure

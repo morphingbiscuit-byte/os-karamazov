@@ -748,13 +748,13 @@ class TestPackageFiles(unittest.TestCase):
                           "luci-app-karamazov.json").read_text(encoding="utf-8"))["luci-app-karamazov"]
         read = set(acl["read"]["ubus"]["luci.karamazov"])
         write = set(acl["write"]["ubus"]["luci.karamazov"])
-        self.assertEqual(read, {"status", "threats", "bans"})
-        self.assertEqual(write, {"unban", "false_alarm", "update_feeds"})
+        self.assertEqual(read, {"status", "threats", "bans", "silenced"})
+        self.assertEqual(write, {"unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds"})
         self.assertIn("*[!0-9]*) fail \"invalid id\"", text)
         self.assertNotIn("file", acl["read"])
         self.assertNotIn("file", acl["write"])
         for method in read | write:
-            self.assertRegex(text, rf"\n\t\t\t{method}\)")
+            self.assertRegex(text, rf"\n\t\t\t(\w+\|)*{method}(\|\w+)*\)")
 
     def test_luci_views_and_menu(self) -> None:
         menu = json.loads((LUCI / "root" / "usr" / "share" / "luci" / "menu.d" /

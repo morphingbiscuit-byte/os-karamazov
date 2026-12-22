@@ -98,7 +98,7 @@ Every finding says what happened, how often, and why it was or was not blocked (
 
 - It installs switched off, and the first mode is Monitor, which blocks nothing. That includes the file scanner and the web proxy filter, which only record what they would have refused. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
 - The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
-- Addresses your network has used for more than a day without a report are not blocked automatically, and neither is anything during the first 24 hours of learning.
+- Addresses that three or more of your devices use, the first for more than a day, and none has reported are not blocked automatically, and neither is anything during the first 24 hours of learning.
 - Private addresses are not banned automatically unless you turn on internal isolation.
 - Each feed keeps a last good copy. If a download fails, does not parse, or suddenly shrinks, the last good copy stays in use and the feed list marks it "Last good copy", next to its licence and when it last updated.
 - Bans survive a restart. When the enforcer starts it rebuilds the ban list from what it saved, so no ban outlives its time.
@@ -115,13 +115,13 @@ These figures compare versions. They do not predict what you will see on your ne
 
 | Test | Result |
 | --- | --- |
-| Simulated attacks on a home network of about 20 devices, random seeds not used for tuning | 52 of 52 reported |
-| Slower and quieter versions of the same simulated attacks | 45 of 52 reported |
-| Notices on an ordinary simulated day at home | About 2 |
-| The same on a simulated company network of 200 devices | 48 of 48 attacks reported, 2 to 5 notices on an ordinary day |
-| A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, about 3 false notices a day, no ordinary traffic qualified for a block |
-| First day after a simulated change of internet provider | About 3 notices at home, 8 to 9 in the company of 200 |
-| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours. Nothing qualified for a block. About 140 notices on the second day. |
+| Simulated attacks on a home network of about 20 devices, random seeds not used for tuning | 65 of 65 reported |
+| Slower and quieter versions of the same simulated attacks | 48 of 52 reported |
+| Notices on an ordinary simulated day at home | 0 to 5 |
+| The same on a simulated company network of 200 devices | 32 of 32 attacks reported, 3 to 5 notices on an ordinary day |
+| A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, 3 to 4 false notices a day, no ordinary traffic qualified for a block |
+| First day after a simulated change of internet provider | 2 to 7 notices at home, 5 to 8 in the company of 200 |
+| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours, when it began to scan. Nothing qualified for a block. About 70, 220 and 100 notices on the three days. |
 
 The recording is noisy because it covers a whole public address range with peer-to-peer programs and scans. The [release notes](docs/migration/RELEASE_NOTES.md) list all figures, and [`tests/bench_rules_and_model.py`](tests/bench_rules_and_model.py) repeats the simulated ones.
 
@@ -133,13 +133,13 @@ It is on by default ("Watch every device for unusual behaviour" in the settings 
 
 Findings from this model only raise alerts, in every mode. They never cut a connection or ban anything by themselves. Its saved state holds salted hashes instead of addresses.
 
-The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they only note which servers and ports each device uses, and afterwards they judge only what is new.
+The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they note which servers and ports each device uses, and afterwards they judge mainly what is new. Behaviour that points to an attack on any network is reported for the device from the first minute: scans, login attempts across many local devices, repeated remote logins, floods, data hidden in DNS names, and regular contact on TCP ports that ordinary services do not use.
 
 <details>
 <summary><b>What it cannot see</b></summary>
 
-- A device that was already infected during the first 24 hours looks normal to it. What the rules find on that first day is listed in one "start-up" incident, so read that one.
-- A server that a device has used for a day counts as known to the rules, unless they reported it. An attacker who makes one harmless connection and waits a day can use this.
+- A device that was already infected during the first 24 hours looks normal to the model. Regular calls to a usual port and large uploads on that first day are listed in one "start-up" incident, because ordinary services do the same. If one goes on afterwards, that device gets one more notice, unless three or more devices use the same service. Read both.
+- A server that three infected devices use counts as known to the rules after a day, unless they reported it.
 - An attacker who changes a device's behaviour slowly enough can stay under the alarm level. Limits on how far the model may drift each week make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
 - Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.
@@ -257,7 +257,9 @@ uci set karamazov.main.enabled=1 && uci commit karamazov
 service karamazov restart
 karamazov status          # services, counts, feeds, learning state (JSON)
 karamazov threats         # recent findings
-karamazov false-alarm 12  # silence this finding for this device and destination; add "no" to undo
+karamazov false-alarm 12  # silence this finding for this device and destination for a week; add "no" to undo
+karamazov silenced        # what is silenced, until when; karamazov unsilence <id> takes one back
+karamazov confirm-attack 12  # this was a real attack: report similar behaviour earlier; add "no" to undo
 karamazov bans            # active bans; karamazov unban <address> lifts one
 ```
 
@@ -266,7 +268,7 @@ karamazov bans            # active bans; karamazov unban <address> lifts one
 <details>
 <summary><b>Notes for routers: memory, flash and reboots</b></summary>
 
-Findings, false alarm marks and feeds are kept in RAM (`/var`), so flash is not worn by constant writes and they are lost on a reboot. The findings database is capped at 16 MB by default. Bans are copied to flash every hour and when the service stops. Stopping the service removes its firewall table and DNS block list, so a stopped Karamazov never blocks.
+Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant writes and they are lost on a reboot. False alarm marks are kept on flash. The findings database is capped at 16 MB by default. Bans are copied to flash every hour and when the service stops. Stopping the service removes its firewall table and DNS block list, so a stopped Karamazov never blocks.
 
 </details>
 
@@ -333,7 +335,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-1.5.2.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.0.0.tar.gz   # on the firewall
 ```
 
 | Option | Effect |
