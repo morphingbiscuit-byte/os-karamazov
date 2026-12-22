@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import gzip
 from pathlib import Path
+import re
 import socket
 import sys
 import threading
@@ -141,6 +142,16 @@ class TestReverseShellRule(unittest.TestCase):
             with self.subTest(parts=parts):
                 names = [m.rule for m in rules.match(data=b"\x7fELF" + b"\0" * 60 + b"\0".join(parts) + b"\0")]
                 self.assertEqual("Karamazov_ELF_Backdoor_Reverse_Shell" in names, want)
+
+
+class TestOwnSuricataRules(unittest.TestCase):
+    """Suricata ends an option at every ";", also inside quotes, and then leaves the whole rule out."""
+
+    def test_no_option_contains_a_bare_semicolon(self) -> None:
+        text = (REPO_ROOT / "daemon" / "rules" / "suricata" / "karamazov-custom.rules").read_text(encoding="utf-8")
+        for rule in (line for line in text.splitlines() if line and not line.startswith("#")):
+            for value in re.findall(r'"((?:\\.|[^"\\])*)"', rule):
+                self.assertNotRegex(value, r"(?<!\\);", rule[:120])
 
 
 if __name__ == "__main__":
