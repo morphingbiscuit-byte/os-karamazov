@@ -140,6 +140,34 @@ static void unusual_ipv6_header(unsigned header, const uint8_t *hello) {
     printf("ok   IPv6 header %u inside a TLS connection\n", header);
 }
 
+/* What nDPI stored for a connection in the middle of a TLS message is released, once, when the flow is forgotten. */
+static void forgotten_flow(const uint8_t *hello) {
+    dpi_engine_t *eng = dpi_engine_create();
+    flow_table_t *ft = flow_table_create(16);
+    uint8_t f[2048];
+    parsed_packet_t pkt;
+    dpi_result_t res;
+    int is_new;
+    flow_entry_t *flow;
+    if (eng == NULL || ft == NULL || parse_l2_l3_l4(f, (uint32_t)frame(f, 6, 443, 0, 0x18, hello, 40), &pkt) != 0) {
+        abort();
+    }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+    flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
+    if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0 || flow->ndpi_flow == NULL) {
+        abort();
+    }
+    dpi_engine_forget_flow(flow);
+    dpi_engine_forget_flow(flow);
+    dpi_engine_forget_flow(NULL);
+    if (flow->ndpi_flow != NULL || flow_table_get_or_insert(ft, &pkt.key, 1001u, &is_new) != flow || is_new) {
+        abort();
+    }
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+    printf("ok   forgotten flow\n");
+}
+
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
@@ -151,5 +179,6 @@ int main(void) {
     unusual_ipv6_header(60u, hello);
     unusual_ipv6_header(139u, hello);
     unusual_ipv6_header(140u, hello);
+    forgotten_flow(hello);
     return bad == 0 ? 0 : 1;
 }

@@ -267,6 +267,13 @@ static int inspect_http_payload(const uint8_t *p,
     return 1;
 }
 
+void dpi_engine_forget_flow(flow_entry_t *flow) {
+    if (flow != NULL && flow->ndpi_flow != NULL) {
+        dpi_engine_free_flow(flow->ndpi_flow);
+        flow->ndpi_flow = NULL;
+    }
+}
+
 struct dpi_engine {
 #ifdef HAVE_NDPI
     struct ndpi_detection_module_struct *ndpi;
@@ -378,11 +385,6 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 
     memset(out, 0, sizeof(*out));
     out->vlan_id = pkt->vlan_id;
-
-    if (pkt->payload_len > 0u) {
-        out->payload_entropy =
-            karamazov_shannon_entropy(frame + pkt->payload_offset, pkt->payload_len);
-    }
 
     if (flow->ndpi_flow == NULL) {
         flow->ndpi_flow = calloc(1u, eng->flow_struct_size);
