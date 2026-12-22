@@ -23,6 +23,14 @@ New since 1.5.2:
   disguise a script. Scanning a mixed set of ordinary files takes about twice the processor time.
 - Fixed: the file scanner could block an ordinary Office file with macros, because three letters of a script command
   occurred by chance in its compressed data.
+- Fixed: IPv6 packets with a HIP or Shim6 header inside a TLS connection made nDPI lose about 2 KB of memory for each
+  connection. Someone who can send IPv6 traffic through the firewall could use up its memory over time. 1.5.2 and
+  earlier versions with app detection switched on are affected.
+- **False alarm marks end.** The first mark lasts 7 days, then 30, then 90 when it is given again. **Silenced** lists every mark
+  with Undo.
+- **Real attack** button: a finding that was right can be confirmed. Similar behaviour is then reported earlier. This never
+  blocks anything.
+- One device can no longer make its server count as ordinary by contacting it once. Three devices have to use an address first.
 - Fixed: a server name in a later HTTP request of the same connection, with a final dot or with a port was not compared with the
   rules, and floods and uploads on port 53 were not judged.
 
