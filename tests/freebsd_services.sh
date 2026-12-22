@@ -1,0 +1,174 @@
+#!/bin/sh
+# On a FreeBSD test machine, as root: start the OPNsense services through their rc.d scripts and check
+# that the parsers run as _karamazov and still do their work, also after an update from a version that
+# ran them as root. With Suricata installed, a download over lo0 goes through its file store too.
+# This installs files under /usr/local and /var. Never run it on a firewall in use.
+set -u
+[ "$(uname -s)" = FreeBSD ] && [ "$(id -u)" -eq 0 ] || { echo "needs FreeBSD and root" >&2; exit 2; }
+[ "${CI:-}" = true ] || [ "${1:-}" = --throwaway-machine ] || { echo "refused: this changes the system" >&2; exit 2; }
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+work="$(mktemp -d)"
+etc=/usr/local/etc/karamazov
+db=/var/db/karamazov
+run=/var/run/karamazov
+fs=/var/spool/karamazov/filestore
+failed=0
+ok() { echo "ok   $1"; }
+bad() { echo "FAIL $1"; failed=1; }
+check() { _what="$1"; shift; if "$@" >/dev/null 2>&1; then ok "${_what}"; else bad "${_what}"; fi; }
+deny() { _what="$1"; shift; if "$@" >/dev/null 2>&1; then bad "${_what}"; else ok "${_what}"; fi; }
+as_user() { su -m _karamazov -c "$1"; }
+owner() { [ "$(stat -f '%Su:%Sg' "$2")" = "$1" ]; }
+wait_for() { _n=0; while [ "${_n}" -lt 40 ]; do if eval "$1" >/dev/null 2>&1; then return 0; fi; sleep 0.5; _n=$((_n + 1)); done; return 1; }
+
+SKIP_C_BUILD=1 STAGE_ONLY=1 bash "${root}/deploy/build_pkg.sh" --cpu=generic >"${work}/build" 2>&1 || { cat "${work}/build"; exit 1; }
+stage="$(sed -n 's/^Staging complete at \(.*\) (STAGE_ONLY=1)\.$/\1/p' "${work}/build")"
+cp -R "${stage}/usr/local/" /usr/local/
+mkdir -p "${db}" && cp -R "${stage}/var/db/karamazov/" "${db}/"
+chown -R root:wheel "${db}" "${etc}" /usr/local/libexec/karamazov
+[ -x /usr/local/bin/python3 ] || exit 2
+
+echo "== what a version that ran as root leaves behind"
+umask 022
+install -d -m 0750 "${etc}" "${db}/custom" "${fs}/ab" /var/log/suricata "${etc}/keys"
+install -d -m 0755 "${run}"
+install -d -m 0700 "${db}/quarantine"
+echo '{"mode": "enforce", "clamav_enabled": false, "icap_listen_port": 1344}' >"${etc}/avd.json"
+echo '{"mode": "monitor"}' >"${etc}/heuristics.json"
+echo '192.0.2.250' >"${etc}/protected-nets.conf"
+echo secret >"${etc}/keys/abusech"
+chmod 0640 "${etc}"/*.json "${etc}/protected-nets.conf"
+chmod 0600 "${etc}/keys/abusech"
+echo '{}' >"${db}/models/flow-rules.json"
+chmod 0600 "${db}/models/flow-rules.json"
+echo old >"${db}/quarantine/old"
+echo '{"event_type":"stats"}' >/var/log/suricata/eve.json
+chmod 0640 /var/log/suricata/eve.json
+/usr/local/bin/python3 - <<'PY'
+import socket, sys
+sys.path.insert(0, "/usr/local/libexec/karamazov/karamazov-heuristics")
+from engine import TelemetryDB
+TelemetryDB("/var/db/karamazov/karamazov.db").close()
+for name in ("eve", "dpi"):
+    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM).bind(f"/var/run/karamazov/{name}.sock")
+PY
+# Root's own file under a name that is handed over, and a pidfile that is a link.
+echo private >"${db}/roots-own-file"
+chmod 0600 "${db}/roots-own-file"
+ln "${db}/roots-own-file" "${db}/models/flow-reservoir.json"
+echo kept >"${work}/target"
+ln -s "${work}/target" "${run}/karamazov_avd.pid"
+
+echo "== start"
+kldload pf 2>/dev/null
+for s in enforcer heuristics avd icapd; do
+  sysrc "karamazov_${s}_enable=YES" >/dev/null
+  service "karamazov_${s}" start || bad "karamazov_${s} starts"
+done
+wait_for "[ -S ${run}/eve.sock ] && [ -S ${run}/enforcer.sock ] && sockstat -4l | grep -q ':1344 '" || bad "the sockets are there"
+sleep 2
+for s in heuristics avd icapd; do
+  pid="$(cat "${run}/karamazov_${s}.pid" 2>/dev/null)"
+  check "karamazov_${s} runs as _karamazov" [ "$(ps -o user= -p "${pid:-0}" | tr -d ' ')" = _karamazov ]
+  check "karamazov_${s} has no group of root" [ -z "$(ps -o groups= -p "${pid:-0}" | tr ',' '\n' | grep -E '^ *(wheel|0) *$')" ]
+  check "service status finds karamazov_${s}" service "karamazov_${s}" status
+  check "its pidfile belongs to root" owner root:_karamazov "${run}/karamazov_${s}.pid"
+done
+ps -axo user,pid,ppid,command | grep -E 'karamazov|USER' | grep -v grep
+check "a linked pidfile was not followed" [ "$(cat "${work}/target")" = kept ]
+
+echo "== files"
+check "the database was handed over" owner _karamazov:_karamazov "${db}/karamazov.db"
+check "the learned state was handed over" owner _karamazov:_karamazov "${db}/models/flow-rules.json"
+check "the quarantine was handed over" owner _karamazov:_karamazov "${db}/quarantine/old"
+check "a hard link to root's file was not" owner root:wheel "${db}/roots-own-file"
+check "the engine's socket is its own" owner _karamazov:_karamazov "${run}/eve.sock"
+check "eve.json can be read" as_user "cat /var/log/suricata/eve.json"
+deny "the feed keys cannot be read" as_user "cat ${etc}/keys/abusech"
+deny "the settings cannot be changed" as_user "echo x >>${etc}/avd.json"
+deny "no file can be added to the settings" as_user "touch ${etc}/new"
+deny "the feeds cannot be changed" as_user "touch ${db}/feeds/new"
+deny "root's pidfile cannot be replaced" as_user "rm -f ${run}/karamazov_avd.pid && [ ! -e ${run}/karamazov_avd.pid ]"
+
+echo "== a harmful file, stored the way Suricata does it, as root"
+/usr/local/bin/python3 - <<'PY'
+import hashlib, json, os
+marker = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+body = b"MZ" + bytes(4000) + marker
+name = hashlib.sha256(body).hexdigest()
+folder = f"/var/spool/karamazov/filestore/{name[:2]}"
+with open(f"{folder}/{name}.1700000000.1.json", "w", encoding="ascii") as fh:
+    json.dump({"timestamp": "2023-11-14T22:13:20.000000+0000", "event_type": "fileinfo", "src_ip": "198.51.100.7",
+               "src_port": 80, "dest_ip": "192.0.2.10", "dest_port": 50000, "proto": "TCP", "app_proto": "http",
+               "fileinfo": {"filename": "/a.exe", "state": "CLOSED", "stored": True, "size": len(body), "sha256": name}}, fh)
+with open(f"{folder}/.new", "wb") as fh:
+    fh.write(body)
+os.rename(f"{folder}/.new", f"{folder}/{name}")
+print(f"{folder}/{name}")
+PY
+check "the file left the store" wait_for "[ -z \"\$(find ${fs} -type f)\" ]"
+check "it is in the quarantine" wait_for "[ \"\$(find ${db}/quarantine -type f ! -name old | wc -l)\" -gt 0 ]"
+check "the engine recorded it" wait_for "/usr/local/bin/python3 -c \"
+import sqlite3; c = sqlite3.connect('file:${db}/karamazov.db?mode=ro', uri=True)
+raise SystemExit(0 if c.execute(\\\"select count(*) from findings where src_ip='198.51.100.7' or dst_ip='198.51.100.7'\\\").fetchone()[0] else 1)\""
+check "the enforcer got the ban" wait_for "grep -q 198.51.100.7 ${db}/*.json ${db}/*/*.json || pfctl -a karamazov -t karamazov_ban -T show | grep -q 198.51.100.7"
+
+echo "== web filter"
+check "the ICAP server answers" sh -c "printf 'OPTIONS icap://127.0.0.1/respmod ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | nc -w 3 127.0.0.1 1344 | grep -q 'ICAP/1.0 200'"
+
+if command -v suricata >/dev/null 2>&1; then
+  echo "== $(suricata -V)"
+  cat >"${work}/s.yaml" <<YAML
+%YAML 1.1
+---
+vars: {address-groups: {HOME_NET: "any", EXTERNAL_NET: "any"}}
+outputs:
+  - eve-log: {enabled: yes, filetype: regular, filename: /var/log/suricata/eve.json, types: [http, files, flow]}
+  - eve-log: {enabled: yes, filetype: unix_stream, filename: ${run}/eve.sock, types: [http, files, flow]}
+  - file-store: {version: 2, enabled: yes, dir: ${fs}, write-fileinfo: yes, force-filestore: yes, stream-depth: 0, max-size: 100mb}
+stream: {checksum-validation: no, reassembly: {depth: 0}}
+app-layer: {protocols: {http: {enabled: yes, libhtp: {default-config: {personality: IDS, request-body-limit: 0, response-body-limit: 0}}}}}
+pcap: [{interface: lo0, checksum-checks: no}]
+YAML
+  suricata -c "${work}/s.yaml" --pcap=lo0 -k none -l /var/log/suricata \
+    -S /usr/local/etc/suricata/rules.d/karamazov-custom.rules >"${work}/suricata" 2>&1 &
+  suri=$!
+  wait_for "grep -q 'Engine started' ${work}/suricata /var/log/suricata/suricata.log" || bad "Suricata starts"
+  grep -iE '^(E|error)|<Error>|rules (success|fail)|rule.*loaded' "${work}/suricata" /var/log/suricata/suricata.log | head -20
+  before="$(find "${db}/quarantine" -type f | wc -l)"
+  mkdir "${work}/www"
+  /usr/local/bin/python3 - "${work}/www/b.exe" <<'PY'
+import os, sys
+marker = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+open(sys.argv[1], "wb").write(b"MZ" + os.urandom(300000) + marker)
+PY
+  (cd "${work}/www" && exec /usr/local/bin/python3 -m http.server --bind 127.0.0.1 8099 >/dev/null 2>&1) &
+  web=$!
+  wait_for "sockstat -4l | grep -q ':8099 '"
+  fetch -qo /dev/null http://127.0.0.1:8099/b.exe || bad "the download works"
+  check "Suricata's stored file was scanned and quarantined" wait_for "[ \"\$(find ${db}/quarantine -type f | wc -l)\" -gt ${before} ]"
+  check "nothing is left in the store" wait_for "[ -z \"\$(find ${fs} -type f ! -path '*/tmp/*')\" ]"
+  check "the engine has a stream from Suricata" sh -c "sockstat -u | grep -E 'suricata|python' | grep -q eve.sock"
+  ls -ld "${fs}" "${fs}/tmp" "${fs}/00"
+  kill -INT "${suri}" "${web}" 2>/dev/null
+  wait "${suri}" "${web}" 2>/dev/null
+else
+  echo "skip Suricata is not installed"
+fi
+
+echo "== stop and start again"
+for s in icapd avd heuristics; do
+  check "karamazov_${s} stops" service "karamazov_${s}" stop
+done
+check "no parser is left" sh -c "! pgrep -u _karamazov ."
+check "the learned state is saved by the service user" owner _karamazov:_karamazov "${db}/models/flow-rules.json"
+for s in heuristics avd icapd; do service "karamazov_${s}" start >/dev/null || bad "karamazov_${s} starts again"; done
+check "the engine listens again" wait_for "[ -S ${run}/eve.sock ]"
+for s in icapd avd heuristics enforcer; do service "karamazov_${s}" stop >/dev/null 2>&1; done
+
+echo "== log"
+grep -h karamazov /var/log/messages /var/log/daemon.log 2>/dev/null | grep -iE 'error|warn|denied|permission|traceback|not permitted' | tail -30
+[ "${failed}" -eq 0 ] || { grep -h karamazov /var/log/messages /var/log/daemon.log 2>/dev/null | tail -60; ls -laR "${run}" "${etc}" "${db}" | head -120; }
+rm -rf "${work}"
+exit "${failed}"

@@ -10,15 +10,19 @@ name=karamazov_heuristics
 rcvar=karamazov_heuristics_enable
 
 load_rc_config $name
+. /usr/local/libexec/karamazov/service-user.sh
 
 : ${karamazov_heuristics_enable:="NO"}
 : ${karamazov_heuristics_python:="/usr/local/bin/python3"}
 : ${karamazov_heuristics_script:="/usr/local/libexec/karamazov/karamazov-heuristics/engine.py"}
+# Never call this ${name}_user: rc.subr would then run daemon(8) itself as this user, and it could not
+# write its pidfile.
+: ${karamazov_heuristics_runas:="_karamazov"}
 
 pidfile="/var/run/karamazov/karamazov_heuristics.pid"
 procname="${karamazov_heuristics_python}"
 command="/usr/sbin/daemon"
-command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_heuristics_python} ${karamazov_heuristics_script}"
+command_args="-f -p ${pidfile} -u ${karamazov_heuristics_runas} -t ${name} -T ${name} ${karamazov_heuristics_python} ${karamazov_heuristics_script}"
 
 extra_commands="status"
 start_precmd="karamazov_heuristics_prestart"
@@ -30,9 +34,13 @@ karamazov_heuristics_prestart()
     if pw usershow _karamazov >/dev/null 2>&1; then
         chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
     fi
-    if [ -L "${pidfile}" ]; then
-        rm -f "${pidfile}"
-    fi
+    # daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens
+    # an existing one, and in the sticky folder nobody else can replace it.
+    rm -f "${pidfile}"
+    (set -C; : > "${pidfile}") || return 1
+    karamazov_service_user ${name} && karamazov_suricata_log || return 1
+    # Sockets left by a run as root: the service user cannot remove them from the sticky folder.
+    rm -f /var/run/karamazov/eve.sock /var/run/karamazov/dpi.sock
 }
 
 run_rc_command "$1"

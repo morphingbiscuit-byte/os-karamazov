@@ -10,6 +10,7 @@ name=karamazov_enforcer
 rcvar=karamazov_enforcer_enable
 
 load_rc_config $name
+. /usr/local/libexec/karamazov/service-user.sh
 
 : ${karamazov_enforcer_enable:="NO"}
 : ${karamazov_enforcer_python:="/usr/local/bin/python3"}
@@ -25,14 +26,17 @@ start_precmd="karamazov_enforcer_prestart"
 
 karamazov_enforcer_prestart()
 {
+    # The group of the socket is set at start, so the user must exist by then.
+    karamazov_make_user || return 1
     # Root-owned and sticky: a service user can add files here, but not swap one of root's for a link.
     install -d -m 1770 /var/run/karamazov /var/db/karamazov
     if pw usershow _karamazov >/dev/null 2>&1; then
         chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
     fi
-    if [ -L "${pidfile}" ]; then
-        rm -f "${pidfile}"
-    fi
+    # daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens
+    # an existing one, and in the sticky folder nobody else can replace it.
+    rm -f "${pidfile}"
+    (set -C; : > "${pidfile}") || return 1
     install -d -m 0750 /usr/local/etc/karamazov
 }
 
