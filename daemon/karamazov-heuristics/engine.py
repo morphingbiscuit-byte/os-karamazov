@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import select
 import signal
 import sqlite3
 import sys
@@ -50,6 +51,7 @@ RULES_SAVE_INTERVAL_SEC = 6 * 3600.0  # flash wear on routers
 MARKS_READ_INTERVAL_SEC = 60.0
 MAX_EVE_LINE_BYTES = 65536
 MAX_UNIX_CLIENTS = 16
+IDLE_WAIT_SEC = 1.0  # longest sleep while every source is a socket that wakes the engine itself
 
 
 def _consume_buffer_lines(
@@ -142,6 +144,10 @@ class UnixEveListener:
     @property
     def has_active_stream(self) -> bool:
         return self._available and (bool(self._clients) or bool(self._pending))
+
+    def filenos(self) -> list[int]:
+        """What to watch for new clients and new lines."""
+        return [s.fileno() for s in (self._server, *self._clients) if s is not None and s.fileno() >= 0]
 
     def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
         if not self._available or self._server is None:
@@ -344,6 +350,14 @@ class DualEveReader:
             return sock_events
         return self.tailer.poll_events(max_events=max_events)
 
+    def filenos(self) -> list[int]:
+        return self.listener.filenos()
+
+    @property
+    def must_poll(self) -> bool:
+        """True while events may come from eve.json, which cannot wake anyone up."""
+        return not self.listener.has_active_stream and self.tailer.file_path.exists()
+
     def close(self) -> None:
         self.listener.close()
         self.tailer.close()
@@ -359,6 +373,9 @@ class NormalizedListener:
     @property
     def has_active_stream(self) -> bool:
         return self.listener.has_active_stream
+
+    def filenos(self) -> list[int]:
+        return self.listener.filenos()
 
     def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -393,10 +410,32 @@ class CombinedReader:
             events.extend(extra.poll_events(max_events=share))
         return events
 
+    def filenos(self) -> list[int]:
+        return self.primary.filenos() + [fd for extra in self.extras for fd in extra.filenos()]
+
+    @property
+    def must_poll(self) -> bool:
+        return self.primary.must_poll
+
     def close(self) -> None:
         self.primary.close()
         for extra in self.extras:
             extra.close()
+
+
+def wait_for_events(reader: Any, poll_interval: float) -> None:
+    """Sleep until a source has something, then `poll_interval` more so that lines arrive in batches.
+
+    An idle engine wakes once a second instead of twenty times.
+    """
+    fds = reader.filenos() if hasattr(reader, "filenos") else []
+    if fds and not reader.must_poll:
+        try:
+            if not select.select(fds, [], [], IDLE_WAIT_SEC)[0]:
+                return
+        except (OSError, ValueError):
+            pass
+    time.sleep(poll_interval)
 
 
 def build_reader(cfg: dict[str, Any]) -> DualEveReader | CombinedReader:
@@ -897,7 +936,7 @@ class HeuristicEngine:
             self.save_adaptive(only_if_due=True)
             # Sleep only when the reader had nothing; a busy batch with no findings is not idle.
             if self._last_batch_size == 0:
-                time.sleep(poll_interval)
+                wait_for_events(self.reader, poll_interval)
 
 
 DEFAULT_HEURISTICS_CONFIG = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/usr/local/etc/karamazov") / "heuristics.json"

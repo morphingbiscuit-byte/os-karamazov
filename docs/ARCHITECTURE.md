@@ -157,12 +157,12 @@ The OpenWrt packages reuse the same Python daemons and the same C DPI engine. Wh
 | --- | --- | --- |
 | Settings | `config.xml`, rendered by configd templates | `/etc/config/karamazov` (UCI), rendered by `karamazov render` into `/var/etc/karamazov/` |
 | Firewall | pf tables in the `karamazov` anchor | nftables table `inet karamazov`, hooks before firewall4 (drops at priority -300, the rest at -100); sets `ban4/6`, `feed4/6` (networks), `feedip4/6` (single addresses), `custom4/6`, `protect4/6` |
-| Events | Suricata EVE | `sources.py`: `conntrack -E -e DESTROY` (finished flows with byte counts), `logread -f -e dnsmasq` (queries and NXDOMAIN answers), forwarded to `eve.sock` |
+| Events | Suricata EVE | `sources.py`: finished flows with byte counts, read from the kernel's conntrack events (or from `conntrack -E` when that socket is refused), `logread -f -e dnsmasq` (queries and NXDOMAIN answers), forwarded to `eve.sock` |
 | DPI | `karamazov-dpid` on nDPI 4.8/5.0 | same binary from the `karamazov-dpid` package, OpenWrt 23.05 and later |
 | DNS blocking | Unbound include file | `karamazov-dnsbl.conf` in dnsmasq's conf-dir (`local=/name/` lines packed to 1,000 characters), checked with `dnsmasq --test` before use |
 | Feeds | every target | IP lists and domain lists only (`--targets pf_blocklist,domain_list`) |
 | File scanning | `karamazov-avd`, ClamAV, YARA | not included |
-| Services | rc.d scripts | one procd script with instances `enforcer` (root), `heuristics` (user `karamazov`), `collect`, `dpid` and a one-shot first feed download |
+| Services | rc.d scripts | one procd script with instances `enforcer` (root), `heuristics` (user `karamazov`), `collect`, `dpid` and a one-shot first feed download. All but the enforcer run at nice 19: up to Linux 6.4 a busy kernel forwards packets in a process of normal priority, so analysis at that priority delays them |
 | Web UI | Volt views | LuCI JavaScript views and an rpcd plugin (`luci.karamazov`) |
 
 Storage: findings, feeds and the runtime ban list live in `/var` (RAM). The models, the learning reservoir and an hourly copy of the bans live in `/etc/karamazov/state` (flash), and the reservoir is saved at most hourly to limit flash writes.

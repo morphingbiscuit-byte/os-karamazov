@@ -57,6 +57,10 @@ sites and no adversary who adapts to the engine. Only 60 devices were used for t
   sustained load and ramp down, a stated traffic mix, and a repetition with security functions switched on and attacks
   in the traffic. **It was not done for Karamazov**, because it needs two physical test machines and a router.
 
+- Delay added to other traffic is measured from outside the router: 128 small UDP packets a second, as a game sends,
+  make a round trip while other devices fill the line and open connections. Run it with Karamazov off as well, with the
+  processor full and not full, and compare the 99th percentile and the lost packets, not only the median.
+
 ## Sources
 
 1. Arp et al., *Dos and Don'ts of Machine Learning in Computer Security*, arXiv 2010.09470.
