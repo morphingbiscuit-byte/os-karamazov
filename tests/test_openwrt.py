@@ -622,7 +622,8 @@ class TestPackageFiles(unittest.TestCase):
         read = set(acl["read"]["ubus"]["luci.karamazov"])
         write = set(acl["write"]["ubus"]["luci.karamazov"])
         self.assertEqual(read, {"status", "threats", "bans"})
-        self.assertEqual(write, {"unban", "update_feeds"})
+        self.assertEqual(write, {"unban", "false_alarm", "update_feeds"})
+        self.assertIn("*[!0-9]*) fail \"invalid id\"", text)
         self.assertNotIn("file", acl["read"])
         self.assertNotIn("file", acl["write"])
         for method in read | write:

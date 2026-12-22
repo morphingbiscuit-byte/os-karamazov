@@ -35,6 +35,10 @@ case "$1" in
 		json_add_object unban
 		json_add_string target ""
 		json_close_object
+		json_add_object false_alarm
+		json_add_int id 0
+		json_add_boolean value 1
+		json_close_object
 		json_add_object update_feeds; json_close_object
 		json_dump
 		;;
@@ -70,6 +74,17 @@ case "$1" in
 				esac
 				[ "${#target}" -le 49 ] || fail "invalid address"
 				run_json unban "$target"
+				;;
+			false_alarm)
+				json_load "$input" 2>/dev/null
+				json_get_var id id
+				json_get_var value value
+				case "$id" in
+					''|*[!0-9]*) fail "invalid id" ;;
+				esac
+				[ "${#id}" -le 18 ] || fail "invalid id"
+				[ "$value" = 0 ] && value=no || value=yes
+				run_json false-alarm "$id" "$value"
 				;;
 			update_feeds)
 				pid="$(cat "$FEEDS_PID" 2>/dev/null)"

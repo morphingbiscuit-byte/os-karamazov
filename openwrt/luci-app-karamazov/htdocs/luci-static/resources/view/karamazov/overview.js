@@ -6,6 +6,7 @@
 'require dom';
 
 var callStatus = rpc.declare({ object: 'luci.karamazov', method: 'status', expect: { '': {} } });
+var callFalseAlarm = rpc.declare({ object: 'luci.karamazov', method: 'false_alarm', params: [ 'id', 'value' ], expect: { '': {} } });
 var callThreats = rpc.declare({ object: 'luci.karamazov', method: 'threats', params: [ 'limit', 'search' ], expect: { '': {} } });
 var callBans = rpc.declare({ object: 'luci.karamazov', method: 'bans', expect: { '': {} } });
 var callUnban = rpc.declare({ object: 'luci.karamazov', method: 'unban', params: [ 'target' ], expect: { '': {} } });
@@ -30,7 +31,7 @@ function actionLabel(action) {
 		return '-';
 	if (action.indexOf('monitor_would_ban') === 0)
 		return _('Would block (monitor)');
-	if (action.indexOf('ban') === 0)
+	if (action.indexOf('ban') >= 0)
 		return _('Blocked');
 	if (action.indexOf('alert') >= 0)
 		return _('Alert');
@@ -104,7 +105,7 @@ function renderStatus(st) {
 	]);
 }
 
-function threatsTable(data) {
+function threatsTable(data, onMark) {
 	var rows = (data && data.items) || [];
 	var table = E('table', { 'class': 'table', 'id': 'k-threats' }, [
 		E('tr', { 'class': 'tr table-titles' }, [
@@ -133,8 +134,21 @@ function threatsTable(data) {
 			E('td', { 'class': 'td' }, r.detector),
 			E('td', { 'class': 'td' }, r.src_ip),
 			E('td', { 'class': 'td' }, dst),
-			E('td', { 'class': 'td' }, r.summary),
-			E('td', { 'class': 'td' }, actionLabel(r.action))
+			E('td', { 'class': 'td' }, [
+				r.summary,
+				r.repeats > 1 ? E('div', {}, E('small', {}, _('Seen %d times, last %s').format(r.repeats, fmtTime(r.last_ts)))) : '',
+				r.incident ? E('div', {}, E('small', {}, _('Incident') + ' ' + r.incident)) : ''
+			]),
+			E('td', { 'class': 'td' }, [
+				actionLabel(r.action),
+				r.block_held ? E('div', {}, E('small', {}, _('Not blocked') + ': ' + r.block_held)) : '',
+				E('div', {}, E('button', {
+					'class': 'btn cbi-button',
+					'aria-pressed': r.false_alarm ? 'true' : 'false',
+					'title': _('The same check stays quiet for this device and destination until you take the mark back.'),
+					'click': ui.createHandlerFn(this, function() { return onMark(r.id, !r.false_alarm); })
+				}, r.false_alarm ? _('Not a false alarm') : _('False alarm')))
+			])
 		]));
 	});
 	return table;
@@ -194,8 +208,17 @@ return view.extend({
 			L.resolveDefault(callBans(), {})
 		]).then(function(res) {
 			dom.content(document.getElementById('k-status'), renderStatus(res[0]));
-			dom.content(document.getElementById('k-threats-wrap'), threatsTable(res[1]));
+			dom.content(document.getElementById('k-threats-wrap'), threatsTable(res[1], self.mark.bind(self)));
 			dom.content(document.getElementById('k-bans-wrap'), bansTable(res[2], self.unban.bind(self)));
+		});
+	},
+
+	mark: function(id, value) {
+		var self = this;
+		return callFalseAlarm(id, value ? 1 : 0).then(function(res) {
+			if (!res || !res.ok)
+				ui.addNotification(null, E('p', {}, _('Could not update the finding.')), 'warning');
+			return self.refresh();
 		});
 	},
 
@@ -234,7 +257,7 @@ return view.extend({
 				}, _('Update feeds now'))
 			]),
 			E('h3', {}, _('Recent findings')),
-			E('div', { 'id': 'k-threats-wrap' }, threatsTable(res[1])),
+			E('div', { 'id': 'k-threats-wrap' }, threatsTable(res[1], this.mark.bind(this))),
 			E('h3', {}, _('Blocked addresses')),
 			E('div', { 'id': 'k-bans-wrap' }, bansTable(res[2], this.unban.bind(this)))
 		]);
