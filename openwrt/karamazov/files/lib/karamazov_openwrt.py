@@ -24,6 +24,7 @@ import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 from typing import Any, Callable, Optional
 
 LIB_DIR = Path(os.environ.get("KARAMAZOV_LIBEXEC_DIR") or "/usr/libexec/karamazov")
@@ -63,6 +64,7 @@ DEFAULTS: dict[str, str] = {
     "syslog_server": "",
     "syslog_port": "514",
     "db_max_mb": "16",
+    "max_devices": "0",
 }
 
 
@@ -378,12 +380,26 @@ def render_heuristics(uci: dict[str, Any], facts: dict[str, list[str]]) -> dict[
             "model_path": str(MODEL_DIR / "active.karamazovml"),
             "self_learning": _bool(opts, "ml_self_learning"),
             "adaptive": _bool(opts, "ml_adaptive"),
-            "adaptive_max_hosts": 64,  # routers have little memory
+            "adaptive_max_hosts": device_limit(opts),
             # Flash storage: save the learning sample hourly, not every 10 minutes.
             "reservoir_save_sec": 3600,
         },
     }
     return cfg
+
+
+def device_limit(opts: dict[str, Any], meminfo: Path = Path("/proc/meminfo")) -> int:
+    """How many devices to keep a memory of: option max_devices, or by the router's RAM."""
+    wanted = _int(opts, "max_devices", 0, 1024)
+    if wanted:
+        return max(16, wanted)
+    try:
+        total = next(int(line.split()[1]) // 1024 for line in meminfo.read_text(encoding="ascii").splitlines()
+                     if line.startswith("MemTotal:"))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return 64
+    # The kernel keeps some RAM for itself, so a "512 MB" router reports a little less.
+    return next((n for mb, n in ((1800, 1024), (900, 512), (440, 256), (220, 128)) if total >= mb), 64)
 
 
 def render_karamazov_json(uci: dict[str, Any]) -> dict[str, Any]:
@@ -419,10 +435,16 @@ def gather_facts(run: Runner = _run) -> dict[str, list[str]]:
 
 def _write(path: Path, content: str, mode: int = 0o640) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name("." + path.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    # A fresh name that nobody can guess: a fixed one could be a link planted by another user.
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            os.fchmod(fh.fileno(), mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def cmd_render(run: Runner = _run, out_dir: Path = RUN_ETC, custom_dir: Path = CUSTOM_DIR) -> dict[str, Any]:

@@ -41,7 +41,7 @@ function actionLabel(action) {
 function statCard(label, value, id) {
 	return E('div', { 'class': 'ifacebox', 'style': 'margin:.25em;min-width:11em;flex:1' }, [
 		E('div', { 'class': 'ifacebox-head', 'style': 'font-weight:normal' }, label),
-		E('div', { 'class': 'ifacebox-body' }, E('strong', { 'id': id, 'style': 'font-size:1.4em' }, String(value)))
+		E('div', { 'class': 'ifacebox-body' }, E('strong', { 'id': id, 'style': 'font-size:1.4em' }, [ String(value) ]))
 	]);
 }
 
@@ -67,10 +67,12 @@ function renderStatus(st) {
 			adText = _('Saved state cannot be read');
 		else
 			adText = _('Learning; alerts start after about 24 hours');
+		if (ad.ignored_hosts)
+			adText += ' ' + _('(more devices than the limit: raise "Most devices to learn" in the settings)');
 		if (ad.errors)
 			adText += ' ' + _('(%d events could not be used, see the system log)').format(ad.errors);
 	}
-	var modeText = !st.enabled ? _('Off') : (st.mode === 'enforce' ? _('Enforce (blocks)') : _('Monitor (records only)'));
+	var modeText = !st.enabled ? _('Off') : (st.mode === 'enforce' ? _('Enforce') : _('Monitor'));
 
 	var services = E('ul', { 'style': 'margin:0' });
 	Object.keys(SERVICE_NAMES).forEach(function(k) {
@@ -129,19 +131,19 @@ function threatsTable(data, onMark) {
 		if (r.sni)
 			dst += ' (' + r.sni + ')';
 		table.appendChild(E('tr', { 'class': 'tr' }, [
-			E('td', { 'class': 'td' }, fmtTime(r.ts)),
-			E('td', { 'class': 'td' }, String(r.score)),
-			E('td', { 'class': 'td' }, r.detector),
-			E('td', { 'class': 'td' }, r.src_ip),
-			E('td', { 'class': 'td' }, dst),
+			E('td', { 'class': 'td' }, [ fmtTime(r.ts) ]),
+			E('td', { 'class': 'td' }, [ String(r.score) ]),
+			E('td', { 'class': 'td' }, [ r.detector ]),
+			E('td', { 'class': 'td' }, [ r.src_ip ]),
+			E('td', { 'class': 'td' }, [ dst ]),
 			E('td', { 'class': 'td' }, [
 				r.summary,
-				r.repeats > 1 ? E('div', {}, E('small', {}, _('Seen %d times, last %s').format(r.repeats, fmtTime(r.last_ts)))) : '',
-				r.incident ? E('div', {}, E('small', {}, _('Incident') + ' ' + r.incident)) : ''
+				r.repeats > 1 ? E('div', {}, E('small', {}, [ _('Seen %d times, last %s').format(r.repeats, fmtTime(r.last_ts)) ])) : '',
+				r.incident ? E('div', {}, E('small', {}, [ _('Incident') + ' ' + r.incident ])) : ''
 			]),
 			E('td', { 'class': 'td' }, [
 				actionLabel(r.action),
-				r.block_held ? E('div', {}, E('small', {}, _('Not blocked') + ': ' + r.block_held)) : '',
+				r.block_held ? E('div', {}, E('small', {}, [ _('Not blocked') + ': ' + r.block_held ])) : '',
 				E('div', {}, E('button', {
 					'class': 'btn cbi-button',
 					'aria-pressed': r.false_alarm ? 'true' : 'false',
@@ -178,9 +180,9 @@ function bansTable(data, onUnban) {
 	}
 	bans.forEach(function(b) {
 		table.appendChild(E('tr', { 'class': 'tr' }, [
-			E('td', { 'class': 'td' }, b.target),
-			E('td', { 'class': 'td' }, b.reason),
-			E('td', { 'class': 'td' }, fmtTime(b.expires_at)),
+			E('td', { 'class': 'td' }, [ b.target ]),
+			E('td', { 'class': 'td' }, [ b.reason ]),
+			E('td', { 'class': 'td' }, [ fmtTime(b.expires_at) ]),
 			E('td', { 'class': 'td cbi-section-actions' }, E('button', {
 				'class': 'btn cbi-button cbi-button-negative',
 				'aria-label': _('Unblock') + ' ' + b.target,
@@ -248,7 +250,7 @@ return view.extend({
 		var self = this;
 		var view = E('div', { 'class': 'cbi-map' }, [
 			E('h2', {}, _('Karamazov')),
-			E('div', { 'class': 'cbi-map-descr' }, _('Watches connections and DNS questions for behaviour that looks like malware, scanning or data theft, and blocks it in Enforce mode.')),
+			E('div', { 'class': 'cbi-map-descr' }, _('Watches connections and DNS questions for behaviour that looks like malware, scanning or data theft, and records it as incidents. In Enforce mode it also blocks outside addresses when two kinds of evidence agree.')),
 			E('div', { 'id': 'k-status', 'role': 'status', 'aria-live': 'polite' }, renderStatus(res[0])),
 			E('div', { 'style': 'margin:.5em 0' }, [
 				E('button', {

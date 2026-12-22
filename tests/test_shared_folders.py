@@ -1,0 +1,177 @@
+"""Folders that root shares with the unprivileged service user must not let it reach root's files.
+
+Offline: a planted link stands for a taken-over service. No users are created and nothing runs as root on purpose.
+"""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SRC = REPO_ROOT / "opnsense-plugin" / "src"
+WRT = REPO_ROOT / "openwrt" / "karamazov" / "files"
+LUCI = REPO_ROOT / "openwrt" / "luci-app-karamazov"
+for _d in (SRC / "opnsense" / "scripts" / "OPNsense" / "Karamazov", WRT / "lib", REPO_ROOT / "daemon" / "karamazov-ml",
+           REPO_ROOT / "daemon" / "karamazov-enforcer"):
+    sys.path.insert(0, str(_d))
+
+import dns_blocklist  # noqa: E402
+import false_alarms  # noqa: E402
+import karamazov_openwrt as kow  # noqa: E402
+import live_model  # noqa: E402
+import query_db  # noqa: E402
+import train_karamazov_ml as trainer  # noqa: E402
+
+INIT = (WRT / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+SHARED = ("/var/run/karamazov", "/var/db/karamazov", "$STATE/models")
+
+
+class TestPlantedLinks(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.victim = self.dir / "root-only"
+        self.victim.write_text("untouched", encoding="utf-8")
+
+    def plant(self, *names: str) -> None:
+        for name in names:
+            (self.dir / name).symlink_to(self.victim)
+
+    def assert_untouched(self) -> None:
+        self.assertEqual(self.victim.read_text(encoding="utf-8"), "untouched")
+
+    def test_summary_cache(self) -> None:
+        path = self.dir / "k.db.summary.json"
+        self.plant("k.db.summary.json.tmp", "k.db.summary.json")
+        query_db._write_cache(path, [1, 2], {"total": 3})
+        self.assert_untouched()
+        self.assertFalse(path.is_symlink())
+        self.assertEqual(query_db._read_cache(path, [1, 2]), {"total": 3})
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.name.startswith(".")], [])
+
+    def test_rollback_state(self) -> None:
+        self.plant(false_alarms.STATE_FILE + ".tmp", false_alarms.STATE_FILE)
+        false_alarms._save_state(self.dir, {"last_rollback_ts": 5})
+        self.assert_untouched()
+        self.assertEqual(false_alarms._load_state(self.dir), {"last_rollback_ts": 5})
+
+    def test_router_settings(self) -> None:
+        self.plant(".karamazov.nft.tmp", "karamazov.nft")
+        kow._write(self.dir / "karamazov.nft", "table inet karamazov {}\n", 0o600)
+        self.assert_untouched()
+        self.assertEqual(stat.S_IMODE((self.dir / "karamazov.nft").stat().st_mode), 0o600)
+
+    def test_dns_reload_marker(self) -> None:
+        self.plant("dns-reload.pending")
+        dns_blocklist._mark_pending(self.dir / "dns-reload.pending", True)
+        self.assert_untouched()
+        dns_blocklist._mark_pending(self.dir / "other.pending", True)
+        self.assertEqual((self.dir / "other.pending").read_text(encoding="utf-8"), "reload owed\n")
+
+    def test_a_full_disk_or_missing_folder_is_no_crash(self) -> None:
+        query_db._write_cache(self.dir / "gone" / "x.json", [1, 1], {})
+        with self.assertLogs(false_alarms.LOGGER, "ERROR"):
+            false_alarms._save_state(self.dir / "gone", {})
+
+
+class TestModelsStayReadableForTheEngine(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "needs root to give a folder to another group")
+    def test_files_that_root_writes_are_readable_for_the_folder_group_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chown(tmp, 0, 65534)
+            model, text = Path(tmp) / "active.karamazovml", Path(tmp) / "calibration.json"
+            trainer._atomic_write_bytes(model, b"x")
+            live_model._atomic_write_text(text, "{}")
+            for path in (model, text):
+                st = path.stat()
+                self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)), (0, 65534, 0o640), path.name)
+
+    def test_in_a_folder_of_its_own_group_a_file_stays_private(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            os.chown(tmp, -1, os.getegid())
+            path = Path(tmp) / "flow-reservoir.json"
+            live_model._atomic_write_text(path, "{}")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+
+class TestServiceScripts(unittest.TestCase):
+    def test_ownership_changes_never_follow_links(self) -> None:
+        files = [p for p in (*WRT.rglob("*"), *(SRC / "etc" / "rc.d").iterdir(), REPO_ROOT / "deploy" / "install.sh")
+                 if p.is_file() and p.suffix != ".py"]
+        self.assertGreater(len(files), 8)
+        for path in files:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if re.match(r"\s*chown\s", line):
+                    with self.subTest(file=path.name, line=line.strip()):
+                        self.assertRegex(line, r"chown -hR? ")
+
+    def test_openwrt_shared_folders_are_sticky_and_settings_read_only(self) -> None:
+        shared = " ".join(f'"{d}"' if "$" in d else d for d in SHARED)
+        self.assertIn(f'chown -h "root:$SVC_USER" {shared}', INIT)
+        self.assertIn(f"chmod 1770 {shared}", INIT)
+        # The nftables table that root loads and the bans it restores are in folders the engine cannot write to.
+        block = INIT[INIT.index("chown -hR"):INIT.index("save_state() {")]
+        for folder in ('"$RUN_ETC"', "/var/db/karamazov/feeds", "/var/db/karamazov/custom", "/var/db/karamazov/staging",
+                       "/var/db/karamazov/enforcer"):
+            self.assertEqual(block.count(folder), 2, folder)
+        self.assertIn("chmod 0750", block)
+
+    def test_openwrt_uses_no_predictable_name_in_tmp(self) -> None:
+        self.assertNotIn("/tmp/karamazov.cron.$$", INIT)
+        self.assertIn("mktemp /tmp/", INIT)
+        rpcd = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")
+        self.assertRegex(rpcd, r"FEEDS_PID=/var/run/karamazov-[\w-]+\.pid")
+
+    def test_opnsense_services_agree_on_the_shared_folders(self) -> None:
+        scripts = sorted((SRC / "etc" / "rc.d").glob("karamazov_*"))
+        self.assertEqual(len(scripts), 6)
+        for path in scripts:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(service=path.name):
+                self.assertIn("install -d -m 1770 /var/run/karamazov /var/db/karamazov\n", text)
+                self.assertIn("chown -h root:_karamazov /var/run/karamazov /var/db/karamazov\n", text)
+                self.assertNotRegex(text, r"chown -h _karamazov:_karamazov /var/(run|db)/karamazov( |\n)")
+                self.assertIn('[ -L "${pidfile}" ]', text)
+                self.assertEqual(subprocess.run(["sh", "-n", str(path)], check=False).returncode, 0)
+
+
+class TestWebPageText(unittest.TestCase):
+    def test_values_from_the_network_become_text_not_markup(self) -> None:
+        """LuCI's E() writes a bare string as markup; inside a list it becomes a text node."""
+        page = (LUCI / "htdocs" / "luci-static" / "resources" / "view" / "karamazov" / "overview.js").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"E\('\w+', \{[^{}]*\}, (?:dst|String\([^)]*\)|fmtTime\([^)]*\)|[rb]\.\w+)\)", page), [])
+        for value in ("r.detector", "r.src_ip", "dst", "b.target", "b.reason"):
+            self.assertIn(f"E('td', {{ 'class': 'td' }}, [ {value} ])", page)
+
+
+class TestDeviceLimit(unittest.TestCase):
+    def limit(self, kb: str, **opts: str) -> int:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "meminfo"
+            path.write_text(kb, encoding="ascii")
+            return kow.device_limit(opts, path)
+
+    def test_by_memory(self) -> None:
+        for mb, want in ((120, 64), (240, 128), (490, 256), (990, 512), (2000, 1024), (16000, 1024)):
+            with self.subTest(mb=mb):
+                self.assertEqual(self.limit(f"MemTotal:  {mb * 1024} kB\nMemFree: 5 kB\n"), want)
+
+    def test_setting_wins_and_nonsense_is_safe(self) -> None:
+        self.assertEqual(self.limit("MemTotal: 999999 kB\n", max_devices="300"), 300)
+        self.assertEqual(self.limit("MemTotal: 999999 kB\n", max_devices="3"), 16)
+        self.assertEqual(self.limit("MemTotal: 999999 kB\n", max_devices="99999"), 1024)
+        for text in ("", "MemTotal:\n", "MemTotal: x kB\n"):
+            self.assertEqual(self.limit(text), 64, text)
+        self.assertEqual(kow.device_limit({}, Path("/nonexistent")), 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

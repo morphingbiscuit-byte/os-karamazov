@@ -5,7 +5,8 @@
 . /usr/share/libubox/jshn.sh
 
 KZ=/usr/sbin/karamazov
-FEEDS_PID=/var/run/karamazov/feeds-ui.pid
+# Outside the folder shared with the service user, which could plant a link there.
+FEEDS_PID=/var/run/karamazov-feeds-ui.pid
 
 fail() {
 	json_init

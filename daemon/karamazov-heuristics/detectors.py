@@ -798,11 +798,14 @@ class HeuristicDetectors:
                     score = max(score, 82)
                 else:
                     apex = _extract_apex(qname)
-                    hex_seen: set[str] = self._hex_oob_subdomains.get_or_create(
-                        (f["src_ip"] or "_any_", apex), set
+                    hex_seen: OrderedDict[str, float] = self._hex_oob_subdomains.get_or_create(
+                        (f["src_ip"] or "_any_", apex), OrderedDict
                     )
-                    if len(hex_seen) < 32:
-                        hex_seen.add(hex_labels[0])
+                    hex_seen[hex_labels[0]] = ts
+                    hex_seen.move_to_end(hex_labels[0])
+                    # A burst, not three names spread over weeks.
+                    while len(hex_seen) > 32 or ts - next(iter(hex_seen.values())) > 600.0:
+                        hex_seen.popitem(last=False)
                     if len(hex_seen) >= 3:
                         reasons.append(f"oob_hex_burst={len(hex_seen)}")
                         mitre_id = "T1071.004"

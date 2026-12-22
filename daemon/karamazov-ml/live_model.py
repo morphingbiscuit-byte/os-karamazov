@@ -39,6 +39,7 @@ from train_karamazov_ml import (
     load_and_verify_karamazovml,
     score_gbdt,
     score_iforest,
+    share_with_folder_group,
 )
 
 LOGGER = logging.getLogger("karamazov-ml")
@@ -69,8 +70,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
+            share_with_folder_group(fh.fileno(), path.parent)
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
         os.replace(tmp, path)
     except BaseException:
         try:

@@ -3,12 +3,4 @@
 # update-feeds, learn.
 LIB=/usr/libexec/karamazov
 export KARAMAZOV_LIBEXEC_DIR="$LIB" KARAMAZOV_ETC_DIR=/var/etc/karamazov
-"/usr/bin/python3" "$LIB/karamazov_openwrt.py" "$@"
-rc=$?
-case "$1" in
-	update-feeds|learn)
-		# Run as root from cron or LuCI: hand the results back to the service user.
-		chown -R karamazov:karamazov /var/db/karamazov /etc/karamazov/state/models 2>/dev/null
-		;;
-esac
-exit $rc
+exec /usr/bin/python3 "$LIB/karamazov_openwrt.py" "$@"

@@ -122,12 +122,14 @@ fi
 install -d -m 0755 /usr/local/share/karamazov
 tar -tzf "${TARBALL}" | sed -n 's|^\./|/|p' | grep -v '/$' > /usr/local/share/karamazov/installed-files.txt
 echo "${VERSION:-local}" > /usr/local/share/karamazov/VERSION
-install -d -m 0750 -o _karamazov -g _karamazov \
-  /var/run/karamazov /var/db/karamazov /var/db/karamazov/models \
-  /var/db/karamazov/feeds /var/db/karamazov/snapshots /var/spool/karamazov/filestore
+# Root writes in the shared folders too. They belong to root and are sticky, so the service account
+# can add its own files but cannot swap one of root's for a link.
+install -d -m 1770 -o root -g _karamazov /var/run/karamazov /var/db/karamazov /var/db/karamazov/models
+install -d -m 0750 -o root -g _karamazov /var/db/karamazov/feeds /var/db/karamazov/snapshots
+install -d -m 0750 -o _karamazov -g _karamazov /var/spool/karamazov/filestore
 install -d -m 0700 -o _karamazov -g _karamazov /var/db/karamazov/quarantine
 [ -e /var/db/karamazov/feeds/karamazov-blocklist.txt ] || touch /var/db/karamazov/feeds/karamazov-blocklist.txt
-chown _karamazov:_karamazov /var/db/karamazov/feeds/karamazov-blocklist.txt
+chown -h root:_karamazov /var/db/karamazov/feeds/karamazov-blocklist.txt
 chmod 0640 /var/db/karamazov/feeds/karamazov-blocklist.txt
 install -d -m 0750 /var/db/karamazov/custom
 [ -e /var/db/karamazov/custom/blocklist.txt ] || touch /var/db/karamazov/custom/blocklist.txt
@@ -145,7 +147,7 @@ sys.path.insert(0, "/usr/local/libexec/karamazov/karamazov-heuristics")
 from engine import TelemetryDB
 TelemetryDB("/var/db/karamazov/karamazov.db").close()
 '
-  chown _karamazov:_karamazov /var/db/karamazov/karamazov.db*
+  chown -h _karamazov:_karamazov /var/db/karamazov/karamazov.db*
 fi
 
 if [ ! -s /var/db/karamazov/feeds/karamazov-compiled.yarc ] && command -v yarac >/dev/null 2>&1; then

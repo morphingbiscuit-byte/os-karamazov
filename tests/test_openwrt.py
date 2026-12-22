@@ -262,7 +262,7 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertTrue(cfg["ml"]["self_learning"])
         self.assertEqual(cfg["ml"]["reservoir_save_sec"], 3600)
         self.assertIs(cfg["ml"]["adaptive"], True)
-        self.assertEqual(cfg["ml"]["adaptive_max_hosts"], 64)
+        self.assertIn(cfg["ml"]["adaptive_max_hosts"], (64, 128, 256, 512, 1024))
         off = kow.parse_uci_show(UCI_SHOW + "\nkaramazov.main.ml_adaptive='0'\n")
         self.assertIs(kow.render_heuristics(off, self.facts)["ml"]["adaptive"], False)
         self.assertEqual(cfg["zones"][0]["networks"], ["192.168.2.0/24"])

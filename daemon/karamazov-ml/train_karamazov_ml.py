@@ -403,6 +403,17 @@ def _pack_tree_nodes(tree: Sequence[Sequence[float | int]], max_nodes: int) -> b
     return bytes(chunks)
 
 
+def share_with_folder_group(fd: int, folder: Path) -> None:
+    """Let the group that owns the folder read a new file, so root can write for the engine."""
+    try:
+        gid = os.stat(folder).st_gid
+        if gid != os.getegid():
+            os.fchown(fd, -1, gid)
+            os.fchmod(fd, 0o640)
+    except OSError:
+        pass
+
+
 def _atomic_write_bytes(output_path: str | Path, payload: bytes) -> Path:
     dest = Path(output_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -410,6 +421,7 @@ def _atomic_write_bytes(output_path: str | Path, payload: bytes) -> Path:
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(payload)
+            share_with_folder_group(fh.fileno(), dest.parent)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_name, dest)
