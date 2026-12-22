@@ -42,10 +42,12 @@ def rules(**kw) -> FlowRules:
 
 
 def learned(r: FlowRules, start: float = 1000.0) -> float:
-    """Two ordinary days of three devices; returns the time after them."""
-    for hour in range(49):
+    """Two ordinary days of three devices, at irregular times; returns the time after them."""
+    rng = random.Random(3)
+    times = sorted(start + rng.random() * 48 * 3600 for _ in range(47))
+    for ts in (start, *times, start + 48 * 3600):
         for src in (NAS, TV, PC):
-            r.observe(flow(start + hour * 3600, src=src))
+            assert not r.observe(flow(ts, src=src))
     return start + 48 * 3600
 
 
@@ -127,10 +129,12 @@ class TestFlowRules(unittest.TestCase):
             self.wait(self.t + (day - 1) * DAY, 24)
         self.assertTrue(self.r.known_destination(BAD))
 
-    def test_what_a_device_did_on_the_learning_day_is_not_told_later(self) -> None:
+    def test_what_a_device_did_on_the_learning_day_is_not_told_for_ever(self) -> None:
         self.r = rules()
         self.assertEqual(self.beacon(1000.0, 23), {"beacon"})  # part of the start-up summary
         self.beacon(1000.0 + 23 * 3600, 2)
+        self.assertIsNotNone(self.r._pending(self.r._id(BAD)))
+        self.r.first_day.clear()  # as after 30 days, or on a first day with too many such destinations
         later = 1000.0 + 50 * 3600
         self.assertEqual(self.beacon(later, 6), set())
         self.assertFalse(self.r.known_destination(BAD))  # but a threat list may still block it
@@ -179,7 +183,7 @@ class TestFlowRules(unittest.TestCase):
             path = Path(tmp) / "state.json"
             self.r = rules(state_path=path)
             learned(self.r)
-            self.assertTrue(self.r.excused)  # contact every hour is regular
+            self.r.excused.put(("a", ("b", 443), "beacon"), True)
             self.r.save(_atomic_write_text)
             again = rules(state_path=path)
             self.assertEqual(list(again.excused), list(self.r.excused))
@@ -220,11 +224,73 @@ class TestFlowRules(unittest.TestCase):
         self.assertIn("port_scan", seen)
         self.assertEqual(len(self.r.reported), 0)
 
-    def test_a_report_of_the_learning_day_does_not_last(self) -> None:
+    def test_what_was_suspicious_on_the_first_day_is_told_again_but_stays_protected(self) -> None:
         self.r = rules()
         self.assertEqual(self.beacon(1000.0, 23), {"beacon"})
-        self.beacon(1000.0 + 23 * 3600, 6)
-        self.assertFalse(self.r.reported)
+        again = [x for i in range(12 * 7) for x in self.r.observe(flow(1000.0 + 23 * 3600 + i * 300, dst=BAD))]
+        late = [x["evidence"] for x in again if "learning" not in x["evidence"]]
+        self.assertTrue(late and all(e.get("since_start") and "shared" not in e for e in late))
+        self.assertFalse(self.r.known_destination(BAD))  # one device alone does not make it ordinary
+        self.r.clear([BAD])
+        self.assertEqual(self.beacon(1000.0 + 31 * 3600, 3), set())
+
+    def test_a_service_that_several_devices_use_is_marked_as_shared(self) -> None:
+        self.r = rules()
+        found = [x for i in range(12 * 30) for n in range(4)
+                 for x in self.r.observe(flow(1000.0 + i * 300 + n, src=f"10.9.0.{20 + n}", dst=BAD))]
+        late = [x["evidence"] for x in found if x["evidence"].get("since_start")]
+        self.assertTrue(late and all(e.get("shared") for e in late))
+        self.assertEqual(self.beacon(1000.0 + 31 * 3600, 5, src="10.9.0.77"), set())  # a device that came later
+
+    def test_one_device_cannot_fill_the_first_day_list(self) -> None:
+        r = rules()
+        r.t = 100.0
+        beacon = [{"evidence": {"behaviour": "beacon", "learning": True}}]
+        for i in range(5000):
+            r._remember(f"x{i}", "noisy", beacon)
+        self.assertEqual(len(r.first_day), 64)
+        r._remember("y", "quiet", beacon)
+        self.assertEqual(r._pending("y"), ["quiet"])
+
+    def test_common_attacks_are_known_from_the_first_minute(self) -> None:
+        def ask(i):
+            return {**flow(1000 + i, dst="", port=53), "event_type": "dns", "dns_query": f"{i:060d}.drop.example", "dns_type": "query"}
+
+        dead = {"down": 0, "pkts_in": 0}
+        for name, seen in {
+            "port_scan": [flow(1000 + i, dst=NAS, port=2000 + i, **dead) for i in range(10)],
+            "host_sweep": [flow(1000 + i, dst=f"203.0.113.{i + 1}", port=23, **dead) for i in range(9)],
+            "login_sweep": [flow(1000 + i * 300, dst=f"10.9.0.{i + 20}", port=(22, 445, 3389)[i % 3], **dead) for i in range(6)],
+            "repeated_login": [flow(1000 + i * 5, dst=NAS, port=22) for i in range(10)],
+            "flood": [flow(1000 + i * .03, dst=BAD, port=53, proto="UDP", **dead) for i in range(70)],
+            "dns_volume": [ask(i) for i in range(12)],
+            "beacon": [flow(1000 + i * 300, dst=BAD, port=4444) for i in range(12)],
+            "lasting_contact": [flow(1000 + i * 1800, dst=BAD, port=3333, up=90_000, down=90_000, age=1750) for i in range(5)],
+        }.items():
+            with self.subTest(attack=name):
+                r = rules()
+                found = [x["evidence"] for f in seen for x in r.observe(f)]
+                self.assertTrue(any(e["behaviour"] == name and e.get("known_attack") and e["learning"] for e in found))
+
+    def test_many_local_devices_in_a_few_minutes(self) -> None:
+        r = rules()
+        found = [r.observe(flow(1000 + i * 8, dst=f"10.9.0.{i + 20}", port=445)) for i in range(40)]
+        self.assertFalse(any(x["evidence"].get("known_attack") for out in found[:31] for x in out))  # a management server
+        self.assertIn("login_sweep", names(found[-1]))
+
+    def test_ordinary_services_are_no_known_attack(self) -> None:
+        for kw in ({"port": 443}, {"port": 8883}, {"port": 41234, "proto": "UDP"}):
+            r = rules()
+            found = [x["evidence"] for i in range(40) for x in r.observe(flow(1000 + i * 300, dst=BAD, **kw))]
+            self.assertTrue(found and not any(e.get("known_attack") for e in found), kw)
+        r = rules()
+        self.assertFalse(any(x["evidence"].get("known_attack") for i in range(40) for x in r.observe(flow(1000 + i, dst=NAS, port=445))))
+        # the network's own mail server
+        self.assertFalse(any(x["evidence"].get("known_attack") for i in range(30)
+                             for x in r.observe(flow(1000 + i * 60, dst=f"203.0.113.{i + 1}", port=25))))
+        # a device that lost its name server
+        self.assertFalse(any(x["evidence"].get("known_attack") for i in range(99)
+                             for x in r.observe(flow(9000 + i * .5, dst=BAD, port=53, proto="UDP", down=0, pkts_in=0))))
 
     def test_reports_survive_a_restart(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -232,8 +298,10 @@ class TestFlowRules(unittest.TestCase):
             self.r = rules(state_path=path)
             self.t = learned(self.r)
             self.beacon(self.t, 30)
+            self.r.first_day["kept"] = [self.r.t, ["a", "b"]]
             self.r.save(_atomic_write_text)
             again = rules(state_path=path)
+            self.assertEqual(again.first_day["kept"][1], ["a", "b"])
             self.assertTrue(again.known_destination(WEB))
             self.assertFalse(again.known_destination(BAD))
 
@@ -425,6 +493,15 @@ class TestIncidents(unittest.TestCase):
             self.assertEqual([x.news for x in v], ["incident"] + [""] * 9)
             self.assertEqual(len({x.incident for x in v}), 1)
             self.assertTrue(all(x.hold for x in v))
+
+    def test_a_common_attack_on_the_first_day_is_told_for_its_device_and_the_rest_once_more_later(self) -> None:
+        first = [self.i.judge(finding(src=f"10.9.0.{n}", learning=True)) for n in range(3)]
+        attack = self.i.judge(finding("lateral_recon", "port_scan", learning=True, known_attack=True))
+        self.assertEqual([v.news for v in (*first, attack)], ["incident", "", "", "incident"])
+        self.assertIn("learning", attack.hold)
+        shared = self.i.judge(finding(ts=NOW + DAY, src="10.9.0.2", since_start=True, shared=True))
+        later = [self.i.judge(finding(ts=NOW + DAY + s, src=f"10.9.0.{n}", since_start=True, widespread=True)) for s in (0, 9) for n in range(2)]
+        self.assertEqual([v.news for v in (shared, *later)], ["", "incident", "incident", "repeat", "repeat"])
 
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
