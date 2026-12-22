@@ -620,23 +620,42 @@ class TelemetryDB:
             )
         return results
 
+    def _delete_oldest(self, count: int) -> None:
+        """Delete count rows, the oldest of the most frequent kinds of finding first.
+
+        A flood of one kind therefore removes its own rows, not the evidence of something else.
+        Findings that led to a block and false-alarm marks go last.
+        """
+        kept = "(false_alarm = 1 OR action LIKE 'kill_ban%')"
+        kinds = sorted(self._conn.execute(f"SELECT COUNT(*), detector FROM findings WHERE NOT {kept} GROUP BY detector;"),
+                       reverse=True)
+        left = min(count, sum(n for n, _ in kinds))
+        level = next((lvl for i in range(1, len(kinds) + 1)  # what each kind may keep
+                      if (lvl := -(-(sum(n for n, _ in kinds[:i]) - left) // i)) >= (kinds[i][0] if i < len(kinds) else 0)), 0)
+        for n, detector in kinds:
+            if (drop := min(left, n - level)) <= 0:
+                break
+            self._conn.execute(f"DELETE FROM findings WHERE id IN (SELECT id FROM findings WHERE detector = ? AND NOT {kept} "
+                               "ORDER BY id LIMIT ?);", (detector, drop))
+            left -= drop
+            count -= drop
+        if count > 0:
+            self._conn.execute("DELETE FROM findings WHERE id IN (SELECT id FROM findings ORDER BY id LIMIT ?);", (count,))
+        self._conn.commit()
+
     def enforce_size_cap(
         self,
         max_bytes: int = DEFAULT_MAX_DB_BYTES,
         max_rows: int | None = None,
     ) -> int:
-        """Prune oldest rows to satisfy max_rows and max_bytes, then checkpoint WAL."""
+        """Prune rows (see _delete_oldest) to satisfy max_rows and max_bytes, then checkpoint WAL."""
         pruned = 0
         with self._lock:
             if max_rows is not None and max_rows >= 0:
                 total_rows = int(self._conn.execute("SELECT COUNT(*) FROM findings;").fetchone()[0])
                 excess = total_rows - int(max_rows)
                 if excess > 0:
-                    self._conn.execute(
-                        "DELETE FROM findings WHERE id IN (SELECT id FROM findings ORDER BY id ASC LIMIT ?);",
-                        (excess,),
-                    )
-                    self._conn.commit()
+                    self._delete_oldest(excess)
                     pruned += excess
 
             # Checkpoint WAL before evaluating byte cap so uncheckpointed WAL frames
@@ -656,11 +675,7 @@ class TelemetryDB:
                     if total_rows == 0:
                         break
                     batch = max(1, min(total_rows, max(100, total_rows // 4)))
-                    self._conn.execute(
-                        "DELETE FROM findings WHERE id IN (SELECT id FROM findings ORDER BY id ASC LIMIT ?);",
-                        (batch,),
-                    )
-                    self._conn.commit()
+                    self._delete_oldest(batch)
                     pruned += batch
                     try:
                         self._conn.execute("VACUUM;")
