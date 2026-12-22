@@ -891,7 +891,8 @@ def analyze_bytes(
         reasons.append("high_section_entropy")
         score += 30
 
-    macro_hits = sum(1 for m in _MACRO_MARKERS if m in buf)
+    # Office programs hold these words as well. A document is no Linux program, unless a zip archive hangs at its end.
+    macro_hits = 0 if detected_type == "elf" and b"PK\x05\x06" not in buf[-65557:] else sum(1 for m in _MACRO_MARKERS if m in buf)
     text = _plain_text(buf, detected_type)
     pdf_action_hits = _pdf_actions(buf) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
     script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if pat.search(text))

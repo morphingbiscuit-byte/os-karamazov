@@ -87,6 +87,13 @@ class Files(unittest.TestCase):
         for text in (b"iex $x", b"\x00\x01iex (New-Object Net.WebClient)\xff", b"\x01$code | iex\xff"):
             self.assertIn("obfuscated_script:1", files.scanner.analyze_bytes(text, "a.ps1").reasons, text)
 
+    def test_a_program_that_reads_macros_is_no_macro_document(self) -> None:
+        """LibreOffice's libscfiltlo.so holds three of the marks and was blocked."""
+        program = files.elf(random.Random(1), (b"_VBA_PROJECT", b"Workbook_Open", b"Auto_Open"))
+        self.assertNotIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program, "libscfiltlo.so").reasons)
+        document = files.office(random.Random(1), [("xl/vbaProject.bin", b"_VBA_PROJECT")], "xl")
+        self.assertIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program + document, "a.xlsm").reasons)
+
     def test_a_fresh_sample(self) -> None:
         count, _ = files.job((FRESH, FRESH + 1500))
         wrong = [k for k in count if k[3].startswith("crash") or (k[0] == "good" and k[3] == "blocked")]
@@ -102,6 +109,13 @@ class Files(unittest.TestCase):
 
 
 class Records(unittest.TestCase):
+    def test_a_program_that_reads_macros_is_no_macro_document(self) -> None:
+        """LibreOffice's libscfiltlo.so holds three of the marks and was blocked."""
+        program = files.elf(random.Random(1), (b"_VBA_PROJECT", b"Workbook_Open", b"Auto_Open"))
+        self.assertNotIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program, "libscfiltlo.so").reasons)
+        document = files.office(random.Random(1), [("xl/vbaProject.bin", b"_VBA_PROJECT")], "xl")
+        self.assertIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program + document, "a.xlsm").reasons)
+
     def test_a_fresh_sample(self) -> None:
         count, _ = records.job((FRESH, FRESH + 6000))
         self.assertEqual([k for k in count if k[1] != "right"], [], f"first case {FRESH}")
