@@ -994,6 +994,25 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         parsed = update_feeds.validate_feed_url("https://127.0.0.1:8443/feed.txt", allow_local_test=True)
         self.assertEqual(parsed.hostname, "127.0.0.1")
 
+    def test_feed_rules_cannot_open_files_or_switch_detection_off(self) -> None:
+        import update_feeds
+
+        rule = 'rule p { strings: $a = "include \\"x\\"" $include = "abcd" condition: any of them }\n'
+        self.assertEqual(update_feeds.validate_yara_source_syntax(rule), rule)
+        for inc in ('include "/etc/passwd"\n', 'include/* x */"/etc/passwd"\n', 'include // x\n"/etc/passwd"\n'):
+            for text in (inc + rule, rule + inc):
+                with self.assertRaises(update_feeds.FeedValidationError):
+                    update_feeds.validate_yara_source_syntax(text)
+
+        alert = 'alert tcp any any -> any any (msg:"a"; sid:1;)'
+        skip = 'pass ip any any -> any any (msg:"b"; sid:2;)'
+        with self.assertLogs(update_feeds.LOGGER, "WARNING"):
+            self.assertEqual(update_feeds.drop_pass_rules([alert, skip], "test"), [alert])
+        with self.assertLogs(update_feeds.LOGGER, "WARNING"), self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.drop_pass_rules([skip], "test")
+        # the owner's own rules may contain pass
+        self.assertEqual(update_feeds.validate_suricata_rule_syntax(skip), [skip])
+
     def test_review_fixes_ssrf_toctou_archives_clamav_optin_yara_and_reload_rollback(self) -> None:
         import io
         import ssl

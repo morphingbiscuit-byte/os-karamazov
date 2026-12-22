@@ -353,6 +353,10 @@ class YaraValidator
             $errors[] = gettext('Forbidden shell or Lua injection token detected in YARA source.');
         }
 
+        if (preg_match('/(?<![A-Za-z0-9_$])include\s*"/i', $codeNoLiterals) === 1) {
+            $errors[] = gettext('YARA include is not allowed: it opens other files on the firewall.');
+        }
+
         foreach ($lexed['imports'] as $moduleName) {
             if (!in_array($moduleName, self::ALLOWED_YARA_IMPORTS, true)) {
                 $errors[] = sprintf(gettext('Disallowed YARA import module: %s'), $moduleName);

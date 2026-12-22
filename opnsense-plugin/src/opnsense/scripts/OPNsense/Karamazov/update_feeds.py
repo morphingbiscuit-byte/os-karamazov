@@ -715,6 +715,16 @@ def validate_suricata_rule_syntax(raw_rules: str) -> list[str]:
     return valid_lines
 
 
+def drop_pass_rules(rules: list[str], feed_id: str) -> list[str]:
+    """A pass rule switches other rules off for its traffic. Only the owner's own rules may do that, not a feed."""
+    kept = [rule for rule in rules if not rule.startswith("pass")]
+    if len(kept) < len(rules):
+        LOGGER.warning("Feed %s: left out %d pass rules", feed_id, len(rules) - len(kept))
+    if not kept:
+        raise FeedValidationError("Suricata rule feed contained only pass rules")
+    return kept
+
+
 def _lex_yara_source(raw_yara: str) -> tuple[str, int, int]:
     """Lex YARA source in O(N), stripping comments and counting braces outside literals."""
     out: list[str] = []
@@ -800,6 +810,8 @@ def _lex_yara_source(raw_yara: str) -> tuple[str, int, int]:
             if cur_word:
                 last_token = cur_word.lower()
                 cur_word = ""
+            if last_token == "include":  # yarac runs as root and would open any local file
+                raise FeedValidationError("YARA include is not allowed")
             in_string = True
             out.append(ch)
             i += 1
@@ -1632,7 +1644,7 @@ class FeedUpdater:
                             text = _extract_from_tar_gz(payload, (".rules",))
                         else:
                             text = payload.decode("utf-8", errors="replace")
-                        suricata_rules.extend(validate_suricata_rule_syntax(text))
+                        suricata_rules.extend(drop_pass_rules(validate_suricata_rule_syntax(text), fid))
                     elif target == "yara_compiled":
                         if fmt == "yara_bundle" or str(feed["url"]).endswith(".zip"):
                             text = _extract_from_zip(payload, (".yar", ".yara"))
