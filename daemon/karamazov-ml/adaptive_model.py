@@ -48,7 +48,7 @@ FIRST_SAVE_SEC = 600
 
 WINDOWS = (600, 7200)
 WARMUP_SEC = 86400
-DAILY_ALERT_BUDGET = 2.0
+DAILY_ALERT_BUDGET = 1.0
 MIN_SCORED_WINDOWS = 200
 STALE_EVENT_SEC = 900
 SWEEP_SEC = 60
@@ -81,6 +81,7 @@ SCORE_HISTORY = 6000
 SAVED_HISTORY = 1000
 
 ADMIN_PORTS = frozenset({22, 23, 135, 139, 445, 3389, 5900, 5985})
+SERVICE_PORTS = frozenset({53, 123, 853})
 PLAIN_RRTYPES = frozenset({"", "A", "AAAA", "HTTPS", "PTR", "SRV"})
 
 # One entry per number in the summary: (name, family). Only the strongest of a family counts.
@@ -454,6 +455,9 @@ class AdaptiveModel:
         k[RARITY] = max(k[RARITY], min(1.0, rare / 4))
 
         young = not local and t - k[FIRST] < YOUNG_SEC
+        # When the usual name or time server is slow, every device asks again and again. That is no attack.
+        upkeep = port in SERVICE_PORTS and t - k[FIRST] >= YOUNG_SEC
+        fail = fail and not upkeep
         pair = (dst, port)
         for scale, b in zip(self.scales, host.scales):
             w = b.w
@@ -482,7 +486,7 @@ class AdaptiveModel:
                     ports = w.ports[dst] = set()
             if ports is not None and len(ports) < MAX_PORTS_PER_DST:
                 ports.add(port)
-            if pair in w.pairs or len(w.pairs) < MAX_PAIRS:
+            if not upkeep and (pair in w.pairs or len(w.pairs) < MAX_PAIRS):
                 w.pairs[pair] = w.pairs.get(pair, 0) + 1
             if young and (dst in w.young or len(w.young) < MAX_YOUNG):
                 w.young[dst] = k

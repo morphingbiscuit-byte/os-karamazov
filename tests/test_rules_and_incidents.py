@@ -1,0 +1,424 @@
+"""Behaviour rules that learn what is usual, incidents, and what may block.
+
+Offline tests: no sockets, no services, no attack traffic. Public addresses are documentation ranges.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import random
+import sys
+import tempfile
+import time
+import unittest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+for _name in ("karamazov-heuristics", "karamazov-avd"):
+    sys.path.insert(0, str(REPO_ROOT / "daemon" / _name))
+sys.path.insert(0, str(REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "OPNsense" / "Karamazov"))
+
+import false_alarms  # noqa: E402
+import query_db  # noqa: E402
+from detectors import Finding, HeuristicDetectors  # noqa: E402
+from engine import HeuristicEngine, TelemetryDB, _atomic_write_text, protected_addresses  # noqa: E402
+from flow_rules import DAY, FlowRules  # noqa: E402
+from incidents import Incidents  # noqa: E402
+from responder import GraduatedResponder  # noqa: E402
+from zones import ZoneMap  # noqa: E402
+
+PC, NAS, WEB, BAD = "10.9.0.5", "10.9.0.9", "198.51.100.7", "203.0.113.66"
+NOW = time.time()
+
+
+def flow(ts, src=PC, dst=WEB, port=443, up=500, down=5000, pkts_in=6, proto="TCP", age=2):
+    return {"src_ip": src, "dst_ip": dst, "dst_port": port, "ts": ts, "event_type": "flow", "proto": proto,
+            "bytes_out": up, "bytes_in": down, "pkts_in": pkts_in, "age": age, "dns_query": ""}
+
+
+def rules(**kw) -> FlowRules:
+    return FlowRules(lambda ip: ip.startswith("10."), **kw)
+
+
+def learned(r: FlowRules, start: float = 1000.0) -> float:
+    """Two ordinary days of one device; returns the time after them."""
+    for hour in range(49):
+        r.observe(flow(start + hour * 3600))
+    return start + 48 * 3600
+
+
+def names(found) -> set[str]:
+    return {x["evidence"]["behaviour"] for x in found}
+
+
+class TestFlowRules(unittest.TestCase):
+    def setUp(self) -> None:
+        self.r = rules()
+        self.t = learned(self.r)
+
+    def see(self, *flows) -> set[str]:
+        return names(x for f in flows for x in self.r.observe(f))
+
+    def test_regular_contact_is_a_beacon_only_when_the_address_is_new(self) -> None:
+        self.assertEqual(self.see(*(flow(self.t + i * 300) for i in range(30))), set())
+        self.assertEqual(self.see(*(flow(self.t + i * 300, dst=BAD) for i in range(30))), {"beacon"})
+
+    def test_an_address_another_device_uses_is_no_beacon(self) -> None:
+        self.assertEqual(self.see(*(flow(self.t + i * 300, src=NAS) for i in range(30))), set())
+
+    def test_irregular_contact_is_no_beacon(self) -> None:
+        rng = random.Random(1)
+        t, seen = self.t, []
+        for _ in range(60):
+            t += rng.expovariate(1 / 300)
+            seen.append(flow(t, dst=BAD))
+        self.assertEqual(self.see(*seen), set())
+
+    def test_clock_servers_are_no_beacon_and_no_sweep(self) -> None:
+        seen = [flow(self.t + i * 64, dst=f"203.0.113.{i % 9 + 1}", port=123, proto="UDP", up=76, down=76 * (i % 2),
+                     pkts_in=i % 2) for i in range(300)]
+        self.assertEqual(self.see(*seen), set())
+
+    def test_first_day_is_marked_as_learning(self) -> None:
+        r = rules()
+        found = [x for i in range(30) for x in r.observe(flow(1000 + i * 300))]
+        self.assertTrue(found and all(x["evidence"]["learning"] for x in found))
+
+    def test_scans_need_connections_that_fail(self) -> None:
+        ok = [flow(self.t + i, dst=NAS, port=1000 + i) for i in range(12)]
+        self.assertEqual(self.see(*ok), set())
+        bad = [flow(self.t + 100 + i * 600, dst=NAS, port=2000 + i, down=0, pkts_in=0) for i in range(10)]
+        self.assertEqual(self.see(*bad), {"port_scan"})
+        bad = [flow(self.t + 9000 + i * 60, dst=f"10.9.0.{50 + i}", port=80, down=0, pkts_in=0) for i in range(9)]
+        self.assertEqual(self.see(*bad), {"host_sweep"})
+
+    def test_calls_and_games_on_high_udp_ports_are_no_scan(self) -> None:
+        seen = [flow(self.t + i, dst=BAD, port=30000 + i, down=0, pkts_in=0, proto="UDP") for i in range(40)]
+        self.assertEqual(self.see(*seen), set())
+
+    def test_calling_an_address_that_never_answers(self) -> None:
+        seen = [flow(self.t + i * 60, dst=BAD, port=50, down=0, pkts_in=0) for i in range(70)]
+        self.assertEqual(self.see(*seen), {"calls_dead_address"})
+
+    def test_lateral_movement_and_repeated_login(self) -> None:
+        self.assertEqual(self.see(*(flow(self.t + i, dst=f"10.9.0.{20 + i}", port=445) for i in range(3))), set())
+        self.assertEqual(self.see(flow(self.t + 9, dst="10.9.0.30", port=445)), {"lateral_movement"})
+        self.assertEqual(self.see(*(flow(self.t + 9000 + i, dst=NAS, port=22) for i in range(10))), {"repeated_login"})
+
+    def test_upload_to_new_address_only(self) -> None:
+        big = 8 * 1024 * 1024
+        self.assertEqual(self.see(*(flow(self.t + i, up=big) for i in range(4))), set())
+        self.assertEqual(self.see(*(flow(self.t + 10 + i, dst=BAD, up=big, down=9000) for i in range(4))), {"upload"})
+
+    def test_long_contact_on_a_port_nobody_uses(self) -> None:
+        seen = [flow(self.t + i * 1800, dst=BAD, port=3333, up=90_000, down=90_000, age=1750) for i in range(1, 6)]
+        self.assertIn("lasting_contact", self.see(*seen))
+
+    def test_dns_volume_needs_many_different_names(self) -> None:
+        def ask(i, name):
+            return {**flow(self.t + i, dst="", port=53), "event_type": "dns", "dns_query": name, "dns_type": "query"}
+
+        same = [ask(i, "a" * 60 + ".cdn.example") for i in range(50)]
+        self.assertEqual(self.see(*same), set())
+        self.assertEqual(self.see(*(ask(i, f"{i:060d}.drop.example") for i in range(12))), {"dns_volume"})
+
+    def test_new_addresses_on_most_devices_are_a_network_change(self) -> None:
+        r = rules()
+        devices = [f"10.9.0.{i}" for i in range(10, 16)]
+        t = 1000.0
+        for hour in range(49):
+            for d in devices:
+                r.observe(flow(t + hour * 3600, src=d))
+                r.observe(flow(t + hour * 3600 + 5, src=d))
+        t += 48 * 3600
+        self.assertFalse(r.network_moved)
+        for i in range(60):
+            for d in devices[:2]:
+                r.observe(flow(t + i, src=d, dst=BAD))
+        self.assertFalse(r.network_moved, "two devices alone must not look like a change of the network")
+        for i in range(60):
+            for d in devices:
+                r.observe(flow(t + 60 + i, src=d, dst=BAD))
+        self.assertTrue(r.network_moved)
+
+    def test_a_clock_jump_does_not_end_learning(self) -> None:
+        r = rules()
+        r.observe(flow(1000.0))
+        r.observe(flow(1000.0 + 365 * DAY))
+        self.assertTrue(r.learning)
+        r.observe(flow(5000.0))  # set back again
+        self.assertLess(r.t, 2 * 3600 + 1)
+
+    def test_state_survives_a_restart_and_damage_means_relearning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flow-rules.json"
+            r = rules(state_path=path)
+            learned(r)
+            r.save(_atomic_write_text)
+            self.assertNotIn(WEB, path.read_text(encoding="utf-8"))
+            self.assertTrue(rules(state_path=path).known_destination(WEB))
+            good = json.loads(path.read_text(encoding="utf-8"))
+            for bad in ("", "[]", '{"version":0}', json.dumps({**good, "t": "x"}), json.dumps({**good, "salt": "00"}),
+                        json.dumps({**good, "devices": [["a", 1, [["b", 443, float("inf")]]]]})):
+                path.write_text(bad, encoding="utf-8")
+                fresh = rules(state_path=path)
+                self.assertTrue(fresh.learning and not fresh.devices, bad[:40])
+
+    def test_a_flood_of_made_up_devices_and_addresses_stays_bounded(self) -> None:
+        r = rules(max_devices=16)
+        learned(r)
+        t = self.t
+        for i in range(20_000):
+            r.observe(flow(t + i / 50, src=f"10.{i % 200}.{i % 251}.{i % 253}", dst=f"203.0.113.{i % 250}", port=i % 60000,
+                           down=0, pkts_in=0))
+        self.assertLessEqual(len(r.devices), 16)
+        self.assertGreater(r.ignored_devices, 0)
+        self.assertEqual(r.observe(flow(t + 500)), [])  # the real device is still known
+        for d in r.devices.values():
+            self.assertLessEqual(max((len(x) for x in d.hosts.values()), default=0), 64)
+
+
+def finding(detector="c2_beacon", behaviour="beacon", dst=BAD, ts=NOW, score=88, src=PC, **ev) -> Finding:
+    return Finding(detector=detector, mitre_id="T1071", score=score, src_ip=src, dst_ip=dst, dst_port=443, proto="TCP",
+                   vlan_zone="LAN", sni="", ja4="", summary="fixture", ts=ts, evidence={"behaviour": behaviour, **ev})
+
+
+class TestIncidents(unittest.TestCase):
+    def setUp(self) -> None:
+        self.i = Incidents()
+
+    def test_one_incident_per_device_and_repeats_only_count(self) -> None:
+        a = self.i.judge(finding())
+        self.i.stored(finding(), 7)
+        b = self.i.judge(finding("exfil_asymmetry", "upload"))
+        again = self.i.judge(finding(ts=NOW + 400))
+        self.assertEqual((a.news, b.news, a.incident), ("incident", "escalation", b.incident))
+        self.assertEqual((again.news, again.row, again.count, again.write), ("repeat", 7, 2, True))
+        self.assertFalse(self.i.judge(finding(ts=NOW + 401)).write)
+        self.assertEqual(self.i.judge(finding(ts=NOW - 5)).news, "repeat")  # slightly out of order
+        self.assertEqual(self.i.judge(finding(ts=NOW + 9 * DAY)).news, "incident")
+
+    def test_first_day_and_network_change_are_one_story_each(self) -> None:
+        for extra in ({"learning": True}, {"widespread": True}):
+            i = Incidents()
+            v = [i.judge(finding(src=f"10.9.0.{n}", **extra)) for n in range(10)]
+            self.assertEqual([x.news for x in v], ["incident"] + [""] * 9)
+            self.assertEqual(len({x.incident for x in v}), 1)
+            self.assertTrue(all(x.hold for x in v))
+
+    def test_one_kind_of_evidence_never_blocks(self) -> None:
+        for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
+                  finding("threat_intel_domain", "", src=NAS, dst="203.0.113.9")):
+            self.assertTrue(self.i.judge(f).hold)
+
+    def test_a_list_and_behaviour_together_may_block_in_either_order(self) -> None:
+        self.assertTrue(self.i.judge(finding()).hold)
+        self.assertEqual(self.i.judge(finding("threat_intel_domain", "")).hold, "")
+        self.assertEqual(self.i.judge(finding(ts=NOW + 400)).hold, "")
+
+    def test_a_domain_the_administrator_listed_blocks_alone_but_not_a_protected_address(self) -> None:
+        f = finding("threat_intel_domain", "", source="custom")
+        self.assertEqual(self.i.judge(f).hold, "")
+        self.assertIn("gateway", Incidents(is_protected=lambda ip: ip == BAD).judge(f).hold)
+        self.assertTrue(Incidents().judge(finding("threat_intel_domain", "", source="feed")).hold)
+
+    def test_two_judgements_of_the_same_name_count_once(self) -> None:
+        self.i.judge(finding("nrd_nod", ""))
+        self.assertTrue(self.i.judge(finding("threat_intel_domain", "")).hold)
+
+    def test_a_guess_about_a_file_does_not_confirm(self) -> None:
+        self.i.judge(finding())
+        self.assertTrue(self.i.judge(finding("av_verdict", "malicious_file", exact=False)).hold)
+        self.assertEqual(self.i.judge(finding("av_verdict", "malicious_file", exact=True, about="b")).hold, "")
+
+    def test_what_never_blocks(self) -> None:
+        def both(i: Incidents, **kw) -> str:
+            i.judge(finding(**kw))
+            return i.judge(finding("threat_intel_domain", "", **kw)).hold
+
+        self.assertEqual(both(Incidents()), "")
+        self.assertIn("ordinary use", both(Incidents(known_destination=lambda ip: ip == BAD)))
+        self.assertIn("gateway", both(Incidents(is_protected=lambda ip: ip == BAD)))
+        self.assertIn("learning", both(Incidents(), learning=True))
+        self.assertIn("many devices", both(Incidents(), widespread=True))
+
+    def test_decoy_blocks_the_one_who_touched_it_and_nobody_else(self) -> None:
+        f = finding("deception_canary", "", src=BAD, dst=NAS)
+        self.assertEqual(self.i.judge(f, BAD, True).hold, "")
+        self.assertTrue(self.i.judge(finding("deception_canary", ""), BAD).hold)
+
+    def test_evidence_of_the_day_before_does_not_count(self) -> None:
+        self.i.judge(finding())
+        self.assertTrue(self.i.judge(finding("threat_intel_domain", "", ts=NOW + 2 * DAY)).hold)
+
+
+class TestEngine(unittest.TestCase):
+    """Events in, stored findings and enforcer calls out."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calls: list[dict] = []
+        self.engine = self.build()
+
+    def build(self, mode: str = "enforce") -> HeuristicEngine:
+        zones = ZoneMap.from_config({"zones": [{"name": "LAN", "mode": "enforce", "networks": ["10.9.0.0/24"]}]})
+        det = HeuristicDetectors(zone_map=zones, configured_dns_ips={"10.9.0.1"})
+        db = TelemetryDB(Path(self.tmp.name) / "k.db")
+        self.addCleanup(db.close)
+        eng = HeuristicEngine(
+            detectors=det, db=db, clock=lambda: self.clock,
+            responder=GraduatedResponder(zone_modes={"LAN": "enforce"}, global_mode=mode,
+                                         enforcer_sender=lambda p: self.calls.append(p) or {"ok": True}))
+        return eng
+
+    clock = 1000.0
+
+    def bans(self) -> list[str]:
+        return [c["ip"] for c in self.calls if c["action"] == "ban"]
+
+    def learn(self) -> float:
+        start = time.time() - 3 * DAY
+        for hour in range(49):
+            self.engine.process_event(self.event(start + hour * 3600))
+        return start + 48 * 3600
+
+    @staticmethod
+    def event(ts, dst=WEB, **kw) -> dict:
+        return {"event_type": "flow", "timestamp": ts, "src_ip": PC, "dest_ip": dst, "dest_port": 443, "proto": "TCP",
+                "flow": {"bytes_toserver": 500, "bytes_toclient": 5000, "pkts_toclient": 6, "age": 2}, **kw}
+
+    def items(self) -> list[dict]:
+        return query_db.query_events(self.engine.db.db_path)["items"]
+
+    def test_ordinary_regular_traffic_never_blocks_and_never_alerts(self) -> None:
+        t = self.learn()
+        before = len(self.items())
+        for i in range(2000):
+            self.engine.process_event(self.event(t + i * 60))
+        self.assertEqual((self.bans(), len(self.items())), ([], before))
+
+    def test_beacon_alone_alerts_and_an_antivirus_match_confirms_it(self) -> None:
+        t = self.learn()
+        for i in range(60):
+            self.engine.process_event(self.event(t + i * 300, dst=BAD))
+        rows = [r for r in self.items() if r["dst_ip"] == BAD]
+        self.assertEqual((len(rows), rows[0]["action"], self.bans()), (1, "alert", []))
+        self.assertGreater(rows[0]["repeats"], 10)
+        self.assertIn("second kind", rows[0]["block_held"])
+        av = {"event_type": "av", "timestamp": t + 60 * 300, "src_ip": BAD, "dest_ip": PC,
+              "av": {"stage": "sha256", "signature": "SHA256.test", "score": 100, "sha256": "ab" * 32}}
+        self.engine.process_event(av)
+        self.assertEqual(self.bans(), [BAD])
+        row = self.items()[0]
+        self.assertEqual((row["src_ip"], row["dst_ip"], row["incident"]), (PC, BAD, rows[0]["incident"]))
+
+    def test_monitor_mode_never_calls_the_enforcer(self) -> None:
+        self.engine = self.build("monitor")
+        self.test_state = self.learn()
+        for i in range(60):
+            self.engine.process_event(self.event(self.test_state + i * 300, dst=BAD))
+        self.engine.process_event({"event_type": "alert", "timestamp": self.test_state + 60 * 300, "src_ip": PC,
+                                   "dest_ip": BAD, "dest_port": 443, "proto": "TCP",
+                                   "alert": {"severity": 1, "signature_id": 9, "signature": "test"}})
+        self.assertEqual(self.calls, [])
+        self.assertTrue(self.items()[0]["action"].startswith("monitor_would_ban"))
+
+    def test_only_severe_intrusion_rules_and_high_dpi_risk_are_taken_up(self) -> None:
+        t = self.learn()
+        base = {"src_ip": PC, "dest_ip": BAD, "dest_port": 443, "proto": "TCP", "timestamp": t}
+        before = len(self.items())
+        for ev in ({"event_type": "alert", "alert": {"severity": 2, "signature_id": 5}},
+                   {"event_type": "dpi", "ndpi_risk_score": 100.0, "dpi": {"action": "alert"}}):
+            self.engine.process_event({**base, **ev})
+        self.assertEqual(len(self.items()), before)
+        self.engine.process_event({**base, "event_type": "dpi", "ndpi_risk_score": 160.0, "dpi": {"action": "alert"}})
+        self.engine.process_event({**base, "event_type": "alert", "alert": {"severity": 1, "signature_id": 5}})
+        self.assertEqual([r["detector"] for r in self.items()[:2]], ["ids_alert", "dpi_verdict"])
+
+    def test_restart_keeps_counts_and_does_not_repeat_the_news(self) -> None:
+        t = self.learn()
+        for i in range(30):
+            self.engine.process_event(self.event(t + i * 300, dst=BAD))
+        n = len(self.items())
+        again = self.build()
+        v = again.incidents.judge(finding(ts=t + 30 * 300, about=f"{BAD}|443"))
+        self.assertEqual((v.news, v.row), ("repeat", self.items()[0]["id"]))
+        self.assertEqual(len(self.items()), n)
+
+    def test_false_alarm_mark_is_narrow_and_can_be_taken_back(self) -> None:
+        self.engine.db.insert_finding(finding(ts=NOW - 30 * DAY))
+        row = self.items()[0]["id"]
+        self.assertTrue(false_alarms.mark(self.engine.db.db_path, row, True)["ok"])
+        self.engine.read_marks()
+        judge = self.engine.incidents.judge
+        self.assertEqual((judge(finding()).news, judge(finding()).row), ("repeat", row))
+        self.assertEqual(judge(finding(dst="203.0.113.67")).news, "incident")
+        self.assertNotEqual(judge(finding(src=NAS)).news, "repeat")
+        self.assertNotEqual(judge(finding("exfil_asymmetry", "upload")).news, "repeat")
+        false_alarms.mark(self.engine.db.db_path, row, False)
+        self.engine.read_marks()
+        self.assertEqual(self.engine.incidents.excused, {})
+
+    def test_database_of_1_4_0_is_upgraded(self) -> None:
+        import sqlite3
+
+        path = Path(self.tmp.name) / "old.db"
+        db = TelemetryDB(path)
+        db.insert_finding(finding())
+        db.close()
+        conn = sqlite3.connect(path)
+        for c in ("incident", "repeats", "last_ts"):
+            conn.execute(f"ALTER TABLE findings DROP COLUMN {c}")
+        conn.commit()
+        conn.close()
+        self.assertEqual(query_db.query_events(path)["items"][0]["repeats"], 1)  # read before the upgrade
+        db = TelemetryDB(path)
+        self.addCleanup(db.close)
+        self.assertEqual(len(db.recent_findings(NOW - DAY)), 1)
+
+    def test_protected_addresses(self) -> None:
+        conf = Path(self.tmp.name) / "resolv.conf"
+        conf.write_text("# x\nnameserver 192.0.2.53\nnameserver fe80::1%eth0\nsearch lan\n", encoding="utf-8")
+        check = protected_addresses({"dns_resolver_ip": "10.9.0.1"}, conf)
+        self.assertEqual([check(x) for x in ("192.0.2.53", "10.9.0.1", "fe80::1", BAD, "", "x")],
+                         [True, True, True, False, False, False])
+
+    def test_a_decoy_port_on_the_internet_is_not_a_decoy(self) -> None:
+        det = self.engine.detectors
+        out = det.process_event(self.event(NOW, dst="9.9.9.9", dest_port=31337))
+        self.assertFalse([f for f in out if f.detector == "deception_canary"])
+        out = det.process_event(self.event(NOW, dst=NAS, dest_port=31337))
+        self.assertTrue([f for f in out if f.detector == "deception_canary"])
+
+
+class TestAntivirusTellsTheEngine(unittest.TestCase):
+    def run_scan(self, engine_up: bool) -> tuple[list[dict], list[dict]]:
+        from scanner import FilestoreWatcher, ScanVerdict
+
+        class Scanner:
+            def scan_bytes(self, _data, **_kw):
+                return ScanVerdict(malicious=True, stage="clamav", signature="Test", score=100, sha256="cd" * 32, tlsh="",
+                                   details={})
+
+        verdicts: list[dict] = []
+        enforcer: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            spool = Path(tmp) / "f"
+            spool.write_bytes(b"x")
+            Path(f"{spool}.meta").write_text(json.dumps({"src_ip": BAD, "dst_ip": PC}), encoding="utf-8")
+            FilestoreWatcher(filestore_dir=tmp, scanner=Scanner(), enforcer_sender=enforcer.append,
+                             verdict_sender=lambda e: verdicts.append(e) or engine_up).scan_once()
+        return verdicts, enforcer
+
+    def test_engine_decides_when_it_runs(self) -> None:
+        verdicts, enforcer = self.run_scan(True)
+        self.assertEqual((verdicts[0]["event_type"], verdicts[0]["av"]["stage"]), ("av", "clamav"))
+        self.assertEqual([c["action"] for c in enforcer], ["kill_state"])
+
+    def test_direct_ban_when_the_engine_is_off(self) -> None:
+        self.assertEqual([c["action"] for c in self.run_scan(False)[1]], ["kill_state", "ban"])
+
+
+if __name__ == "__main__":
+    unittest.main()

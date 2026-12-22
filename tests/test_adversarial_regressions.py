@@ -751,9 +751,9 @@ class TestOffensiveTechniquesAndEvasion(unittest.TestCase):
             )
         self.assertFalse(benign_404)
 
-        # 3. Moderate-jitter C2 beacon (iat_cv ~ 0.20, size_cv < 0.05)
+        # 3. C2 beacon with about 20% jitter
         jitter_hits = []
-        intervals = [8.0, 12.0, 8.2, 11.8, 7.9, 12.1, 8.1, 11.9, 8.0, 12.0, 8.1, 11.9]
+        intervals = [30 * s for s in (8.0, 12.0, 8.2, 11.8, 7.9, 12.1, 8.1, 11.9, 8.0, 12.0, 8.1, 11.9)]
         t_cur = 3000.0
         for dt in intervals:
             t_cur += dt
@@ -792,14 +792,14 @@ class TestOffensiveTechniquesAndEvasion(unittest.TestCase):
         # 5. LAB exfil asymmetry
         exfil_hits = eng.process_event(
             {
-                "ts": 5000.0,
+                "ts": 8000.0,
                 "event_type": "flow",
                 "src_ip": "172.16.20.15",
                 "dst_ip": "203.0.113.40",
                 "dst_port": 443,
                 "proto": "TCP",
                 "vlan_zone": "LAB",
-                "bytes_out": 15 * 1024 * 1024,
+                "bytes_out": 25 * 1024 * 1024,
                 "bytes_in": 64 * 1024,
             }
         )

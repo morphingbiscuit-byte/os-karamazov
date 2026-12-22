@@ -283,8 +283,16 @@ class GraduatedResponder:
             return "monitor"
         return mode
 
-    def handle_finding(self, finding: Finding) -> dict[str, Any]:
-        """Apply VLAN zone policy and graduated score thresholds to a Finding."""
+    def ban_target(self, finding: Finding) -> str:
+        """The address a block for this finding would hit, "" when there is none."""
+        return _select_ban_target(finding.src_ip, finding.dst_ip, self.allow_internal_ban)[0] or ""
+
+    def handle_finding(self, finding: Finding, hold: str = "", ship: bool = True) -> dict[str, Any]:
+        """Apply VLAN zone policy and graduated score thresholds to a Finding.
+
+        hold: why this finding must not block, whatever its score. ship: False for a repeat, which
+        may renew a block but is not news for the syslog server.
+        """
         mode = self.get_zone_mode(finding.vlan_zone)
         if mode == "disabled":
             return {
@@ -304,13 +312,14 @@ class GraduatedResponder:
 
         if mode == "monitor":
             # Record what Enforce mode would have done, so the switch can be judged on evidence.
-            would_ban = (finding.score >= self.short_ban_threshold
+            would_ban = (not hold and finding.score >= self.short_ban_threshold
                          and not str(finding.detector).startswith(ALERT_ONLY_DETECTOR_PREFIX))
             if would_ban:
                 action = "monitor_would_ban_long" if finding.score >= self.long_ban_threshold else "monitor_would_ban_short"
             else:
                 action = "monitor_alert"
-            self._ship_syslog(finding, action, mode, False)
+            if ship:
+                self._ship_syslog(finding, action, mode, False)
             return {
                 "action": action,
                 "zone_mode": mode,
@@ -321,9 +330,10 @@ class GraduatedResponder:
         # mode == "enforce"
         # Anomaly-model findings are evidence, never a ban on their own: a model fitted on one
         # network's traffic can be wrong in ways a signature cannot. They alert at any score.
-        if finding.score < self.short_ban_threshold or str(finding.detector).startswith(ALERT_ONLY_DETECTOR_PREFIX):
+        if hold or finding.score < self.short_ban_threshold or str(finding.detector).startswith(ALERT_ONLY_DETECTOR_PREFIX):
             action = "alert"
-            self._ship_syslog(finding, action, mode, False)
+            if ship:
+                self._ship_syslog(finding, action, mode, False)
             return {
                 "action": action,
                 "zone_mode": mode,
@@ -359,7 +369,8 @@ class GraduatedResponder:
             )
             enforced = isinstance(ban_resp, dict) and ban_resp.get("ok") is True
 
-        self._ship_syslog(finding, action, mode, crowdsec_push)
+        if ship:
+            self._ship_syslog(finding, action, mode, crowdsec_push)
         return {
             "action": action,
             "zone_mode": mode,

@@ -72,7 +72,7 @@ class TestHeuristicDetectors(unittest.TestCase):
         beacon_findings = []
         for i in range(12):
             ev = {
-                "ts": 1000.0 + i * 10.0 + (0.05 if i % 2 else -0.05),
+                "ts": 1000.0 + i * 300.0 + (0.05 if i % 2 else -0.05),
                 "event_type": "flow",
                 "src_ip": "172.16.20.11",
                 "dst_ip": "203.0.113.45",
@@ -84,7 +84,7 @@ class TestHeuristicDetectors(unittest.TestCase):
             beacon_findings.extend(det.process_event(ev))
 
         hits = [f for f in beacon_findings if f.detector == "c2_beacon"]
-        self.assertTrue(hits, "Expected c2_beacon finding for regular 10s callbacks")
+        self.assertTrue(hits, "Expected c2_beacon finding for callbacks every five minutes")
         self.assertEqual(hits[-1].mitre_id, "T1071")
         self.assertTrue(75 <= hits[-1].score <= 90)
 
@@ -123,7 +123,13 @@ class TestHeuristicDetectors(unittest.TestCase):
             "dns_rrtype": "A",
             "dns_rcode": "NOERROR",
         }
-        dga_hits = [f for f in det.process_event(dga_ev) if f.detector == "dga_dns_tunnel"]
+        # One odd name is what content networks use as well, so it says nothing by itself.
+        self.assertFalse([f for f in det.process_event(dga_ev) if f.detector == "dga_dns_tunnel"])
+        dga_hits = []
+        for i, name in enumerate(("x9k2m7p4z8v1q3w6r5t0b", "q7z1x8c3v9b2n4m6k5j0h", "w2r8t4y1p9s6d3f7g5h0k",
+                                  "z5x9c1v7b3n8m2q6w4r0t")):
+            ev = {**dga_ev, "ts": 1000.5 + i / 10, "dns_query": f"{name}.example", "dns_rcode": "NXDOMAIN"}
+            dga_hits += [f for f in det.process_event(ev) if f.detector == "dga_dns_tunnel"]
         self.assertTrue(dga_hits)
         self.assertTrue(65 <= dga_hits[0].score <= 90)
 
@@ -140,7 +146,10 @@ class TestHeuristicDetectors(unittest.TestCase):
             "dns_rrtype": "TXT",
             "dns_rcode": "NOERROR",
         }
-        tun_hits = [f for f in det.process_event(tun_ev) if f.detector == "dga_dns_tunnel"]
+        tun_hits = [
+            f for i in range(12)
+            for f in det.process_event({**tun_ev, "ts": 1001.0 + i, "dns_query": f"{i:02d}" + tun_ev["dns_query"]})
+            if f.detector == "dga_dns_tunnel"]
         self.assertTrue(tun_hits)
         self.assertEqual(tun_hits[0].mitre_id, "T1071.004")
 
@@ -519,7 +528,7 @@ class TestHeuristicDetectors(unittest.TestCase):
                 "dst_port": 443,
                 "proto": "TCP",
                 "vlan_zone": "SERVERS",
-                "bytes_out": 15 * 1024 * 1024,
+                "bytes_out": 25 * 1024 * 1024,
                 "bytes_in": 512 * 1024,
             }
         )

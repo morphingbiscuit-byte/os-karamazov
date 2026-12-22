@@ -24,6 +24,8 @@ from detectors import (
     sanitize_evidence,
     sanitize_telemetry_text,
 )
+from flow_rules import STATE_FILE as FLOW_RULES_FILE
+from incidents import REPEAT_SEC, Incidents, finding_key
 from responder import GraduatedResponder
 from sources import normalize_dpid_event
 from intel import DomainIntel
@@ -43,6 +45,9 @@ DEFAULT_DPI_SOCK = Path("/var/run/karamazov/dpi.sock")
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
 DEFAULT_MAX_DB_BYTES = 250 * 1024 * 1024
 RESERVOIR_SAVE_INTERVAL_SEC = 600.0
+FIRST_RULES_SAVE_SEC = 600.0
+RULES_SAVE_INTERVAL_SEC = 6 * 3600.0  # flash wear on routers
+MARKS_READ_INTERVAL_SEC = 60.0
 MAX_EVE_LINE_BYTES = 65536
 MAX_UNIX_CLIENTS = 16
 
@@ -467,6 +472,12 @@ class TelemetryDB:
             self._conn.execute(
                 "ALTER TABLE findings ADD COLUMN false_alarm INTEGER NOT NULL DEFAULT 0;"
             )
+        # 1.5.0: which incident a finding belongs to, how often it was seen, and when last.
+        for column, kind in (("incident", "TEXT NOT NULL DEFAULT ''"), ("repeats", "INTEGER NOT NULL DEFAULT 1"),
+                             ("last_ts", "REAL NOT NULL DEFAULT 0")):
+            if column not in existing_cols:
+                self._conn.execute(f"ALTER TABLE findings ADD COLUMN {column} {kind};")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_marked ON findings(id) WHERE false_alarm = 1;")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_ts ON findings(ts);")
         # Threat-page filters and dashboard group-bys read these; without them each is a full scan.
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_zone ON findings(vlan_zone, id);")
@@ -484,7 +495,8 @@ class TelemetryDB:
                     pass
         return total
 
-    def insert_finding(self, finding: Finding, action: str = "alert", enforced: bool | None = None) -> int:
+    def insert_finding(self, finding: Finding, action: str = "alert", enforced: bool | None = None,
+                       incident: str = "") -> int:
         """Insert a sanitized Finding using parameterized SQL.
 
         enforced is the outcome of a ban attempt (True acknowledged, False failed); None when
@@ -510,6 +522,8 @@ class TelemetryDB:
             sanitize_telemetry_text(finding.evidence_snippet, max_len=256),
             sanitize_telemetry_text(finding.evidence_hash, max_len=64),
             -1 if enforced is None else (1 if enforced else 0),
+            sanitize_telemetry_text(incident, max_len=32),
+            float(finding.ts),
         )
         with self._lock:
             cur = self._conn.execute(
@@ -517,13 +531,48 @@ class TelemetryDB:
                 INSERT INTO findings (
                     ts, detector, mitre_id, score, src_ip, dst_ip, dst_port,
                     proto, vlan_zone, sni, ja4, summary, action, evidence_json,
-                    evidence_snippet, evidence_hash, enforced
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    evidence_snippet, evidence_hash, enforced, incident, last_ts
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
                 """,
                 row,
             )
             self._conn.commit()
             return int(cur.lastrowid or 0)
+
+    def update_repeat(self, row_id: int, count: int, last_ts: float, action: str = "",
+                      enforced: bool | None = None) -> bool:
+        """Record that a stored finding was seen again; False when it was deleted meanwhile."""
+        with self._lock:
+            cur = self._conn.execute("UPDATE findings SET repeats = MAX(repeats, ?), last_ts = MAX(last_ts, ?) WHERE id = ?;",
+                               (int(count), float(last_ts), int(row_id)))
+            if action:
+                self._conn.execute("UPDATE findings SET action = ?, enforced = ? WHERE id = ?;",
+                                   (sanitize_telemetry_text(action, max_len=32), -1 if enforced is None else int(enforced), int(row_id)))
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def _findings(self, where: str, params: tuple[Any, ...], limit: int) -> list[tuple[Finding, int, int, str, str]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT detector, mitre_id, score, src_ip, dst_ip, dst_port, proto, vlan_zone, sni, ja4, summary, "
+                "MAX(ts, last_ts), evidence_json, id, repeats, incident, action FROM findings "
+                f"WHERE {where} ORDER BY id DESC LIMIT ?;", (*params, limit)).fetchall()
+        out = []
+        for r in reversed(rows):
+            try:
+                evidence = json.loads(r[12])
+            except ValueError:
+                evidence = {}
+            out.append((Finding(*r[:12], evidence=evidence), int(r[13]), int(r[14]), str(r[15]), str(r[16])))
+        return out
+
+    def recent_findings(self, since_ts: float, limit: int = 8192) -> list[tuple[Finding, int, int, str, str]]:
+        """(finding, row id, count, incident, action), oldest first."""
+        return self._findings("MAX(ts, last_ts) >= ?", (float(since_ts),), limit)
+
+    def marked_false(self, limit: int = 4096) -> list[tuple[Finding, int, int, str, str]]:
+        """Findings the administrator marked as false alarms."""
+        return self._findings("false_alarm = 1", (), limit)
 
     def count_findings(self) -> int:
         with self._lock:
@@ -644,6 +693,7 @@ class HeuristicEngine:
         maintenance_interval: float = 3600.0,
         clock: Callable[[], float] = time.monotonic,
         reservoir_save_interval: float = RESERVOIR_SAVE_INTERVAL_SEC,
+        is_protected: Callable[[str], bool] = lambda _ip: False,
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
@@ -660,6 +710,28 @@ class HeuristicEngine:
         # Routers on flash storage save less often (heuristics.json ml.reservoir_save_sec).
         self.reservoir_save_interval = max(60.0, float(reservoir_save_interval))
         self._next_reservoir_save = clock() + self.reservoir_save_interval
+        self._next_rules_save = clock() + FIRST_RULES_SAVE_SEC
+        self._next_marks_read = 0.0
+        self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination)
+        if db is not None:
+            self.incidents.restore(
+                (f, row, count, incident, action.startswith(("kill_ban", "monitor_would_ban")), self._outside(f))
+                for f, row, count, incident, action in db.recent_findings(time.time() - REPEAT_SEC))
+
+    def _outside(self, finding: Finding) -> bool:
+        return bool(finding.src_ip) and not self.detectors.is_inside(finding.src_ip)
+
+    def read_marks(self) -> None:
+        """Findings marked as false alarms: the same rule, device and destination stays quiet until unmarked."""
+        if self.db is not None:
+            self.incidents.excused = {finding_key(f): row for f, row, *_ in self.db.marked_false()}
+
+    def save_flow_rules(self) -> None:
+        """Persist which destinations are usual here."""
+        try:
+            self.detectors.flow_rules.save(_atomic_write_text)
+        except OSError as exc:
+            LOGGER.warning("Could not save the usual destinations: %s", exc)
 
     def save_ml_reservoir(self) -> None:
         """Persist the self-learning sample, if learning is on and it changed."""
@@ -683,23 +755,35 @@ class HeuristicEngine:
 
     def process_event(self, event: dict[str, Any]) -> list[Finding]:
         """Score one telemetry event, dispatch graduated responses, and persist findings."""
+        if self._clock() >= self._next_marks_read:
+            self._next_marks_read = self._clock() + MARKS_READ_INTERVAL_SEC
+            self.read_marks()
         findings = self.detectors.process_event(event)
         for finding in findings:
-            decision = self.responder.handle_finding(finding)
-            if self.db is not None:
-                action = str(decision.get("action", "alert"))
-                # Only ban decisions carry an outcome worth counting; alerts and monitor-mode
-                # decisions are not block attempts.
-                attempted = action.startswith("kill_ban")
-                self.db.insert_finding(
-                    finding,
-                    action=action,
-                    enforced=(decision.get("enforced") is True) if attempted else None,
-                )
-                self._inserts_since_prune += 1
-                if self._inserts_since_prune >= self.prune_interval:
-                    self._inserts_since_prune = 0
-                    self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+            verdict = self.incidents.judge(finding, self.responder.ban_target(finding), self._outside(finding))
+            repeat = verdict.news == "repeat"
+            if repeat and not verdict.write:
+                continue
+            if verdict.hold and finding.score >= self.responder.short_ban_threshold:
+                finding.evidence["block_held"] = verdict.hold
+            decision = self.responder.handle_finding(finding, hold=verdict.hold, ship=not repeat)
+            if self.db is None:
+                continue
+            action = str(decision.get("action", "alert"))
+            # Only ban decisions carry an outcome worth counting; alerts and monitor-mode
+            # decisions are not block attempts.
+            attempted = action.startswith("kill_ban")
+            enforced = decision.get("enforced") is True if attempted else None
+            would = attempted or action.startswith("monitor_would_ban")
+            if repeat and verdict.row and self.db.update_repeat(
+                    verdict.row, verdict.count, finding.ts, action if would else "", enforced):
+                continue
+            row = self.db.insert_finding(finding, action=action, enforced=enforced, incident=verdict.incident)
+            self.incidents.stored(finding, row)
+            self._inserts_since_prune += 1
+            if self._inserts_since_prune >= self.prune_interval:
+                self._inserts_since_prune = 0
+                self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
         return findings
 
     def poll_once(self, max_events: int = 256) -> list[Finding]:
@@ -735,6 +819,9 @@ class HeuristicEngine:
             if now >= self._next_reservoir_save:
                 self._next_reservoir_save = now + self.reservoir_save_interval
                 self.save_ml_reservoir()
+            if now >= self._next_rules_save:
+                self._next_rules_save = now + RULES_SAVE_INTERVAL_SEC
+                self.save_flow_rules()
             self.save_adaptive(only_if_due=True)
             # Sleep only when the reader had nothing; a busy batch with no findings is not idle.
             if self._last_batch_size == 0:
@@ -742,11 +829,46 @@ class HeuristicEngine:
 
 
 DEFAULT_HEURISTICS_CONFIG = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/usr/local/etc/karamazov") / "heuristics.json"
+OPENWRT_RESOLVERS = Path("/tmp/resolv.conf.d/resolv.conf.auto")  # the provider's, behind dnsmasq
+PROTECTED_NETS_FILE = DEFAULT_HEURISTICS_CONFIG.parent / "protected-nets.conf"
 DEFAULT_MODEL_PATH = Path("/var/db/karamazov/models/active.karamazovml")
 _ML_MODULE_DIRS = (
     Path(os.environ.get("KARAMAZOV_LIBEXEC_DIR") or "/usr/local/libexec/karamazov") / "karamazov-ml",
     Path(__file__).resolve().parent.parent / "karamazov-ml",
 )
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _import_live_model()._atomic_write_text(path, text)
+
+
+def protected_addresses(cfg: dict[str, Any], resolv_conf: Path = Path("/etc/resolv.conf")) -> Callable[[str], bool]:
+    """Addresses a behaviour finding may not block: this network's own servers and the resolvers in use.
+
+    The enforcer refuses the protected networks again by itself; this check lets the finding say so.
+    """
+    nets: list[Any] = []
+    lines = [str(cfg.get("dns_resolver_ip", "") or "")]
+    for path in (PROTECTED_NETS_FILE, resolv_conf, OPENWRT_RESOLVERS):
+        try:
+            lines += path.read_text(encoding="utf-8", errors="replace").splitlines()[:4096]
+        except OSError:
+            continue
+    for line in lines:
+        token = line.split("#", 1)[0].replace("nameserver", " ").strip().split("%", 1)[0]
+        try:
+            nets.append(ipaddress.ip_network(token, strict=False))
+        except ValueError:
+            continue
+
+    def is_protected(ip: str) -> bool:
+        try:
+            addr = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        return any(addr.version == net.version and addr in net for net in nets)
+
+    return is_protected
 
 
 def _import_live_model() -> Any:
@@ -878,6 +1000,12 @@ def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
     kwargs["ml_scorer"] = scorer
     kwargs["ml_sample_sink"] = reservoir.add if reservoir is not None else None
     kwargs["adaptive"] = build_adaptive_model(cfg, kwargs["zone_map"])
+    ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
+    if kwargs["adaptive"] is not None and reservoir is None:
+        # Both judge the same flows. In simulated attacks the forest found nothing the device model missed.
+        kwargs["ml_scorer"] = None
+    kwargs["flow_rules_state"] = Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent / FLOW_RULES_FILE
+    kwargs["max_rule_devices"] = _cfg_int(ml_cfg, "adaptive_max_hosts", 256, 16, 1024)
     detectors = HeuristicDetectors(**kwargs)
     detectors.ml_reservoir = reservoir  # type: ignore[attr-defined]
     return detectors
@@ -931,6 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
         reader=reader,
         max_db_bytes=_cfg_int(cfg, "max_db_bytes", DEFAULT_MAX_DB_BYTES, 1024 * 1024, DEFAULT_MAX_DB_BYTES),
         reservoir_save_interval=_cfg_int(cfg.get("ml", {}), "reservoir_save_sec", int(RESERVOIR_SAVE_INTERVAL_SEC), 60, 86400),
+        is_protected=protected_addresses(cfg),
     )
 
     stop_event = threading.Event()
@@ -949,6 +1078,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         engine.save_ml_reservoir()
         engine.save_adaptive()
+        engine.save_flow_rules()
         reader.close()
         db.close()
     return 0

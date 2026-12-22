@@ -5,6 +5,7 @@ Offline only: temporary files, stub runners, in-process SQLite. No services, no 
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import tempfile
@@ -24,6 +25,7 @@ import karamazovctl  # noqa: E402
 import query_db  # noqa: E402
 import self_test  # noqa: E402
 from detectors import Finding  # noqa: E402
+from flow_rules import FlowRules  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB  # noqa: E402
 
 
@@ -154,7 +156,12 @@ class _Responder:
     def __init__(self, decisions: list[dict]) -> None:
         self.decisions = list(decisions)
 
-    def handle_finding(self, _finding: Finding) -> dict:
+    short_ban_threshold = 70
+
+    def ban_target(self, finding: Finding) -> str:
+        return finding.dst_ip
+
+    def handle_finding(self, _finding: Finding, **_options: object) -> dict:
         return self.decisions.pop(0)
 
 
@@ -162,8 +169,13 @@ class _Detectors:
     def __init__(self, n: int) -> None:
         self.n = n
 
+        self.flow_rules = FlowRules(lambda _ip: True)
+
+    def is_inside(self, _ip: str) -> bool:
+        return True
+
     def process_event(self, _event: dict) -> list[Finding]:
-        return [_finding() for _ in range(self.n)]
+        return [dataclasses.replace(_finding(), dst_ip=f"203.0.113.{i + 1}") for i in range(self.n)]
 
 
 class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
