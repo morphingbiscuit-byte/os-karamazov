@@ -2,6 +2,32 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 1.5.2
+
+Upgrade is recommended for everyone, above all on OpenWrt.
+
+- A second audit found nine issues; eight are fixed and one is reduced. Severities and known limits are in
+  [`docs/SECURITY-AUDIT-1.5.2.md`](../SECURITY-AUDIT-1.5.2.md).
+- Fixed: a full disk or a damaged findings database stopped the behaviour engine. It now goes on without storing, or with a
+  new database.
+- Fixed: an address that appeared on a list was blocked for new connections only. Open connections are now cut too.
+- Fixed: an alert flood could push the evidence of a real incident out of the database.
+- OpenWrt: each service runs with only the rights it needs, and the reader of connection and DNS log lines no longer runs as
+  root. `karamazov-dpid` filters its own system calls on Linux.
+- Traffic from a listed address is dropped before the router tracks the connection, and single addresses are in a
+  faster set that needs less memory.
+- Fewer repeated notices: after an upload to an address block was reported, others to the same block are reported from the
+  next day only when they are more than twice as large.
+- Installing a new `karamazov-dpid` package now restarts the service, and its status is written on a quiet network too.
+
+@@YEAR@@
+
+[`docs/BENCHMARKS.md`](../BENCHMARKS.md) describes the method and its limits.
+
+- The simulated company was built by the same people who wrote the rules. The number of notices on a real company
+  network is not known.
+- Not tested on a physical router or an OPNsense appliance.
+
 ## New in 1.5.1
 
 Upgrade from 1.5.0 is recommended, above all on OPNsense with file scanning or app detection.

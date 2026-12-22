@@ -1,0 +1,71 @@
+# How Karamazov is measured
+
+All results in this repository come from simulated traffic unless the text names a public recording. They compare
+versions on the same traffic. They do not predict how many notices a real network will see.
+
+## Questions and tools
+
+| Question | Tool | What it runs |
+|---|---|---|
+| Are attacks reported at home, and how often is ordinary traffic reported? | `tests/bench_rules_and_model.py` | About 20 devices for several days, 13 kinds of attack |
+| The same for a company | `tests/bench_office.py SEED DEVICES` | 200 or 400 devices, 16 kinds of attack, days with a new application, a new provider, a large backup |
+| What changes over a long time? | `tests/bench_year.py SEED DEVICES` | 13 months in one stream, with a restart each month |
+| Can hostile traffic make the engine slow, large or blind? | `tests/bench_worst.py` | 11 scenarios, each on an engine that has learned two ordinary days |
+| Can a packet crash the packet inspection? | `tests/fuzz/run.sh SECONDS` | Generated packets and policy files, with memory and undefined behaviour checks |
+
+## Rules for a measurement
+
+1. **Seeds are separate.** Limits and rules are chosen on some random seeds and reported on others. A result names its
+   seeds. This avoids the most common error in the field, in which the test data has already shaped the system [1, 2].
+2. **Time goes forward.** The engine never sees a later event before an earlier one, and nothing is trained on the
+   future [2].
+3. **False notices are counts per day, not a rate.** With millions of ordinary events and a few attacks, a small
+   false-positive rate can still mean that most notices are wrong. The year run therefore also reports the share of
+   notices that concern an attack.
+4. **Ordinary changes are part of the test.** New staff, replaced PCs, a moved cloud service, a network outage, an
+   office move and the company's own security scans are not attacks, and each is reported on its own line.
+5. **Worst case and typical case are separate results** [3]. The mean of an ordinary day says nothing about an attacker
+   who chooses the input that costs most [4].
+6. **What was missed is reported** with what was found.
+
+## Why 13 months
+
+A yearly habit can only be recognised when it comes back. The run starts on 1 December and ends on 31 December of the
+following year, so the Christmas closure is seen twice. Public multi-year network data shows yearly patterns that
+shorter recordings cannot contain [5].
+
+The simulator (`tests/year_sim.py`) is deterministic for a seed and contains:
+
+- working hours with local time and summer time, public holidays, vacations, sick days and home office days;
+- month-end closing, monthly software updates, nightly, weekly and quarterly backups;
+- people who join and leave, replaced PCs and addresses that are used again;
+- cloud services that move, a new chat service, a new internet provider, an office move and four outages;
+- monthly scans by the company's security team and a two-day test by hired testers;
+- one attack of each kind, on random working days after the first two weeks.
+
+Volumes per connection follow log-normal distributions, as measured in long recordings of internet traffic [6], and the
+activity follows the working day and week, as in published recordings of enterprise networks [7].
+
+Limits of the simulator: the people who wrote the rules also wrote it. It has no packet contents, no VPN between
+sites and no adversary who adapts to the engine. Only 60 devices were used for the full 13 months.
+
+## Performance
+
+- Time per event is measured inside the engine, without the cost of making the traffic. The processor and the number
+  of parallel runs are stated, because the figures are only comparable on one machine.
+- Packet throughput of a complete firewall is a different measurement. RFC 9411 [8] describes it: phases for ramp up,
+  sustained load and ramp down, a stated traffic mix, and a repetition with security functions switched on and attacks
+  in the traffic. **It was not done for Karamazov**, because it needs two physical test machines and a router.
+
+## Sources
+
+1. Arp et al., *Dos and Don'ts of Machine Learning in Computer Security*, arXiv 2010.09470.
+2. *TESSERACT: Eliminating Experimental Bias in Malware Classification across Space and Time*, arXiv 2402.01359.
+3. *A Network Calculus Framework for Worst-Case Adversarial Defense Guarantees in Lightweight Network Intrusion Detection
+   Systems*, arXiv 2612.26068.
+4. *SlowFuzz: Automated Domain-Independent Detection of Algorithmic Complexity Vulnerabilities*, arXiv 1708.08437.
+5. *CESNET-TimeSeries26: A Multi-Year Network Traffic Time Series Dataset for Annual Seasonality, Concept Drift, and
+   Long-Term Anomaly Detection*, arXiv 2610.14799.
+6. *Internet Traffic Volumes Are Not Gaussian: They Are Log-Normal*, arXiv 2007.10150.
+7. *Unified Host and Network Data Set*, arXiv 1708.07518.
+8. RFC 9411, *Benchmarking Methodology for Network Security Device Performance*.

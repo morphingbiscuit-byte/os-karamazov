@@ -332,7 +332,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-1.5.1.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-1.5.2.tar.gz   # on the firewall
 ```
 
 | Option | Effect |
@@ -363,7 +363,8 @@ On Linux, `make test` runs the full test suite without building anything.
 | [Architecture](docs/ARCHITECTURE.md) | How the parts fit together, memory use and file layout |
 | [Security model](docs/SECURITY-MODEL.md) | Trust boundaries, rule order, DNS blocking, ban persistence and feed handling |
 | [Operations runbook](docs/OPERATIONS-RUNBOOK.md) | Moving from Monitor to Enforce, feeds, rollback and troubleshooting |
-| [Security audit](docs/SECURITY-AUDIT-1.5.1.md) | Findings, fixes and known limits of the audit for 1.5.1 |
+| Security audits [1.5.2](docs/SECURITY-AUDIT-1.5.2.md), [1.5.1](docs/SECURITY-AUDIT-1.5.1.md) | Findings, fixes and known limits |
+| [Benchmarks](docs/BENCHMARKS.md) | How the measurements are made, and what they cannot show |
 | [Web UI guide](docs/UI-GUIDE.md) | Every page under Services > Karamazov NGFW, and the LuCI pages |
 | [Development](docs/DEVELOPMENT.md) | Repository layout, tests and coding rules |
 
