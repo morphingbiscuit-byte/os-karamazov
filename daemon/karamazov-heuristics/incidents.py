@@ -18,7 +18,8 @@ REPEAT_WRITE_SEC = 300.0   # how often a raised count is written, to spare flash
 SIZE_STEP = 1.5            # a repeat this much larger than what is stored is written at once
 # A regular contact with a neighbouring address (/24 in IPv4, /64 in IPv6) on the same port is the same story when it
 # was told for the same device or for this many others within REPEAT_SEC.
-CONTACT_STORIES, PLACE_DEVICES = frozenset({"beacon", "lasting_contact"}), 3
+# Large transfers only count for the same device, and only while they do not grow by SIZE_STEP.
+CONTACT_STORIES, PLACE_DEVICES = frozenset({"beacon", "lasting_contact", "steady_contact", "transfer"}), 3
 CLOCK_SLACK = 3600.0       # events of different sources arrive slightly out of order
 
 # What a finding is based on. Rules and the model read the same connections, so they agree too easily to
@@ -103,7 +104,7 @@ class Incidents:
         self.is_protected, self.known_destination = is_protected, known_destination
         self.open: Capped = Capped(1024)
         self.seen: Capped = Capped(8192)
-        self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: last time}
+        self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: (last time, size)}
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
         self.marks = Marks()
         self.marked_rows: dict[tuple[str, ...], int] = {}  # marked findings that are still stored
@@ -172,11 +173,15 @@ class Incidents:
         place = _place(f)
         if place is None:
             return False
-        told = {d: ts for d, ts in (self.places.get(place) or {}).items() if f.ts - ts < REPEAT_SEC}
-        mine = f.src_ip in told
-        known = (mine or len(told) >= PLACE_DEVICES) and f.dst_ip not in self.attackers
-        if mine or news and not known and len(told) < PLACE_DEVICES:
-            told[f.src_ip] = max(f.ts, told.get(f.src_ip, 0.0))
+        told = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < REPEAT_SEC}
+        size, mine, alone = size_of(f), told.get(f.src_ip), place[0] == "transfer"
+        if mine is not None and alone and size > SIZE_STEP * mine[1]:
+            mine = None
+        known = (mine is not None or not alone and len(told) >= PLACE_DEVICES) and f.dst_ip not in self.attackers
+        if mine is not None:
+            told[f.src_ip] = (max(f.ts, mine[0]), mine[1])
+        elif news and not known and (f.src_ip in told or len(told) < 64):
+            told[f.src_ip] = (f.ts, size)
         if told:
             self.places.put(place, told)
         return known

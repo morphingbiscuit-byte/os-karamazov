@@ -520,6 +520,13 @@ class TestIncidents(unittest.TestCase):
         i.use_attacks([finding(dst="198.51.100.80")])
         self.assertEqual(news(i, src="10.9.0.11", dst="198.51.100.80"), "incident")
 
+    def test_transfers_to_neighbouring_addresses_are_told_again_for_others_and_when_they_grow(self) -> None:
+        def news(n: int, src: str, level: float) -> str:
+            return self.i.judge(finding("ml_adaptive_device", "transfer", dst=f"198.51.100.{n}", ts=NOW + n * DAY, src=src, level=level)).news
+
+        self.assertEqual([news(1, PC, 5.0), news(2, PC, 6.0), news(3, "10.9.0.7", 5.0), news(5, PC, 8.0), news(7, PC, 8.0)],
+                         ["incident", "", "incident", "incident", ""])
+
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
                   finding("threat_intel_domain", "", src=NAS, dst="203.0.113.9")):
