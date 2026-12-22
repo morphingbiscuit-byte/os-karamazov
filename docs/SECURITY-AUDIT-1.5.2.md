@@ -50,6 +50,7 @@ How each was handled:
 | Hostile traffic, 11 scenarios (`tests/bench_worst.py`) | Mean time per event 35 to 228 microseconds, slowest single event 20 ms, at most 13 MB added |
 | Findings database damaged at the header, in the middle, or cut off; disk full | Detection goes on |
 | The confined services on OpenWrt 23.05.6 | Start, restart, stop, block, unblock and feed change work. Rights read from `/proc` match the lists. |
+| Upgrade from 1.5.1 to the packages of this version, OpenWrt 23.05.6 image in a virtual machine with 256 MB | Services restart by themselves. TLS, HTTP and DNS are recognised with nDPI 4.8, a rule for a server name resets a running download, bans and false-alarm marks work. |
 
 nDPI itself was not built with memory checks, so the second row finds crashes but not every invalid read inside nDPI.
 OpenWrt ships nDPI 4.8 or later, not 4.2.
@@ -76,6 +77,11 @@ Measured on one shared computer. The figures are for comparison only.
   on an appliance.
 - A false-alarm mark has no end date, and a mark on a finding of the behaviour model that names no address covers any
   strength. A mark made by mistake therefore hides that behaviour of that device until it is taken back.
+- With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection and
+  misses many names. Use one or the other.
+- On OpenWrt the reader of ended connections loses events when many connections expire at once. In an emulated router with
+  20 new connections a second, 246 of 600 were lost, so detection there is less complete than in the simulations. A reader
+  with a larger queue is planned for the next version.
 - Feed updates on OpenWrt run as root with every right.
 - C code of this project still reads packets. Moving it to Rust is planned; nDPI and libpcap would remain C.
 - `karamazov-dpid` sends resets on IPv4 only.
