@@ -306,7 +306,7 @@ def _mark_pending(marker: Path, on: bool) -> None:
         if on:
             marker.parent.mkdir(parents=True, exist_ok=True)
             # O_NOFOLLOW: a service user can write in this folder and must not redirect root's write.
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write("reload owed\n")
         else:
