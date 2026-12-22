@@ -16,10 +16,12 @@
 #include "packet_parse.h"
 #include "policy.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #define MAX_FRAME 4096u
 #define FLOOD_FRAMES 64u
@@ -385,6 +387,14 @@ static void keep(const char *what, const frame_t *f) {
     }
 }
 
+/* An output file that only its owner can read. */
+static FILE *create(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    FILE *out = fd < 0 ? NULL : fdopen(fd, "wb");
+    if (out == NULL && fd >= 0) { (void)close(fd); }
+    return out;
+}
+
 static int by_value(const void *a, const void *b) {
     uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
     return (x > y) - (x < y);
@@ -395,7 +405,7 @@ int main(int argc, char **argv) {
     uint64_t trick_seen[TRICKS] = { 0 }, trick_all[TRICKS] = { 0 }, distinct = 0u, wrong = 0u;
     tally_t tally[KINDS]; policy_rule_t rule; frame_t f; uint8_t data[600];
     memset(tally, 0, sizeof(tally));
-    if (argc > 3 && strcmp(argv[3], "-") != 0) { corpus = fopen(argv[3], "w"); }
+    if (argc > 3 && strcmp(argv[3], "-") != 0) { corpus = create(argv[3]); }
     engine = dpi_engine_create(); table = flow_table_create(65536u); hashes = malloc((count + 1u) * sizeof(*hashes));
     if (engine == NULL || table == NULL || hashes == NULL) { return 2; }
     flow_table_set_free_cb(table, dpi_engine_free_flow);
@@ -453,7 +463,7 @@ int main(int argc, char **argv) {
         if ((c & 1023u) == 0u) { (void)flow_table_sweep_idle(table, now_ms, 120000u); }
     }
     if (argc > 4) {
-        FILE *out = fopen(argv[4], "wb");
+        FILE *out = create(argv[4]);
         if (out == NULL || fwrite(hashes, sizeof(*hashes), hash_count, out) != hash_count || fclose(out) != 0) { return 2; }
     }
     qsort(hashes, hash_count, sizeof(*hashes), by_value);
