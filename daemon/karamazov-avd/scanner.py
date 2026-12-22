@@ -573,6 +573,51 @@ def enforcing(cfg: dict[str, Any]) -> bool:
     return str(cfg.get("mode", "")).strip().lower() == "enforce"
 
 
+# How long a stored file may wait for the record that Suricata writes right after it.
+RECORD_WAIT_SEC = 2.0
+# Suricata builds files in tmp/ and moves them when complete. What it left there this long ago is from a crash.
+UNFINISHED_KEEP_SEC = 6 * 3600.0
+MAX_RECORDS_PER_FILE = 16
+_STORED_NAME_RE = re.compile(r"[0-9a-f]{64}\Z")
+_RECORD_NAME_RE = re.compile(r"([0-9a-f]{64})\.\d+\.\d+\.json\Z")
+
+
+def _valid_ip(raw: Any) -> str:
+    try:
+        return str(ipaddress.ip_address(raw)) if isinstance(raw, str) and "%" not in raw else ""
+    except ValueError:
+        return ""
+
+
+def _meta_from_record(raw: bytes) -> dict[str, str] | None:
+    """Name, type and addresses from Suricata's fileinfo record; None if it is not complete yet."""
+    try:
+        rec = json.loads(raw)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    info = rec.get("fileinfo") if isinstance(rec.get("fileinfo"), dict) else {}
+    http = rec.get("http") if isinstance(rec.get("http"), dict) else {}
+    sender, receiver = _valid_ip(rec.get("src_ip")), _valid_ip(rec.get("dest_ip"))
+    name = str(info.get("filename") or "").split("?", 1)[0].replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
+    meta = {"filename": name, "mimetype": str(http.get("http_content_type") or "")}
+    # src_ip is the device in the own network, dst_ip the other side, as in all findings.
+    if _is_external_ip(receiver) and not _is_external_ip(sender):
+        meta.update(src_ip=sender, dst_ip=receiver)
+    else:
+        meta.update(src_ip=receiver, dst_ip=sender)
+    return {k: v for k, v in meta.items() if v}
+
+
+def _unlink_all(paths: Iterable[Path]) -> None:
+    for path in paths:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 class FilestoreWatcher:
     """Watch Suricata file-store v2 tmpfs directory, scan, quarantine, and notify enforcer."""
 
@@ -660,7 +705,33 @@ class FilestoreWatcher:
         except (ValueError, RecursionError):
             return {}
 
-    def process_file(self, file_path: Path) -> ScanVerdict | None:
+    def _read_records(self, file_path: Path, records: list[Path], root_resolved: Path) -> list[dict[str, str]] | None:
+        """What Suricata recorded about a stored file, once per pair of addresses; None if it is still to come."""
+        metas: list[dict[str, str]] = []
+        for path in records:
+            raw, _, _ = self._safe_read_regular(path, root_resolved, 65536)
+            meta = _meta_from_record(raw) if raw is not None else None
+            if meta is not None and meta not in metas:
+                metas.append(meta)
+        if not metas:
+            try:
+                age = time.time() - file_path.lstat().st_ctime
+            except OSError:
+                return []
+            if 0 <= age < RECORD_WAIT_SEC:
+                return None
+        return metas[:MAX_RECORDS_PER_FILE]
+
+    def _process_stored(self, file_path: Path, records: list[Path], root_resolved: Path) -> ScanVerdict | None:
+        metas = self._read_records(file_path, records, root_resolved)
+        if metas is None:
+            return None
+        try:
+            return self.process_file(file_path, metas)
+        finally:
+            _unlink_all(records)
+
+    def process_file(self, file_path: Path, metas: list[dict[str, str]] | None = None) -> ScanVerdict | None:
         """Scan a single spooled file, quarantine/enforce if malicious, and clean spool."""
         try:
             root_resolved = self.filestore_dir.resolve()
@@ -687,7 +758,8 @@ class FilestoreWatcher:
         if not file_path.is_file():
             return None
 
-        meta = self._load_sidecar_meta(file_path, root_resolved)
+        metas = metas or [self._load_sidecar_meta(file_path, root_resolved)]
+        meta = metas[0]
         try:
             data, err, size_bytes = self._safe_read_regular(
                 file_path,
@@ -733,34 +805,8 @@ class FilestoreWatcher:
                     except (OSError, ValueError) as exc:
                         # A full disk must not keep the verdict from being acted on.
                         LOGGER.error("Could not store %s in quarantine: %s", verdict.sha256, exc)
-                # With the engine running, it weighs the verdict with everything else known about the
-                # address, so one bad file does not block a server many people use.
-                told = self.verdict_sender is not None and self.verdict_sender({
-                    "event_type": "av", "timestamp": time.time(), "src_ip": src_ip, "dest_ip": dst_ip,
-                    "av": {"stage": verdict.stage, "signature": verdict.signature, "score": verdict.score,
-                           "sha256": verdict.sha256},
-                })
-                if self.enforcer_sender is not None:
-                    kill_ip = src_ip or dst_ip
-                    if kill_ip:
-                        self.enforcer_sender({"action": "kill_state", "ip": kill_ip})
-                    ban_ip: str | None = None
-                    allow_int = False
-                    if _is_external_ip(dst_ip):
-                        ban_ip = dst_ip
-                    elif _is_external_ip(src_ip):
-                        ban_ip = src_ip
-                    elif self.allow_internal_ban and (src_ip or dst_ip):
-                        ban_ip = src_ip or dst_ip
-                        allow_int = True
-                    if ban_ip and not told:
-                        self.enforcer_sender({
-                            "action": "ban",
-                            "ip": ban_ip,
-                            "ttl": self.ban_ttl,
-                            "reason": _sanitize_enforcer_reason(f"av_{verdict.stage}_{verdict.signature}"),
-                            "allow_internal": allow_int,
-                        })
+                for one in metas:
+                    self._act_on(verdict, one.get("src_ip", ""), one.get("dst_ip", ""))
             return verdict
         finally:
             try:
@@ -772,6 +818,37 @@ class FilestoreWatcher:
             except OSError:
                 pass
 
+    def _act_on(self, verdict: ScanVerdict, src_ip: str, dst_ip: str) -> None:
+        """Report a harmful file, and block if the mode allows it."""
+        # With the engine running, it weighs the verdict with everything else known about the
+        # address, so one bad file does not block a server many people use.
+        told = self.verdict_sender is not None and self.verdict_sender({
+            "event_type": "av", "timestamp": time.time(), "src_ip": src_ip, "dest_ip": dst_ip,
+            "av": {"stage": verdict.stage, "signature": verdict.signature, "score": verdict.score,
+                   "sha256": verdict.sha256},
+        })
+        if self.enforcer_sender is not None:
+            kill_ip = src_ip or dst_ip
+            if kill_ip:
+                self.enforcer_sender({"action": "kill_state", "ip": kill_ip})
+            ban_ip: str | None = None
+            allow_int = False
+            if _is_external_ip(dst_ip):
+                ban_ip = dst_ip
+            elif _is_external_ip(src_ip):
+                ban_ip = src_ip
+            elif self.allow_internal_ban and (src_ip or dst_ip):
+                ban_ip = src_ip or dst_ip
+                allow_int = True
+            if ban_ip and not told:
+                self.enforcer_sender({
+                    "action": "ban",
+                    "ip": ban_ip,
+                    "ttl": self.ban_ttl,
+                    "reason": _sanitize_enforcer_reason(f"av_{verdict.stage}_{verdict.signature}"),
+                    "allow_internal": allow_int,
+                })
+
     def scan_once(self) -> list[ScanVerdict]:
         """Scan all currently spooled files in filestore_dir (including 2-char fanout subdirs)."""
         if not self.filestore_dir.exists() or self.filestore_dir.is_symlink():
@@ -779,9 +856,12 @@ class FilestoreWatcher:
         root_resolved = self.filestore_dir.resolve()
         verdicts: list[ScanVerdict] = []
         candidates: list[Path] = []
+        records: dict[Path, list[Path]] = {}
+        self._drop_unfinished()
         for dirpath, dirnames, filenames in os.walk(self.filestore_dir, followlinks=False):
             dp = Path(dirpath)
-            dirnames[:] = sorted(d for d in dirnames if not (dp / d).is_symlink())
+            dirnames[:] = sorted(d for d in dirnames if not (dp / d).is_symlink()
+                                 and not (dp == self.filestore_dir and d == "tmp"))
             for fname in sorted(filenames):
                 if fname.endswith((".meta", ".tmp")):
                     continue
@@ -797,11 +877,18 @@ class FilestoreWatcher:
                         continue
                 except OSError:
                     continue
-                candidates.append(entry)
+                record = _RECORD_NAME_RE.match(fname)
+                if record:
+                    records.setdefault(dp / record.group(1), []).append(entry)
+                else:
+                    candidates.append(entry)
 
         for file_path in candidates:
             try:
-                verdict = self.process_file(file_path)
+                if _STORED_NAME_RE.match(file_path.name) and not Path(f"{file_path}.meta").exists():
+                    verdict = self._process_stored(file_path, records.pop(file_path, []), root_resolved)
+                else:
+                    verdict = self.process_file(file_path)
             except Exception:  # noqa: BLE001 - one crafted file must not end file scanning
                 self.file_errors += 1
                 if self.file_errors <= 10 or self.file_errors % 1000 == 0:
@@ -809,7 +896,20 @@ class FilestoreWatcher:
                 continue
             if verdict is not None:
                 verdicts.append(verdict)
+        for file_path, left in records.items():  # the file was scanned before this record came
+            if not file_path.exists():
+                _unlink_all(left)
         return verdicts
+
+    def _drop_unfinished(self) -> None:
+        now = time.time()
+        try:
+            with os.scandir(self.filestore_dir / "tmp") as entries:
+                old = [Path(e.path) for e in entries
+                       if not e.is_dir(follow_symlinks=False) and now - e.stat(follow_symlinks=False).st_mtime > UNFINISHED_KEEP_SEC]
+        except OSError:
+            return
+        _unlink_all(old)
 
     def watch(
         self,

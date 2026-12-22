@@ -39,9 +39,14 @@ New since 1.5.2:
 - Fixed on OPNsense: the web proxy scan did not unpack downloads sent with `Content-Encoding: deflate`, `br` or `zstd` and called
   them clean. gzip and deflate are now unpacked and scanned, the proxy asks servers for gzip only, and a download that cannot be
   unpacked gets a block page (Monitor mode only logs it).
+- Fixed on OPNsense: the scanner for files that Suricata stores never learned who sent a harmful file, and could remove a slow
+  download half written, so that it was not recognised. Harmful files are now reported with their addresses. **In Enforce mode
+  this scanner can therefore now block the sender**, which it never did before.
+- Fixed on OPNsense: Suricata refused four of the supplied rules (command injection in a request body) because of a character that
+  was not escaped. They work now.
 - Fixed on OPNsense: a request with a very long character reference was not checked by the web proxy filter.
 - Fixed on OPNsense: `karamazov-dpid` could not send the TCP resets of a blocking app rule, because the FreeBSD sandbox refuses
-  them. A small separate process now sends them and accepts nothing else. The ban itself was not affected.
+  them. A small separate process now sends them and accepts nothing else (checked on FreeBSD 15). The ban itself was not affected.
 - Fixed: a file rule took 75 ordinary Linux programs, `tar` and `vim` among them, for malware. None of 4,490 programs on a test system
   matches now. In exchange the rule no longer reports packed device malware that shows nothing but a shell name and `dup2`.
 - **False alarm marks end.** The first mark lasts 7 days, then 30, then 90 when it is given again. **Silenced** lists every mark
