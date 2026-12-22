@@ -275,6 +275,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     const char *host;
     uint16_t cli_score = 0u;
     uint16_t srv_score = 0u;
+    uint8_t seen_proto = 0u;
 
     if (eng == NULL || flow == NULL || pkt == NULL || frame == NULL || out == NULL) {
         return -1;
@@ -296,17 +297,25 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     }
 
     nflow = (struct ndpi_flow_struct *)flow->ndpi_flow;
-    /* Pass L3 IP header pointer (post-Ethernet/VLAN stripping via pkt->l3_offset). */
-    proto = ndpi_detection_process_packet(
-        eng->ndpi,
-        nflow,
-        frame + pkt->l3_offset,
-        pkt->l3_len,
-        now_ms
+    /* nDPI keeps what it allocated for a TCP flow only while it reads every packet as TCP. It does not skip
+     * two IPv6 headers that parse_ipv6() skips (HIP, Shim6), and then forgets that memory. Such a packet
+     * is not given to nDPI, which could not look into it anyway. */
+    if (ndpi_detection_get_l4(frame + pkt->l3_offset, pkt->l3_len, NULL, NULL, &seen_proto, 0u) == 0u &&
+        seen_proto != pkt->l4_proto) {
+        memset(&proto, 0, sizeof(proto));
+    } else {
+        /* Pass L3 IP header pointer (post-Ethernet/VLAN stripping via pkt->l3_offset). */
+        proto = ndpi_detection_process_packet(
+            eng->ndpi,
+            nflow,
+            frame + pkt->l3_offset,
+            pkt->l3_len,
+            now_ms
 #if !defined(KARAMAZOV_NDPI_INPUT_INFO) || KARAMAZOV_NDPI_INPUT_INFO
-        , NULL
+            , NULL
 #endif
-        );
+            );
+    }
 
     out->master_proto = KZ_MASTER_PROTO(proto);
     out->app_proto = KZ_APP_PROTO(proto);

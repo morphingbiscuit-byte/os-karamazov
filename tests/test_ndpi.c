@@ -96,6 +96,50 @@ static int recognised(const char *what, int proto, unsigned port, const uint8_t 
     return ok ? 0 : 1;
 }
 
+/* A TLS message in parts, then a packet of the same connection behind an IPv6 header that nDPI does not skip.
+ * nDPI must still release what it stored: the address sanitizer fails the test otherwise. */
+static void unusual_ipv6_header(unsigned header, const uint8_t *hello) {
+    dpi_engine_t *eng = dpi_engine_create();
+    flow_table_t *ft = flow_table_create(16);
+    if (eng == NULL || ft == NULL) {
+        abort();
+    }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+    for (int i = 0; i < 3; i++) {
+        uint8_t f[256];
+        uint8_t *ip = f + 14, *l4 = ip + 40;
+        size_t len = i == 1 ? 40u : 0u, extra = i == 2 ? 8u : 0u;
+        parsed_packet_t pkt;
+        dpi_result_t res;
+        int is_new;
+        memset(f, 0, sizeof(f));
+        put16(f + 12, 0x86dd);
+        ip[0] = 0x60;
+        put16(ip + 4, (unsigned)(extra + 20u + len));
+        ip[6] = (uint8_t)(extra != 0u ? header : 6u);
+        ip[7] = 64;
+        put16(put16(ip + 8, 0x2001), 0x0db8);
+        ip[23] = 1;
+        put16(put16(ip + 24, 0x2001), 0x0db8);
+        ip[39] = 2;
+        if (extra != 0u) {
+            l4[0] = 6;
+            l4 += 8;
+        }
+        put16(put16(l4, 40000), 443);
+        l4[12] = 0x50;
+        l4[13] = i == 0 ? 0x02 : 0x10;
+        memcpy(l4 + 20, hello, len);
+        if (parse_l2_l3_l4(f, (uint32_t)(14u + 40u + extra + 20u + len), &pkt) != 0 || pkt.l4_proto != 6u ||
+            dpi_engine_inspect(eng, flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new), &pkt, f, 1000u, &res) != 0) {
+            abort();
+        }
+    }
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+    printf("ok   IPv6 header %u inside a TLS connection\n", header);
+}
+
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
@@ -104,5 +148,8 @@ int main(void) {
     int bad = recognised("TLS", 6, 443, hello, n, "TLS", "tls.example") +
               recognised("HTTP", 6, 80, (const uint8_t *)http, sizeof(http) - 1u, "HTTP", "web.example") +
               recognised("DNS", 17, 53, dns, sizeof(dns) - 1u, "DNS", "dns.example");
+    unusual_ipv6_header(60u, hello);
+    unusual_ipv6_header(139u, hello);
+    unusual_ipv6_header(140u, hello);
     return bad == 0 ? 0 : 1;
 }
