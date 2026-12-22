@@ -56,6 +56,31 @@ sites and no adversary who adapts to the engine. Only 60 devices were used for t
 - Packet throughput of a complete firewall is a different measurement. RFC 9411 [8] describes it: phases for ramp up,
   sustained load and ramp down, a stated traffic mix, and a repetition with security functions switched on and attacks
   in the traffic. **It was not done for Karamazov**, because it needs two physical test machines and a router.
+- Delay added to other traffic is measured from outside the router: 128 small UDP packets a second, as a game sends,
+  make a round trip while other devices fill the line and open connections. Run it with Karamazov off as well, with the
+  processor full and not full, and compare the 99th percentile and the lost packets, not only the median.
+
+Delay and missed connections, measured on 2026-12-22 on an **emulated** router: the official OpenWrt 23.05.6 x86-64
+image (Linux 5.15) in QEMU without hardware acceleration, one processor, 256 MB. Three runs of 25 s per row and 3,200
+game packets per run; nothing was measured on a physical router. "Before" is 1.5.2 during development, "after" adds the
+low priority of the analysis and the direct reader of kernel events.
+
+| Load | | Round trips over 16 ms | Packets lost | 99th percentile per run | Connections the engine received |
+| --- | --- | --- | --- | --- | --- |
+| Processor full: 40 Mbit/s UDP, 250 connections/s | Karamazov off | 0.4% | 0 | 6.6, 6.8, 18.2 ms | |
+| | before | 45.8% | 2.8% | 227, 439, 602 ms | 41% of 25,500 |
+| | after | 0.7% | 0 | 5.8, 7.2, 26.1 ms | 82% of 25,500 |
+| Light: 50 connections/s | Karamazov off | 0 | 0 | 2.1, 2.3, 2.3 ms | |
+| | before | 0 | 0 | 2.9, 3.3, 6.6 ms | see below |
+| | after | 0 | 0 | 2.5, 2.5, 2.6 ms | see below |
+
+The kernel reports expired connections in bursts, so events were also lost without load. Events the kernel dropped,
+sum of three runs:
+
+| Load | Before | After |
+| --- | --- | --- |
+| 50 connections/s for 34 s, UDP timeout lowered to 5 s | 3,230 of 5,100 | 0 |
+| 20 connections/s for 30 s, standard UDP timeout of 60 s | 794 of 1,800 | 0 |
 
 ## Sources
 
