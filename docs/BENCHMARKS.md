@@ -108,6 +108,29 @@ sum of three runs:
 | 50 connections/s for 34 s, UDP timeout lowered to 5 s | 3,230 of 5,100 | 0 |
 | 20 connections/s for 30 s, standard UDP timeout of 60 s | 794 of 1,800 | 0 |
 
+Work per connection, memory and packet inspection, measured on 2026-12-22 on an x86-64 server. The traffic is
+**simulated** and "before" is 2.0.0 during development; no router was measured. Both versions got the same recorded
+events and the same key, and gave the same findings and the same state files, byte for byte, on all 1,661,078 events.
+Instructions were counted with Valgrind, because times on this shared machine vary by up to a third.
+
+| Simulated network | Instructions per event | | Memory of the engine after the whole recording | |
+| --- | --- | --- | --- | --- |
+| | before | after | before | after |
+| Company, 69 devices | 452,000 | 356,000 (-21%) | 60 MB | 49 MB |
+| Office, 211 devices | 427,000 | 353,000 (-17%) | 116 MB | 89 MB |
+| Home, 22 devices | 770,000 | 534,000 (-31%) | 33 MB | 28 MB |
+| Attacks mixed in | 964,000 | 654,000 (-32%) | | |
+
+The packet inspector, with nDPI 4.2 and packets of 1,500 bytes, took about 1.2 microseconds per packet of a download
+that is not encrypted before, and about 0.2 after. It no longer measures the randomness of every packet, a figure that
+only goes into reports. For 10,000 encrypted connections it keeps 19 instead of 46 MB, because nDPI's part of a
+connection is released once no more of its packets are inspected. The verdicts on 1.2 million generated packets were
+the same.
+
+Copying only the start of each packet was measured too and not adopted. Moving 3 GB over the loopback interface took
+as much processor time with 256 captured bytes per packet as with whole packets, and rules on server names would miss
+names in later parts of a request.
+
 ## Where to drop listed addresses
 
 Measured on 2026-12-22 on the same emulated router, with 60-byte UDP packets from one address at up to

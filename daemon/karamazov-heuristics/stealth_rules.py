@@ -9,15 +9,16 @@ decision to block stays with incidents.py, which asks for a second kind of evide
 from __future__ import annotations
 
 from array import array
-from collections import OrderedDict, deque
+from collections import deque
 import json
 import logging
 import math
 from pathlib import Path
-import statistics
 from typing import Any, Callable
 
-from flow_rules import AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, _block
+from attack_memory import median, with_devices
+from flow_rules import (
+    AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, SmallCapped, _block)
 
 LOGGER = logging.getLogger("karamazov-heuristics.stealth_rules")
 
@@ -70,30 +71,36 @@ class _Contact:
 
 
 class _Watched:
-    __slots__ = ("contacts", "pools", "day", "today", "active", "past", "uploads", "zones", "dead", "habits", "logins", "sent",
-                 "sent_checked", "ports", "mail")
+    __slots__ = ("contacts", "pools", "day", "today", "active", "past", "usual", "uploads", "zones", "dead", "habits", "logins",
+                 "sent", "sent_checked", "ports", "mail")
 
     def __init__(self, day: int) -> None:
-        self.contacts: Capped = Capped(128)
-        self.pools: Capped = Capped(48)      # (port, size class) -> last visits to new addresses
+        self.contacts: SmallCapped = SmallCapped(128)
+        self.pools: SmallCapped = SmallCapped(48)      # (port, size class) -> last visits to new addresses
         self.day = day
         self.active = 0
         self.today: dict[str, set[str]] = {kind: set() for kind in ADDRESSES}
         self.logins = self.sent = 0          # today: short logins to local devices, bytes sent to services in use
-        self.dead: Capped = Capped(16)       # port -> last calls to addresses that never answered
-        self.habits: Capped = Capped(128)    # (service in use, size class) -> last calls
+        self.dead: SmallCapped = SmallCapped(16)       # port -> last calls to addresses that never answered
+        self.habits: SmallCapped = SmallCapped(128)    # (service in use, size class) -> last calls
         self.sent_checked = 0                # what it was when last compared with the other devices
         self.mail: set[str] = set()          # today: new mail servers contacted directly
-        self.ports: Capped = Capped(32)      # today: local address -> ports that did not answer
+        self.ports: SmallCapped = SmallCapped(32)      # today: local address -> ports that did not answer
         self.past: deque = deque(maxlen=HISTORY_DAYS)  # per full day: how many new ones of each kind
-        self.uploads: deque = deque()        # [slot, sent, received, {address: sent}]
-        self.zones: Capped = Capped(16)      # domain -> {name below it: time}
+        self.usual: dict[str, int] = {}      # the most of each kind on one of these days; empty while there are too few
+        self.uploads: list[list[Any]] = []   # [slot, sent, received, {address: sent}]
+        self.zones: SmallCapped = SmallCapped(16)      # domain -> {name below it: time}
+
+    def compare(self) -> None:
+        """After past changed."""
+        if len(self.past) >= ENOUGH_DAYS:
+            self.usual = dict(zip(KINDS, map(max, zip(*self.past))))
 
 
 def _spread(values: Any) -> tuple[float, float]:
     """Median, and the median distance from it as a share of it."""
-    mid = statistics.median(values)
-    return mid, statistics.median(abs(v - mid) for v in values) / mid if mid > 0 else math.inf
+    mid = median(sorted(values))
+    return mid, median(sorted([abs(v - mid) for v in values])) / mid if mid > 0 else math.inf
 
 
 def _gaps(times: Any) -> list[float]:
@@ -139,7 +146,7 @@ class StealthRules:
                     table.clear()
             self.last = f["ts"]
         self.last = max(self.last, f["ts"])
-        inside = rules.is_internal(src) or bool(rules.zone_of(src))
+        inside = rules.is_inside(src)
         if f["dns_query"]:
             return self._names(f) if inside and f.get("dns_type") not in ("answer", "response") else []
         if f["event_type"] != "flow" or not dst or port in (53, 123) or dst == "255.255.255.255":
@@ -169,6 +176,7 @@ class StealthRules:
         if watched.day != today:
             if watched.day > 0 and watched.active >= ACTIVE_DAY:  # on the first day everything is new
                 watched.past.append([*(len(names) for names in watched.today.values()), watched.logins, watched.sent])
+                watched.compare()
             watched.day, watched.active, watched.logins, watched.sent = today, 0, 0, 0
             watched.sent_checked = 0
             watched.ports.clear()
@@ -180,7 +188,7 @@ class StealthRules:
     def _flow(self, f: dict[str, Any], device: str, known: Any, watched: _Watched, failed: bool) -> list[dict[str, Any]]:
         rules, dst, port, ts, t = self.rules, f["dst_ip"], f["dst_port"], f["ts"], self.rules.t
         up, down = f["bytes_out"], f["bytes_in"]
-        inside = rules.is_internal(dst) or bool(rules.zone_of(dst))
+        inside = rules.is_inside(dst)
         where = rules._id(dst)
         out: list[dict[str, Any]] = []
         say = lambda *a, **kw: out.append(self._found(f, *a, **kw))  # noqa: E731
@@ -351,9 +359,7 @@ class StealthRules:
     @staticmethod
     def _usual(watched: _Watched, kind: str) -> int | None:
         """The most new addresses of this kind on one of the last days; None while there are too few days."""
-        if len(watched.past) < ENOUGH_DAYS:
-            return None
-        return max(day[KINDS.index(kind)] for day in watched.past)
+        return watched.usual.get(kind)
 
     def _visits(self, say: Callable[..., None], watched: _Watched, contact: _Contact, provider: bool) -> None:
         n, times = len(contact.times), contact.times
@@ -411,7 +417,7 @@ class StealthRules:
         if not parts or parts[-1][0] < slot:
             parts.append([slot, 0, 0, {}])
         while parts[0][0] <= slot - UPLOAD_SLOTS:
-            parts.popleft()
+            del parts[0]
         part = parts[-1]
         if len(part[3]) >= 128 and where not in part[3] or up <= ratio * down:
             return
@@ -453,13 +459,13 @@ class StealthRules:
                 max(map(len, parts[:-cut])) < LONG_LABEL) or not (known := rules.devices.get(device)) or not known.known:
             return []
         watched = self._watched(device)
-        names = watched.zones.get(key) or OrderedDict()
+        names = watched.zones.get(key) or {}
         watched.zones.put(key, names)
         below = rules._id(".".join(parts[:-cut]))
         names.pop(below, None)
         names[below] = f["ts"]
         while len(names) > DNS_NAMES + 4 or next(iter(names.values())) < f["ts"] - DAY:
-            names.popitem(last=False)
+            del names[next(iter(names))]
         if len(names) < DNS_NAMES:
             return []
         return [self._found(f, "dga_dns_tunnel", "T1071.004", 74, "dns_volume", f"{len(names)} different long names under {zone}, a domain "
@@ -479,16 +485,15 @@ class StealthRules:
         """Addresses and domains are stored as keyed hashes only, with the key that FlowRules keeps."""
         if self.state_path is None:
             return
-        write(self.state_path, json.dumps({
+        write(self.state_path, with_devices({
             "version": STATE_VERSION, "of": self._of(),
             "zones": [[k, round(first), users] for k, (first, users) in self.zones.items()],
             "users": list(self.users.items()), "spreads": [[*k, v] for k, v in self.spreads.items()],
             "regulars_from": round(self.regulars_from),
             "regulars": [[k, *(x for d, v in who.items() for x in (d, round(v)))] for k, who in self.regulars.items()],
-            "devices": [[k, w.day, w.active, {kind: sorted(v) for kind, v in w.today.items()}, list(w.past), [w.logins, w.sent], [
-                [c, round(x.first), round(x.since), round(x.begun), [round(v) for v in x.times], [round(v) for v in x.sizes],
-                 f"{x.hours:x}", x.up, x.down, x.count] for c, x in w.contacts.items()]] for k, w in self.devices.items()],
-        }, separators=(",", ":")))
+        }, ([k, w.day, w.active, {kind: sorted(v) for kind, v in w.today.items()}, list(w.past), [w.logins, w.sent], [
+            [c, round(x.first), round(x.since), round(x.begun), [round(v) for v in x.times], [round(v) for v in x.sizes],
+             f"{x.hours:x}", x.up, x.down, x.count] for c, x in w.contacts.items()]] for k, w in self.devices.items())))
 
     def _of(self) -> str:
         """Tells whether the hashes in the file were made with the present key."""
@@ -525,6 +530,7 @@ class StealthRules:
                 watched.logins, watched.sent = (int(number(v)) for v in totals[0])
             watched.past.extend([*(int(number(v)) for v in counts), *[UNKNOWN] * (len(KINDS) - len(counts))]
                                 for counts in past[-HISTORY_DAYS:] if 3 <= len(counts) <= len(KINDS))
+            watched.compare()
             for where, first, since, begun, times, sizes, hours, up, down, count in contacts:
                 if len(times) != len(sizes):  # both are empty for an address that several devices already used
                     raise ValueError("bad contact")

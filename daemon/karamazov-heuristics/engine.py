@@ -56,6 +56,9 @@ MAX_UNIX_CLIENTS = 16
 IDLE_WAIT_SEC = 1.0  # longest sleep while every source is a socket that wakes the engine itself
 
 
+_decode = json.JSONDecoder().decode
+
+
 def _consume_buffer_lines(
     buf: bytearray,
     skipping_oversized: bool,
@@ -63,36 +66,24 @@ def _consume_buffer_lines(
     max_line_bytes: int = MAX_EVE_LINE_BYTES,
 ) -> bool:
     """Parse newline-delimited JSON objects from buf, cleanly skipping oversized lines."""
-    while buf:
-        if skipping_oversized:
-            if b"\n" in buf:
-                nl_idx = buf.index(b"\n")
-                del buf[: nl_idx + 1]
-                skipping_oversized = False
-                continue
-            buf.clear()
+    start, end = 0, len(buf)
+    while start < end:
+        newline = buf.find(b"\n", start)
+        if newline < 0:
+            if skipping_oversized or end - start > max_line_bytes:
+                start, skipping_oversized = end, True
             break
-
-        if b"\n" in buf:
-            nl_idx = buf.index(b"\n")
-            if nl_idx > max_line_bytes:
-                del buf[: nl_idx + 1]
-                continue
-            raw_line = bytes(buf[:nl_idx])
-            del buf[: nl_idx + 1]
-            if not raw_line:
-                continue
+        if skipping_oversized:  # the rest of a line that was too long
+            skipping_oversized = False
+        elif start < newline <= start + max_line_bytes:
             try:
-                parsed = json.loads(raw_line.decode("utf-8", errors="replace"))
+                parsed = _decode(buf[start:newline].decode("utf-8", errors="replace"))
                 if isinstance(parsed, dict):
                     pending.append(parsed)
             except (ValueError, RecursionError):
-                continue
-        else:
-            if len(buf) > max_line_bytes:
-                buf.clear()
-                skipping_oversized = True
-            break
+                pass
+        start = newline + 1
+    del buf[:start]
     return skipping_oversized
 
 
@@ -170,7 +161,7 @@ class UnixEveListener:
             buf, skipping_oversized = state[0], bool(state[1])
             while len(self._pending) < max_events:
                 try:
-                    chunk = conn.recv(8192)
+                    chunk = conn.recv(32768)
                 except BlockingIOError:
                     break
                 except OSError:

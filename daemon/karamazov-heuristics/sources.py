@@ -345,6 +345,22 @@ _MSG_DESTROY = (1 << 8) | 2  # NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE
 _TUPLE_ORIG, _COUNTERS_ORIG, _COUNTERS_REPLY, _TIMESTAMP = 1, 9, 10, 20
 _FLOW_PROTOS = {1: "ICMP", 6: "TCP", 17: "UDP", 33: "DCCP", 58: "IPV6-ICMP", 132: "SCTP", 136: "UDPLITE"}
 _ATTR = struct.Struct("=HH")
+
+
+def _head(size: int, kind: int) -> int:
+    """The four bytes in front of an attribute, as _USUAL and _PAIR read them."""
+    return int.from_bytes(_ATTR.pack(size, kind), "big")
+
+
+# How the kernel writes a tuple (addresses, protocol, ports) and a pair of 64-bit numbers. Nearly every message looks
+# like this, and comparing the heads at once is much faster than looking for each attribute. Anything else, ICMP for
+# instance, is read attribute by attribute.
+_NESTED = 0x8000
+_USUAL = {n: (struct.Struct(f">II{n}sI{n}sIIB3xIH2xIH2x"), (
+    _head(2 * n + 12, _NESTED | 1), _head(n + 4, src), _head(n + 4, dst), _head(28, _NESTED | 2), _head(5, 1), _head(6, 2), _head(6, 3)))
+    for n, src, dst in ((4, 1, 2), (16, 3, 4))}
+_PAIR, _PAIR_HEADS = struct.Struct(">IQIQ"), (_head(12, 1), _head(12, 2))
+_encode = json.JSONEncoder(separators=(",", ":")).encode
 _NLMSG = struct.Struct("=IHHII")
 
 
@@ -385,34 +401,57 @@ def parse_conntrack_message(buf: bytes, now: Callable[[], float] = time.time) ->
     return events
 
 
-def _finished_flow(buf: bytes, top: dict[int, tuple[int, int]], now: Callable[[], float]) -> Optional[dict[str, Any]]:
-    if _TUPLE_ORIG not in top:
+def _ends(buf: bytes, span: tuple[int, int]) -> Optional[tuple[bytes, bytes, int, int, int]]:
+    """A tuple attribute -> (source, destination, protocol number, source port, destination port)."""
+    pos, end = span
+    usual, heads = _USUAL[4 if end - pos == 48 else 16]
+    if end - pos == usual.size:
+        a, b, src, c, dst, d, e, proto, g, sport, h, dport = usual.unpack_from(buf, pos)
+        if (a, b, c, d, e, g, h) == heads:
+            return src, dst, proto, sport, dport
+    parts = _attrs(buf, pos, end)
+    if 1 not in parts or 2 not in parts:
         return None
-    tuple_ = _attrs(buf, *top[_TUPLE_ORIG])
-    if 1 not in tuple_ or 2 not in tuple_:
-        return None
-    ip, l4 = _attrs(buf, *tuple_[1]), _attrs(buf, *tuple_[2])
+    ip, l4 = _attrs(buf, *parts[1]), _attrs(buf, *parts[2])
     src_at, dst_at = ip.get(1) or ip.get(3), ip.get(2) or ip.get(4)  # IPv4 or IPv6
-    proto = _FLOW_PROTOS.get(_number(buf, l4, 1) or 0)
-    if not proto or not src_at or not dst_at:
+    if not src_at or not dst_at:
         return None
-    src, src_loopback = _address(buf[src_at[0]:src_at[1]])
-    dst, dst_loopback = _address(buf[dst_at[0]:dst_at[1]])
+    return (buf[src_at[0]:src_at[1]], buf[dst_at[0]:dst_at[1]], _number(buf, l4, 1) or 0, _number(buf, l4, 2) or 0,
+            _number(buf, l4, 3) or 0)
+
+
+def _two_numbers(buf: bytes, span: tuple[int, int]) -> tuple[Optional[int], Optional[int]]:
+    """Attributes 1 and 2 of a counter or time attribute."""
+    if span[1] - span[0] == _PAIR.size:
+        a, first, b, second = _PAIR.unpack_from(buf, span[0])
+        if (a, b) == _PAIR_HEADS:
+            return first, second
+    attrs = _attrs(buf, *span)
+    return _number(buf, attrs, 1), _number(buf, attrs, 2)
+
+
+def _finished_flow(buf: bytes, top: dict[int, tuple[int, int]], now: Callable[[], float]) -> Optional[dict[str, Any]]:
+    ends = _ends(buf, top[_TUPLE_ORIG]) if _TUPLE_ORIG in top else None
+    if ends is None:
+        return None
+    raw_src, raw_dst, number, src_port, dst_port = ends
+    proto = _FLOW_PROTOS.get(number)
+    if not proto:
+        return None
+    src, src_loopback = _address(raw_src)
+    dst, dst_loopback = _address(raw_dst)
     if not src or not dst or src_loopback or dst_loopback:
         return None
     # A counter the kernel did not report is left out: zero would read as "nobody answered".
     flow: dict[str, Any] = {}
     for kind, side in ((_COUNTERS_ORIG, "toserver"), (_COUNTERS_REPLY, "toclient")):
         if kind in top:
-            counters = _attrs(buf, *top[kind])
-            for number, name in ((1, "pkts_"), (2, "bytes_")):
-                value = _number(buf, counters, number)
+            for name, value in zip(("pkts_", "bytes_"), _two_numbers(buf, top[kind])):
                 if value is not None:
                     flow[name + side] = value
     ts = now()
     if _TIMESTAMP in top:
-        times = _attrs(buf, *top[_TIMESTAMP])
-        start, stop = _number(buf, times, 1), _number(buf, times, 2)
+        start, stop = _two_numbers(buf, top[_TIMESTAMP])
         if start and stop:
             flow["age"] = max(0, stop - start) // 1_000_000_000
             if abs(ts - stop / 1e9) < MAX_EVENT_AGE_SEC:  # a clock that was just set can be far off
@@ -422,9 +461,9 @@ def _finished_flow(buf: bytes, top: dict[int, tuple[int, int]], now: Callable[[]
         "source": "conntrack",
         "timestamp": ts,
         "src_ip": src,
-        "src_port": _number(buf, l4, 2) or 0,
+        "src_port": src_port,
         "dest_ip": dst,
-        "dest_port": _number(buf, l4, 3) or 0,
+        "dest_port": dst_port,
         "proto": proto,
         "flow": flow,
     }
@@ -491,7 +530,7 @@ class EveForwarder:
     def send(self, events: list[dict[str, Any]]) -> bool:
         if not events:
             return True
-        payload = "".join(json.dumps(ev, separators=(",", ":")) + "\n" for ev in events).encode()
+        payload = "".join([_encode(ev) + "\n" for ev in events]).encode()
         for _ in range(2):
             if self._sock is None:
                 try:

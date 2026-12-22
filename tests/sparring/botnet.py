@@ -37,7 +37,7 @@ def _copy(dev):
     for name in dev.__slots__:
         table = getattr(dev, name)
         if isinstance(table, dict):
-            fresh = Capped(table.cap) if isinstance(table, Capped) else type(table)()
+            fresh = type(table)(table.cap) if hasattr(table, "cap") else type(table)()
             fresh.update((k, _value(v)) for k, v in table.items()) if name not in ("known", "admin", "logins") else fresh.update(table)
             setattr(new, name, fresh)
     return new

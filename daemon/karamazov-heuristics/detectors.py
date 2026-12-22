@@ -24,6 +24,8 @@ from intel import SOURCE_CUSTOM, DomainIntel
 LOGGER = logging.getLogger("karamazov-heuristics.detectors")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+# Printable ASCII without the characters the patterns below look for. Only "javascript:" can still be in it.
+_HARMLESS_RE = re.compile(r"[ !#-&(-;?-\[\]-~]*")
 _XSS_CHAR_RE = re.compile(r'[<>"\'\\]')
 _EVENT_HANDLER_RE = re.compile(r"(?i)\b(on[a-z]+)\s*=")
 _JS_URI_RE = re.compile(r"(?i)javascript\s*:")
@@ -181,6 +183,9 @@ def sanitize_telemetry_text(text: Any, max_len: int = 256) -> str:
     if text is None:
         return ""
     raw = text if isinstance(text, str) else str(text)
+    if _HARMLESS_RE.fullmatch(raw) and (":" not in raw or "javascript" not in raw.lower()):  # nearly always
+        cleaned = raw.strip()
+        return cleaned[:max_len] if max_len > 0 else cleaned
     raw = raw.encode("utf-8", "ignore").decode("utf-8")
     cleaned = _CONTROL_CHAR_RE.sub("", raw)
     cleaned = _XSS_CHAR_RE.sub("_", cleaned)
@@ -228,6 +233,8 @@ def _clamp_score(score: int | float) -> int:
 
 
 def _parse_timestamp(raw_ts: Any) -> float:
+    if type(raw_ts) is float and -1e15 < raw_ts < 1e15:
+        return raw_ts
     if isinstance(raw_ts, (int, float)):
         try:
             if abs(float(raw_ts)) < 1e15:  # false for nan and inf; a larger one overflows the interval maths
@@ -248,6 +255,8 @@ def _parse_timestamp(raw_ts: Any) -> float:
 
 
 def _parse_port(raw_port: Any) -> int:
+    if type(raw_port) is int:
+        return raw_port if 0 <= raw_port <= 65535 else 0
     try:
         port = int(raw_port)
         return port if 0 <= port <= 65535 else 0
@@ -256,13 +265,15 @@ def _parse_port(raw_port: Any) -> int:
 
 
 def _parse_int(raw_val: Any) -> int:
+    if type(raw_val) is int:
+        return min(max(0, raw_val), 1 << 63)
     try:
         return min(max(0, int(raw_val)), 1 << 63)
     except (TypeError, ValueError, OverflowError):
         return 0
 
 
-@lru_cache(maxsize=8192)
+@lru_cache(maxsize=4096)
 def _is_internal_ip(raw_ip: str) -> bool:
     if not raw_ip:
         return False
@@ -420,7 +431,8 @@ class Finding:
         self.vlan_zone = sanitize_telemetry_text(self.vlan_zone, max_len=32)
         self.sni = sanitize_telemetry_text(self.sni, max_len=256)
         self.ja4 = sanitize_telemetry_text(self.ja4, max_len=128)
-        self.summary = sanitize_telemetry_text(self.summary, max_len=256)
+        raw_summary = self.summary
+        self.summary = sanitize_telemetry_text(raw_summary, max_len=256)
         try:
             ts_val = float(self.ts)
         except (TypeError, ValueError):
@@ -430,7 +442,7 @@ class Finding:
         self.ts = max(0.0, min(_MAX_VALID_TS, ts_val))
         self.evidence = sanitize_evidence(self.evidence) if isinstance(self.evidence, dict) else {}
         raw_snippet = self.evidence_snippet if self.evidence_snippet else self.summary
-        self.evidence_snippet = sanitize_telemetry_text(raw_snippet, max_len=256)
+        self.evidence_snippet = self.summary if raw_snippet is raw_summary else sanitize_telemetry_text(raw_snippet, max_len=256)
         self.evidence_hash = compute_evidence_hash(
             self.detector,
             self.src_ip,
@@ -491,6 +503,7 @@ _DETAIL_KEYS = frozenset({
     "user_agent", "http_method", "dns_query", "dns_rrtype", "dns_rcode", "ja4", "ja4s", "ja4h", "ja4x", "ja4l",
     "ja4l_rtt_ms", "ja4ssh", "tls_version", "tls_cipher", "tls_subject", "self_signed", "ech_present", "is_nrd", "canary_hit", "alert", "av", "dpi", "ml_features", "ndpi_risk_score",
 })
+WITHOUT_DETAILS = frozenset({"port_proto_mismatch", "rogue_doh_dot", "deception_canary", "ml_zeroday_flow", "verdict"})
 _NO_DETAILS: dict[str, Any] = {
     **dict.fromkeys((
         "sni", "http_host", "http_uri", "http_content_type", "user_agent", "http_method", "dns_query", "dns_rrtype",
@@ -547,7 +560,7 @@ class HeuristicDetectors:
             g for g in (disabled_groups or ()) if g in DETECTOR_GROUPS
         )
         # A disabled group is skipped entirely, so it neither alerts nor keeps tracking state.
-        self._pipeline = tuple(detect for name, detect in (
+        detects = [(name, detect) for name, detect in (
             ("threat_intel_domain", self._detect_threat_intel_domain),
             ("dga_dns_tunnel", self._detect_dga_dns_tunnel),
             ("nrd_nod", self._detect_nrd_nod),
@@ -560,7 +573,10 @@ class HeuristicDetectors:
             ("deception_canary", self._detect_deception_canary),
             ("ml_zeroday_flow", self._detect_ml_fusion),
             ("verdict", self._detect_verdict),
-        ) if _DETECTOR_TO_GROUP.get(name) not in self.disabled_groups)
+        ) if _DETECTOR_TO_GROUP.get(name) not in self.disabled_groups]
+        self._pipeline = tuple(detect for _, detect in detects)
+        # The others read only fields that an event without any of _DETAIL_KEYS leaves empty.
+        self._plain_pipeline = tuple(detect for name, detect in detects if name in WITHOUT_DETAILS)
         self.group_weights: dict[str, float] = {}
         for group, value in (group_sensitivity or {}).items():
             if group in DEFAULT_GROUP_SENSITIVITY:
@@ -1285,6 +1301,8 @@ class HeuristicDetectors:
         ]
 
     def _detect_ml_fusion(self, f: dict[str, Any]) -> Finding | None:
+        if self.ml_scorer is None and self.ml_sample_sink is None:
+            return None
         vec = self._ml_vector(f)
         f["_ml_vector"] = vec  # offered to self-learning if no detector flags this event
         if self.ml_scorer is None or vec is None:
@@ -1362,7 +1380,8 @@ class HeuristicDetectors:
         if not isinstance(event, dict):
             return []
         f = self._extract_fields(event)
-        candidates = [detect(f) for detect in self._pipeline]
+        candidates = [detect(f) for detect in (
+            self._plain_pipeline if _DETAIL_KEYS.isdisjoint(event) else self._pipeline)]
         findings = [finding for finding in candidates if finding is not None]
         findings += self._detect_flow_rules(f)
         if self.adaptive is not None:

@@ -15,7 +15,6 @@ import json
 import math
 import os
 import stat
-import statistics
 import tempfile
 import time
 from collections import defaultdict
@@ -157,8 +156,9 @@ class Marks:
             devices, days = {m.device for m in marks}, {int(m.ts // DAY) for m in marks}
             if len(devices) >= (DESTINATION_DEVICES if lesson[0] == "destination" else ZONE_DEVICES) and (
                     lesson[0] == "destination" or len(days) >= ZONE_DAYS):
-                sizes = [m.size for m in marks if m.size > 0]
-                self.learned[lesson] = Silence(_id(*lesson), lesson[0], statistics.median(sizes) if sizes else 0.0,
+                sizes = sorted([m.size for m in marks if m.size > 0]) or [0.0]
+                middle = (sizes[(len(sizes) - 1) // 2] + sizes[len(sizes) // 2]) / 2
+                self.learned[lesson] = Silence(_id(*lesson), lesson[0], middle,
                                                min(m.ts for m in marks), last + LEARNED_FOR, marks, lesson)
 
     def get(self, key: Key) -> Mark | None:

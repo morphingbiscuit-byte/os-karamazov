@@ -32,7 +32,7 @@ define Package/karamazov
   TITLE:=Behaviour-based threat detection and blocking
   URL:=https://github.com/morphingbiscuit-byte/os-karamazov
   PKGARCH:=all
-  DEPENDS:=+python3-light +python3-decimal +python3-logging +python3-sqlite3 \
+  DEPENDS:=+python3-light +python3-logging +python3-sqlite3 \
 	+python3-urllib +python3-openssl +firewall4 +conntrack +ca-bundle
   USERID:=karamazov=4466:karamazov=4466
 endef

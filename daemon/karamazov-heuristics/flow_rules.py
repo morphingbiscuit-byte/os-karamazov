@@ -9,20 +9,21 @@ has a cap.
 from __future__ import annotations
 
 from array import array
-from collections import OrderedDict, deque
+from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from functools import lru_cache
 import hashlib
 import ipaddress
 import json
 import logging
 import math
+from operator import sub
 from pathlib import Path
 import secrets
-import statistics
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Sequence
 
-from attack_memory import FACTOR, AttackMemory, shape
+from attack_memory import FACTOR, AttackMemory, median, shape, with_devices
 
 LOGGER = logging.getLogger("karamazov-heuristics.flow_rules")
 
@@ -70,6 +71,13 @@ LOGINS, LOGINS_SETTLED = 10, 30  # connections to one login service within ten m
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
 BEACON_MIN, BEACON_SHARE = 5, 0.03
+REMEMBERED = 4096  # addresses and names whose hash and place are kept at hand
+
+
+def spread(ordered: Sequence[float], mid: float, limit: float) -> float:
+    """The median distance of sorted values from mid, or infinity when it is certainly above limit."""
+    near = bisect_right(ordered, mid + limit * 1.01) - bisect_left(ordered, mid - limit * 1.01)
+    return median(sorted([abs(v - mid) for v in ordered])) if near >= len(ordered) // 2 else math.inf
 
 
 def _block(ip: str) -> str:
@@ -90,6 +98,25 @@ class Capped(OrderedDict):
         self.move_to_end(key)
         if len(self) > self.cap:
             self.popitem(last=False)
+        return value
+
+
+class SmallCapped(dict):
+    """Capped for up to some hundred entries, in half the memory. A router keeps about ten of these for each device.
+
+    Finding the oldest entry takes longer the larger the table is, so the tables of the whole network stay Capped."""
+    __slots__ = ("cap",)
+
+    def __init__(self, cap: int) -> None:
+        super().__init__()
+        self.cap = cap
+
+    def put(self, key: Any, value: Any) -> Any:
+        if key in self:
+            del self[key]
+        elif len(self) >= self.cap:
+            del self[next(iter(self))]
+        self[key] = value
         return value
 
 
@@ -121,21 +148,22 @@ class _Device:
 
     def __init__(self, t: float, max_known: int) -> None:
         self.born = self.seen = t
-        self.known: Capped = Capped(max_known)   # (destination, port) -> first seen
-        self.ports: Capped = Capped(32)          # destination -> {port: time} of connections that failed
-        self.hosts: Capped = Capped(32)          # port -> {destination: time} of connections that failed
-        self.flows: Capped = Capped(128)         # (destination, port) -> times of the last connections
-        self.sent: Capped = Capped(128)          # destination -> [five-minute slot, sent, received, connections]
-        self.dns: Capped = Capped(32)            # domain -> {name below it: time}
-        self.admin: OrderedDict = OrderedDict()  # new (destination, port) on remote-administration ports
-        self.sessions: Capped = Capped(32)       # (destination, port) -> recent (time, duration, bytes)
-        self.silent: Capped = Capped(64)         # (destination, port) that never answers -> [since, last, tries]
-        self.good: Capped = Capped(64)           # port -> [time, answered connections to outside, fading]
-        self.logins: OrderedDict = OrderedDict()  # local address tried for remote administration -> time
+        self.known: SmallCapped = SmallCapped(max_known)   # (destination, port) -> first seen
+        self.ports: SmallCapped = SmallCapped(32)          # destination -> {port: time} of connections that failed
+        self.hosts: SmallCapped = SmallCapped(32)          # port -> {destination: time} of connections that failed
+        self.flows: SmallCapped = SmallCapped(128)         # (destination, port) -> times of the last connections
+        # destination -> [[sent, received, connections] in all, then [five-minute slot, the same three], ...]
+        self.sent: SmallCapped = SmallCapped(128)
+        self.dns: SmallCapped = SmallCapped(32)            # domain -> {name below it: time}
+        self.admin: dict = {}  # new (destination, port) on remote-administration ports
+        self.sessions: SmallCapped = SmallCapped(32)       # (destination, port) -> recent (time, duration, bytes)
+        self.silent: SmallCapped = SmallCapped(64)         # (destination, port) that never answers -> [since, last, tries]
+        self.good: SmallCapped = SmallCapped(64)           # port -> [time, answered connections to outside, fading]
+        self.logins: dict = {}  # local address tried for remote administration -> time
         self.novel, self.answered = 0.0, 0       # share of its connections that go to unusual addresses
 
 
-def _distinct(table: OrderedDict, key: Any, t: float, window: float, cap: int = 64) -> int:
+def _distinct(table: dict, key: Any, t: float, window: float, cap: int = 64) -> int:
     """How many different keys were seen within the window, this one included."""
     table.pop(key, None)
     table[key] = t
@@ -165,6 +193,7 @@ class FlowRules:
         exfil_bytes: int = 10 * 1024 * 1024,
     ) -> None:
         self.is_internal, self.zone_of = is_internal, zone_of
+        self.is_inside = lru_cache(maxsize=REMEMBERED)(lambda ip: is_internal(ip) or bool(zone_of(ip)))
         self.state_path = state_path
         self.saved_with: list[Callable[[Callable[[Path, str], None]], None]] = []  # state that uses the same key
         self.max_known = max_known
@@ -187,7 +216,7 @@ class FlowRules:
         self.t = 0.0      # time this has been learning; a jump of the wall clock moves it one step at most
         self.last = 0.0   # time stamp of the newest event
         self.salt = secrets.token_bytes(16)
-        self._id = lru_cache(maxsize=16384)(self._hash)
+        self._id = lru_cache(maxsize=REMEMBERED)(self._hash)
         self.devices: Capped = Capped(max_devices)
         self.unproven: OrderedDict = OrderedDict()  # devices that nothing has answered yet -> last look
         self.network: Capped = Capped(8192)      # (destination, port) -> first seen by any device
@@ -205,6 +234,7 @@ class FlowRules:
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
         self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
+        self._moving: set[str] = set()           # devices that talk mainly to new addresses
 
     def _hash(self, text: str) -> str:
         return hashlib.blake2b(text.encode("utf-8", "replace"), digest_size=6, key=self.salt).hexdigest()
@@ -216,17 +246,25 @@ class FlowRules:
     @property
     def network_moved(self) -> bool:
         """Counted in devices, so one or two hostile ones cannot bring it about."""
-        active = [d for d in self.devices.values() if d.answered >= ACTIVE_FLOWS and self.t - d.born >= DAY]
-        moved = sum(d.novel > MOVED_SHARE for d in active)
-        return not self.learning and moved >= max(MOVED_MIN_DEVICES, len(active) / 2)
+        if self.learning or len(self._moving) < MOVED_MIN_DEVICES:
+            return False
+        yesterday = self.t - DAY
+        moved = 0
+        for key in self._moving:
+            dev = self.devices.get(key)
+            moved += dev is not None and dev.novel > MOVED_SHARE and dev.answered >= ACTIVE_FLOWS and dev.born <= yesterday
+        return moved >= MOVED_MIN_DEVICES and 2 * moved >= sum(
+            [d.answered >= ACTIVE_FLOWS and d.born <= yesterday for d in self.devices.values()])
 
     def known_destination(self, dst: str) -> bool:
         """True when several devices use this address, the first for more than a day, and it was not reported."""
         return self._common(self._id(dst))
 
     def _common(self, key: str) -> bool:
-        if not self._aged(key):
-            return False
+        return self._aged(key) and self._accepted(key)
+
+    def _accepted(self, key: str) -> bool:
+        """Of an address that is old enough: whether it was released, or enough devices use it."""
         told = self.reported.get(key)  # here: marked as a false alarm, told often enough, or long ago
         released = told is not None and self.t - told[0] < REPORTED_MEMORY
         return released or key in self.cleared or self._vouched(self.users.get(key))
@@ -234,11 +272,13 @@ class FlowRules:
     def _vouched(self, users: dict[str, float]) -> bool:
         if len(users) < VOUCHERS or self.t - min(users.values()) < DAY:
             return False
-        missing = VOUCHERS
+        missing, devices, week_ago = VOUCHERS, self.devices, self.t - VOUCHER_AGE
         for device in users:
-            missing -= self._may_vouch(device)
-            if not missing:
-                return True
+            dev = devices.get(device)
+            if dev is not None and (dev.born < LEARN_SEC or dev.born <= week_ago):  # as in _may_vouch
+                missing -= 1
+                if not missing:
+                    return True
         return False
 
     def _may_vouch(self, device: str) -> bool:
@@ -252,8 +292,12 @@ class FlowRules:
             return
         users = popular or table.few.get(key) or {}
         if device not in users:
-            if len(users) >= VOUCHERS + 2 and self._may_vouch(device):  # it takes the place of one that may not
-                users.pop(next((d for d in users if not self._may_vouch(d)), ""), None)
+            if len(users) >= VOUCHERS + 2:
+                for other in users:
+                    if not self._may_vouch(other):
+                        if self._may_vouch(device):  # it takes the place of one that may not
+                            del users[other]
+                        break
             if len(users) < VOUCHERS + 2:
                 users[device] = self.t
         table.put(key, users)
@@ -346,6 +390,7 @@ class FlowRules:
                 del self.unproven[key]
             elif self.t - dev.seen >= UNPROVEN_IDLE:
                 del self.unproven[key], self.devices[key]
+                self._moving.discard(key)
                 return True
             elif self.t - looked >= UNPROVEN_IDLE:  # still busy
                 self.unproven[key] = self.t
@@ -357,6 +402,7 @@ class FlowRules:
             return False
         del self.devices[key]
         self.unproven.pop(key, None)
+        self._moving.discard(key)
         return True
 
     # Rules ------------------------------------------------------------------------------------
@@ -366,7 +412,7 @@ class FlowRules:
         if not src:
             return []
         self._tick(ts)
-        inside = self.is_internal(src) or bool(self.zone_of(src))
+        inside = self.is_inside(src)
         if f["dns_query"]:
             dev = self._device(src) if inside else None
             return self._dns(dev, f) if dev is not None and f.get("dns_type") not in ("answer", "response") else []
@@ -374,7 +420,7 @@ class FlowRules:
             return []
         if not inside:
             return self._from_outside(f)
-        if port == 53 and (self.is_internal(dst) or self.zone_of(dst)):
+        if port == 53 and self.is_inside(dst):
             return []
         dev = self._device(src)
         if dev is None:
@@ -384,7 +430,7 @@ class FlowRules:
     def _from_outside(self, f: dict[str, Any]) -> list[dict[str, Any]]:
         tried = self.outside.get(f["src_ip"])
         if tried is None:
-            tried = OrderedDict()
+            tried = {}
         self.outside.put(f["src_ip"], tried)
         n = _distinct(tried, f["dst_port"], f["ts"], 60.0, max(64, self.unanswered_ports)) if f["dst_port"] else 0
         if n < self.unanswered_ports:
@@ -399,7 +445,7 @@ class FlowRules:
         zone, below = ".".join(parts[-2:]), ".".join(parts[:-2])
         names = dev.dns.get(zone)
         if names is None:
-            names = OrderedDict()
+            names = {}
         dev.dns.put(zone, names)
         n = _distinct(names, self._id(below) + f":{len(below)}", f["ts"], DNS_WINDOW)
         volume = sum(int(k.rsplit(":", 1)[1]) for k in names)
@@ -434,47 +480,50 @@ class FlowRules:
     def _flow(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
         src, dst, port, ts, t = f["src_ip"], f["dst_ip"], f["dst_port"], f["ts"], self.t
         up, down, replies = f["bytes_out"], f["bytes_in"], f.get("pkts_in")
-        inside = self.is_internal(dst) or bool(self.zone_of(dst))
+        inside, me, where = self.is_inside(dst), self._id(src), self._id(dst)
         # None: the source does not count packets, so nobody can say whether the other side answered.
         failed = None if replies is None else replies == 0 or (f["proto"] == "TCP" and replies <= 1 and down < 100)
         ntp = port == 123 and f["proto"] == "UDP" and up < 2000  # clocks ask many servers, at fixed intervals
-        key = (self._id(dst), port)
+        key = (where, port)
         first = dev.known.get(key)
         fresh = first is None
         if fresh:
             first = t
         if not failed:  # an address that never answers is not part of ordinary use
             dev.known.put(key, first)
-        me = self._id(src)
+        aged = not inside and self._aged(where)
         if not failed and not inside:
-            aged = self._aged(key[0])
-            self._used(self.users, key[0], me)
+            self._used(self.users, where, me)
             if port:
                 self._used(self.port_users, port, me)
-            self.network.put(key[0], min(first, self.network.get(key[0], t)))  # in use, so it is not forgotten
             dev.good.put(port, [ts, self._good(dev, port, ts) + 1])
             dev.answered += 1
             dev.novel += 0.02 * ((not aged) - dev.novel)
-        pending = None if inside else self._pending(key[0])
+            if dev.novel > MOVED_SHARE:
+                self._moving.add(me)
+            else:
+                self._moving.discard(me)
+            seen = self.network.get(where, t)
+            self.network.put(where, min(first, seen))  # in use, so it is not forgotten
+            if first < seen:
+                aged = self._aged(where)
+        pending = None if inside else self._pending(where)
         if pending is not None and first >= LEARN_SEC and len(pending) >= SHARED_BY:
             pending = None  # a device that came later may use what several devices used from the start
         if pending is not None and not failed and me not in pending and len(pending) < SHARED_BY:
             pending.append(me)
-        common = not inside and pending is None and self._common(key[0])
+        common = aged and pending is None and self._accepted(where)
         settled = t - first >= DAY
         if settled and (common or inside and port not in AUTH_PORTS):
             return []
         out: list[dict[str, Any]] = []
-        here, there = f.get("vlan_zone") or self.zone_of(src), f.get("dst_vlan_zone") or self.zone_of(dst)
-        crosses = inside and port in SENSITIVE_PORTS and self._crosses(here, there, port, bool(failed))
         since_start = pending is not None and not self.learning and first < LEARN_SEC
-        judged_again = pending is not None or self._reported(key[0])
 
         def always_did(behaviour: str) -> bool:
             old = (me, key, behaviour)
             if self.learning or settled and t - self.vouching_since < DAY:
                 self.excused.put(old, True)
-            if not settled or judged_again or old not in self.excused:
+            if not settled or old not in self.excused or pending is not None or self._reported(where):  # judged again
                 return False
             self.excused.move_to_end(old)
             return True
@@ -491,17 +540,19 @@ class FlowRules:
             if not always_did(behaviour):
                 add(self._found(detector, mitre, score, behaviour, f=f, **kw))
 
-        if crosses and not settled:
-            say("lateral_recon", "T1021", 86, "zone_crossing", summary=f"This device reached for port {port} in "
-                f"{there}, which nothing in {here or 'its network'} has used there before",
-                evidence={"zones": f"{here}->{there}"})
+        if inside and port in SENSITIVE_PORTS:
+            here, there = f.get("vlan_zone") or self.zone_of(src), f.get("dst_vlan_zone") or self.zone_of(dst)
+            if self._crosses(here, there, port, bool(failed)) and not settled:
+                say("lateral_recon", "T1021", 86, "zone_crossing", summary=f"This device reached for port {port} in "
+                    f"{there}, which nothing in {here or 'its network'} has used there before",
+                    evidence={"zones": f"{here}->{there}"})
 
         # Peer-to-peer programs, calls and games try many high UDP ports of many addresses as a matter of course.
         chatter = f["proto"] == "UDP" and port >= 1024 and not inside
         if port and failed is not False and not ntp and not chatter and not settled:
-            ports = dev.ports.get(key[0]) or OrderedDict()
-            dev.ports.put(key[0], ports)
-            hosts = dev.hosts.get(port) or OrderedDict()
+            ports = dev.ports.get(where) or {}
+            dev.ports.put(where, ports)
+            hosts = dev.hosts.get(port) or {}
             dev.hosts.put(port, hosts)
             window, limit = (SCAN_PORT_WINDOW, self.failed_ports) if failed else (60.0, self.unanswered_ports)
             n = _distinct(ports, port, ts, window, max(64, limit))
@@ -510,7 +561,7 @@ class FlowRules:
                 say("lateral_recon", "T1046", 80, "port_scan", summary=f"This device tried {n} ports of one address, "
                     "nearly all without an answer", evidence={"unique_dst_ports": n, "shape": [], **(like or {})}, about=dst)
             if failed or inside:
-                n = _distinct(hosts, key[0], ts, SCAN_HOST_WINDOW if failed else 60.0,
+                n = _distinct(hosts, where, ts, SCAN_HOST_WINDOW if failed else 60.0,
                               max(64, self.failed_hosts))
                 near = n >= FACTOR * self.failed_hosts and (inside or n > self._good(dev, port, ts))
                 like = self._recall("host_sweep", f, [], str(port)) if near and n < self.failed_hosts else None
@@ -525,7 +576,7 @@ class FlowRules:
             del recent[0]
         if inside:
             if not settled and (port in AUTH_PORTS or port in SENSITIVE_PORTS):
-                self._logins(dev, key[0], bool(failed), ts, say)
+                self._logins(dev, where, bool(failed), ts, say)
             if port in AUTH_PORTS:
                 tries = LOGINS_SETTLED if settled else LOGINS
                 full, few = len(recent) >= tries and ts - recent[-tries] < 600, math.ceil(tries * FACTOR)
@@ -544,7 +595,7 @@ class FlowRules:
         if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
             out.append(self._flood(f))
         if port == 25 and not common:
-            n = self._mail_servers(dev, key[0], ts)
+            n = self._mail_servers(dev, where, ts)
             if n:
                 say("lateral_recon", "T1071.003", 76, "mail_burst", summary=f"This device sent mail directly to {n} new mail "
                     "servers within an hour, as devices that spread spam do", evidence={"mail_servers": n}, about="25")
@@ -561,31 +612,34 @@ class FlowRules:
                     f"{calls[2]} times and never got an answer", evidence={"tries": calls[2], "shape": form, **(like or {})})
         if failed or common or ntp:
             return out
-        total_up, total_down, count = self._sent(dev, key[0], ts, up, down)
-        times = [] if len(recent) < 4 else sorted(recent) if ts - recent[0] < DAY else sorted(
-            x for x in recent if ts - x < DAY)  # what comes once a day is an update or a backup
+        total_up, total_down, count = self._sent(dev, where, ts, up, down)
+        times: list[float] = []
+        if len(recent) >= max(4, self.beacon_min * FACTOR if self.memory.records else self.beacon_min):
+            times = sorted(recent)
+            if ts - recent[0] >= DAY:  # what comes once a day is an update or a backup
+                times = times[bisect_right(times, ts - DAY):]
         full = len(times) >= self.beacon_min and ts - times[0] > 1800
         if full or (self.memory.records and len(times) >= max(4, self.beacon_min * FACTOR) and ts - times[0] > 180):
-            gaps = [b - a for a, b in zip(times, times[1:])]
-            mid = statistics.median(gaps)
-            spread = statistics.median(abs(g - mid) for g in gaps)
-            form = shape(mid, total_up / count, total_down / count)
-            steady = mid >= 20 and spread / mid < 0.35
+            gaps = sorted(map(sub, times[1:], times))
+            mid = median(gaps)
+            off = spread(gaps, mid, 0.35 * mid) / mid if mid >= 20 else math.inf
+            steady = off < 0.35
+            form = shape(mid, total_up / count, total_down / count) if steady else []
             like = self._recall("beacon", f, form, f"{dst}|{port}") if steady and not full else None
             if steady and (full or like):
-                say("c2_beacon", "T1071", 70 + int(18 * (1 - spread / mid)), "beacon", summary=f"This device contacts a new "
+                say("c2_beacon", "T1071", 70 + int(18 * (1 - off)), "beacon", summary=f"This device contacts a new "
                     f"address about every {mid:.0f} seconds", evidence={
-                        "callbacks": len(times), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3), "shape": form, **(like or {})})
-        for x in self._upload(dev, f, key[0], total_up, total_down, count):
+                        "callbacks": len(times), "interval_sec": round(mid, 1), "spread": round(off, 3), "shape": form, **(like or {})})
+        for x in self._upload(dev, f, where, total_up, total_down, count):
             if not always_did("upload"):
                 add(x)
         if port and (pending is not None or not self._vouched(self.port_users.get(port))):
-            open_for = dev.sessions.get(key) or deque(maxlen=32)
+            open_for = dev.sessions.get(key) or []
             dev.sessions.put(key, open_for)
             open_for.append((ts, f.get("age") or 0, up + down))
-            while open_for[0][0] < ts - SESSION_WINDOW:
-                open_for.popleft()
-            total = sum(x[1] for x in open_for)
+            while len(open_for) > 32 or open_for[0][0] < ts - SESSION_WINDOW:
+                del open_for[0]
+            total = sum([x[1] for x in open_for])
             quiet = total >= SESSION_MIN_AGE * FACTOR and sum(x[2] for x in open_for) / total < SESSION_MAX_RATE
             form = shape(sum(x[2] for x in open_for) / max(1, total), total / len(open_for)) if quiet else []
             like = self._recall("lasting_contact", f, form, f"{dst}|{port}") if quiet and total < SESSION_MIN_AGE else None
@@ -593,7 +647,8 @@ class FlowRules:
                 say("c2_beacon", "T1496", 60, "lasting_contact", summary=f"This device stays connected to a new "
                     f"address on port {port}, which few others here use", evidence={
                         "minutes_connected": round(total / 60), "connections": len(open_for), "shape": form, **(like or {})})
-        self._remember(key[0], me, out)
+        if out:
+            self._remember(where, me, out)
         return out
 
     def _flood(self, f: dict[str, Any], common: bool = True) -> dict[str, Any]:
@@ -606,7 +661,7 @@ class FlowRules:
     def _mail_servers(self, dev: _Device, target: str, ts: float) -> int:
         """How many new mail servers this device tried within the hour, once it is a burst. Computers hand their mail to one
         server on another port; a real mail server has done this for more than a day, so it is left alone."""
-        tried = dev.hosts.get("mail") or OrderedDict()
+        tried = dev.hosts.get("mail") or {}
         dev.hosts.put("mail", tried)
         n = _distinct(tried, target, ts, SCAN_HOST_WINDOW)
         if n < MAIL_SERVERS or any(p == 25 and self.t - first >= DAY for (_, p), first in dev.known.items()):
@@ -616,18 +671,19 @@ class FlowRules:
     @staticmethod
     def _sent(dev: _Device, target: str, ts: float, up: int, down: int) -> tuple[int, int, int]:
         """Adds a connection to the hour's account of this destination: bytes sent, bytes received, connections."""
-        sent = dev.sent.get(target) or deque()
+        # At most 13 slots, mostly one: a deque would take 600 bytes for each address.
+        sent = dev.sent.get(target) or [[0, 0, 0]]
         dev.sent.put(target, sent)
-        slot = int(ts // 300)
-        if not sent or sent[-1][0] < slot:
+        total, slot = sent[0], int(ts // 300)
+        if len(sent) == 1 or sent[-1][0] < slot:
             sent.append([slot, 0, 0, 0])
-        while sent[0][0] < slot - 12:
-            sent.popleft()
-        sent[-1][1:] = sent[-1][1] + up, sent[-1][2] + down, sent[-1][3] + 1
-        total_up = total_down = count = 0
-        for _, a, b, c in sent:
-            total_up, total_down, count = total_up + a, total_down + b, count + c
-        return total_up, total_down, count
+        while sent[1][0] < slot - 12:
+            _, a, b, c = sent.pop(1)
+            total[:] = total[0] - a, total[1] - b, total[2] - c
+        last = sent[-1]
+        last[1:] = last[1] + up, last[2] + down, last[3] + 1
+        total[:] = total[0] + up, total[1] + down, total[2] + 1
+        return total[0], total[1], total[2]
 
     def _upload(self, dev: _Device, f: dict[str, Any], target: str, total_up: int, total_down: int, count: int) -> list[dict[str, Any]]:
         src, dst, sent = f["src_ip"], f["dst_ip"], dev.sent[target]
@@ -641,7 +697,7 @@ class FlowRules:
         if not (full or like):
             return []
         ratio, me = total_up / max(1.0, total_down), self._id(src)
-        usual = self._usual_transfer(me, total_up) if len(sent) < 3 else 0.0
+        usual = self._usual_transfer(me, total_up) if len(sent) < 4 else 0.0
         if total_up <= usual or not self._upload_is_news(me, target, dst, total_up):
             return []
         return [self._found("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", f, summary=f"This device sent "
@@ -650,10 +706,10 @@ class FlowRules:
 
     def _logins(self, dev: _Device, target: str, failed: bool, ts: float, say: Callable[..., None]) -> None:
         """Looking for a way into other devices: many that do not answer, or very many one after another."""
-        dev.logins[target] = (ts, failed or dev.logins.get(target, (0, False))[1])
-        dev.logins.move_to_end(target)
+        before = dev.logins.pop(target, (0, False))
+        dev.logins[target] = (ts, failed or before[1])
         while len(dev.logins) > 256 or next(iter(dev.logins.values()))[0] < ts - SCAN_HOST_WINDOW:
-            dev.logins.popitem(last=False)
+            del dev.logins[next(iter(dev.logins))]
         silent = sum(bad for _, bad in dev.logins.values())
         lately = sum(ts - at < 600 for at, _ in dev.logins.values())
         if failed and silent >= SWEEP_LOGINS or lately >= SPREAD_LOGINS:
@@ -741,7 +797,7 @@ class FlowRules:
     def save(self, write: Callable[[Path, str], None]) -> None:
         if self.state_path is None:
             return
-        write(self.state_path, json.dumps({
+        write(self.state_path, with_devices({
             "version": STATE_VERSION, "t": round(self.t, 1), "salt": self.salt.hex(),
             "network": [[k, round(v)] for k, v in self.network.items()],
             "ports": [[k, min(when)] for k, *w in self.port_users.rows() if (when := w[1::2])],  # for 1.5, after a downgrade
@@ -755,9 +811,7 @@ class FlowRules:
             "first_day": [[k, round(v), *users] for k, (v, users) in self.first_day.items()],
             "attacks": self.memory.state(),
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
-            "devices": [[k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]]
-                        for k, d in self.devices.items()],
-        }, separators=(",", ":")))
+        }, ([k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]] for k, d in self.devices.items())))
         for save in self.saved_with:
             save(write)
 
@@ -778,7 +832,7 @@ class FlowRules:
         self.salt = bytes.fromhex(st["salt"])
         if len(self.salt) != 16:
             raise ValueError("bad header")
-        self._id = lru_cache(maxsize=16384)(self._hash)
+        self._id = lru_cache(maxsize=REMEMBERED)(self._hash)
         for k, v in st["network"]:
             self.network.put(str(k), when(v))
         for zone, a, p, v in st.get("crossed", ()):  # not in the state of 1.5.0
