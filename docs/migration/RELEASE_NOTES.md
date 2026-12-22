@@ -36,6 +36,14 @@ New since 1.5.2:
 - Fixed: IPv6 packets with a HIP or Shim6 header inside a TLS connection made nDPI lose about 2 KB of memory for each
   connection. Someone who can send IPv6 traffic through the firewall could use up its memory over time. 1.5.2 and
   earlier versions with app detection switched on are affected.
+- Fixed on OPNsense: the web proxy scan did not unpack downloads sent with `Content-Encoding: deflate`, `br` or `zstd` and called
+  them clean. gzip and deflate are now unpacked and scanned, the proxy asks servers for gzip only, and a download that cannot be
+  unpacked gets a block page (Monitor mode only logs it).
+- Fixed on OPNsense: a request with a very long character reference was not checked by the web proxy filter.
+- Fixed on OPNsense: `karamazov-dpid` could not send the TCP resets of a blocking app rule, because the FreeBSD sandbox refuses
+  them. A small separate process now sends them and accepts nothing else. The ban itself was not affected.
+- Fixed: a file rule took 75 ordinary Linux programs, `tar` and `vim` among them, for malware. None of 4,490 programs on a test system
+  matches now. In exchange the rule no longer reports packed device malware that shows nothing but a shell name and `dup2`.
 - **False alarm marks end.** The first mark lasts 7 days, then 30, then 90 when it is given again. **Silenced** lists every mark
   with Undo.
 - **Real attack** button: a finding that was right can be confirmed. Similar behaviour is then reported earlier. This never
@@ -83,7 +91,8 @@ Known limits:
   behaviour (25% reported in the simulation).
 - With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection.
 - The file scanner treats an archive that unpacks to more than 100 times its size as malicious, so an empty disk image or table can
-  be stopped. The optional ICAP server refuses files above 25 MB.
+  be stopped. The optional ICAP server refuses files above 25 MB, also when a page reaches this size only once unpacked, and
+  downloads that a server sends as `br` or `zstd` although only gzip was asked for.
 - An XDP packet filter was measured and not added; the reasons are in [`docs/BENCHMARKS.md`](../BENCHMARKS.md).
 - Not tested on a physical router or an OPNsense appliance.
 
