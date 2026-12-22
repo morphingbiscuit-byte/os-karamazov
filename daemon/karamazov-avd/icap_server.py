@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Any, Callable
 import urllib.parse
+import zlib
 
 try:
     from quarantine import QuarantineVault
@@ -57,6 +58,12 @@ DEFAULT_CONN_TIMEOUT_SEC = 10.0
 MAX_REQUEST_DEADLINE_SEC = 30.0
 MAX_CONN_DEADLINE_SEC = 120.0
 MAX_REQUESTS_PER_CONN = 100
+MAX_CONTENT_CODINGS = 3
+MAX_GZIP_PARTS = 10000
+
+_READABLE_CODINGS = frozenset({"gzip", "x-gzip", "deflate"})
+_UNREADABLE_CODINGS = frozenset({"br", "zstd", "compress", "x-compress", "dcb", "dcz", "sdch", "exi", "pack200-gzip",
+                                 "bzip2", "x-bzip2", "lzma", "xz"})
 
 _CHUNK_HEX_RE = re.compile(r"^[0-9a-fA-F]{1,16}\Z")
 
@@ -313,6 +320,81 @@ def _parse_http_headers(raw_hdr: bytes) -> dict[str, str]:
             k, v = line.split(":", 1)
             headers[k.strip().lower()] = v.strip()
     return headers
+
+
+def _inflate(data: bytes, wbits: int, limit: int) -> tuple[bytes, bool, bool]:
+    """Decompress at most limit bytes: the output, whether all input was good, and whether there was more.
+
+    Damaged or cut data keeps the output before the fault, because a browser shows that part too.
+    """
+    out = bytearray()
+    pos = 0
+    for _ in range(MAX_GZIP_PARTS):
+        stream = zlib.decompressobj(wbits)
+        while pos < len(data) and not stream.eof:
+            chunk = data[pos : pos + 65536]
+            before = stream.copy()
+            try:
+                out += stream.decompress(chunk, limit + 1 - len(out))
+            except zlib.error:
+                for i in range(len(chunk)):  # up to the byte with the fault
+                    try:
+                        out += before.decompress(chunk[i : i + 1], limit + 1 - len(out))
+                    except zlib.error:
+                        break
+                    if len(out) > limit:
+                        break
+                return bytes(out[:limit]), False, len(out) > limit
+            if len(out) > limit:
+                return bytes(out[:limit]), False, True
+            pos += len(chunk) - len(stream.unused_data)
+        if not stream.eof or pos >= len(data):
+            return bytes(out), stream.eof, False
+        if wbits != 31 or data[pos : pos + 2] != b"\x1f\x8b":
+            return bytes(out), False, False
+    return bytes(out), False, True
+
+
+def _decode_content(res_hdr: bytes, body: bytes, limit: int) -> tuple[list[bytes], str]:
+    """What the browser may show for this body, and why a part of it could not be read ("" if all was).
+
+    Codings that no browser knows ("aws-chunked", "utf-8") are skipped, as browsers do, and the body is
+    then scanned as sent too.
+    """
+    text = re.sub(r"\r\n[ \t]+", " ", res_hdr.decode("latin-1"))
+    value = ",".join(line.split(":", 1)[1] for line in text.split("\r\n")[1:]
+                     if ":" in line and line.split(":", 1)[0].strip().lower() == "content-encoding")
+    codings = [c for c in (part.strip().lower() for part in value.split(",")) if c and c != "identity"]
+    if not body or not codings:
+        return [body], ""
+    known = [c for c in codings if c in _READABLE_CODINGS or c in _UNREADABLE_CODINGS]
+    whole = len(known) == len(codings)
+    if len(known) > MAX_CONTENT_CODINGS:
+        return [body], "too many content codings"
+    plain = body
+    for coding in reversed(known):
+        if coding in _UNREADABLE_CODINGS:
+            return [body], f"content coding {coding} cannot be scanned"
+        packed = plain
+        if coding == "deflate":  # zlib by the standard, raw from some servers; browsers accept both
+            plain, good, more = _inflate(packed, 15, limit)
+            if not good and not more:
+                raw = _inflate(packed, -15, limit)
+                if raw[1] or len(raw[0]) > len(plain):
+                    plain, good, more = raw
+        elif packed.startswith(b"\x1f\x8b"):
+            plain, good, more = _inflate(packed, 31, limit)
+        else:  # not gzip, whatever the header says: no browser can unpack it
+            whole = False
+            continue
+        whole = whole and good
+        if more:
+            return [plain, body], "too large once unpacked"
+        if not plain and not good and coding == "deflate":
+            plain = packed
+        elif not plain and not good:
+            return [body], f"content coding {coding} could not be decoded"
+    return ([plain] if whole else [plain, body]), ""
 
 
 def _extract_filename_and_mime(req_hdr: bytes, res_hdr: bytes) -> tuple[str, str]:
@@ -764,13 +846,14 @@ class KaramazovICAPServer:
             return _build_204_response()
         return _build_echo_200_response(kind, header, msg.body_kind, msg.body)
 
-    def _refuse(self, msg: _ICAPMessage, kind: str, header: bytes, filename: str, signature: str, reason: str) -> bytes:
+    def _refuse(self, msg: _ICAPMessage, kind: str, header: bytes, filename: str, signature: str, reason: str,
+                cut: bool = True) -> bytes:
         """Answer with the block page and cut the client's connections; in Monitor mode only log it."""
         client_ip = _normalize_valid_ip(msg.headers.get("x-client-ip", "")) or ""
         if not self.block:
             LOGGER.warning("Monitor mode, would have blocked for %s: %r (%s)", client_ip or "unknown", filename[:200], signature)
             return self._pass(msg, kind, header)
-        if client_ip:
+        if client_ip and cut:
             self._notify_kill_state(client_ip)
         return _build_403_icap_response(filename=filename, signature=signature, reason=reason)
 
@@ -784,8 +867,21 @@ class KaramazovICAPServer:
 
     def _handle_respmod(self, msg: _ICAPMessage) -> bytes:
         filename, declared_mime = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
+        bodies, unread = _decode_content(msg.res_hdr, msg.body, self.max_body_bytes)
+        for body in bodies:
+            refusal = self._scan_body(msg, body, filename, declared_mime)
+            if refusal is not None:
+                return refusal
+        if unread:  # not known to be harmful, so the client keeps its other connections
+            LOGGER.warning("A download could not be scanned: %r (%s)", filename[:200], unread)
+            return self._refuse(msg, "res-hdr", msg.res_hdr, filename, "Karamazov.Unscannable",
+                                f"The download could not be scanned: {unread}", cut=False)
+        return self._pass(msg, "res-hdr", msg.res_hdr)
+
+    def _scan_body(self, msg: _ICAPMessage, body: bytes, filename: str, declared_mime: str) -> bytes | None:
+        """The answer that refuses this body, or None if nothing was found."""
         verdict = self.scanner.scan_bytes(
-            msg.body,
+            body,
             filename=filename,
             declared_mime=declared_mime,
         )
@@ -793,7 +889,7 @@ class KaramazovICAPServer:
             if self.quarantine is not None:
                 try:
                     self.quarantine.quarantine_bytes(
-                        msg.body,
+                        body,
                         filename=filename,
                         reason=verdict.signature,
                         stage=verdict.stage,
@@ -809,7 +905,7 @@ class KaramazovICAPServer:
         if cdr_reason is not None:
             return self._refuse(msg, "res-hdr", msg.res_hdr, filename, f"CDRLite.{cdr_reason}",
                                 f"Blocked by CDR-Lite policy ({cdr_reason})")
-        return self._pass(msg, "res-hdr", msg.res_hdr)
+        return None
 
     def _handle_client(self, conn: socket.socket) -> None:
         try:
