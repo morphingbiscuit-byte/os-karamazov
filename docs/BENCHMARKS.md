@@ -83,6 +83,31 @@ sum of three runs:
 | 50 connections/s for 34 s, UDP timeout lowered to 5 s | 3,230 of 5,100 | 0 |
 | 20 connections/s for 30 s, standard UDP timeout of 60 s | 794 of 1,800 | 0 |
 
+## Where to drop listed addresses
+
+Measured on 2026-12-22 on the same emulated router, with 60-byte UDP packets from one address at up to
+1,000,000 packets a second and 29,715 addresses in the set. The XDP program is a test program with one hash table and one
+prefix table; it is not part of Karamazov. The absolute rates belong to the emulator, only the ratios are of interest.
+
+| Place of the drop | Packets a second at full load, each run | Idle processor time at 15,000 packets a second |
+| --- | --- | --- |
+| nftables, prerouting before connection tracking (used since 1.5.2) | 138,000 and 166,000 | 80% |
+| nftables, ingress hook of the interface | 198,000 and 220,000 | 88% |
+| XDP, generic mode | 230,000 (one run) | 88% |
+| XDP in the network driver | 549,000 and 591,000 | 92% |
+| Address not listed, dropped by the ordinary firewall | 42,000 and 52,000 | 67% |
+| No packets | | 95% |
+
+Decision for 2.0.0: Karamazov keeps nftables and ships no XDP program.
+
+- XDP in the driver handled about 3.7 times as many packets from **listed** addresses. A flood from addresses that are on no
+  list gains nothing: with the XDP program loaded the router handled 54,000 of those packets a second, without it 52,000.
+- Generic mode, the only one without support in the network driver, was close to the ingress hook of nftables.
+- Loading XDP programs needs a further right for the enforcer and a second copy of every list in the kernel. That enlarges
+  what an attacker can reach, for a case in which the internet line is usually the limit first.
+- The ingress hook would check every packet a second time, and with a PPPoE line it has to be attached again after each
+  reconnection. It remains the next step if a measurement on a physical router shows a need.
+
 ## Sources
 
 1. Arp et al., *Dos and Don'ts of Machine Learning in Computer Security*, arXiv 2010.09470.
