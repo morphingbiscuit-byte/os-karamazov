@@ -527,6 +527,24 @@ class TestIncidents(unittest.TestCase):
         self.assertEqual([news(1, PC, 5.0), news(2, PC, 6.0), news(3, "10.9.0.7", 5.0), news(5, PC, 8.0), news(7, PC, 8.0)],
                          ["incident", "", "incident", "incident", ""])
 
+    def test_a_quiet_contact_does_not_hide_what_comes_next(self) -> None:
+        def news(n: int, dst: str, hours: float, *a: str) -> str:
+            return self.i.judge(finding(*a, src=f"10.9.0.{n}", dst=dst, ts=NOW + hours * 3600)).news
+
+        for n in range(3):
+            news(n, f"198.51.100.{n + 1}", n)
+        self.assertEqual(news(9, "198.51.100.77", 4), "")
+        self.assertEqual(news(9, "203.0.113.5", 5), "incident", "the first notice about this device must not be used up")
+
+    def test_an_outbreak_is_told_again_as_it_grows(self) -> None:
+        told = [n for n in range(1, 41) if self.i.judge(finding(src=f"10.9.0.{n}", ts=NOW + n)).news]
+        self.assertEqual(told, [1, 2, 3, 8, 16, 32])
+
+    def test_the_neighbours_of_a_confirmed_attacker_are_never_quiet(self) -> None:
+        self.assertEqual(self.i.judge(finding(dst="198.51.100.1")).news, "incident")
+        self.i.use_attacks([finding(dst="198.51.100.1")])
+        self.assertEqual(self.i.judge(finding(dst="198.51.100.2", ts=NOW + 2 * DAY)).news, "incident")
+
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
                   finding("threat_intel_domain", "", src=NAS, dst="203.0.113.9")):

@@ -4,13 +4,12 @@ and decides whether the evidence is good enough to block."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import ipaddress
 import itertools
 import time
 from typing import Any, Callable, Iterable
 
 from flow_rules import Capped
-from marks import Marks, finding_key, size_field, size_of
+from marks import Marks, _network, finding_key, size_field, size_of
 
 QUIET_SEC = 86400.0        # an incident closes after a day without anything new
 REPEAT_SEC = 7 * 86400.0   # the same finding again within this time only raises its count
@@ -20,6 +19,9 @@ SIZE_STEP = 1.5            # a repeat this much larger than what is stored is wr
 # was told for the same device or for this many others within REPEAT_SEC.
 # Large transfers only count for the same device, and only while they do not grow by SIZE_STEP.
 CONTACT_STORIES, PLACE_DEVICES = frozenset({"beacon", "lasting_contact", "steady_contact", "transfer"}), 3
+# A quiet contact uses up nothing: the device's next finding elsewhere is still news. When many devices follow, that is
+# told again at these numbers, because an outbreak looks like a new program at first.
+MANY_FOLLOW = frozenset({8, 16, 32, 64})
 CLOCK_SLACK = 3600.0       # events of different sources arrive slightly out of order
 
 # What a finding is based on. Rules and the model read the same connections, so they agree too easily to
@@ -75,11 +77,8 @@ def _place(f: Any) -> tuple[str, str, int] | None:
     ev = f.evidence
     if ev.get("behaviour") not in CONTACT_STORIES or ev.get("known_attack") is True or "resembles_ts" in ev:
         return None
-    try:
-        addr = ipaddress.ip_address(f.dst_ip)
-    except ValueError:
-        return None
-    return str(ev["behaviour"]), f"{addr.version}:{int(addr) >> (8 if addr.version == 4 else 64):x}", f.dst_port
+    near = _network(f.dst_ip)
+    return (str(ev["behaviour"]), near, f.dst_port) if near else None
 
 
 def _group(f: Any, outside: bool) -> str:
@@ -104,12 +103,13 @@ class Incidents:
         self.is_protected, self.known_destination = is_protected, known_destination
         self.open: Capped = Capped(1024)
         self.seen: Capped = Capped(8192)
-        self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: (last time, size)}
+        self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: (last time, size)}, size -1: not told
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
         self.marks = Marks()
         self.marked_rows: dict[tuple[str, ...], int] = {}  # marked findings that are still stored
         self.attacks: frozenset[tuple[str, ...]] = frozenset()  # confirmed by the administrator
         self.attackers: frozenset[str] = frozenset()            # their destinations
+        self.attacker_places: frozenset[str] = frozenset()      # and what lies next to them
         self.quiet: Capped = Capped(4096)       # findings kept quiet -> the same record as in seen
         self._run = f"{int(time.time()):x}"
         self._n = itertools.count(1)
@@ -157,10 +157,11 @@ class Incidents:
         behaviour = str(f.evidence.get("behaviour") or f.detector)
         news = "" if f.evidence.get("shared") is True else "incident" if not inc.behaviours else "escalation" if (
             (behaviour not in inc.behaviours or again) and group == f.src_ip and f.evidence.get("slow") is not True) else ""
-        if self._told_nearby(f, bool(news) and group == f.src_ip) and not again:
+        quiet = self._told_nearby(f, bool(news) and group == f.src_ip) and not again
+        if quiet:
             news = ""  # listed, but no notice of its own
         inc.last = max(inc.last, f.ts)
-        if len(inc.behaviours) < 64:
+        if not quiet and len(inc.behaviours) < 64:
             inc.behaviours.add(behaviour)
         hold = self._hold(f, target)
         told = max(f.ts, mark.ts + 1.0) if mark is not None and again else f.ts  # after the mark, also for a late event
@@ -173,17 +174,18 @@ class Incidents:
         place = _place(f)
         if place is None:
             return False
-        told = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < REPEAT_SEC}
-        size, mine, alone = size_of(f), told.get(f.src_ip), place[0] == "transfer"
-        if mine is not None and alone and size > SIZE_STEP * mine[1]:
-            mine = None
-        known = (mine is not None or not alone and len(told) >= PLACE_DEVICES) and f.dst_ip not in self.attackers
-        if mine is not None:
-            told[f.src_ip] = (max(f.ts, mine[0]), mine[1])
-        elif news and not known and (f.src_ip in told or len(told) < 64):
-            told[f.src_ip] = (f.ts, size)
-        if told:
-            self.places.put(place, told)
+        near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < REPEAT_SEC}
+        size, mine, alone = size_of(f), near.get(f.src_ip), place[0] == "transfer"
+        told_before = mine is not None and mine[1] >= 0 and not (alone and size > SIZE_STEP * mine[1])
+        followed = not alone and sum(x[1] >= 0 for x in near.values()) >= PLACE_DEVICES and not (
+            mine is None and len(near) + 1 in MANY_FOLLOW)
+        known = (told_before or followed) and place[1] not in self.attacker_places
+        if told_before or known:
+            near[f.src_ip] = (f.ts, -1.0) if mine is None else (max(f.ts, mine[0]), mine[1])
+        elif news and (mine is not None or len(near) < 64):
+            near[f.src_ip] = (f.ts, size)
+        if near:
+            self.places.put(place, near)
         return known
 
     @staticmethod
@@ -207,6 +209,7 @@ class Incidents:
     def use_attacks(self, findings: list[Any]) -> None:
         self.attacks = frozenset(finding_key(f) for f in findings)
         self.attackers = frozenset(f.dst_ip for f in findings if f.dst_ip)
+        self.attacker_places = frozenset(map(_network, self.attackers)) - {""}
 
     def stored(self, f: Any, row: int, silence: str = "") -> None:
         """Remember where a new finding was written, so repeats can update it."""
@@ -229,8 +232,8 @@ class Incidents:
                 if inc is None or inc.id != incident:
                     inc = self.open.put(group, Incident(incident, f.ts))
                 inc.last = max(inc.last, f.ts)
-                inc.behaviours.add(str(f.evidence.get("behaviour") or f.detector))
-                self._told_nearby(f, group == f.src_ip)
+                if not self._told_nearby(f, group == f.src_ip):
+                    inc.behaviours.add(str(f.evidence.get("behaviour") or f.detector))
 
     # Blocking -----------------------------------------------------------------------------------
 
