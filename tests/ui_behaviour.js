@@ -63,6 +63,7 @@ class FakeNode {
         }
         return n;
     }
+    replaceChild(n, old) { this.insertBefore(n, old); return this.removeChild(old); }
     replaceChildren(...nodes) {
         this.children.slice().forEach((c) => this.removeChild(c));
         this._text = "";
@@ -209,6 +210,8 @@ function buildThreats(env) {
     add(doc, page, "button", { id: "btn-threat-next" });
     add(doc, page, "span", { id: "threat-page-info", role: "status", "aria-live": "polite" });
     add(doc, page, "span", { id: "threat-new-note", class: "hidden" });
+    add(doc, page, "div", { id: "karamazov-status-banner" });
+    add(doc, page, "tbody", { id: "karamazov-silenced-tbody" });
     const tbody = add(doc, page, "tbody", { id: "karamazov-threats-tbody" });
     return { search, tbody };
 }
@@ -344,6 +347,38 @@ scenario("live findings go straight in only on the unfiltered first page", async
     assert.strictEqual(note.classList.contains("hidden"), true, "a new search clears the note");
     assert.strictEqual(env.doc.getElementById("btn-threat-next").disabled, false, "more pages available");
     assert.strictEqual(env.sources.length, 1, "the stream is not restarted by later searches");
+});
+
+scenario("a mark says until when it is quiet, and Undo in the list takes it back", async () => {
+    const env = makeEnv();
+    const dom = buildThreats(env);
+    const mark = { id: "00ff00ff00ff00ff", kind: "mark", behaviour: "beacon", device: "10.0.0.5", destination: "203.0.113.9", port: 443, until: 1750000000, largest: 0, summary: "s", devices: 1 };
+    const zone = { id: "11ff00ff00ff00ff", kind: "zone", behaviour: "rare_port", port: 0, zone: "GUEST", until: 1750000000, largest: 16.04, size_of: "level", hidden: 7, devices: 5 };
+    loadUi();
+    env.reply("/threats/query", { ok: true, items: [finding(9, { shown_again: "ended", marked_before: 1000 })], total: 1, max_id: 9 });
+    env.reply("/threats/silenced", { ok: true, items: [] });
+    await flush();
+    const list = env.doc.getElementById("karamazov-silenced-tbody");
+    assert.strictEqual(list.textContent, "Nothing is silenced.");
+    assert.ok(/mark has ended and this still happens/.test(dom.tbody.textContent), dom.tbody.textContent);
+
+    dom.tbody._all().find((n) => n.textContent === "False alarm").click();
+    env.posts[0].cb({ ok: true, silence: mark, learned: [zone] }, "success");
+    await flush();
+    const said = env.doc.getElementById("karamazov-status-banner").textContent;
+    assert.ok(said.indexOf("Quiet until 2025-06-15 15:06:40: beacon of 10.0.0.5 to 203.0.113.9 port 443.") !== -1, said);
+    assert.ok(said.indexOf("rare port in zone GUEST, device model only is quiet too") !== -1, said);
+
+    env.reply("/threats/silenced", { ok: true, items: [mark, zone] });
+    await flush();
+    assert.strictEqual(list.children.length, 2);
+    assert.ok(/strength 167Undo$/.test(list.children[1].textContent), list.children[1].textContent);
+    list.children[0]._all().find((n) => n.tagName === "BUTTON").click();
+    assert.deepStrictEqual([env.posts[1].url, env.posts[1].payload.id], ["/api/karamazov/threats/unsilence", mark.id]);
+    env.posts[1].cb({ ok: true }, "success");
+    await flush();
+    assert.strictEqual(env.pendingCount("/threats/silenced"), 1);
+    assert.strictEqual(env.pendingCount("/threats/query"), 1, "the findings are shown without the mark");
 });
 
 (async () => {

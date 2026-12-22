@@ -257,7 +257,8 @@ uci set karamazov.main.enabled=1 && uci commit karamazov
 service karamazov restart
 karamazov status          # services, counts, feeds, learning state (JSON)
 karamazov threats         # recent findings
-karamazov false-alarm 12  # silence this finding for this device and destination; add "no" to undo
+karamazov false-alarm 12  # silence this finding for this device and destination for a week; add "no" to undo
+karamazov silenced        # what is silenced, until when; karamazov unsilence <id> takes one back
 karamazov bans            # active bans; karamazov unban <address> lifts one
 ```
 
@@ -266,7 +267,7 @@ karamazov bans            # active bans; karamazov unban <address> lifts one
 <details>
 <summary><b>Notes for routers: memory, flash and reboots</b></summary>
 
-Findings, false alarm marks and feeds are kept in RAM (`/var`), so flash is not worn by constant writes and they are lost on a reboot. The findings database is capped at 16 MB by default. Bans are copied to flash every hour and when the service stops. Stopping the service removes its firewall table and DNS block list, so a stopped Karamazov never blocks.
+Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant writes and they are lost on a reboot. False alarm marks are kept on flash. The findings database is capped at 16 MB by default. Bans are copied to flash every hour and when the service stops. Stopping the service removes its firewall table and DNS block list, so a stopped Karamazov never blocks.
 
 </details>
 

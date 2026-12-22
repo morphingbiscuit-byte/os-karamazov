@@ -44,7 +44,7 @@ ONE_TRANSFER_MAX, TRANSFER_MEMORY, TRANSFER_MIN_DEVICES = 1e9, 7 * DAY, 50
 # to a block was told, others to that block are told only when they are more than twice as large. The level rises only
 # with a told upload, so it cannot be raised quietly step by step.
 UPLOAD_AGAIN, UPLOAD_MEMORY = 2.0, 90 * DAY
-# A reported destination stays reported this long after the last time, unless marked as a false alarm. Otherwise a
+# A reported destination stays reported this long after the last time, unless marked twice as a false alarm. Otherwise a
 # control server would count as ordinary after a day, and the next device it takes over would raise nothing.
 # A destination told for more devices than REPORTED_MAX may become ordinary: it is more likely a new service, and the
 # administrator has heard of it often enough.
@@ -153,7 +153,7 @@ class FlowRules:
         self.transfers: Capped = Capped(256)     # (device, day) -> its largest single upload to a new address
         self.told_uploads: Capped = Capped(512)  # address block -> [first told, last seen, size told, by which device and to where]
         self.reported: Capped = Capped(2048)     # destination of a beacon, upload or lasting contact -> [last told, devices]
-        self.cleared: frozenset[str] = frozenset()  # of these, the ones marked as false alarms
+        self.cleared: frozenset[str] = frozenset()  # of these, the ones the administrator released
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
         self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
@@ -193,7 +193,7 @@ class FlowRules:
         self.reported.put(key, [self.t, devices])
 
     def clear(self, addresses: Iterable[str]) -> None:
-        """The destinations of all findings now marked as false alarms: these may become ordinary."""
+        """Destinations that a false-alarm mark released (Marks.released): these may become ordinary."""
         self.cleared = frozenset(self._id(ip) for ip in addresses if ip)
 
     def _tick(self, ts: float) -> None:
@@ -377,7 +377,7 @@ class FlowRules:
                 n = _distinct(dev.admin, key, ts, LATERAL_WINDOW)
                 if n >= 4:
                     say("lateral_recon", "T1021", 80, "lateral_movement", summary=f"This device reached for remote "
-                        f"administration on {n} local addresses it had not used before", evidence={"new_targets": n}, about="")
+                        f"administration on {n} local addresses it had not used before", evidence={"new_targets": n}, about=str(port))
             return out
         if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
             out.append(self._flood(f))
@@ -407,7 +407,9 @@ class FlowRules:
                     f"address about every {mid:.0f} seconds", evidence={
                         "callbacks": len(recent), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3)})
         out += self._upload(dev, f, key[0])
-        if port and t - self.net_ports.get(port, t) < DAY:
+        port_since = self.net_ports.get(port, t)
+        # A port that came with a reported destination stays unusual there, or the report would end after a day.
+        if port and (t - port_since < DAY or (self._reported(key[0]) and self.network.get(key[0], t) - port_since < DAY)):
             open_for = dev.sessions.get(key) or deque(maxlen=32)
             dev.sessions.put(key, open_for)
             open_for.append((ts, f.get("age") or 0, up + down))

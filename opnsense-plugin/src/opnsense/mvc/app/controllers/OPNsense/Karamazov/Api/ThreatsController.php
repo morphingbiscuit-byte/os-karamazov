@@ -278,6 +278,40 @@ class ThreatsController extends ApiControllerBase
     }
 
     /**
+     * What false-alarm marks keep quiet right now, and until when.
+     *
+     * @return array<string, mixed>
+     */
+    public function silencedAction()
+    {
+        $backend = new Backend();
+        $raw = $backend->configdpRun('karamazov threats silenced');
+        return $this->decodeJsonOrError($raw, gettext('Failed to list what is silenced.'));
+    }
+
+    /**
+     * Take back one entry of that list.
+     *
+     * @return array<string, mixed>
+     */
+    public function unsilenceAction()
+    {
+        if (!$this->request->isPost()) {
+            return ['ok' => false, 'result' => 'failed', 'error' => gettext('POST request required')];
+        }
+        $this->throwReadOnly();
+
+        $idStr = $this->requireScalarString($this->request->getPost('id'));
+        if ($idStr === null || !preg_match('/^[0-9a-f]{16}$/D', $idStr)) {
+            return ['ok' => false, 'result' => 'failed', 'error' => gettext('A valid id is required.')];
+        }
+
+        $backend = new Backend();
+        $raw = $backend->configdpRun('karamazov threats unsilence', [$idStr]);
+        return $this->decodeJsonOrError($raw, gettext('Failed to take back the silence.'));
+    }
+
+    /**
      * List sanitized metadata for quarantined payloads (raw payload downloads are never exposed).
      *
      * @return array<string, mixed>

@@ -23,7 +23,8 @@ import query_db  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB, _atomic_write_text, protected_addresses  # noqa: E402
 from flow_rules import DAY, FlowRules  # noqa: E402
-from incidents import Incidents, excuses
+from incidents import Incidents  # noqa: E402
+from marks import Marks, finding_key  # noqa: E402
 from responder import GraduatedResponder  # noqa: E402
 from zones import ZoneMap  # noqa: E402
 
@@ -162,6 +163,17 @@ class TestFlowRules(unittest.TestCase):
     def test_long_contact_on_a_port_nobody_uses(self) -> None:
         seen = [flow(self.t + i * 1800, dst=BAD, port=3333, up=90_000, down=90_000, age=1750) for i in range(1, 6)]
         self.assertIn("lasting_contact", self.see(*seen))
+
+    def test_a_reported_long_contact_is_still_told_when_a_false_alarm_mark_ends(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            self.r = rules(state_path=Path(tmp) / "state.json")
+            self.t = learned(self.r)
+            for i in range(1, 9 * 48):
+                seen = self.see(flow(self.t + i * 1800, dst=BAD, port=3333, up=90_000, down=90_000, age=1750))
+                if i == 200:
+                    self.r.save(_atomic_write_text)
+                    self.r = rules(state_path=self.r.state_path)
+            self.assertIn("lasting_contact", seen)
 
     def test_dns_volume_needs_many_different_names(self) -> None:
         def ask(i, name):
@@ -305,17 +317,19 @@ class TestIncidents(unittest.TestCase):
         v = again.judge(finding(ts=NOW + 6))
         self.assertEqual((v.row, v.count, v.hold, v.write), (7, 4, "", True))
 
-    def test_evidence_survives_a_restart_but_not_from_older_versions_or_false_alarms(self) -> None:
-        def after(incident: str, excused: bool = False) -> str:
+    def test_evidence_survives_a_restart_but_not_from_older_versions(self) -> None:
+        def after(incident: str, marked: bool = False) -> str:
             i = Incidents()
-            if excused:
-                i.excused = excuses([(finding(), 7)])
+            if marked:
+                marks = Marks()
+                marks.add(finding(), NOW)
+                i.use_marks(marks, {finding_key(finding()): 7})
             i.restore([(finding(), 7, 3, incident, False, False, BAD)])
             return i.judge(finding("threat_intel_domain", "", ts=NOW + 60)).hold
 
         self.assertEqual(after("x"), "")
         self.assertTrue(after(""))
-        self.assertTrue(after("x", excused=True))
+        self.assertEqual(after("x", marked=True), "")  # quiet, but still evidence
 
     def test_two_judgements_of_the_same_name_count_once(self) -> None:
         self.i.judge(finding("nrd_nod", ""))
@@ -453,7 +467,7 @@ class TestEngine(unittest.TestCase):
         self.assertNotEqual(judge(finding("exfil_asymmetry", "upload")).news, "repeat")
         false_alarms.mark(self.engine.db.db_path, row, False)
         self.engine.read_marks()
-        self.assertEqual(self.engine.incidents.excused, {})
+        self.assertEqual(self.engine.incidents.marks.marks, {})
 
     def test_a_false_alarm_mark_does_not_cover_a_much_wider_spread(self) -> None:
         def spread(n: int, after: float = 0.0) -> Finding:
@@ -484,8 +498,8 @@ class TestEngine(unittest.TestCase):
         false_alarms.mark(self.engine.db.db_path, wider, True)
         self.engine.read_marks()
         self.assertEqual(judge(spread(18, 800)).hold, "marked as a false alarm")
-        self.assertEqual(judge(spread(4, 9 * DAY)).hold, "marked as a false alarm")
-        self.assertNotEqual(judge(spread(19, 20 * DAY)).hold, "marked as a false alarm")
+        self.assertEqual(judge(spread(4, 6 * DAY)).hold, "marked as a false alarm")
+        self.assertNotEqual(judge(spread(19, 6.1 * DAY)).hold, "marked as a false alarm")
 
     def test_marks_and_reports_survive_a_restart(self) -> None:
         f = finding("lateral_recon", "lateral_movement", new_targets=4, about="")

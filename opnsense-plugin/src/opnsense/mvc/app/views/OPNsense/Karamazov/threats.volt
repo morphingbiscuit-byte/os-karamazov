@@ -95,6 +95,33 @@
         <div class="content-box-main">
             <div class="karamazov-head">
                 <div>
+                    <h3>{{ lang._('Silenced') }}</h3>
+                    <p class="text-muted">{{ lang._('What your false alarm marks keep quiet, until when, and up to which size. Everything here still counts as evidence for blocking, except a mark on a threat list, virus or Suricata finding.') }}</p>
+                </div>
+            </div>
+            <div class="table-responsive">
+                <table class="table table-condensed" id="karamazov-silenced-table">
+                    <thead>
+                        <tr>
+                            <th>{{ lang._('What is quiet') }}</th>
+                            <th>{{ lang._('Until (UTC)') }}</th>
+                            <th>{{ lang._('Largest size covered') }}</th>
+                            <th>{{ lang._('Times hidden on other devices') }}</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody id="karamazov-silenced-tbody">
+                        <tr><td colspan="5" class="text-muted">{{ lang._('Nothing is silenced.') }}</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="content-box __mb">
+        <div class="content-box-main">
+            <div class="karamazov-head">
+                <div>
                     <h3>{{ lang._('Block or unblock an address') }}</h3>
                     <p class="text-muted">{{ lang._('Adds the address to the karamazov_ban firewall table for the chosen time. Your protected networks (management, gateways, your hypervisor host) are refused automatically, so you cannot lock yourself out.') }}</p>
                 </div>

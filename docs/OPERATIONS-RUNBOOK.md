@@ -21,7 +21,7 @@ The global mode caps every zone. In **Monitor**, nothing is blocked anywhere; th
 1. Add your zones (Inspection), switch off modules you do not need (Dashboard), and enable Karamazov with the global mode on **Monitor**.
 2. Under Policy & Rollback, choose **Update now** to download the feeds.
 3. Open the **Setup check** on the Dashboard and work through anything marked Problem or Check.
-4. Read the "start-up" incident once after the first day: a device that was infected before Karamazov started shows up there and nowhere else. Then review **Threats** daily, per zone, and mark wrong findings with **False alarm**. A mark silences that check for that device and destination only, and for a scan or a spread up to twice the marked number of addresses. A mark has no end date. Mark a finding only when you know its cause.
+4. Read the "start-up" incident once after the first day: a device that was infected before Karamazov started shows up there and nowhere else. Then review **Threats** daily, per zone, and mark wrong findings with **False alarm**. A mark silences that check for that device and destination only, and for a scan or a spread up to twice the marked number of addresses. The first mark lasts 7 days; if the finding is shown again and you mark it again, 30 days, then 90. **Silenced** lists every mark with its end date and Undo. Mark a finding only when you know its cause.
 5. Allow legitimate scanners, backup jobs and known CDNs with an `allow` DPI rule (Active DPI) or add them to Protected networks.
 6. Check that `self_test.py --json` reports `ml_models.ok = true`.
 

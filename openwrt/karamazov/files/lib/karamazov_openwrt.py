@@ -20,6 +20,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import socket
 import subprocess
@@ -556,7 +557,17 @@ def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
 
 
 def cmd_false_alarm(finding_id: int, value: bool) -> dict[str, Any]:
-    return _import("false_alarms").mark(DB_PATH, finding_id, value)
+    return _import("false_alarms").mark(DB_PATH, finding_id, value, model_dir=MODEL_DIR)
+
+
+def cmd_silenced() -> dict[str, Any]:
+    return _import("false_alarms").silenced(DB_PATH, model_dir=MODEL_DIR)
+
+
+def cmd_unsilence(silence_id: str) -> dict[str, Any]:
+    if not re.fullmatch(r"[0-9a-f]{16}", silence_id):
+        return {"ok": False, "error": "Invalid id"}
+    return _import("false_alarms").unsilence(DB_PATH, silence_id, model_dir=MODEL_DIR)
 
 
 def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run) -> dict[str, Any]:
@@ -598,6 +609,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_fa = sub.add_parser("false-alarm", help="mark a finding as a false alarm, or take the mark back")
     p_fa.add_argument("id", type=int)
     p_fa.add_argument("set", nargs="?", choices=("yes", "no"), default="yes")
+    sub.add_parser("silenced", help="what false-alarm marks keep quiet, and until when, as JSON")
+    p_si = sub.add_parser("unsilence", help="take back one entry of that list")
+    p_si.add_argument("id")
     sub.add_parser("update-feeds", help="download feeds now and refresh the firewall and DNS lists")
     sub.add_parser("learn", help="one self-learning attempt (normally run daily by cron)")
     args = parser.parse_args(argv)
@@ -614,6 +628,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = enforcer_call({"action": "unban", "ip": args.target})
     elif args.cmd == "false-alarm":
         res = cmd_false_alarm(args.id, args.set == "yes")
+    elif args.cmd == "silenced":
+        res = cmd_silenced()
+    elif args.cmd == "unsilence":
+        res = cmd_unsilence(args.id)
     elif args.cmd == "update-feeds":
         res = cmd_update_feeds()
     else:

@@ -3,13 +3,13 @@
 		"description": "Grant access to Karamazov",
 		"read": {
 			"ubus": {
-				"luci.karamazov": [ "status", "threats", "bans" ]
+				"luci.karamazov": [ "status", "threats", "bans", "silenced" ]
 			},
 			"uci": [ "karamazov" ]
 		},
 		"write": {
 			"ubus": {
-				"luci.karamazov": [ "unban", "false_alarm", "update_feeds" ]
+				"luci.karamazov": [ "unban", "false_alarm", "unsilence", "update_feeds" ]
 			},
 			"uci": [ "karamazov" ]
 		}

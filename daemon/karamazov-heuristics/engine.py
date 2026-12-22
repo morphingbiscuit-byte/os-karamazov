@@ -26,7 +26,8 @@ from detectors import (
     sanitize_telemetry_text,
 )
 from flow_rules import STATE_FILE as FLOW_RULES_FILE
-from incidents import REPEAT_SEC, Incidents, excuses
+from incidents import REPEAT_SEC, Incidents
+from marks import MARKS_FILE, Marks, change, finding_key
 from responder import GraduatedResponder
 from sources import normalize_dpid_event
 from intel import DomainIntel
@@ -48,7 +49,8 @@ DEFAULT_MAX_DB_BYTES = 250 * 1024 * 1024
 RESERVOIR_SAVE_INTERVAL_SEC = 600.0
 FIRST_RULES_SAVE_SEC = 600.0
 RULES_SAVE_INTERVAL_SEC = 6 * 3600.0  # flash wear on routers
-MARKS_READ_INTERVAL_SEC = 60.0
+MARKS_READ_INTERVAL_SEC = 10.0  # one look at the time stamp of a file
+SILENCED = "silenced"           # action of a finding that only the "Silenced" list shows
 MAX_EVE_LINE_BYTES = 65536
 MAX_UNIX_CLIENTS = 16
 IDLE_WAIT_SEC = 1.0  # longest sleep while every source is a socket that wakes the engine itself
@@ -579,9 +581,18 @@ class TelemetryDB:
             return int(cur.lastrowid or 0)
 
     def update_repeat(self, row_id: int, count: int, last_ts: float, action: str = "",
-                      enforced: bool | None = None) -> bool:
-        """Record that a stored finding was seen again; False when it was deleted meanwhile."""
+                      enforced: bool | None = None, larger: Finding | None = None, field: str = "") -> bool:
+        """Record that a stored finding was seen again; False when it was deleted meanwhile.
+
+        larger: the finding as it is now, when the number in field grew."""
         with self._lock:
+            if larger is not None and (row := self._conn.execute(
+                    "SELECT evidence_json FROM findings WHERE id = ?;", (int(row_id),)).fetchone()):
+                evidence = json.loads(row[0])
+                evidence[field] = larger.evidence[field]
+                self._conn.execute(
+                    "UPDATE findings SET summary = ?, score = MAX(score, ?), evidence_json = ? WHERE id = ?;",
+                    (larger.summary, larger.score, json.dumps(evidence, separators=(",", ":")), int(row_id)))
             cur = self._conn.execute("UPDATE findings SET repeats = MAX(repeats, ?), last_ts = MAX(last_ts, ?) WHERE id = ?;",
                                (int(count), float(last_ts), int(row_id)))
             if action:
@@ -590,11 +601,11 @@ class TelemetryDB:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def _findings(self, where: str, params: tuple[Any, ...], limit: int) -> list[tuple[Finding, int, int, str, str]]:
+    def _findings(self, where: str, params: tuple[Any, ...], limit: int) -> list[tuple[Finding, int, int, str, str, float]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT detector, mitre_id, score, src_ip, dst_ip, dst_port, proto, vlan_zone, sni, ja4, summary, "
-                "MAX(ts, last_ts), evidence_json, id, repeats, incident, action FROM findings "
+                "MAX(ts, last_ts), evidence_json, id, repeats, incident, action, ts FROM findings "
                 f"WHERE {where} ORDER BY id DESC LIMIT ?;", (*params, limit)).fetchall()
         out = []
         for r in reversed(rows):
@@ -602,14 +613,14 @@ class TelemetryDB:
                 evidence = json.loads(r[12])
             except ValueError:
                 evidence = {}
-            out.append((Finding(*r[:12], evidence=evidence), int(r[13]), int(r[14]), str(r[15]), str(r[16])))
+            out.append((Finding(*r[:12], evidence=evidence), int(r[13]), int(r[14]), str(r[15]), str(r[16]), float(r[17])))
         return out
 
-    def recent_findings(self, since_ts: float, limit: int = 8192) -> list[tuple[Finding, int, int, str, str]]:
-        """(finding, row id, count, incident, action), oldest first."""
+    def recent_findings(self, since_ts: float, limit: int = 8192) -> list[tuple[Finding, int, int, str, str, float]]:
+        """(finding as last seen, row id, count, incident, action, first seen), oldest first."""
         return self._findings("MAX(ts, last_ts) >= ?", (float(since_ts),), limit)
 
-    def marked_false(self, limit: int = 4096) -> list[tuple[Finding, int, int, str, str]]:
+    def marked_false(self, limit: int = 4096) -> list[tuple[Finding, int, int, str, str, float]]:
         """Findings the administrator marked as false alarms."""
         return self._findings("false_alarm = 1", (), limit)
 
@@ -780,6 +791,7 @@ class HeuristicEngine:
         clock: Callable[[], float] = time.monotonic,
         reservoir_save_interval: float = RESERVOIR_SAVE_INTERVAL_SEC,
         is_protected: Callable[[str], bool] = lambda _ip: False,
+        marks_path: Path | None = None,
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
@@ -799,26 +811,61 @@ class HeuristicEngine:
         self._next_reservoir_save = clock() + self.reservoir_save_interval
         self._next_rules_save = clock() + FIRST_RULES_SAVE_SEC
         self._next_marks_read = 0.0
+        self.marks_path = marks_path or (db.db_path.with_name(MARKS_FILE) if isinstance(db, TelemetryDB) else None)
+        self._marks_stamp: tuple[int, ...] | None = None
+        self._released_at = 0.0
         self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination)
+        self._take_over_marks()
+        self.read_marks()
         if db is not None:
-            self.read_marks()
             self.incidents.restore(
                 (f, row, count, incident, action.startswith(("kill_ban", "monitor_would_ban")), self._outside(f),
-                 self.responder.ban_target(f))
-                for f, row, count, incident, action in db.recent_findings(time.time() - REPEAT_SEC))
+                 self.responder.ban_target(f), told)
+                for f, row, count, incident, action, told in db.recent_findings(time.time() - REPEAT_SEC) if action != SILENCED)
 
     def _outside(self, finding: Finding) -> bool:
         return bool(finding.src_ip) and not self.detectors.is_inside(finding.src_ip)
 
+    def _take_over_marks(self) -> None:
+        """Marks of 1.5 and older were kept in the findings database only. They last a week from now."""
+        if self.db is None or self.marks_path is None or self.marks_path.exists():
+            return
+        try:
+            old = [f for f, *_ in self.db.marked_false()]
+            if old:
+                change(self.marks_path, lambda marks: [marks.add(f, time.time()) for f in old])
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            LOGGER.warning("Could not take over the false-alarm marks of the older version: %s", exc)
+
     def read_marks(self) -> None:
-        """Findings marked as false alarms: the same rule, device and destination stays quiet until unmarked."""
-        if self.db is not None:
+        """Take in the false-alarm marks when the administrator changed them."""
+        if self.marks_path is None:
+            return
+        try:
+            st = self.marks_path.stat()
+            stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = (0,)
+        if stamp != self._marks_stamp:
+            before = self.incidents.marks.marks
             try:
-                marked = self.db.marked_false()
-                self.incidents.excused = excuses((f, row) for f, row, *_ in marked)
-                self.detectors.flow_rules.clear(f.dst_ip for f, *_ in marked)
+                marks = Marks.load(self.marks_path)
+                rows = {finding_key(f): row for f, row, *_ in self.db.marked_false()} if self.db is not None else {}
+            except (OSError, ValueError) as exc:
+                LOGGER.warning("Could not read the false-alarm marks: %s", exc)
+                marks, rows = Marks(), {}
             except sqlite3.Error as exc:
-                self._db_failed("read the false-alarm marks", exc)
+                self._db_failed("read the marked findings", exc)
+                rows = {}
+            self._marks_stamp, self._released_at = stamp, 0.0
+            self.incidents.use_marks(marks, rows)
+            for mark in marks.marks.values():
+                if mark != before.get(mark.key):
+                    LOGGER.info("False-alarm mark: %s %s of %s is quiet until %s", mark.rule, mark.behaviour, mark.device,
+                                time.strftime("%Y-%m-%d %H:%M", time.localtime(mark.ends)))
+        if self._clock() >= self._released_at:  # marks also end without a change of the file
+            self._released_at = self._clock() + 600.0
+            self.detectors.flow_rules.clear(self.incidents.marks.released(time.time()))
 
     def save_flow_rules(self) -> None:
         """Persist which destinations are usual here."""
@@ -871,13 +918,16 @@ class HeuristicEngine:
             would = attempted or action.startswith("monitor_would_ban")
             try:
                 if repeat and verdict.row and self.db.update_repeat(
-                        verdict.row, verdict.count, finding.ts, action if would else "", enforced):
+                        verdict.row, verdict.count, finding.ts, action if would else "", enforced,
+                        finding if verdict.larger else None, verdict.larger):
                     continue
+                if verdict.silence:
+                    finding.evidence["silenced_by"], action, enforced = verdict.silence, SILENCED, None
                 row = self.db.insert_finding(finding, action=action, enforced=enforced, incident=verdict.incident)
             except sqlite3.Error as exc:  # the decision above stands; the next findings still get theirs
                 self._db_failed("store a finding", exc)
                 continue
-            self.incidents.stored(finding, row)
+            self.incidents.stored(finding, row, verdict.silence)
             self._inserts_since_prune += 1
             if self._inserts_since_prune >= self.prune_interval:
                 self._inserts_since_prune = 0
@@ -1163,8 +1213,10 @@ def main(argv: list[str] | None = None) -> int:
     responder = build_responder_from_config(cfg)
     db = open_findings_db(Path(str(cfg.get("db_path", DEFAULT_DB_PATH))))
     reader = build_reader(cfg)
+    ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
     engine = HeuristicEngine(
         detectors=build_detectors_from_config(cfg),
+        marks_path=Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent / MARKS_FILE,
         responder=responder,
         db=db,
         reader=reader,
