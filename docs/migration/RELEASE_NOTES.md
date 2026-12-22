@@ -8,11 +8,15 @@ Upgrade is recommended for everyone, above all on OpenWrt.
 
 - **Fixed: app detection on OpenWrt 23.05 and 24.10 recognised nothing.** With the nDPI version of these releases every protocol
   stayed switched off, so rules for applications had no effect. This was the case in every earlier version.
-- A second audit found ten issues; nine are fixed and one is reduced. Severities and known limits are in
+- A second audit found twelve issues; nine are fixed and three are reduced. Severities and known limits are in
   [`docs/SECURITY-AUDIT-1.5.2.md`](../SECURITY-AUDIT-1.5.2.md).
 - Fixed: a full disk or a damaged findings database stopped the behaviour engine. It now goes on without storing, or with a
   new database.
 - Fixed: an address that appeared on a list was blocked for new connections only. Open connections are now cut too.
+- Fixed: a server that the behaviour rules had reported counted as ordinary after a day, so the next infected device was not
+  reported for it. A reported server now stays reported for 30 days, unless you mark the finding as a false alarm.
+- Fixed: a false-alarm mark on a small spread or scan also silenced a much larger one from the same device. It now covers
+  at most twice the marked number of addresses or ports.
 - Fixed: an alert flood could push the evidence of a real incident out of the database.
 - OpenWrt: each service runs with only the rights it needs, and the reader of connection and DNS log lines no longer runs as
   root. `karamazov-dpid` filters its own system calls on Linux.

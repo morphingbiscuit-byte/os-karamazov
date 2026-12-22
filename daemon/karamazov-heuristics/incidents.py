@@ -13,6 +13,7 @@ from flow_rules import Capped
 QUIET_SEC = 86400.0        # an incident closes after a day without anything new
 REPEAT_SEC = 7 * 86400.0   # the same finding again within this time only raises its count
 REPEAT_WRITE_SEC = 300.0   # how often a raised count is written, to spare flash storage
+MARK_GROWTH = 2            # a false-alarm mark covers up to this many times the addresses or ports of the marked finding
 CLOCK_SLACK = 3600.0       # events of different sources arrive slightly out of order
 
 # What a finding is based on. Rules and the model read the same connections, so they agree too easily to
@@ -61,6 +62,22 @@ def finding_key(f: Any) -> tuple[str, ...]:
             str(ev["about"] if "about" in ev else f"{f.dst_ip}|{f.dst_port}|{f.sni}"))
 
 
+def reach(f: Any) -> int:
+    """How many addresses or ports a scan or a spread has reached, 0 for findings without such a number."""
+    return next((n for k in ("new_targets", "unique_hosts", "unique_dst_ports")
+                 if type(n := f.evidence.get(k)) is int and n > 0), 0)
+
+
+def excuses(marked: Iterable[tuple[Any, int]]) -> dict[tuple[str, ...], tuple[int, int]]:
+    """(finding, row) marked as false alarms -> what stays quiet, with its row and reach. The widest one counts."""
+    out: dict[tuple[str, ...], tuple[int, int]] = {}
+    for f, row in marked:
+        key = finding_key(f)
+        if key not in out or reach(f) >= out[key][1]:
+            out[key] = row, reach(f)
+    return out
+
+
 def _group(f: Any, outside: bool) -> str:
     """Day-one findings, changes that hit the whole network and probes from the internet are each one story."""
     ev = f.evidence
@@ -81,7 +98,7 @@ class Incidents:
         self.open: Capped = Capped(1024)
         self.seen: Capped = Capped(8192)
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
-        self.excused: dict[tuple[str, ...], int] = {}  # findings the administrator marked as false alarms
+        self.excused: dict[tuple[str, ...], tuple[int, int]] = {}  # marked as false alarms -> (row, reach)
         self._run = f"{int(time.time()):x}"
         self._n = itertools.count(1)
 
@@ -89,10 +106,15 @@ class Incidents:
         """target: the address a block would hit. outside: the finding is about an address on the internet."""
         target = f.dst_ip if target is None else target
         key = finding_key(f)
-        if key in self.excused:
-            old = self.seen.get(key) or self.seen.put(key, _Seen(f.ts, self.excused[key], 1, 0.0))
-            old.row = self.excused[key]
+        row, reached = self.excused.get(key, (0, 0))
+        old = self.seen.get(key)
+        grown = key in self.excused and reach(f) > MARK_GROWTH * reached > 0
+        if key in self.excused and not grown:
+            if old is None or not old.row:
+                old = self.seen.put(key, _Seen(f.ts, row, 1, 0.0))
             return self._again(old, f, "marked as a false alarm")
+        if grown and old is not None and old.row == row:
+            del self.seen[key]  # tell it once more, as a finding of its own
         self._note(target, SOURCES.get(f.detector, "other"), f)
         old = self.seen.get(key)
         if old is not None and -CLOCK_SLACK <= f.ts - old.last < REPEAT_SEC:
@@ -108,7 +130,7 @@ class Incidents:
         self.open.put(group, inc)
         behaviour = str(f.evidence.get("behaviour") or f.detector)
         news = "incident" if not inc.behaviours else "escalation" if (
-            behaviour not in inc.behaviours and group == f.src_ip and f.evidence.get("slow") is not True) else ""
+            (behaviour not in inc.behaviours or grown) and group == f.src_ip and f.evidence.get("slow") is not True) else ""
         inc.last = max(inc.last, f.ts)
         if len(inc.behaviours) < 64:
             inc.behaviours.add(behaviour)
