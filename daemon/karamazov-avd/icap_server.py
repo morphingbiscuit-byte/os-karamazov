@@ -83,6 +83,7 @@ _CDR_LITE_REASONS = frozenset({
 
 _CDR_LITE_ACTIVE_TYPES = frozenset({"pe", "elf", "lnk", "hta", "onenote", "iso"})
 
+_LONG_CHAR_REF_RE = re.compile(r"&#([0-9]{8,})")
 _JNDI_LOWER_UPPER_RE = re.compile(r"\$\{(?:lower|upper):([^{}]{1,16})\}", re.IGNORECASE)
 _JNDI_DEFAULT_RE = re.compile(r"\$\{[^{}]{0,24}:-([^{}]{0,16})\}")
 
@@ -374,6 +375,11 @@ def _collapse_path_obfuscation(text: str) -> str:
     return cur
 
 
+def _shorten_char_ref(match: re.Match[str]) -> str:
+    digits = match.group(1).lstrip("0") or "0"
+    return f"&#{digits}" if len(digits) <= 7 else "\ufffd"
+
+
 def detect_reqmod_exploit(http_req_hdr: bytes, http_req_body: bytes = b"") -> str | None:
     """Inspect bounded HTTP request headers and body for zero-day exploit signatures."""
     hdr_slice = (http_req_hdr or b"")[:MAX_HTTP_HEADER_BYTES]
@@ -385,7 +391,9 @@ def detect_reqmod_exploit(http_req_hdr: bytes, http_req_body: bytes = b"") -> st
     decoded = raw_blob.decode("utf-8", errors="replace")
     unquoted_once = urllib.parse.unquote_plus(decoded)
     unquoted_twice = urllib.parse.unquote(unquoted_once)
-    html_decoded = html.unescape(unquoted_twice)
+    # html.unescape() raises ValueError on a reference with thousands of digits, and Squid lets a request
+    # through when its scan fails. No character has a number above seven digits.
+    html_decoded = html.unescape(_LONG_CHAR_REF_RE.sub(_shorten_char_ref, unquoted_twice))
     jndi_collapsed = _collapse_jndi_obfuscation(html_decoded)
     path_collapsed = _collapse_path_obfuscation(html_decoded)
 
