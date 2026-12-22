@@ -2,6 +2,49 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.0.0
+
+This version brings together the work since 1.5.0. The sections for 1.5.1 and 1.5.2 below hold the details of those steps.
+No setting has to be changed for the upgrade.
+
+New since 1.5.2:
+
+- **Less delay on a busy router.** On OpenWrt the router now forwards packets before Karamazov analyses them. On an
+  emulated router with a full processor, 0.7% of the round trips of a simulated game took longer than 16 ms (45.8%
+  before), and no game packet was lost (2.8% before).
+- **Fewer missed connections.** Karamazov reads finished connections straight from the kernel. At light load no
+  event was lost any more (794 of 1,800 before). With the processor full, 82% of the connections were analysed (41% before).
+- **Memory-safe packet reader.** The part of `karamazov-dpid` that reads network packets is written in Rust in the packages
+  for x86-64, ARM and OPNsense. MIPS packages keep the C version. nDPI and libpcap are still C code.
+- **New contacts are followed for up to seven days.** New rules report slow regular contact, contact that moves between
+  addresses, connections back to an address that has just connected in, and uploads split into small parts. Of 10,000
+  simulated attacks 79.7% were reported (57.4% before). These rules only report.
+- **The file scanner looks inside archives** (zip, tar, gzip, bzip2, xz) with fixed limits, and recognises more ways to
+  disguise a script. Scanning a mixed set of ordinary files takes about twice the processor time.
+- Fixed: the file scanner could block an ordinary Office file with macros, because three letters of a script command
+  occurred by chance in its compressed data.
+- Fixed: a server name in a later HTTP request of the same connection, with a final dot or with a port was not compared with the
+  rules, and floods and uploads on port 53 were not judged.
+
+Since 1.5.0, in short:
+
+- Two security audits with 22 findings; 19 are fixed and three are reduced ([1.5.1](../SECURITY-AUDIT-1.5.1.md),
+  [1.5.2](../SECURITY-AUDIT-1.5.2.md)).
+- App detection works on OpenWrt 23.05 and 24.10, where it recognised nothing before 1.5.2.
+- Monitor mode covers the file scanner and the web proxy filter (1.5.1).
+- Each OpenWrt service has only the rights it needs, and listed addresses are dropped before connection tracking (1.5.2).
+- About 14% fewer false notices in 13 simulated months of a company network than 1.5.1 (1.5.2).
+
+Known limits:
+
+- All detection figures come from simulated traffic and compare versions. They do not predict a rate on a real network, and
+  most notices in the long simulations are false alarms.
+- Still missed: connections inside a service that the network already uses, one connection a day, and much quiet botnet
+  behaviour (25% reported in the simulation).
+- With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection.
+- An XDP packet filter was measured and not added; the reasons are in [`docs/BENCHMARKS.md`](../BENCHMARKS.md).
+- Not tested on a physical router or an OPNsense appliance.
+
 ## New in 1.5.2
 
 Upgrade is recommended for everyone, above all on OpenWrt.
