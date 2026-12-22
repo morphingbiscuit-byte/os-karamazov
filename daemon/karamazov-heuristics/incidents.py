@@ -82,6 +82,8 @@ class Incidents:
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
         self.marks = Marks()
         self.marked_rows: dict[tuple[str, ...], int] = {}  # marked findings that are still stored
+        self.attacks: frozenset[tuple[str, ...]] = frozenset()  # confirmed by the administrator
+        self.attackers: frozenset[str] = frozenset()            # their destinations
         self.quiet: Capped = Capped(4096)       # findings kept quiet -> the same record as in seen
         self._run = f"{int(time.time()):x}"
         self._n = itertools.count(1)
@@ -90,7 +92,9 @@ class Incidents:
         """target: the address a block would hit. outside: the finding is about an address on the internet."""
         target = f.dst_ip if target is None else target
         key = finding_key(f)
-        source, silence = SOURCES.get(f.detector, "other"), self.marks.covering(f)
+        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f)
+        if silence is not None and silence.kind != "mark" and f.dst_ip in self.attackers:
+            silence = None  # what others taught about this destination is wrong
         if silence is None or source not in CONFIRMING:  # quiet, but still evidence for something else
             self._note(target, source, f)
         if silence is not None:
@@ -151,6 +155,10 @@ class Incidents:
         """rows: where the marked findings are stored, for those that still are."""
         self.marks, self.marked_rows = marks, rows
         self.quiet.clear()
+
+    def use_attacks(self, findings: list[Any]) -> None:
+        self.attacks = frozenset(finding_key(f) for f in findings)
+        self.attackers = frozenset(f.dst_ip for f in findings if f.dst_ip)
 
     def stored(self, f: Any, row: int, silence: str = "") -> None:
         """Remember where a new finding was written, so repeats can update it."""

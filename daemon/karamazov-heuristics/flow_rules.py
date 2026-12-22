@@ -19,7 +19,10 @@ import math
 from pathlib import Path
 import secrets
 import statistics
+import time
 from typing import Any, Callable, Iterable
+
+from attack_memory import FACTOR, AttackMemory, shape
 
 LOGGER = logging.getLogger("karamazov-heuristics.flow_rules")
 
@@ -159,12 +162,14 @@ class FlowRules:
         self.failed_ports = max(4, round(port_threshold * 8 / 15))
         self.failed_hosts = host_threshold
         self.exfil_ratio, self.exfil_bytes = exfil_ratio, exfil_bytes
+        self.memory = AttackMemory()
         self._reset(max_devices)
         if state_path is not None and state_path.is_file():
             try:
                 self._load(state_path)
             except Exception as exc:  # noqa: BLE001 - any damage means relearn, never a dead daemon
                 LOGGER.warning("Learned destinations unusable (%s: %s); learning starts over", type(exc).__name__, exc)
+                self.memory = AttackMemory()
                 self._reset(max_devices)
 
     def _reset(self, max_devices: int) -> None:
@@ -184,6 +189,7 @@ class FlowRules:
         self.told_uploads: Capped = Capped(512)  # address block -> [first told, last seen, size told, by which device and to where]
         self.reported: Capped = Capped(2048)     # destination of a beacon, upload or lasting contact -> [last told, devices]
         self.cleared: frozenset[str] = frozenset()  # of these, the ones the administrator released
+        self.attackers: frozenset[str] = frozenset()  # destinations of confirmed attacks
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
         self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
@@ -246,6 +252,8 @@ class FlowRules:
         return seen is not None and self.t - seen >= DAY and not self._reported(key)
 
     def _reported(self, key: str) -> bool:
+        if key in self.attackers:
+            return True
         told = self.reported.get(key)
         return (told is not None and self.t - told[0] < REPORTED_MEMORY and len(told[1]) <= REPORTED_MAX
                 and key not in self.cleared)
@@ -260,6 +268,22 @@ class FlowRules:
     def clear(self, addresses: Iterable[str]) -> None:
         """Destinations that a false-alarm mark released (Marks.released): these may become ordinary."""
         self.cleared = frozenset(self._id(ip) for ip in addresses if ip)
+
+    def confirm(self, attacks: Iterable[Any], taken_back: Iterable[Any] = ()) -> None:
+        """All findings now confirmed as attacks. Their destinations stay reported and their behaviour is remembered."""
+        attacks = list(attacks)
+        self.attackers = frozenset(self._id(f.dst_ip) for f in attacks if f.dst_ip)
+        for f in attacks:
+            self.remember(f)
+        for f in taken_back:
+            self.memory.forget_like(str(f.evidence.get("behaviour")), f.dst_port, f.evidence.get("shape"), f.ts)
+
+    def remember(self, f: Any) -> None:
+        self.memory.learn(str(f.evidence.get("behaviour")), f.dst_port, f.evidence.get("shape"), f.ts, self.t)
+
+    def _recall(self, kind: str, f: dict[str, Any], form: list[float], about: str) -> dict[str, Any] | None:
+        return None if self.learning else self.memory.recall(
+            kind, f["dst_port"], form, self._id(f"{f['src_ip']}|{about}"), self.t)
 
     def _tick(self, ts: float) -> None:
         step = ts - self.last
@@ -352,11 +376,16 @@ class FlowRules:
         n = _distinct(names, self._id(below) + f":{len(below)}", f["ts"], DNS_WINDOW)
         volume = sum(int(k.rsplit(":", 1)[1]) for k in names)
         # Content networks also use long random names, but few different ones per domain and window.
-        if volume <= 600 or n < 5:
+        if volume <= 600 * FACTOR or n < 5 * FACTOR:
             return []
+        form, like = shape(volume / n), None
+        if volume <= 600 or n < 5:
+            like = self._recall("dns_volume", f, form, zone)
+            if like is None:
+                return []
         return [self._found("dga_dns_tunnel", "T1071.004", 78, "dns_volume", f,
                             f"{n} different long names under {zone} within ten minutes",
-                            {"dns_query": zone, "different_names": n, "characters": volume}, about=zone)]
+                            {"dns_query": zone, "different_names": n, "characters": volume, "shape": form, **(like or {})}, about=zone)]
 
     def _port_53(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
         """Name lookups go to outside servers all day, so only what no lookup looks like counts: a flood or an upload."""
@@ -370,7 +399,7 @@ class FlowRules:
             if len(recent) == 64 and ts - recent[0] < 60:
                 out.append(self._flood(f))
         elif f["bytes_out"] > 5e4 or key[0] in dev.sent:
-            out += self._upload(dev, f, key[0])
+            out += self._upload(dev, f, key[0], *self._sent(dev, key[0], ts, f["bytes_out"], f["bytes_in"]))
         return out
 
     def _flow(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
@@ -432,15 +461,18 @@ class FlowRules:
             dev.hosts.put(port, hosts)
             window, limit = (SCAN_PORT_WINDOW, self.failed_ports) if failed else (60.0, self.unanswered_ports)
             n = _distinct(ports, port, ts, window, max(64, limit))
-            if n >= limit:
+            like = self._recall("port_scan", f, [], dst) if failed and FACTOR * limit <= n < limit else None
+            if n >= limit or like:
                 say("lateral_recon", "T1046", 80, "port_scan", summary=f"This device tried {n} ports of one address, "
-                    "nearly all without an answer", evidence={"unique_dst_ports": n}, about=dst)
+                    "nearly all without an answer", evidence={"unique_dst_ports": n, "shape": [], **(like or {})}, about=dst)
             if failed or inside:
                 n = _distinct(hosts, key[0], ts, SCAN_HOST_WINDOW if failed else 60.0,
                               max(64, self.failed_hosts))
-                if n >= self.failed_hosts and (inside or n > self._good(dev, port, ts)):
+                near = n >= FACTOR * self.failed_hosts and (inside or n > self._good(dev, port, ts))
+                like = self._recall("host_sweep", f, [], str(port)) if near and n < self.failed_hosts else None
+                if near and (n >= self.failed_hosts or like):
                     say("lateral_recon", "T1046", 82, "host_sweep", summary=f"This device tried port {port} on {n} "
-                        "addresses, nearly all without an answer", evidence={"unique_hosts": n}, about=str(port))
+                        "addresses, nearly all without an answer", evidence={"unique_hosts": n, "shape": [], **(like or {})}, about=str(port))
 
         recent = dev.flows.get(key) or array("d")
         dev.flows.put(key, recent)
@@ -448,10 +480,15 @@ class FlowRules:
         if len(recent) > 64:
             del recent[0]
         if inside:
-            tries = LOGINS_SETTLED if settled else LOGINS
-            if port in AUTH_PORTS and len(recent) >= tries and ts - recent[-tries] < 600:
-                say("lateral_recon", "T1110", 78, "repeated_login", summary=f"This device opened port {port} of one "
-                    f"local address {tries} times within ten minutes", evidence={"connections": len(recent)})
+            if port in AUTH_PORTS:
+                tries = LOGINS_SETTLED if settled else LOGINS
+                full, few = len(recent) >= tries and ts - recent[-tries] < 600, math.ceil(tries * FACTOR)
+                like = self._recall("repeated_login", f, [], f"{dst}|{port}") if (
+                    not full and len(recent) >= few and ts - recent[-few] < 600) else None
+                if full or like:
+                    say("lateral_recon", "T1110", 78, "repeated_login", summary=f"This device opened port {port} of one "
+                        f"local address {tries if full else few} times within ten minutes",
+                        evidence={"connections": len(recent), "shape": [], **(like or {})})
             if port in SENSITIVE_PORTS and fresh:
                 n = _distinct(dev.admin, key, ts, LATERAL_WINDOW)
                 if n >= 4:
@@ -470,23 +507,30 @@ class FlowRules:
             if calls is None or ts - calls[1] > 3600:
                 calls = dev.silent.put(key, [ts, ts, 0])
             calls[1:] = ts, calls[2] + 1
-            if calls[2] >= CALLS_MIN and ts - calls[0] >= 3600:
+            full, form = calls[2] >= CALLS_MIN and ts - calls[0] >= 3600, shape((ts - calls[0]) / max(1, calls[2] - 1))
+            like = self._recall("calls_dead_address", f, form, f"{dst}|{port}") if (
+                not full and calls[2] >= CALLS_MIN * FACTOR and ts - calls[0] >= 3600 * FACTOR) else None
+            if full or like:
                 say("c2_beacon", "T1071", 65, "calls_dead_address", summary=f"This device tried a new address "
-                    f"{calls[2]} times and never got an answer", evidence={"tries": calls[2]})
+                    f"{calls[2]} times and never got an answer", evidence={"tries": calls[2], "shape": form, **(like or {})})
         if failed or common or ntp:
             return out
+        total_up, total_down, count = self._sent(dev, key[0], ts, up, down)
         times = [] if len(recent) < 4 else sorted(recent) if ts - recent[0] < DAY else sorted(
             x for x in recent if ts - x < DAY)  # what comes once a day is an update or a backup
-        if len(times) >= self.beacon_min and ts - times[0] > 1800:
+        full = len(times) >= self.beacon_min and ts - times[0] > 1800
+        if full or (self.memory.records and len(times) >= max(4, self.beacon_min * FACTOR) and ts - times[0] > 180):
             gaps = [b - a for a, b in zip(times, times[1:])]
             mid = statistics.median(gaps)
             spread = statistics.median(abs(g - mid) for g in gaps)
-            if mid >= 20 and spread / mid < 0.35:
-                steady = 1 - spread / mid
-                say("c2_beacon", "T1071", 70 + int(18 * steady), "beacon", summary=f"This device contacts a new "
+            form = shape(mid, total_up / count, total_down / count)
+            steady = mid >= 20 and spread / mid < 0.35
+            like = self._recall("beacon", f, form, f"{dst}|{port}") if steady and not full else None
+            if steady and (full or like):
+                say("c2_beacon", "T1071", 70 + int(18 * (1 - spread / mid)), "beacon", summary=f"This device contacts a new "
                     f"address about every {mid:.0f} seconds", evidence={
-                        "callbacks": len(times), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3)})
-        out += [x for x in self._upload(dev, f, key[0]) if not always_did("upload")]
+                        "callbacks": len(times), "interval_sec": round(mid, 1), "spread": round(spread / mid, 3), "shape": form, **(like or {})})
+        out += [x for x in self._upload(dev, f, key[0], total_up, total_down, count) if not always_did("upload")]
         if port and not self._vouched(self.port_users.get(port)):
             open_for = dev.sessions.get(key) or deque(maxlen=32)
             dev.sessions.put(key, open_for)
@@ -494,10 +538,13 @@ class FlowRules:
             while open_for[0][0] < ts - SESSION_WINDOW:
                 open_for.popleft()
             total = sum(x[1] for x in open_for)
-            if total >= SESSION_MIN_AGE and sum(x[2] for x in open_for) / total < SESSION_MAX_RATE:
+            quiet = total >= SESSION_MIN_AGE * FACTOR and sum(x[2] for x in open_for) / total < SESSION_MAX_RATE
+            form = shape(sum(x[2] for x in open_for) / max(1, total), total / len(open_for)) if quiet else []
+            like = self._recall("lasting_contact", f, form, f"{dst}|{port}") if quiet and total < SESSION_MIN_AGE else None
+            if quiet and (total >= SESSION_MIN_AGE or like):
                 say("c2_beacon", "T1496", 60, "lasting_contact", summary=f"This device stays connected to a new "
                     f"address on port {port}, which few others here use", evidence={
-                        "minutes_connected": round(total / 60), "connections": len(open_for)})
+                        "minutes_connected": round(total / 60), "connections": len(open_for), "shape": form, **(like or {})})
         # Not when many devices do the same at once: then a service moved, and it should become ordinary.
         if any(x["evidence"]["behaviour"] in ("beacon", "upload", "lasting_contact") and "learning" not in x["evidence"]
                and "widespread" not in x["evidence"] for x in out):
@@ -518,8 +565,9 @@ class FlowRules:
             return 0
         return n
 
-    def _upload(self, dev: _Device, f: dict[str, Any], target: str) -> list[dict[str, Any]]:
-        src, dst, ts, up, down = f["src_ip"], f["dst_ip"], f["ts"], f["bytes_out"], f["bytes_in"]
+    @staticmethod
+    def _sent(dev: _Device, target: str, ts: float, up: int, down: int) -> tuple[int, int, int]:
+        """Adds a connection to the hour's account of this destination: bytes sent, bytes received, connections."""
         sent = dev.sent.get(target) or deque()
         dev.sent.put(target, sent)
         slot = int(ts // 300)
@@ -531,15 +579,26 @@ class FlowRules:
         total_up = total_down = count = 0
         for _, a, b, c in sent:
             total_up, total_down, count = total_up + a, total_down + b, count + c
-        if total_up > self.exfil_ratio * total_down and (
-                total_up > self.exfil_bytes * (2 if count == 1 else 1) or (total_up > 5e5 and count >= 6)):
-            ratio = total_up / max(1.0, total_down)
-            usual = self._usual_transfer(self._id(src), total_up) if len(sent) < 3 else 0.0
-            if total_up > usual and self._upload_is_news(self._id(src), target, dst, total_up):
-                return [self._found("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", f, summary=f"This device sent "
-                    f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back",
-                    evidence={"bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1)}, about=dst)]
-        return []
+        return total_up, total_down, count
+
+    def _upload(self, dev: _Device, f: dict[str, Any], target: str, total_up: int, total_down: int, count: int) -> list[dict[str, Any]]:
+        src, dst, sent = f["src_ip"], f["dst_ip"], dev.sent[target]
+        if total_up <= self.exfil_ratio * total_down or total_up <= FACTOR * min(5e5, self.exfil_bytes):
+            return []
+        single = 2 if count == 1 else 1
+        full = total_up > self.exfil_bytes * single or (total_up > 5e5 and count >= 6)
+        form = shape(total_up / count)
+        like = self._recall("upload", f, form, dst) if not full and (
+            total_up > FACTOR * self.exfil_bytes * single or (total_up > FACTOR * 5e5 and count >= 6 * FACTOR)) else None
+        if not (full or like):
+            return []
+        ratio, me = total_up / max(1.0, total_down), self._id(src)
+        usual = self._usual_transfer(me, total_up) if len(sent) < 3 else 0.0
+        if total_up <= usual or not self._upload_is_news(me, target, dst, total_up):
+            return []
+        return [self._found("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", f, summary=f"This device sent "
+                f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back", evidence={
+                    "bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1), "shape": form, **(like or {})}, about=dst)]
 
     def _crosses(self, here: str, there: str, port: int, failed: bool) -> bool:
         """Whether this is the first use of an administration port from one zone to another."""
@@ -596,6 +655,9 @@ class FlowRules:
         """about: what repeats of this are told apart by; the destination and port unless given."""
         wide = behaviour in ("beacon", "upload", "lasting_contact") and self.network_moved or (
             behaviour == "beacon" and self._shared_beacon(self._id(f["src_ip"])))
+        since = (evidence or {}).get("resembles_ts")
+        if since is not None:
+            summary += time.strftime(". It behaves like the attack confirmed from %Y-%m-%d", time.gmtime(since))
         return {
             "detector": detector, "mitre_id": mitre, "score": score, "summary": summary,
             "evidence": {"behaviour": behaviour, **(evidence or {}), **({"learning": True} if self.learning else {}),
@@ -619,6 +681,7 @@ class FlowRules:
             "crossed": [[*k, round(v)] for k, v in self.crossed.items()],
             "uploads": [[k, round(first), round(last), round(size), *who] for k, (first, last, size, who) in self.told_uploads.items()],
             "reported": [[k, round(last), *who] for k, (last, who) in self.reported.items()],
+            "attacks": self.memory.state(),
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
             "devices": [[k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]]
                         for k, d in self.devices.items()],
@@ -657,6 +720,7 @@ class FlowRules:
         self.vouching_since = -DAY if since == -DAY else when(since)
         for k, last, *who in st.get("reported", ()):  # not in the state of 1.5.1
             self.reported.put(str(k), [when(last), [str(x) for x in who[:REPORTED_MAX + 1]]])
+        self.memory.load(st.get("attacks", {"records": [], "forgotten": []}), self.t)
         for k, day, v in st.get("transfers", ()):
             if not math.isfinite(v) or v < 0:
                 raise ValueError("bad size")

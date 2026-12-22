@@ -178,6 +178,9 @@ class _CountingDB:
     def recent_findings(self, _since: float) -> list:
         return []
 
+    def confirmed(self, _value: int = 1) -> list:
+        return []
+
     def marked_false(self) -> list:
         return []
 

@@ -44,6 +44,10 @@ case "$1" in
 		json_add_object unsilence
 		json_add_string id ""
 		json_close_object
+		json_add_object confirm_attack
+		json_add_int id 0
+		json_add_boolean value 1
+		json_close_object
 		json_add_object update_feeds; json_close_object
 		json_dump
 		;;
@@ -80,7 +84,7 @@ case "$1" in
 				[ "${#target}" -le 49 ] || fail "invalid address"
 				run_json unban "$target"
 				;;
-			false_alarm)
+			false_alarm|confirm_attack)
 				json_load "$input" 2>/dev/null
 				json_get_var id id
 				json_get_var value value
@@ -89,7 +93,8 @@ case "$1" in
 				esac
 				[ "${#id}" -le 18 ] || fail "invalid id"
 				[ "$value" = 0 ] && value=no || value=yes
-				run_json false-alarm "$id" "$value"
+				[ "$2" = confirm_attack ] && cmd=confirm-attack || cmd=false-alarm
+				run_json "$cmd" "$id" "$value"
 				;;
 			silenced)
 				run_json silenced

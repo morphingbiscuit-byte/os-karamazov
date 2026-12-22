@@ -7,6 +7,7 @@
 
 var callStatus = rpc.declare({ object: 'luci.karamazov', method: 'status', expect: { '': {} } });
 var callFalseAlarm = rpc.declare({ object: 'luci.karamazov', method: 'false_alarm', params: [ 'id', 'value' ], expect: { '': {} } });
+var callConfirm = rpc.declare({ object: 'luci.karamazov', method: 'confirm_attack', params: [ 'id', 'value' ], expect: { '': {} } });
 var callThreats = rpc.declare({ object: 'luci.karamazov', method: 'threats', params: [ 'limit', 'search' ], expect: { '': {} } });
 var callBans = rpc.declare({ object: 'luci.karamazov', method: 'bans', expect: { '': {} } });
 var callUnban = rpc.declare({ object: 'luci.karamazov', method: 'unban', params: [ 'target' ], expect: { '': {} } });
@@ -109,7 +110,7 @@ function renderStatus(st) {
 	]);
 }
 
-function threatsTable(data, onMark) {
+function threatsTable(data, onMark, onConfirm) {
 	var rows = (data && data.items) || [];
 	var table = E('table', { 'class': 'table', 'id': 'k-threats' }, [
 		E('tr', { 'class': 'tr table-titles' }, [
@@ -154,7 +155,13 @@ function threatsTable(data, onMark) {
 					'aria-pressed': r.false_alarm ? 'true' : 'false',
 					'title': _('The same check stays quiet for this device and destination for a week, unless it grows to more than twice its size. Mark it again after that and it stays quiet for a month.'),
 					'click': ui.createHandlerFn(this, function() { return onMark(r.id, !r.false_alarm); })
-				}, r.false_alarm ? _('Not a false alarm') : _('False alarm')))
+				}, r.false_alarm ? _('Not a false alarm') : _('False alarm'))),
+				E('div', {}, E('button', {
+					'class': 'btn cbi-button',
+					'aria-pressed': r.confirmed ? 'true' : 'false',
+					'title': _('Similar behaviour is then reported earlier. This does not block anything.'),
+					'click': ui.createHandlerFn(this, function() { return onConfirm(r.id, !r.confirmed); })
+				}, r.confirmed ? _('Not confirmed') : _('Real attack')))
 			])
 		]));
 	});
@@ -274,15 +281,18 @@ return view.extend({
 			L.resolveDefault(callSilenced(), {})
 		]).then(function(res) {
 			dom.content(document.getElementById('k-status'), renderStatus(res[0]));
-			dom.content(document.getElementById('k-threats-wrap'), threatsTable(res[1], self.mark.bind(self)));
+			dom.content(document.getElementById('k-threats-wrap'), threatsTable(res[1], self.mark.bind(self), self.confirm.bind(self)));
 			dom.content(document.getElementById('k-bans-wrap'), bansTable(res[2], self.unban.bind(self)));
 			dom.content(document.getElementById('k-silenced-wrap'), silencedTable(res[3], self.unsilence.bind(self)));
 		});
 	},
 
-	mark: function(id, value) {
+	mark: function(id, value) { return this.set(callFalseAlarm, id, value); },
+	confirm: function(id, value) { return this.set(callConfirm, id, value); },
+
+	set: function(call, id, value) {
 		var self = this;
-		return callFalseAlarm(id, value ? 1 : 0).then(function(res) {
+		return call(id, value ? 1 : 0).then(function(res) {
 			if (!res || !res.ok)
 				ui.addNotification(null, E('p', {}, _('Could not update the finding.')), 'warning');
 			else if (res.silence)
@@ -338,7 +348,7 @@ return view.extend({
 				}, _('Update feeds now'))
 			]),
 			E('h3', {}, _('Recent findings')),
-			E('div', { 'id': 'k-threats-wrap' }, threatsTable(res[1], this.mark.bind(this))),
+			E('div', { 'id': 'k-threats-wrap' }, threatsTable(res[1], this.mark.bind(this), this.confirm.bind(this))),
 			E('h3', {}, _('Silenced')),
 			E('p', {}, _('What your false alarm marks keep quiet, until when, and up to which size.')),
 			E('div', { 'id': 'k-silenced-wrap' }, silencedTable(res[3], this.unsilence.bind(this))),

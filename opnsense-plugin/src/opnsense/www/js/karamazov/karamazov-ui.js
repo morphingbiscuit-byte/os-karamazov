@@ -569,11 +569,27 @@
                     markFalseAlarm(item, !marked).then(function (res) {
                         if (res && res.ok) {
                             item.false_alarm = !marked;
+                            item.confirmed = item.confirmed === true && marked;
                             tr.parentNode && tr.parentNode.replaceChild(buildThreatRow(item, true), tr);
                         }
                     });
                 });
                 ctrlTd.appendChild(faBtn);
+                var real = item.confirmed === true;
+                var realBtn = el("button", "btn btn-default btn-xs karamazov-confirm", real ? "Not confirmed" : "Real attack");
+                realBtn.type = "button";
+                realBtn.setAttribute("aria-pressed", real ? "true" : "false");
+                realBtn.title = "Tell Karamazov this was a real attack. Similar behaviour is then reported earlier. This does not block anything.";
+                realBtn.addEventListener("click", function () {
+                    confirmAttack(item, !real).then(function (res) {
+                        if (res && res.ok) {
+                            item.confirmed = !real;
+                            item.false_alarm = item.false_alarm === true && real;
+                            tr.parentNode && tr.parentNode.replaceChild(buildThreatRow(item, true), tr);
+                        }
+                    });
+                });
+                ctrlTd.appendChild(realBtn);
             }
             if (!ctrlTd.firstChild) {
                 ctrlTd.textContent = "-";
@@ -711,6 +727,24 @@
             return res;
         }).catch(function (err) {
             showBanner("danger", err.message || "False-alarm request failed.");
+        });
+    }
+
+    function confirmAttack(item, value) {
+        var id = Number(item.id);
+        if (!Number.isInteger(id) || id <= 0) {
+            return Promise.resolve(null);
+        }
+        return apiPost("/api/karamazov/threats/confirm", { id: String(id), value: value ? "1" : "0" }).then(function (res) {
+            if (res && res.ok) {
+                showBanner("success", value ? "Finding " + String(id) + " is confirmed as a real attack. Similar behaviour is reported earlier from now on."
+                    : "Finding " + String(id) + " is no longer confirmed.");
+            } else {
+                showBanner("danger", formatApiError(res, "Could not update the finding."));
+            }
+            return res;
+        }).catch(function (err) {
+            showBanner("danger", err.message || "The request failed.");
         });
     }
 

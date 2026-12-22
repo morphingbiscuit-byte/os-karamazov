@@ -259,6 +259,7 @@ karamazov status          # services, counts, feeds, learning state (JSON)
 karamazov threats         # recent findings
 karamazov false-alarm 12  # silence this finding for this device and destination for a week; add "no" to undo
 karamazov silenced        # what is silenced, until when; karamazov unsilence <id> takes one back
+karamazov confirm-attack 12  # this was a real attack: report similar behaviour earlier; add "no" to undo
 karamazov bans            # active bans; karamazov unban <address> lifts one
 ```
 

@@ -122,11 +122,36 @@ def mark(db_path: Path, finding_id: int, value: bool = True, *, model_dir: Path 
         # Taking back a mark takes it back for every row about the same thing.
         rows = [finding_id] if value else [finding_id] + [r for r, f in _stored(conn, "false_alarm = 1") if kz.finding_key(f) == key]
         conn.executemany("UPDATE findings SET false_alarm = ? WHERE id = ?;", [(1 if value else 0, r) for r in rows])
+        if value and "confirmed" in cols:  # not both; 2 makes the engine forget what it learned from it
+            conn.execute("UPDATE findings SET confirmed = 2 WHERE id = ? AND confirmed = 1;", (finding_id,))
         conn.commit()
     finally:
         conn.close()
     _forget_summary(db_path)
     return out
+
+
+def confirm(db_path: Path, finding_id: int, value: bool = True, *, model_dir: Path | None = None) -> dict[str, Any]:
+    """Confirm one finding as a real attack, or take that back. Confirming takes back a false-alarm mark."""
+    if value:
+        cleared = mark(db_path, finding_id, False, model_dir=model_dir)
+        if not cleared["ok"]:
+            return cleared
+    elif not isinstance(finding_id, int) or isinstance(finding_id, bool) or finding_id <= 0 or not db_path.is_file():
+        return {"ok": False, "error": "No such finding"}
+    conn = sqlite3.connect(str(db_path), timeout=5.0)
+    try:
+        if "confirmed" not in {str(r[1]) for r in conn.execute("PRAGMA table_info(findings);")}:
+            return {"ok": False, "error": "The telemetry database is from an older version; restart the heuristics "
+                                          "engine once to upgrade it"}
+        new = "1" if value else "2 * (confirmed > 0)"  # 2: taken back
+        found = conn.execute(f"UPDATE findings SET confirmed = {new} WHERE id = ?;", (finding_id,)).rowcount
+        conn.commit()
+    finally:
+        conn.close()
+    _forget_summary(db_path)
+    return {"ok": True, "id": finding_id, "confirmed": bool(value)} if found else {
+        "ok": False, "error": f"No finding with id {finding_id}"}
 
 
 def silenced(db_path: Path, *, model_dir: Path | None = None, now: float | None = None) -> dict[str, Any]:

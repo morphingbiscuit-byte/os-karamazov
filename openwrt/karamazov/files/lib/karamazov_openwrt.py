@@ -570,6 +570,10 @@ def cmd_unsilence(silence_id: str) -> dict[str, Any]:
     return _import("false_alarms").unsilence(DB_PATH, silence_id, model_dir=MODEL_DIR)
 
 
+def cmd_confirm_attack(finding_id: int, value: bool) -> dict[str, Any]:
+    return _import("false_alarms").confirm(DB_PATH, finding_id, value, model_dir=MODEL_DIR)
+
+
 def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run) -> dict[str, Any]:
     script = LIB_DIR / "scripts" / "update_feeds.py"
     argv = [sys.executable, str(script),
@@ -612,6 +616,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     sub.add_parser("silenced", help="what false-alarm marks keep quiet, and until when, as JSON")
     p_si = sub.add_parser("unsilence", help="take back one entry of that list")
     p_si.add_argument("id")
+    p_ca = sub.add_parser("confirm-attack", help="confirm a finding as a real attack, or take that back")
+    p_ca.add_argument("id", type=int)
+    p_ca.add_argument("set", nargs="?", choices=("yes", "no"), default="yes")
     sub.add_parser("update-feeds", help="download feeds now and refresh the firewall and DNS lists")
     sub.add_parser("learn", help="one self-learning attempt (normally run daily by cron)")
     args = parser.parse_args(argv)
@@ -632,6 +639,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = cmd_silenced()
     elif args.cmd == "unsilence":
         res = cmd_unsilence(args.id)
+    elif args.cmd == "confirm-attack":
+        res = cmd_confirm_attack(args.id, args.set == "yes")
     elif args.cmd == "update-feeds":
         res = cmd_update_feeds()
     else:

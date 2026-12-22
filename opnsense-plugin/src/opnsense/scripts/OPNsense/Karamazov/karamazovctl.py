@@ -889,6 +889,11 @@ def main(argv: list[str] | None = None) -> int:
         p_si.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
         if name == "unsilence":
             p_si.add_argument("--id", required=True)
+    p_ca = sub.add_parser("confirm-attack")
+    p_ca.add_argument("--id", required=True)
+    p_ca.add_argument("--set", default="yes", choices=["yes", "no"])
+    p_ca.add_argument("--db", default=str(false_alarms.DEFAULT_DB_PATH))
+    p_ca.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
 
     p_ql = sub.add_parser("quarantine-list")
     p_ql.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
@@ -1100,6 +1105,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print_json(payload)
         return rc
+
+    if args.command == "confirm-attack":
+        raw_id = str(args.id).strip()
+        res = (false_alarms.confirm(Path(args.db), int(raw_id), args.set == "yes",
+                                    model_dir=Path(args.model_dir)) if raw_id.isdigit() and len(raw_id) <= 18
+               else {"ok": False, "error": "Finding id must be a positive integer"})
+        _print_json(res)
+        return 0 if res.get("ok") else 1
 
     if args.command == "false-alarm":
         raw_id = str(args.id).strip()

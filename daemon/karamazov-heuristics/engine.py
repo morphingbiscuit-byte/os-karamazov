@@ -26,7 +26,7 @@ from detectors import (
     sanitize_telemetry_text,
 )
 from flow_rules import STATE_FILE as FLOW_RULES_FILE
-from incidents import REPEAT_SEC, Incidents
+from incidents import REPEAT_SEC, SOURCES, Incidents
 from marks import MARKS_FILE, Marks, change, finding_key
 from responder import GraduatedResponder
 from sources import normalize_dpid_event
@@ -513,6 +513,10 @@ class TelemetryDB:
             self._conn.execute(
                 "ALTER TABLE findings ADD COLUMN false_alarm INTEGER NOT NULL DEFAULT 0;"
             )
+        # Set by the admin ("Real attack"): 1 confirmed, 2 taken back. A finding is one or the other, never both.
+        if "confirmed" not in existing_cols:
+            self._conn.execute("ALTER TABLE findings ADD COLUMN confirmed INTEGER NOT NULL DEFAULT 0;")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_findings_confirmed ON findings(id) WHERE confirmed > 0;")
         # 1.5.0: which incident a finding belongs to, how often it was seen, and when last.
         for column, kind in (("incident", "TEXT NOT NULL DEFAULT ''"), ("repeats", "INTEGER NOT NULL DEFAULT 1"),
                              ("last_ts", "REAL NOT NULL DEFAULT 0")):
@@ -601,11 +605,12 @@ class TelemetryDB:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def _findings(self, where: str, params: tuple[Any, ...], limit: int) -> list[tuple[Finding, int, int, str, str, float]]:
+    def _findings(self, where: str, params: tuple[Any, ...], limit: int, when: str = "MAX(ts, last_ts)"
+                  ) -> list[tuple[Finding, int, int, str, str, float]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT detector, mitre_id, score, src_ip, dst_ip, dst_port, proto, vlan_zone, sni, ja4, summary, "
-                "MAX(ts, last_ts), evidence_json, id, repeats, incident, action, ts FROM findings "
+                f"{when}, evidence_json, id, repeats, incident, action, ts FROM findings "
                 f"WHERE {where} ORDER BY id DESC LIMIT ?;", (*params, limit)).fetchall()
         out = []
         for r in reversed(rows):
@@ -623,6 +628,10 @@ class TelemetryDB:
     def marked_false(self, limit: int = 4096) -> list[tuple[Finding, int, int, str, str, float]]:
         """Findings the administrator marked as false alarms."""
         return self._findings("false_alarm = 1", (), limit)
+
+    def confirmed(self, value: int = 1, limit: int = 4096) -> list[Finding]:
+        """Findings the administrator confirmed as attacks (1), or whose confirmation was taken back (2)."""
+        return [f for f, *_ in self._findings("confirmed > 0 AND confirmed = ?", (value,), limit, "ts")]
 
     def count_findings(self) -> int:
         with self._lock:
@@ -674,9 +683,9 @@ class TelemetryDB:
         """Delete count rows, the oldest of the most frequent kinds of finding first.
 
         A flood of one kind therefore removes its own rows, not the evidence of something else.
-        Findings that led to a block and false-alarm marks go last.
+        Findings that led to a block and the marks of the administrator go last.
         """
-        kept = "(false_alarm = 1 OR action LIKE 'kill_ban%')"
+        kept = "(false_alarm = 1 OR confirmed = 1 OR action LIKE 'kill_ban%')"
         kinds = sorted(self._conn.execute(f"SELECT COUNT(*), detector FROM findings WHERE NOT {kept} GROUP BY detector;"),
                        reverse=True)
         left = min(count, sum(n for n, _ in kinds))
@@ -817,6 +826,7 @@ class HeuristicEngine:
         self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination)
         self._take_over_marks()
         self.read_marks()
+        self.read_attacks()
         if db is not None:
             self.incidents.restore(
                 (f, row, count, incident, action.startswith(("kill_ban", "monitor_would_ban")), self._outside(f),
@@ -867,6 +877,20 @@ class HeuristicEngine:
             self._released_at = self._clock() + 600.0
             self.detectors.flow_rules.clear(self.incidents.marks.released(time.time()))
 
+    def read_attacks(self) -> None:
+        """Findings the administrator confirmed as attacks. They beat every false-alarm mark on the same thing."""
+        if self.db is None:
+            return
+        try:
+            attacks, taken_back, marked = self.db.confirmed(), self.db.confirmed(2), self.db.marked_false()
+        except sqlite3.Error as exc:
+            self._db_failed("read the confirmed attacks", exc)
+            return
+        rules = self.detectors.flow_rules
+        self.incidents.use_attacks(attacks)
+        rules.memory.forget(str(f.evidence["resembles"]) for f, *_ in marked if "resembles" in f.evidence)
+        rules.confirm(attacks, taken_back)
+
     def save_flow_rules(self) -> None:
         """Persist which destinations are usual here."""
         try:
@@ -899,10 +923,13 @@ class HeuristicEngine:
         if self._clock() >= self._next_marks_read:
             self._next_marks_read = self._clock() + MARKS_READ_INTERVAL_SEC
             self.read_marks()
+            self.read_attacks()
         findings = self.detectors.process_event(event)
         for finding in findings:
             verdict = self.incidents.judge(finding, self.responder.ban_target(finding), self._outside(finding))
             repeat = verdict.news == "repeat"
+            if not verdict.hold and SOURCES.get(finding.detector) == "traffic":
+                self.detectors.flow_rules.remember(finding)  # a list, a signature or a virus match agrees
             if repeat and not verdict.write:
                 continue
             if verdict.hold and finding.score >= self.responder.short_ban_threshold:

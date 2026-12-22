@@ -260,6 +260,25 @@ class ThreatsController extends ApiControllerBase
      */
     public function falseAlarmAction()
     {
+        return $this->markFinding(false);
+    }
+
+    /**
+     * Confirm one finding as a real attack (or take that back), so that similar behaviour is told earlier.
+     *
+     * @return array<string, mixed>
+     */
+    public function confirmAction()
+    {
+        return $this->markFinding(true);
+    }
+
+    /**
+     * @param bool $confirm confirm it as an attack, or mark it as a false alarm
+     * @return array<string, mixed>
+     */
+    private function markFinding(bool $confirm)
+    {
         if (!$this->request->isPost()) {
             return ['ok' => false, 'result' => 'failed', 'error' => gettext('POST request required')];
         }
@@ -273,7 +292,9 @@ class ThreatsController extends ApiControllerBase
         $set = ($setStr === '0') ? 'no' : 'yes';
 
         $backend = new Backend();
-        $raw = $backend->configdpRun('karamazov threats falsealarm', [$idStr, $set]);
+        $raw = $confirm
+            ? $backend->configdpRun('karamazov threats confirm', [$idStr, $set])
+            : $backend->configdpRun('karamazov threats falsealarm', [$idStr, $set]);
         return $this->decodeJsonOrError($raw, gettext('Failed to update the finding.'));
     }
 
