@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OPENWRT = REPO_ROOT / "openwrt"
@@ -129,11 +130,68 @@ class TestNftBackend(unittest.TestCase):
         entries = [f"10.{i // 256}.{i % 256}.0/24" for i in range(2500)] + ["2001:db8::/32", "junk", ""]
         script = self.b.render_replace("feed", entries)
         lines = script.splitlines()
-        self.assertEqual(lines[:2], ["flush set inet karamazov feed4", "flush set inet karamazov feed6"])
+        self.assertEqual(lines[:4], [f"flush set inet karamazov {n}" for n in ("feed4", "feed6", "feedip4", "feedip6")])
         v4_lines = [ln for ln in lines if ln.startswith("add element inet karamazov feed4")]
         self.assertEqual(len(v4_lines), 3)  # 1000 + 1000 + 500
         self.assertIn("add element inet karamazov feed6 { 2001:db8::/32 }", lines)
         self.assertNotIn("junk", script)
+
+    def test_single_feed_addresses_go_into_the_hash_sets(self) -> None:
+        script = self.b.render_replace("feed", ["198.51.100.7", "198.51.100.8/32", "203.0.113.0/24", "2001:db8::1"])
+        self.assertIn("add element inet karamazov feedip4 { 198.51.100.7, 198.51.100.8 }\n", script)
+        self.assertIn("add element inet karamazov feed4 { 203.0.113.0/24 }\n", script)
+        self.assertIn("add element inet karamazov feedip6 { 2001:db8::1 }\n", script)
+
+    def test_net_index(self) -> None:
+        idx = ke.NetIndex(["198.51.100.0/24", "203.0.113.9", "2001:db8::/32", "junk"])
+        for text, want in (("198.51.100.77", True), ("203.0.113.9", True), ("203.0.113.8", False),
+                           ("2001:db8:5::1", True), ("2001:db9::1", False), ("0.0.0.0", False)):
+            self.assertEqual(ipaddress.ip_address(text) in idx, want, text)
+
+    def _reload(self, backend: Any, states: str, listed: str) -> tuple[dict, list[list[str]]]:
+        calls: list[list[str]] = []
+
+        def runner(argv: list[str]) -> FakeResult:
+            calls.append(list(argv))
+            res = FakeResult()
+            if "-L" in argv or "-ss" in argv:
+                res.stdout = states
+            return res
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "list.txt"
+            path.write_text(listed, encoding="utf-8")
+            enf = ke.KaramazovEnforcer(protected_nets_path=Path(tmp) / "none", cmd_runner=runner, backend=backend)
+            old, ke.FEED_BLOCKLIST_PATH = ke.FEED_BLOCKLIST_PATH, str(path)
+            try:
+                return enf.reload_feed_table(), calls
+            finally:
+                ke.FEED_BLOCKLIST_PATH = old
+
+    def test_list_change_cuts_open_connections_on_openwrt(self) -> None:
+        states = ("tcp 6 431999 ESTABLISHED src=192.168.1.10 dst=45.10.10.1 sport=1 dport=443 packets=5 bytes=9 "
+                  "src=45.10.10.1 dst=91.20.20.20 sport=443 dport=1 [OFFLOAD] mark=0 use=2\n"
+                  "udp 17 30 src=192.168.1.10 dst=45.99.0.1 sport=5 dport=53 src=45.99.0.1 dst=91.20.20.20 sport=53\n")
+        res, calls = self._reload(ke.NftBackend(), states, "# feed\n45.10.10.0/24\n192.168.1.0/24\n")
+        self.assertEqual((res["ok"], res["connections_cut"]), (True, 1))
+        deleted = [c for c in calls if "-D" in c]
+        self.assertEqual(deleted, [["conntrack", "-D", "-f", "ipv4", f, "45.10.10.1"] for f in ("-s", "-d")])
+        # The list is loaded before any connection is cut, or a client could reconnect in between.
+        self.assertLess(next(i for i, c in enumerate(calls) if "-f" in c and c[0] == "nft"), calls.index(deleted[0]))
+
+    def test_list_change_cuts_open_connections_on_pf(self) -> None:
+        states = ("all tcp 91.20.20.20:61234 (192.168.1.10:50000) -> 45.10.10.1:443       ESTABLISHED:ESTABLISHED\n"
+                  "all tcp 2a01:4f8::9[50000] -> 2a02:6b8::5[443]       ESTABLISHED:ESTABLISHED\n")
+        res, calls = self._reload(ke.PfBackend(), states, "45.10.10.1\n2a02:6b8::/32\n")
+        self.assertEqual(res["connections_cut"], 2)
+        self.assertIn(["pfctl", "-k", "0.0.0.0/0", "-k", "45.10.10.1"], calls)
+        self.assertIn(["pfctl", "-k", "::/0", "-k", "2a02:6b8::5"], calls)
+
+    def test_long_lists_get_more_time_than_a_ban(self) -> None:
+        self.assertEqual(ke.command_timeout(["nft", "-f", "/tmp/x"]), ke.LIST_TIMEOUT_SEC)
+        self.assertEqual(ke.command_timeout(["conntrack", "-L", "-f", "ipv4"]), ke.LIST_TIMEOUT_SEC)
+        self.assertEqual(ke.command_timeout(["conntrack", "-D", "-f", "ipv4", "-s", "198.51.100.1"]),
+                         ke.COMMAND_TIMEOUT_SEC)
 
     def test_render_replace_empty_only_flushes(self) -> None:
         self.assertEqual(self.b.render_replace("custom", []),
@@ -285,14 +343,14 @@ class TestUciAndRenderers(unittest.TestCase):
         text = kow.render_nft(prot)
         self.assertIn("table inet karamazov {", text)
         self.assertEqual(text.count("priority -100;"), 3)
-        for s in ("protect4", "protect6", "ban4", "ban6", "feed4", "feed6", "custom4", "custom6"):
+        for s in ("protect4", "protect6", "ban4", "ban6", "feed4", "feed6", "feedip4", "feedip6", "custom4", "custom6"):
             self.assertIn(f"set {s} {{", text)
         # Bans must not auto-merge (single deletes would fail on merged neighbours).
         ban4 = text.split("set ban4 {", 1)[1].split("}", 1)[0]
         self.assertNotIn("auto-merge", ban4)
         # In every chain the protected skip comes before the first drop or reject.
         for chain in ("input", "forward", "output"):
-            body = text.split(f"chain {chain} {{", 1)[1].split("\n\t}", 1)[0]
+            body = text.split(f"chain {chain} {{\n", 1)[1].split("\n\t}", 1)[0]
             first_block = min(i for i in (body.find("drop"), body.find("reject")) if i >= 0)
             self.assertLess(body.find("@protect"), first_block, chain)
         self.assertNotIn("policy drop", text)
@@ -318,10 +376,37 @@ class TestUciAndRenderers(unittest.TestCase):
         finally:
             Path(path).unlink()
 
-    def test_protect_update_only_touches_protect_sets(self) -> None:
-        text = kow.render_protect_update(["192.0.2.1/32", "2001:db8::1/128"])
-        for line in text.splitlines():
-            self.assertRegex(line, r"inet karamazov protect[46]\b")
+    def test_early_drop_only_without_exempt_devices(self) -> None:
+        self.assertFalse(kow.early_drop({"protected_net": ["192.168.1.5"]}, self.facts))
+        self.assertTrue(kow.early_drop({}, {"addresses": ["192.168.1.1"], "gateways": ["192.168.0.1"],
+                                            "dns": ["192.168.0.1", "1.1.1.1"]}))
+        # The router asks a DNS server inside the network: that server is exempt from the lists.
+        self.assertFalse(kow.early_drop({}, {"addresses": ["192.168.1.1"], "gateways": [], "dns": ["192.168.1.9"]}))
+
+    def test_early_drop_runs_before_connection_tracking(self) -> None:
+        text = kow.render_nft(["192.0.2.1/32"], early=True)
+        self.assertIn("type filter hook prerouting priority -300;", text)
+        body = text.split("chain prerouting {\n", 1)[1].split("\n\t}", 1)[0]
+        self.assertLess(body.find("@protect4"), body.find("drop"))
+        for name in ("ban", "custom", "feed", "feedip"):
+            self.assertIn(f"ip saddr @{name}4 counter drop", body)
+            self.assertIn(f"ip6 saddr @{name}6 counter drop", body)
+        forward = text.split("chain forward {\n", 1)[1].split("\n\t}", 1)[0]
+        self.assertNotIn("drop", forward)
+        self.assertIn("ip daddr @feedip4 counter reject", forward)
+        late = kow.render_nft(["192.0.2.1/32"])
+        self.assertNotIn("chain prerouting {\n", late)
+        self.assertIn("ip saddr @feedip4 counter drop", late.split("chain forward {\n", 1)[1])
+
+    def test_protect_update_keeps_bans_and_lists(self) -> None:
+        for early in (False, True):
+            text = kow.render_protect_update(["192.0.2.1/32", "2001:db8::1/128"], early)
+            self.assertNotIn("delete table", text)
+            flushed = {ln.split()[-1] for ln in text.splitlines() if ln.startswith("flush set")}
+            self.assertEqual(flushed, {"protect4", "protect6"})
+            # Every chain is emptied before its rules are written again, so none is doubled.
+            for chain in ("prerouting", "input", "forward", "output"):
+                self.assertIn(f"flush chain inet karamazov {chain}\n", text)
 
     def test_render_writes_files_with_modes(self) -> None:
         def run(argv: list[str]) -> str:

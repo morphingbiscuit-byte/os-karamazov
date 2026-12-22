@@ -1293,7 +1293,7 @@ def _build_api_auth_headers(feed: dict[str, Any]) -> dict[str, str] | None:
 ENFORCER_SOCKET_PATH = "/var/run/karamazov/enforcer.sock"
 
 
-def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_sec: float = 5.0) -> dict[str, Any]:
+def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_sec: float = 150.0) -> dict[str, Any]:
     """Best-effort IPC to karamazov-enforcer (the only pfctl caller) to reload <karamazov_feed_ban>."""
     if not hasattr(socket, "AF_UNIX"):
         return {"ok": False, "error": "unix sockets unavailable"}
