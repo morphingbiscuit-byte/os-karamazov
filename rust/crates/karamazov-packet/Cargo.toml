@@ -1,0 +1,7 @@
+[package]
+name = "karamazov-packet"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "BSD-2-Clause"
+description = "Bounds-checked Ethernet, VLAN, IPv4, IPv6 and TCP/UDP/ICMP header parser, without unsafe code"

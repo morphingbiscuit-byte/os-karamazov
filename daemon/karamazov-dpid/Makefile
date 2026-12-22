@@ -32,6 +32,12 @@ LDLIBS += -lndpi -lpcap
 endif
 
 CORE_SRCS := flow_table.c packet_parse.c dpi_engine.c policy.c rst_inject.c
+# RUST_PARSER=/path/to/libkaramazov_packet_rs.a links the packet parser without unsafe code instead of packet_parse.c.
+# Build it with: cargo build --release -p karamazov-packet-ffi
+ifneq ($(RUST_PARSER),)
+CORE_SRCS := $(filter-out packet_parse.c,$(CORE_SRCS))
+LDLIBS += $(RUST_PARSER)
+endif
 DAEMON_SRCS := $(CORE_SRCS) sandbox_linux.c main.c
 DAEMON_OBJS := $(DAEMON_SRCS:.c=.o)
 
