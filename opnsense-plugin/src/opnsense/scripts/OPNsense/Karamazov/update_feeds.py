@@ -174,7 +174,10 @@ class FeedUpdateResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
-def default_cmd_runner(argv: list[str], timeout_sec: float = 30.0) -> subprocess.CompletedProcess[str]:
+SURICATA_TEST_TIMEOUT_SEC = 300.0  # it loads every rule, which takes a small box a while
+
+
+def default_cmd_runner(argv: list[str], timeout_sec: float | None = None) -> subprocess.CompletedProcess[str]:
     """Execute a validated command argv list with shell=False."""
     if not isinstance(argv, list) or not argv:
         raise ValueError("argv must be a non-empty list of strings")
@@ -183,7 +186,7 @@ def default_cmd_runner(argv: list[str], timeout_sec: float = 30.0) -> subprocess
         shell=False,
         capture_output=True,
         text=True,
-        timeout=timeout_sec,
+        timeout=timeout_sec or (SURICATA_TEST_TIMEOUT_SEC if "-T" in argv else 30.0),
         check=False,
     )
 
@@ -1648,6 +1651,8 @@ class FeedUpdater:
                             cidrs, stripped = parse_and_filter_ip_blocklist("\n".join(raw_ips), protected_nets)
                             ip_entries.extend(cidrs)
                             result.stripped_protected_cidrs += stripped
+                        doms, dropped = feed_guard.filter_domains(doms, guard_domains)
+                        result.guarded_domains += len(dropped)
                         domains.extend(doms)
                         sha256_hashes.extend(hlist)
                     elif target == "clamav_db":
@@ -1687,10 +1692,19 @@ class FeedUpdater:
             if result.failed_feeds and not any(r.get("status") == "updated" for r in feed_records.values()):
                 raise FeedUpdateError("No feed could be fetched; keeping the active feeds")
 
+            # A list whose feeds are all switched off becomes empty. One whose feed failed stays as it is.
+            wanted = {str(r.get("target", "")) for r in feed_records.values()
+                      if r.get("status") not in ("provided_by_opnsense_ids", "skipped_enrichment_api")}
+
+            def emptied(target: str, active: Path) -> bool:
+                in_scope = targets is None or target in targets
+                return (feed_ids is None and in_scope and not wanted & {target, "ioc_feed"}
+                        and active.is_file() and active.stat().st_size > 1)
+
             # Materialize staged artifacts
             swap_pairs: list[tuple[Path, Path]] = []
 
-            has_pf = bool(ip_entries)
+            has_pf = bool(ip_entries) or emptied("pf_blocklist", self.feeds_dir / "karamazov-blocklist.txt")
             if has_pf:
                 dedup_cidrs = sorted(set(ip_entries))
                 staged_bl = stage_dir / "karamazov-blocklist.txt"
@@ -1712,7 +1726,7 @@ class FeedUpdater:
                 swap_pairs.append((staged_bl, active_bl))
                 swap_pairs.append((staged_pf_active, self.feeds_dir / "karamazov-pf-blocklist.conf"))
 
-            has_suri = bool(suricata_rules)
+            has_suri = bool(suricata_rules) or emptied("suricata_rules", self.suricata_rules_dir / "karamazov-feeds.rules")
             if has_suri:
                 staged_suri = stage_dir / "karamazov-feeds.rules"
                 staged_suri.write_text("\n".join(suricata_rules) + "\n", encoding="utf-8")
@@ -1741,12 +1755,12 @@ class FeedUpdater:
                 staged_yar.write_text(hoist_yara_imports(yara_blocks), encoding="utf-8")
                 swap_pairs.append((staged_yar, self.feeds_dir / "karamazov-feeds.yar"))
 
-            if sha256_hashes:
+            if sha256_hashes or emptied("av_hashes", self.feeds_dir / "karamazov-sha256.txt"):
                 staged_hashes = stage_dir / "karamazov-sha256.txt"
                 staged_hashes.write_text("\n".join(sorted(set(sha256_hashes))) + "\n", encoding="utf-8")
                 swap_pairs.append((staged_hashes, self.feeds_dir / "karamazov-sha256.txt"))
 
-            if domains:
+            if domains or emptied("domain_list", self.feeds_dir / "karamazov-domains.txt"):
                 staged_domains = stage_dir / "karamazov-domains.txt"
                 staged_domains.write_text("\n".join(sorted(set(domains))) + "\n", encoding="utf-8")
                 swap_pairs.append((staged_domains, self.feeds_dir / "karamazov-domains.txt"))
@@ -1757,7 +1771,24 @@ class FeedUpdater:
                 swap_pairs.append((staged_clam, self.clamav_dir / clam_name))
 
             # Preflight validation before any active file is touched
-            self._run_preflight_validators(stage_dir, has_pf=has_pf, has_suri=has_suri, has_yara=has_yara)
+            # One list that fails its check stays as it is and does not hold back the others.
+            passed = {}
+            for name, wanted_check, target in (("pf", has_pf, "pf_blocklist"), ("suri", has_suri, "suricata_rules"),
+                                               ("yara", has_yara, "yara_compiled")):
+                try:
+                    self._run_preflight_validators(stage_dir, **{f"has_{n}": n == name and wanted_check for n in ("pf", "suri", "yara")})
+                    passed[name] = wanted_check
+                except (FeedValidationError, OSError, subprocess.SubprocessError) as exc:
+                    passed[name] = False
+                    LOGGER.warning("The %s list was not replaced: %s", target, exc)
+                    result.errors.append(f"{target}: {exc}")
+                    swap_pairs = [(src, dst) for src, dst in swap_pairs if src.name not in STAGED_FILES[target]]
+                    for record in feed_records.values():
+                        if record.get("target") == target:
+                            record.update(status="failed", error=str(exc)[:200])
+            has_pf, has_suri, has_yara = passed["pf"], passed["suri"], passed["yara"]
+            if result.errors and not swap_pairs:
+                raise FeedUpdateError("No list passed its check; keeping the active feeds")
 
             if has_yara:
                 swap_pairs.append((stage_dir / "karamazov-compiled.yarc", self.feeds_dir / "karamazov-compiled.yarc"))
@@ -1823,6 +1854,11 @@ class FeedUpdater:
             shutil.rmtree(stage_dir, ignore_errors=True)
 
 
+STAGED_FILES = {
+    "pf_blocklist": ("karamazov-blocklist.txt", "karamazov-pf-blocklist.conf"),
+    "suricata_rules": ("karamazov-feeds.rules",),
+    "yara_compiled": ("karamazov-feeds.yar",),
+}
 CUSTOM_FEED_MAX_BYTES = 16 * 1024 * 1024
 CUSTOM_FEED_LIMIT = 32
 _CUSTOM_FEED_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}\Z")

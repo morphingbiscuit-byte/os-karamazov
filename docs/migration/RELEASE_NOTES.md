@@ -29,6 +29,10 @@ New since 1.5.2:
 - Fixed on OPNsense: when Suricata restarted, the behaviour engine read its whole log file again and lost what it was following.
 - Fixed: a port and protocol mismatch was reported for traffic that Suricata had not recognised and for application names such
   as "youtube" on port 443.
+- Fixed: one list that failed its check, for example because Suricata needed more than 30 seconds to test its rules, held back
+  every other list. Each list is now checked and replaced on its own.
+- Fixed: after all feeds of a kind were switched off, their old entries stayed blocked.
+- Fixed: domains from the optional OTX and MISP feeds were not compared with the list of domains that must never be blocked.
 - Fixed: IPv6 packets with a HIP or Shim6 header inside a TLS connection made nDPI lose about 2 KB of memory for each
   connection. Someone who can send IPv6 traffic through the firewall could use up its memory over time. 1.5.2 and
   earlier versions with app detection switched on are affected.
@@ -78,6 +82,8 @@ Known limits:
 - Still missed: connections inside a service that the network already uses, one connection a day, and much quiet botnet
   behaviour (25% reported in the simulation).
 - With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection.
+- The file scanner treats an archive that unpacks to more than 100 times its size as malicious, so an empty disk image or table can
+  be stopped. The optional ICAP server refuses files above 25 MB.
 - An XDP packet filter was measured and not added; the reasons are in [`docs/BENCHMARKS.md`](../BENCHMARKS.md).
 - Not tested on a physical router or an OPNsense appliance.
 

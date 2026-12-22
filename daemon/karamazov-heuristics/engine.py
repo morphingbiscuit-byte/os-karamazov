@@ -818,7 +818,9 @@ class HeuristicEngine:
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
-        self.responder.is_inside = self.detectors.zone_map.is_own
+        zones = getattr(self.detectors, "zone_map", None)
+        if zones is not None:
+            self.responder.is_inside = zones.is_own
         self.db = db
         self.reader = reader
         self.max_db_bytes = int(max_db_bytes)
