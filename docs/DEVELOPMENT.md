@@ -111,3 +111,10 @@ cd /usr/local/opnsense/mvc && php /path/to/karamazov_api_scenarios.php
 
 The package records its choices in `/usr/local/share/karamazov/build.json`.
 
+## 5. README and Figures
+
+- The README opens with what the project does and a diagram of where it sits, then the safety limits, then installation. Reference material that most readers skip sits in `<details>` blocks. Commands, links and limits stay in Markdown, never only in a picture.
+- `docs/figures/build_figures.py` draws every SVG. Edit the script, run it, look at the result at full width and at 360 pixels, and commit both. A test fails when a committed SVG differs from what the script writes.
+- Figures follow the look of IEEE papers: black lines and serif text on white, thin lines, and dashes, markers or shapes where others would use colour. There is one file for both GitHub themes. Captions ("Fig. 1.") and table titles ("TABLE I") are text in the README; number them in the order they appear.
+- Figures carry no version number, so a release only has to change the text. The release badge reads the latest release from GitHub.
+- `docs/figures/luci-overview.png` is a screenshot of the LuCI page on an OpenWrt test system with simulated findings and documentation addresses, converted to greyscale. Take a new one when the page changes visibly, under the same conditions.

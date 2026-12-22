@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="392" viewBox="0 0 720 392" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
+<title id="t">What an automatic block needs</title>
+<desc id="d">Logic diagram. An automatic block needs all of these: a known threat, which is a threat list, an exact virus match or a severe intrusion rule; a different kind of evidence about the same address within 24 hours; an address that is neither protected nor long in use; and Enforce mode.</desc>
+<rect width="720" height="392" stroke="none"/>
+<path d="M 234 44 H 309" fill="none"/>
+<path d="M 234 84 H 316" fill="none"/>
+<path d="M 234 124 H 309" fill="none"/>
+<path d="M 300 24 Q 332 84 300 144 Q 372 144 408 84 Q 372 24 300 24 Z" fill="none"/>
+<path d="M 408 84 H 456 V 176 H 500" fill="none"/>
+<path d="M 296 222 H 500 M 296 290 H 476 V 256 H 500 M 296 350 H 488 V 290 H 500" fill="none"/>
+<path d="M 500 156 H 536 A 77 77 0 0 1 536 310 H 500 Z" fill="none"/>
+<path d="M 613 233 L 656 233" fill="none"/>
+<path d="M 656 233 L 646.5 229.9 L 646.5 236.1 Z" fill="#000"/>
+<text stroke="none" fill="#000" x="222" y="51" text-anchor="end">Threat list</text>
+<text stroke="none" fill="#000" x="222" y="91" text-anchor="end">Exact virus match</text>
+<text stroke="none" fill="#000" x="222" y="131" text-anchor="end">Severe intrusion rule</text>
+<text stroke="none" fill="#000" x="350" y="91" text-anchor="middle">OR</text>
+<text stroke="none" fill="#000" x="284" y="217.5" text-anchor="end">Another kind of evidence,</text>
+<text stroke="none" fill="#000" x="284" y="240.5" text-anchor="end">same address, within 24 h</text>
+<text stroke="none" fill="#000" x="284" y="285.5" text-anchor="end">Address neither protected</text>
+<text stroke="none" fill="#000" x="284" y="308.5" text-anchor="end">nor long in use</text>
+<text stroke="none" fill="#000" x="284" y="357" text-anchor="end">Enforce mode</text>
+<text stroke="none" fill="#000" x="552" y="240" text-anchor="middle">AND</text>
+<text stroke="none" fill="#000" x="686" y="240" text-anchor="middle">Block</text>
+</svg>
