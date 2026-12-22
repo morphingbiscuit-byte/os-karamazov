@@ -2,7 +2,7 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
-## After 1.3.0 (not released yet)
+## New in 1.4.0
 
 - New: a model that learns how each device on the network behaves and alerts when a device departs from its
   own past. It keeps learning, stays silent for the first 24 hours and then aims for about two alerts a day.
@@ -55,5 +55,5 @@
 
 ## Upgrade notes
 
-1.3.0 needs no action: a system that ignores the new environment variable behaves as before. After the next
-release, expect a few extra alerts from the device model in its first days.
+1.3.0 needs no action: a system that ignores the new environment variable behaves as before. After the upgrade
+to 1.4.0, expect a few extra alerts from the device model in its first days.
