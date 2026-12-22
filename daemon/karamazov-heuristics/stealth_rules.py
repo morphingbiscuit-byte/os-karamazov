@@ -152,7 +152,8 @@ class StealthRules:
         inside = rules.is_inside(src)
         if f["dns_query"]:
             return self._names(f) if inside and f.get("dns_type") not in ("answer", "response") else []
-        if f["event_type"] != "flow" or not dst or port in (53, 123) or dst == "255.255.255.255":
+        if f["event_type"] != "flow" or not dst or port == 123 or dst == "255.255.255.255" or (
+                port == 53 and (f["proto"] != "TCP" or not inside)):
             return []
         replies = f.get("pkts_in")
         failed = replies == 0 or (replies == 1 and f["proto"] == "TCP" and f["bytes_in"] < 100)
@@ -167,6 +168,10 @@ class StealthRules:
         known = rules.devices.get(device)
         if known is None or not known.known:  # nothing has ever answered it: the address may be made up
             return []
+        if port == 53:  # of name servers, only one that is new to this device and has just knocked
+            lookups = known.flows.get((rules._id(dst), 53)) or ()
+            new = not failed and len(lookups) <= 8 and all(f["ts"] - x < DAY for x in lookups)
+            return [self._knocked_found(f)] if new and self._knocked(f, rules._id(dst), device) else []
         watched = self._watched(device)
         return self._flow(f, device, known, watched, failed)
 
@@ -230,7 +235,7 @@ class StealthRules:
         if port == 25 and fresh and not rules.learning and len(watched.mail) < 64:
             watched.mail.add(where)
             # Computers hand their mail to one server on another port; a real mail server has done this for days.
-            if len(watched.mail) >= SLOW_MAIL and not any(p == 25 and t - since >= DAY for (_, p), since in known.known.items()):
+            if len(watched.mail) >= SLOW_MAIL and not self._mails(known):
                 say("lateral_recon", "T1071.003", 72, "mail_burst", f"This device sent mail directly to {len(watched.mail)} new mail servers "
                     "today and never did so before, as devices that spread spam do", {"mail_servers": len(watched.mail)}, about="25")
 
@@ -261,10 +266,9 @@ class StealthRules:
                     f.get("app_proto") != "bittorrent" and port != 25):
                 say("c2_beacon", "T1571", 80, "connect_back", "An outside address connected to this network, and soon after "
                     f"this device opened a connection back to it on port {port}", {"inbound_port": called[1]})
-            knock = self.knocks.get((where, device))
-            if knock is not None and 0 <= ts - f["age"] - knock < KNOCK_SEC and f.get("app_proto") != "bittorrent" and port != 25:
-                say("c2_beacon", "T1205", 80, "knock_back", "An outside address sent this device something it did not answer, and within "
-                    f"a minute the device opened a connection to that address on port {port}, as a sleeping back door does", {})
+            # A mail server calls back the servers whose mail it has put off.
+            if self._knocked(f, where, device) and (port != 25 or not self._mails(known)):
+                out.append(self._knocked_found(f))
 
         begun = ts - f["age"]
         visit = not contact.times or begun - contact.times[-1] >= VISIT_GAP
@@ -278,6 +282,19 @@ class StealthRules:
             self._pool(say, watched, where, port, up, begun)
         self._upload(say, watched, contact, device, where, dst, port, up, down, ts, provider)
         return out
+
+    def _mails(self, known: Any) -> bool:
+        """Whether this device has sent mail directly for days."""
+        return any(p == 25 and self.rules.t - since >= DAY for (_, p), since in known.known.items())
+
+    def _knocked(self, f: dict[str, Any], where: str, device: str) -> bool:
+        knock = self.knocks.get((where, device))
+        return knock is not None and 0 <= f["ts"] - f["age"] - knock < KNOCK_SEC and f.get("app_proto") != "bittorrent"
+
+    def _knocked_found(self, f: dict[str, Any]) -> dict[str, Any]:
+        return self._found(f, "c2_beacon", "T1205", 80, "knock_back", "An outside address sent this device something it did not answer, and "
+                           f"within a minute the device opened a connection to that address on port {f['dst_port']}, as a sleeping back door "
+                           "does", {})
 
     def _admin(self, say: Callable[..., None], f: dict[str, Any], watched: _Watched, where: str, port: int, fresh: bool,
                failed: bool) -> None:

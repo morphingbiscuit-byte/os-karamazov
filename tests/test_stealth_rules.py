@@ -156,6 +156,14 @@ class TestStealthRules(unittest.TestCase):
         self.assertNotIn("knock_back", knock(9, by=("ICMP", 0)))
         self.assertNotIn("knock_back", knock(600))
         self.assertNotIn("knock_back", knock(9, to=PC))
+        self.assertIn("knock_back", knock(9, port=25))
+        self.assertIn("knock_back", knock(9, port=53))
+        self.assertNotIn("knock_back", knock(9, port=53, proto="UDP"))
+        server = Pair()
+        server.see(flow(server.t, "203.0.113.80", NAS, 25), flow(server.t, BAD, NAS, 53))  # its mail partner, its name server
+        during(server, 30)
+        t = server.t
+        self.assertNotIn("knock_back", server.see(flow(t, NAS, BAD, 80, pkts_in=0, down=0), flow(t + 5, BAD, NAS, 53), flow(t + 9, BAD, NAS, 25)))
         self.assertNotIn("knock_back", knock(9, app_proto="bittorrent"))
 
     def test_upload_over_many_addresses_or_many_hours(self) -> None:
