@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Pure-Python static file heuristics and zero-extraction archive bomb guard."""
+"""Pure-Python static file heuristics and archive bomb guard. Archives are read in memory, within fixed limits, never to disk."""
 
 from __future__ import annotations
 
+import bz2
 from collections import Counter
 from dataclasses import dataclass, field
 import io
+import lzma
 import math
 import re
 import struct
+import tarfile
+from typing import Iterator, NamedTuple
 import zipfile
 import zlib
 
@@ -23,6 +27,10 @@ MAX_GZIP_PROBE_TOTAL = 64 * 1024 * 1024
 MAX_NESTED_ZIP_PROBE_BYTES = 2 * 1024 * 1024
 MAX_NESTED_ZIP_PROBES = 64
 MAX_NESTED_ZIP_CUMULATIVE_BYTES = 16 * 1024 * 1024
+# How much of an archive is unpacked in memory to look at the files in it.
+MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_MEMBERS_BYTES = 32, 2 * 1024 * 1024, 4 * 1024 * 1024
+MAX_STREAM_PARTS = 64
+XZ_MEMORY = 32 * 1024 * 1024
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00"
@@ -72,6 +80,9 @@ _MACRO_MARKERS = (
     b"Auto_Open",
 )
 
+_AUTO_START = (b"AutoOpen", b"Document_Open", b"Workbook_Open", b"Auto_Open", b"AutoExec")
+_ARCHIVE_TYPES = frozenset({"zip", "gzip", "bzip2", "xz", "tar"})
+
 _PDF_ACTION_RE = re.compile(
     rb"/(?:JavaScript|JS|Launch|OpenAction|AA|EmbeddedFile|RichMedia)(?![A-Za-z0-9_])"
 )
@@ -79,9 +90,9 @@ _PDF_ACTION_RE = re.compile(
 _SCRIPT_OBFUSCATION_PATTERNS = (
     re.compile(rb"(?i)-e(?:ncodedcommand|nc)?\s+[A-Za-z0-9+/=]{16,}"),
     re.compile(rb"(?i)\b(?:IEX|Invoke-Expression)\b"),
-    re.compile(rb"(?i)\bDownloadString\s*\("),
+    re.compile(rb"(?i)\bDownloadString[\"']?\s*\("),
     re.compile(rb"(?i)\bFromBase64String\s*\("),
-    re.compile(rb"(?i)-WindowStyle\s+Hidden\b"),
+    re.compile(rb"(?i)-w(?:in(?:dowstyle)?)?\s+Hidden\b"),
     re.compile(rb"(?i)\beval\s*\(\s*base64_decode\s*\("),
     re.compile(rb"(?i)/dev/tcp/[0-9a-zA-Z.-]+/\d+"),
     re.compile(rb"(?i)\b(?:WScript\.Shell|ActiveXObject)\b"),
@@ -89,7 +100,11 @@ _SCRIPT_OBFUSCATION_PATTERNS = (
 )
 
 _PS_ENCODED_CMD_RE = re.compile(rb"(?i)-e(?:ncodedcommand|nc)\s+[A-Za-z0-9+/=]{16,}")
-_PS_DOWNLOAD_STR_RE = re.compile(rb"(?i)\bDownloadString\s*\(")
+# PowerShell accepts every shortened form of -EncodedCommand, down to -e.
+_ENC_FORMS = "|".join(["encodedcommand"[:n] for n in range(14, 0, -1)] + ["ec"]).encode()
+_PS_SHORT_ENC_RE = re.compile(
+    rb"(?i)\bpowershell(?:\.exe)?\b[^\r\n]{0,120}?\s[-/](?:" + _ENC_FORMS + rb")\s+[\"']?[A-Za-z0-9+/=]{16,}")
+_PS_DOWNLOAD_STR_RE = re.compile(rb"(?i)\bDownloadString[\"']?\s*\(")
 _PS_IEX_RE = re.compile(rb"(?i)\b(?:IEX|Invoke-Expression)\b")
 _VBS_WSH_RE = re.compile(rb"(?i)\bWScript\.Shell\b")
 _VBS_EXEC_CTX_RE = re.compile(rb"(?i)(?:\.(?:Run|Exec)\b|powershell|cmd\.exe|mshta|XMLHTTP|ADODB\.Stream|-enc\b)")
@@ -100,6 +115,14 @@ _WEBSHELL_PATTERNS = (
     re.compile(rb"(?i)<%(?:[^<\x00]|<(?![?%])){0,512}\b(?:eval|execute)(?:\s*\(|\s+)request\s*\("),
     re.compile(rb"(?i)(?:Runtime\.getRuntime\(\)\.exec|new\s+ProcessBuilder)\s*\([^\x00;]{0,256}request\.getParameter\s*\("),
 )
+
+# A function whose name is in a variable, called with what the visitor sent, in a file that also names a command function.
+_PHP_VARIABLE_CALL_RE = re.compile(rb"(?i)(?<![>:\w$])\$\w{1,64}\s*\(\s*@?\$_(?:GET|POST|REQUEST|COOKIE)\b")
+_PHP_COMMAND_NAME_RE = re.compile(rb"(?i)[\"'](?:system|shell_exec|passthru|proc_open|popen|exec|assert)[\"']")
+_PHP_JOINED_RE = re.compile(rb"[\"']\s{0,8}\.\s{0,8}[\"']")
+_COMMENT_RE = re.compile(rb"/\*[^*]{0,256}\*/")
+_PDF_HEX_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
+_PDF_HEX_NAME_RE = re.compile(rb"/[A-Za-z]{0,12}#[0-9A-Fa-f]{2}[A-Za-z0-9#]{0,40}")
 
 _HTA_SMUGGLE_RE = re.compile(rb"(?i)<hta:application\b")
 _ISO_SMUGGLE_RE = re.compile(rb"(?i)\.(?:exe|dll|lnk|hta|ps1|vbs|bat|scr)\b")
@@ -137,6 +160,12 @@ _EXECUTABLE_MASQUERADE_EXTENSIONS = frozenset({
     ".txt",
     ".csv",
 })
+
+_LOOK_FIRST = (".exe", ".dll", ".scr", ".com", ".lnk", ".hta", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".bat", ".cmd", ".msi",
+               ".php", ".bin", ".zip", ".iso")
+# invoice.pdf.exe: the first ending is there to be read, the second one to be run.
+_TWO_ENDINGS_RE = re.compile(r"(?i)\.(?:pdf|docx?|xlsx?|pptx?|jpe?g|png|gif)[\s_]{0,64}\.(?:exe|scr|com|pif|bat|cmd|lnk|js|vbs|hta)$")
+_MACRO_LAUNCH_RE = re.compile(rb"(?i)WScript\.Shell|powershell|cmd\.exe|mshta|URLDownloadToFile|ADODB\.Stream|XMLHTTP")
 
 _ACTIVE_TYPES = frozenset({"pe", "elf", "lnk", "script", "php", "hta", "iso"})
 _DANGEROUS_ARCHIVE_EXTS = (".exe", ".dll", ".scr", ".lnk", ".hta", ".ps1", ".vbs", ".bat")
@@ -203,6 +232,12 @@ def _detect_magic_type(data: bytes, filename: str = "") -> str:
         return "zip"
     if data.startswith(b"\x1f\x8b"):
         return "gzip"
+    if data.startswith(b"BZh") and data[4:10] in (b"1AY&SY", b"\x17rE8P\x90"):
+        return "bzip2"
+    if data.startswith(b"\xfd7zXZ\0"):
+        return "xz"
+    if data[257:262] == b"ustar":
+        return "tar"
     if len(data) > 0x8006 and data[0x8001:0x8006] == b"CD001":
         return "iso"
     head = data[:1024]
@@ -237,6 +272,131 @@ def _detect_magic_type(data: bytes, filename: str = "") -> str:
     if _looks_textual(head):
         return "text"
     return "binary"
+
+
+def _plain_text(data: bytes, detected_type: str) -> bytes:
+    """What the script patterns should read: the same content without the usual disguises. Only the start of a very
+    large file is changed; the rest is read as it is, so that a hostile file cannot take memory many times its size."""
+    head = data[:MAX_MEMBER_BYTES]
+    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):  # two-byte text, the Windows default for scripts
+        head = head.decode("utf-16", "ignore").encode("utf-8", "ignore")
+    if detected_type in ("php", "script", "text", "binary"):
+        head = head.replace(b"`", b"")  # PowerShell ignores a back tick before most letters
+        if b"<?" in head[:4096] and b"/*" in head:
+            head = _COMMENT_RE.sub(b"", head)
+    return data if head == data[:MAX_MEMBER_BYTES] else head + data[MAX_MEMBER_BYTES:]
+
+
+def _pdf_actions(data: bytes) -> int:
+    """Names of active parts, also when letters are written as #61 (/J#61vaScript is /JavaScript)."""
+    found = len(_PDF_ACTION_RE.findall(data))
+    for m in _PDF_HEX_NAME_RE.finditer(data):
+        found += _PDF_ACTION_RE.fullmatch(_PDF_HEX_RE.sub(lambda h: bytes((int(h.group(1), 16),)), m.group(0))) is not None
+        if found >= 16:
+            break
+    return found
+
+
+class Member(NamedTuple):
+    name: str
+    data: bytes
+
+
+@dataclass
+class Unpacked:
+    """The first files of an archive, archives inside it included."""
+
+    members: list[Member] = field(default_factory=list)
+    left: int = MAX_MEMBERS_BYTES
+    bomb: bool = False
+    looked_at_all: bool = True
+    odd: bool = False
+
+
+def _open_stream(data: bytes, limit: int, box: Unpacked) -> tuple[bytes, bool]:
+    """At most limit bytes of a gzip, bzip2 or xz file, and whether there was more. Such a file may be several
+    packed parts in a row; every program that opens it reads them all, so this does too."""
+    out, parts = b"", 0
+    while data and len(out) <= limit:
+        parts += 1
+        if parts > MAX_STREAM_PARTS:  # nearly empty parts, there to tire out whoever looks
+            box.odd = True
+            break
+        if data.startswith(b"BZh"):
+            part = bz2.BZ2Decompressor()
+        elif data.startswith(b"\xfd7zXZ\0"):
+            part = lzma.LZMADecompressor(memlimit=XZ_MEMORY)
+        elif data.startswith(b"\x1f\x8b"):
+            part = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        else:
+            break
+        try:
+            out += part.decompress(data, limit + 1 - len(out))
+        except (OSError, zlib.error, lzma.LZMAError, EOFError):
+            if not out:
+                raise
+            break
+        if not part.eof:
+            break
+        data = part.unused_data
+    return out[:limit], len(out) > limit
+
+
+def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
+    if data.startswith(b"PK\x03\x04"):
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            infos = [i for i in z.infolist() if not i.is_dir() and not i.flag_bits & 1]
+            # Programs and scripts first, so that a pile of other files does not use up the limit.
+            infos.sort(key=lambda i: not i.filename.lower().endswith(_LOOK_FIRST))
+            box.looked_at_all &= len(infos) <= MAX_MEMBERS
+            for info in infos[:MAX_MEMBERS]:
+                limit = min(MAX_MEMBER_BYTES, box.left)
+                # Not z.read(): it trusts the size that the file states, which may be false.
+                start = info.header_offset + 30 + sum(struct.unpack_from("<HH", data, info.header_offset + 26))
+                raw = data[start:start + info.compress_size]
+                if info.compress_type == zipfile.ZIP_DEFLATED:
+                    out = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, limit + 1)
+                    if len(out) > max(info.file_size, 1024) and len(out) > MAX_ARCHIVE_RATIO * max(1, len(raw)):
+                        box.bomb = True
+                elif info.compress_type == zipfile.ZIP_STORED:
+                    out = raw
+                else:
+                    box.looked_at_all = False
+                    continue
+                yield Member(info.filename, out[:limit])
+    elif data.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")):
+        limit = min(MAX_MEMBER_BYTES, box.left)
+        out, more = _open_stream(data, limit, box)
+        if more:  # a small file that packs well is no danger to anyone
+            box.looked_at_all = False
+            box.bomb |= len(out) > MAX_ARCHIVE_RATIO * len(data)
+        yield Member("", out)
+    elif data[257:262] == b"ustar":
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:
+            for info in t:
+                if info.isreg():
+                    yield Member(info.name, data[info.offset_data:info.offset_data + min(info.size, MAX_MEMBER_BYTES)])
+
+
+def unpack(data: bytes) -> Unpacked:
+    """The files in an archive, read in memory within the limits above. Damaged parts are left out."""
+    box = Unpacked()
+    todo = [(data, 1)]
+    while todo:
+        outer, depth = todo.pop(0)
+        try:
+            for member in _members_of(outer, box):
+                if len(box.members) >= MAX_MEMBERS or box.left <= 0:
+                    box.looked_at_all = False
+                    return box
+                box.left -= len(member.data)
+                box.members.append(member)
+                if depth < MAX_ARCHIVE_DEPTH:
+                    todo.append((member.data, depth + 1))
+        except (zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError, OSError, EOFError, ValueError, struct.error,
+                NotImplementedError, RuntimeError, MemoryError):
+            box.looked_at_all = False
+    return box
 
 
 def _extract_extension(filename: str) -> str:
@@ -604,12 +764,38 @@ def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
     return (ratio > MAX_ARCHIVE_RATIO), ratio
 
 
+def _judge_members(unpacked: Unpacked) -> tuple[int, list[str]]:
+    """The worst score of the files in an archive, and why."""
+    worst: tuple[int, list[str]] = (0, [])
+    macros = auto = launch = False
+    for member in unpacked.members:
+        # An archive's own members are in the list already, so nothing is unpacked a second time.
+        report = analyze_bytes(member.data, filename=member.name, unpacked=Unpacked())
+        if report.detected_type in ("zip", "ole2") and not report.zip_bomb:
+            continue  # what is in it is judged on its own
+        if b"_VBA_PROJECT" in member.data or member.name.lower().endswith("vbaproject.bin"):
+            macros = True
+            auto |= any(m in member.data for m in _AUTO_START)
+            launch |= _MACRO_LAUNCH_RE.search(member.data) is not None
+            continue
+        if report.score > worst[0]:
+            worst = (report.score, report.reasons)
+    # Many offices use macros. One that starts by itself and starts other programs is a different matter.
+    if macros and auto and launch and worst[0] < 85:
+        worst = (85, ["macro_starts_programs"])
+    return worst
+
+
 def analyze_bytes(
     data: bytes,
     filename: str = "",
     declared_mime: str = "",
+    unpacked: Unpacked | None = None,
 ) -> FileHeuristicReport:
-    """Run zero-extraction static heuristics and produce a 16-float feature vector."""
+    """Static checks of a file and of the files in it, and a 16-float feature vector for the model.
+
+    unpacked: what unpack() returned for this file, when the caller has it already.
+    """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError("data must be bytes-like")
     buf = bytes(data)
@@ -642,6 +828,10 @@ def analyze_bytes(
     elif mime_mismatch:
         reasons.append("mime_extension_masquerade")
         score += 38
+
+    if detected_type in _ACTIVE_TYPES and _TWO_ENDINGS_RE.search(filename):
+        reasons.append("two_file_endings")
+        score = max(score, 85)
 
     max_sec_ent = overall_ent
     overlay_ratio = 0.0
@@ -696,9 +886,12 @@ def analyze_bytes(
         score += 30
 
     macro_hits = sum(1 for m in _MACRO_MARKERS if m in buf)
-    pdf_action_hits = len(_PDF_ACTION_RE.findall(buf)) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
-    script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if pat.search(buf))
-    webshell_hits = sum(1 for pat in _WEBSHELL_PATTERNS if pat.search(buf)) if b"(" in buf else 0
+    text = _plain_text(buf, detected_type)
+    pdf_action_hits = _pdf_actions(buf) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
+    script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if pat.search(text))
+    webshell_hits = sum(1 for pat in _WEBSHELL_PATTERNS if pat.search(text)) if b"(" in text else 0
+    if b"<?" in text[:4096] and _PHP_VARIABLE_CALL_RE.search(text) and _PHP_COMMAND_NAME_RE.search(_PHP_JOINED_RE.sub(b"", text[:MAX_MEMBER_BYTES])):
+        webshell_hits += 1
 
     if macro_hits > 0:
         reasons.append("ole2_ooxml_macro")
@@ -710,9 +903,10 @@ def analyze_bytes(
         reasons.append(f"obfuscated_script:{script_hits}")
         score += min(65, 30 + (script_hits - 1) * 15)
     if (
-        _PS_ENCODED_CMD_RE.search(buf)
-        or (_PS_DOWNLOAD_STR_RE.search(buf) and _PS_IEX_RE.search(buf))
-        or (_VBS_WSH_RE.search(buf) and _VBS_EXEC_CTX_RE.search(buf))
+        _PS_ENCODED_CMD_RE.search(text)
+        or _PS_SHORT_ENC_RE.search(text[:MAX_MEMBER_BYTES])
+        or (_PS_DOWNLOAD_STR_RE.search(text) and _PS_IEX_RE.search(text))
+        or (_VBS_WSH_RE.search(text) and _VBS_EXEC_CTX_RE.search(text))
         or script_hits >= 3
     ):
         reasons.append("script_cradle_payload")
@@ -776,6 +970,21 @@ def analyze_bytes(
             zip_bomb = True
             reasons.append("gzip_bomb_detected")
             score = max(score, 95)
+
+    if unpacked is None and detected_type in _ARCHIVE_TYPES:
+        unpacked = unpack(buf)
+    if unpacked is not None:
+        if unpacked.bomb and not zip_bomb:
+            zip_bomb = True
+            reasons.append("archive_bomb_detected")
+            score = max(score, 95)
+        if unpacked.odd:
+            reasons.append("archive_built_to_be_unreadable")
+            score += 40
+        inner_score, inner_reasons = (0, []) if zip_bomb else _judge_members(unpacked)
+        if inner_score > score or (inner_score >= 40 and inner_reasons):
+            reasons += [f"inside:{r}" for r in inner_reasons]
+            score = max(score, inner_score)
 
     final_score = max(0, min(100, int(score)))
     packed_indicator = 1.0 if packed_name else (0.75 if (detected_type in ("pe", "elf") and max_sec_ent > 7.2) else 0.0)

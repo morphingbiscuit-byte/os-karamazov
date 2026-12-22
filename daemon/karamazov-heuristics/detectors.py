@@ -981,7 +981,7 @@ class HeuristicDetectors:
                             mitre_id = "T1090.004"
                             score = max(score, 70)
                     rtt_win.append(rtt)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
 
         if f["ja4ssh"] and f["dst_port"] not in (22, 2222):

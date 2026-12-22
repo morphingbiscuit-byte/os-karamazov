@@ -172,6 +172,101 @@ static void copy_sanitized_str(char *dst,
     dst[out_i] = '\0';
 }
 
+/* A server name for the policy: without a port and without the final dot of a complete name,
+ * because "name", "name." and "name:80" are the same server. */
+static void copy_host(char *dst, size_t dst_cap, const char *src, size_t src_len) {
+    size_t n;
+    char *colon;
+
+    copy_sanitized_str(dst, dst_cap, src, src_len);
+    colon = strchr(dst, ':');
+    if (colon != NULL && dst[0] != '[' && strchr(colon + 1, ':') == NULL) {
+        *colon = '\0';
+    }
+    n = strlen(dst);
+    while (n > 0u && dst[n - 1u] == '.') {
+        dst[--n] = '\0';
+    }
+}
+
+static int ci_starts_with(const uint8_t *buf, size_t len, const char *prefix) {
+    size_t plen = strlen(prefix);
+    if (len < plen) {
+        return 0;
+    }
+    for (size_t i = 0u; i < plen; i++) {
+        if (tolower((unsigned char)buf[i]) != tolower((unsigned char)prefix[i])) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int inspect_http_payload(const uint8_t *p,
+                                size_t len,
+                                char *host_out,
+                                size_t host_cap) {
+    static const char *const prefixes[] = {
+        "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "HTTP/1."
+    };
+    int matched = 0;
+    size_t pos = 0u;
+    size_t target;
+
+    for (size_t i = 0u; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
+        size_t plen = strlen(prefixes[i]);
+        if (len >= plen && memcmp(p, prefixes[i], plen) == 0) {
+            matched = 1;
+            break;
+        }
+    }
+    if (!matched) {
+        return 0;
+    }
+
+    /* A full address in the request line ("GET http://name/ HTTP/1.1") counts instead of the
+     * Host header (RFC 9112, section 3.2.2), so that is the name to judge. */
+    target = 0u;
+    while (target < len && p[target] != ' ' && p[target] != '\n') {
+        target++;
+    }
+    if (target + 1u < len && ci_starts_with(p + target + 1u, len - target - 1u, "http://")) {
+        size_t v = target + 8u;
+        size_t v_end = v;
+        while (v_end < len && p[v_end] > ' ' && p[v_end] != '/' && p[v_end] != '?' && p[v_end] != '#') {
+            v_end++;
+        }
+        copy_host(host_out, host_cap, (const char *)(p + v), v_end - v);
+        return 1;
+    }
+
+    while (pos < len) {
+        size_t line_end = pos;
+        while (line_end < len && p[line_end] != '\n') {
+            line_end++;
+        }
+        size_t line_len = line_end - pos;
+        if (line_len > 0u && p[pos + line_len - 1u] == '\r') {
+            line_len--;
+        }
+        if (line_len == 0u) {
+            break;
+        }
+        if (ci_starts_with(p + pos, line_len, "Host:")) {
+            size_t v = pos + 5u;
+            size_t v_end = pos + line_len;
+            while (v < v_end && (p[v] == ' ' || p[v] == '\t')) {
+                v++;
+            }
+            copy_host(host_out, host_cap, (const char *)(p + v), v_end - v);
+            break;
+        }
+        pos = (line_end < len) ? (line_end + 1u) : len;
+    }
+
+    return 1;
+}
+
 struct dpi_engine {
 #ifdef HAVE_NDPI
     struct ndpi_detection_module_struct *ndpi;
@@ -323,7 +418,15 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 
     host = (const char *)KZ_FLOW_CORE(nflow)->host_server_name;
     if (host != NULL && host[0] != '\0') {
-        copy_sanitized_str(out->sni, sizeof(out->sni), host, KZ_HOST_SCAN_MAX);
+        copy_host(out->sni, sizeof(out->sni), host, KZ_HOST_SCAN_MAX);
+    }
+    /* nDPI reads the name of the first request only; one connection can carry requests to several. */
+    if (pkt->l4_proto == 6u && pkt->payload_len > 0u) {
+        char name[sizeof(out->sni)] = "";
+        if (inspect_http_payload(frame + pkt->payload_offset, pkt->payload_len, name, sizeof(name)) &&
+            name[0] != '\0') {
+            memcpy(out->sni, name, sizeof(name));
+        }
     }
 
 #if KARAMAZOV_NDPI_V5
@@ -354,19 +457,6 @@ static uint16_t read_be16(const uint8_t *p) {
 
 static uint32_t read_be24(const uint8_t *p) {
     return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2];
-}
-
-static int ci_starts_with(const uint8_t *buf, size_t len, const char *prefix) {
-    size_t plen = strlen(prefix);
-    if (len < plen) {
-        return 0;
-    }
-    for (size_t i = 0u; i < plen; i++) {
-        if (tolower((unsigned char)buf[i]) != tolower((unsigned char)prefix[i])) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 static int extract_tls_client_hello_sni(const uint8_t *p,
@@ -483,9 +573,7 @@ static int extract_tls_client_hello_sni(const uint8_t *p,
                         return 0;
                     }
                     if (name_type == 0x00u && name_len > 0u) {
-                        copy_sanitized_str(sni_out, sni_cap,
-                                           (const char *)(p + sni_pos),
-                                           (size_t)name_len);
+                        copy_host(sni_out, sni_cap, (const char *)(p + sni_pos), (size_t)name_len);
                         return 1;
                     }
                     sni_pos += (size_t)name_len;
@@ -493,54 +581,6 @@ static int extract_tls_client_hello_sni(const uint8_t *p,
             }
         }
         pos += (size_t)ext_size;
-    }
-
-    return 1;
-}
-
-static int inspect_http_payload(const uint8_t *p,
-                                size_t len,
-                                char *host_out,
-                                size_t host_cap) {
-    static const char *const prefixes[] = {
-        "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "HTTP/1."
-    };
-    int matched = 0;
-    size_t pos = 0u;
-
-    for (size_t i = 0u; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        size_t plen = strlen(prefixes[i]);
-        if (len >= plen && memcmp(p, prefixes[i], plen) == 0) {
-            matched = 1;
-            break;
-        }
-    }
-    if (!matched) {
-        return 0;
-    }
-
-    while (pos < len) {
-        size_t line_end = pos;
-        while (line_end < len && p[line_end] != '\n') {
-            line_end++;
-        }
-        size_t line_len = line_end - pos;
-        if (line_len > 0u && p[pos + line_len - 1u] == '\r') {
-            line_len--;
-        }
-        if (line_len == 0u) {
-            break;
-        }
-        if (ci_starts_with(p + pos, line_len, "Host:")) {
-            size_t v = pos + 5u;
-            size_t v_end = pos + line_len;
-            while (v < v_end && (p[v] == ' ' || p[v] == '\t')) {
-                v++;
-            }
-            copy_sanitized_str(host_out, host_cap, (const char *)(p + v), v_end - v);
-            break;
-        }
-        pos = (line_end < len) ? (line_end + 1u) : len;
     }
 
     return 1;

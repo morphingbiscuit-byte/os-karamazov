@@ -22,7 +22,7 @@ import sys
 from typing import Any, Callable, Iterable
 
 from clamd_client import ClamAVClient
-from file_heuristics import analyze_bytes
+from file_heuristics import analyze_bytes, unpack
 from quarantine import QuarantineVault
 
 try:
@@ -396,7 +396,8 @@ class PipelineScanner:
                 )
 
         # Stage 3: Deep static heuristics + optional karamazov-ml GBDT fusion.
-        report = analyze_bytes(buf, filename=filename, declared_mime=declared_mime)
+        unpacked = unpack(buf)
+        report = analyze_bytes(buf, filename=filename, declared_mime=declared_mime, unpacked=unpacked)
         features = list(report.features_16)
         features[15] = tlsh_suspicious_prox
         score = report.score
@@ -454,6 +455,8 @@ class PipelineScanner:
 
         # Stage 4: YARA behavioral and family scanner.
         yara_matches = self._run_yara(buf)
+        for member in unpacked.members:  # the rules look at the start of a file, so each file in an archive gets its own turn
+            yara_matches += [name for name in self._run_yara(member.data) if name not in yara_matches]
         if yara_matches:
             details["yara_matches"] = yara_matches
             return ScanVerdict(
