@@ -20,6 +20,7 @@
 #include <grp.h>
 #include <netinet/in.h>
 #include <pwd.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -544,6 +545,14 @@ int main(int argc, char **argv) {
         }
     }
     pcap_fd = pcap_fileno(pcap);
+#ifdef __linux__
+    /* The Linux read timeout does not end a wait without packets, so a quiet interface would never
+     * write statistics: do not block in libpcap, wait in poll() below. */
+    if (pcap_setnonblock(pcap, 1, pcap_err) != 0) {
+        fprintf(stderr, "karamazov-dpid: pcap_setnonblock(%s) failed: %s\n", iface, pcap_err);
+        goto cleanup;
+    }
+#endif
     g_pcap = pcap;
     raw_fd = open_raw_ipv4_socket();
 #else
@@ -625,9 +634,16 @@ int main(int argc, char **argv) {
             } else {
                 stats.packets_dropped++;
             }
-        } else if (rc == -1 || rc == PCAP_ERROR_BREAK) {
+        } else if (rc != 0) { /* the interface is gone, or a stop was asked for */
             break;
         }
+#ifdef __linux__
+        else {
+            struct pollfd wait_for = { .fd = pcap_fd, .events = POLLIN };
+            (void)poll(&wait_for, 1u, 1000);
+            now_ms = now_monotonic_ms();
+        }
+#endif
 
         if (now_ms >= last_sweep_ms + 10000ULL) {
             (void)flow_table_sweep_idle(ft, now_ms, KARAMAZOV_FLOW_IDLE_MS);

@@ -685,6 +685,13 @@ class TelemetryDB:
                         break
         return pruned
 
+    def rollback(self) -> None:
+        with self._lock:
+            try:
+                self._conn.rollback()
+            except sqlite3.Error:
+                pass
+
     def close(self) -> None:
         with self._lock:
             try:
@@ -692,6 +699,31 @@ class TelemetryDB:
             except sqlite3.Error:
                 pass
             self._conn.close()
+
+
+def open_findings_db(path: Path) -> TelemetryDB | None:
+    """The findings database. A damaged one (a power cut, say) is set aside; without any, detection still runs."""
+    for attempt in range(2):
+        db = None
+        try:
+            db = TelemetryDB(db_path=path)
+            db.marked_false()
+            db.recent_findings(0.0)
+            return db
+        except (sqlite3.Error, OSError) as exc:
+            if db is not None:
+                db.close()
+            if attempt or isinstance(exc, (sqlite3.OperationalError, OSError)):  # full, locked or not writable
+                LOGGER.error("No findings database (%s); findings are judged but not stored until a restart", exc)
+                return None
+            LOGGER.error("The findings database is damaged (%s); kept as %s.damaged, a new one starts", exc, path.name)
+            try:
+                for suffix in ("-wal", "-shm"):
+                    Path(f"{path}{suffix}").unlink(missing_ok=True)
+                os.replace(path, f"{path}.damaged")
+            except OSError as err:
+                LOGGER.error("Could not set the damaged findings database aside: %s", err)
+    return None
 
 
 class HeuristicEngine:
@@ -722,6 +754,7 @@ class HeuristicEngine:
         self._clock = clock
         self._last_batch_size = 0
         self.event_errors = 0
+        self.db_errors = 0
         # Routers on flash storage save less often (heuristics.json ml.reservoir_save_sec).
         self.reservoir_save_interval = max(60.0, float(reservoir_save_interval))
         self._next_reservoir_save = clock() + self.reservoir_save_interval
@@ -741,7 +774,10 @@ class HeuristicEngine:
     def read_marks(self) -> None:
         """Findings marked as false alarms: the same rule, device and destination stays quiet until unmarked."""
         if self.db is not None:
-            self.incidents.excused = {finding_key(f): row for f, row, *_ in self.db.marked_false()}
+            try:
+                self.incidents.excused = {finding_key(f): row for f, row, *_ in self.db.marked_false()}
+            except sqlite3.Error as exc:
+                self._db_failed("read the false-alarm marks", exc)
 
     def save_flow_rules(self) -> None:
         """Persist which destinations are usual here."""
@@ -792,16 +828,33 @@ class HeuristicEngine:
             attempted = action.startswith("kill_ban")
             enforced = decision.get("enforced") is True if attempted else None
             would = attempted or action.startswith("monitor_would_ban")
-            if repeat and verdict.row and self.db.update_repeat(
-                    verdict.row, verdict.count, finding.ts, action if would else "", enforced):
+            try:
+                if repeat and verdict.row and self.db.update_repeat(
+                        verdict.row, verdict.count, finding.ts, action if would else "", enforced):
+                    continue
+                row = self.db.insert_finding(finding, action=action, enforced=enforced, incident=verdict.incident)
+            except sqlite3.Error as exc:  # the decision above stands; the next findings still get theirs
+                self._db_failed("store a finding", exc)
                 continue
-            row = self.db.insert_finding(finding, action=action, enforced=enforced, incident=verdict.incident)
             self.incidents.stored(finding, row)
             self._inserts_since_prune += 1
             if self._inserts_since_prune >= self.prune_interval:
                 self._inserts_since_prune = 0
-                self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+                self._trim_db()
         return findings
+
+    def _db_failed(self, what: str, exc: sqlite3.Error) -> None:
+        """A full or damaged disk must not end detection."""
+        self.db_errors += 1
+        if self.db_errors <= 5 or self.db_errors % 1000 == 0:
+            LOGGER.warning("Could not %s (%d so far): %s", what, self.db_errors, exc)
+        self.db.rollback()
+
+    def _trim_db(self) -> None:
+        try:
+            self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+        except sqlite3.Error as exc:
+            self._db_failed("trim the findings database", exc)
 
     def poll_once(self, max_events: int = 256) -> list[Finding]:
         """Ingest one batch from DualEveReader and process all events."""
@@ -832,7 +885,7 @@ class HeuristicEngine:
             now = self._clock()
             if self.db is not None and now >= next_maintenance:
                 next_maintenance = now + self.maintenance_interval
-                self.db.enforce_size_cap(max_bytes=self.max_db_bytes)
+                self._trim_db()
             if now >= self._next_reservoir_save:
                 self._next_reservoir_save = now + self.reservoir_save_interval
                 self.save_ml_reservoir()
@@ -1067,7 +1120,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg = _load_heuristics_config(Path(args.config))
     responder = build_responder_from_config(cfg)
-    db = TelemetryDB(db_path=str(cfg.get("db_path", DEFAULT_DB_PATH)))
+    db = open_findings_db(Path(str(cfg.get("db_path", DEFAULT_DB_PATH))))
     reader = build_reader(cfg)
     engine = HeuristicEngine(
         detectors=build_detectors_from_config(cfg),
@@ -1097,7 +1150,8 @@ def main(argv: list[str] | None = None) -> int:
         engine.save_adaptive()
         engine.save_flow_rules()
         reader.close()
-        db.close()
+        if db is not None:
+            db.close()
     return 0
 
 

@@ -247,6 +247,67 @@ class TestR2StorageCheckRunsOnAnIdleHour(unittest.TestCase):
         self.assertEqual(db.size_checks, 1)
 
 
+class TestFindingsDatabaseTrouble(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "k.db"
+
+    def engine(self, db: TelemetryDB, handled: list) -> HeuristicEngine:
+        class Two(_AlwaysFinds):
+            def process_event(self, event: dict) -> list:
+                return super().process_event(event) + super().process_event(event)
+
+        class Counting(_Responder):
+            def handle_finding(self, finding, **_options) -> dict:
+                handled.append(finding)
+                return {"action": "alert"}
+
+        return HeuristicEngine(detectors=Two(), responder=Counting(), db=db)
+
+    def test_a_full_disk_does_not_end_detection(self) -> None:
+        db, handled = TelemetryDB(self.path), []
+        self.addCleanup(db.close)
+        eng = self.engine(db, handled)
+        db._conn.execute("PRAGMA max_page_count = 1;")  # nothing can be added any more
+        with self.assertLogs("karamazov-heuristics", "WARNING"):
+            for _ in range(200):
+                eng.process_event({})
+        self.assertEqual(len(handled), 400)  # the second finding of an event is judged too
+        self.assertGreater(eng.db_errors, 0)
+        db._conn.execute("PRAGMA max_page_count = 100000;")
+        stored = db.count_findings()
+        eng.process_event({})
+        self.assertEqual(db.count_findings(), stored + 2)  # storing goes on once there is room
+        with patch.object(db, "enforce_size_cap", side_effect=sqlite3.OperationalError("database or disk is full")):
+            eng._trim_db()
+
+    def test_a_damaged_database_is_set_aside(self) -> None:
+        db = TelemetryDB(self.path)
+        for _ in range(300):
+            db.insert_finding(_finding("LAB"))
+        db.close()
+        good = self.path.read_bytes()
+        for damaged in (b"garbage" * 300, good[:len(good) // 2], good[:4096] + b"\xff" * 40000 + good[44096:]):
+            with self.subTest(size=len(damaged)):
+                self.path.write_bytes(damaged)
+                with self.assertLogs("karamazov-heuristics", "ERROR"):
+                    db = engine_mod.open_findings_db(self.path)
+                self.assertEqual(db.count_findings(), 0)
+                db.insert_finding(_finding("LAB"))
+                db.close()
+                self.assertEqual(Path(f"{self.path}.damaged").read_bytes(), damaged)
+
+    def test_without_a_database_detection_runs(self) -> None:
+        self.path.mkdir()
+        with self.assertLogs("karamazov-heuristics", "ERROR"):
+            db = engine_mod.open_findings_db(self.path)
+        self.assertIsNone(db)
+        handled: list = []
+        self.engine(db, handled).process_event({})
+        self.assertEqual(len(handled), 2)
+
+
 def _manifest_deps(have_ndpi: str) -> dict[str, str]:
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ)
