@@ -86,6 +86,12 @@ def _block(ip: str) -> str:
     return f"{addr.version}:{int(addr) >> (12 if addr.version == 4 else 80):x}"
 
 
+def plain_ping(f: dict[str, Any]) -> bool:
+    """An answered echo of ordinary size, up to 56 bytes of content: a look whether a line works. Larger ones may carry data."""
+    n = f.get("pkts_in")
+    return bool(n) and f["proto"] in ("ICMP", "IPV6-ICMP") and max(f["bytes_out"], f["bytes_in"]) <= 104 * n
+
+
 class Capped(OrderedDict):
     """Dict that forgets its least recently used entry when full."""
 
@@ -268,6 +274,10 @@ class FlowRules:
         told = self.reported.get(key)  # here: marked as a false alarm, told often enough, or long ago
         released = told is not None and self.t - told[0] < REPORTED_MEMORY
         return released or key in self.cleared or self._vouched(self.users.get(key))
+
+    def pinged_before(self, f: dict[str, Any]) -> bool:
+        dev = self.devices.get(self._id(f["src_ip"]))
+        return dev is not None and len(dev.flows.get((self._id(f["dst_ip"]), f["dst_port"])) or ()) > 1
 
     def _vouched(self, users: dict[str, float]) -> bool:
         if len(users) < VOUCHERS or self.t - min(users.values()) < DAY:
@@ -618,6 +628,8 @@ class FlowRules:
             times = sorted(recent)
             if ts - recent[0] >= DAY:  # what comes once a day is an update or a backup
                 times = times[bisect_right(times, ts - DAY):]
+        if plain_ping(f):
+            times = []
         full = len(times) >= self.beacon_min and ts - times[0] > 1800
         if full or (self.memory.records and len(times) >= max(4, self.beacon_min * FACTOR) and ts - times[0] > 180):
             gaps = sorted(map(sub, times[1:], times))
