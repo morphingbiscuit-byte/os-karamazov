@@ -50,6 +50,8 @@ With 200 devices (seeds 205 and 206) 32 of 32 attacks were reported, with 3 and 
 
 - The simulated company was built by the same people who wrote the rules. The number of notices on a real company
   network is not known.
+- With flow offloading switched on in the OpenWrt firewall, app detection sees only the first packets of a connection and
+  misses many names. Use one or the other.
 - Not tested on a physical router or an OPNsense appliance.
 
 ## New in 1.5.1
