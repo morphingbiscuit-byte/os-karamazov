@@ -261,6 +261,10 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertEqual(cfg["dns_resolver_ip"], "192.168.1.1")
         self.assertTrue(cfg["ml"]["self_learning"])
         self.assertEqual(cfg["ml"]["reservoir_save_sec"], 3600)
+        self.assertIs(cfg["ml"]["adaptive"], True)
+        self.assertEqual(cfg["ml"]["adaptive_max_hosts"], 64)
+        off = kow.parse_uci_show(UCI_SHOW + "\nkaramazov.main.ml_adaptive='0'\n")
+        self.assertIs(kow.render_heuristics(off, self.facts)["ml"]["adaptive"], False)
         self.assertEqual(cfg["zones"][0]["networks"], ["192.168.2.0/24"])
         self.assertEqual(cfg["dpi_sock"], "/var/run/karamazov/dpi.sock")
         self.assertLessEqual(cfg["max_db_bytes"], 256 * 1024 * 1024)
@@ -660,6 +664,7 @@ class TestPackageFiles(unittest.TestCase):
         self.assertRegex(text, r"option enabled '0'")
         self.assertRegex(text, r"option mode 'monitor'")
         self.assertRegex(text, r"option ml_self_learning '0'")
+        self.assertRegex(text, r"option ml_adaptive '1'")
 
     def test_python_sources_parse_as_python_310(self) -> None:
         files = list((PKG / "files" / "lib").glob("*.py")) + [

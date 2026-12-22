@@ -15,6 +15,7 @@ config karamazov 'main'
 	option dpi_interface 'br-lan'
 
 	# Learn what normal traffic looks like on this network (off by default).
+	option ml_adaptive '1'
 	option ml_self_learning '0'
 
 	# Scores (1-100) for an alert, a short block and a long block.

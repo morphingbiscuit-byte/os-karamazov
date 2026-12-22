@@ -70,6 +70,10 @@
                 <Default>1</Default>
                 <Required>Y</Required>
             </mlAutoRollback>
+            <mlAdaptive type="BooleanField">
+                <Default>1</Default>
+                <Required>Y</Required>
+            </mlAdaptive>
             <mlSelfLearning type="BooleanField">
                 <Default>0</Default>
                 <Required>Y</Required>

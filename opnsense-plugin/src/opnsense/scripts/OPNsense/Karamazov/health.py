@@ -41,6 +41,8 @@ DEFAULT_PATHS = {
 BASE_PROTECTED = {"127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"}
 FEED_STALE_SEC = 48 * 3600
 EVE_STALE_SEC = 15 * 60
+# Two missed saves of the per-device model, plus an hour.
+ADAPTIVE_STALE_SEC = 13 * 3600
 # karamazov-dpid rewrites dpi-stats.json every 5 seconds while it runs.
 DPI_HEARTBEAT_STALE_SEC = 60
 # Share of packets the kernel dropped before dpid read them that is worth telling the user about.
@@ -118,6 +120,13 @@ def _ctl():
     import karamazovctl  # noqa: PLC0415
 
     return karamazovctl
+
+
+def _adaptive_status(model_dir: Path) -> dict[str, Any]:
+    _ctl()  # puts the ml directory on the path
+    import adaptive_model  # noqa: PLC0415
+
+    return adaptive_model.adaptive_status(model_dir)
 
 
 def _enforcer_ping(sock: Path) -> dict[str, Any]:
@@ -395,6 +404,37 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         status = "ok" if (calibrated or not learning) else "info"
         rep.add("ml", "Anomaly model", status, detail,
                 "" if learning else "Optional: Settings, Machine learning, turn on self-learning.")
+
+    # The per-device model saves its state every six hours; that file is all this page can see of it.
+    if general.get("mlAdaptive") is True and enabled and modules.get("heuristics", True):
+        st = _adaptive_status(p["model_dir"])
+        phase, age = st["phase"], ts - st.get("saved_at", ts)
+        errors, crowded = st.get("errors", 0), st.get("ignored_hosts", 0)
+        if phase == "unreadable" or st.get("note") == "state_reset":
+            rep.add("ml_devices", "Device behaviour", "warn",
+                    "What it had learned could not be read, so it is learning again and stays quiet for 24 hours.",
+                    "Nothing to do unless this returns; then check the disk and System > Log Files.")
+        elif phase == "starting":
+            rep.add("ml_devices", "Device behaviour", "info",
+                    "Nothing saved yet. The first save comes ten minutes after karamazov_heuristics starts.",
+                    "If this stays, look in System > Log Files for \"Adaptive model unavailable\".")
+        elif age > ADAPTIVE_STALE_SEC:
+            rep.add("ml_devices", "Device behaviour", "warn",
+                    f"Its state was last saved {_hours(age)} ago; it should be saved every 6 hours.",
+                    "Dashboard: Restart karamazov_heuristics, then check free disk space.")
+        elif errors:
+            rep.add("ml_devices", "Device behaviour", "warn",
+                    f"It is running, but {errors} events could not be used.",
+                    "System > Log Files shows the first errors; please report them.")
+        elif phase == "watching":
+            rep.add("ml_devices", "Device behaviour", "ok",
+                    f"Watching {st.get('devices', 0)} devices; {st.get('alerts', 0)} alerts so far, "
+                    f"{st.get('muted', 0)} repeats held back, {st.get('folded', 0)} merged into a network-wide notice."
+                    + (f" {crowded} events came from devices beyond its limit." if crowded else ""))
+        else:
+            rep.add("ml_devices", "Device behaviour", "info",
+                    f"Learning what is normal here ({st.get('uptime_hours', 0):.0f} hours so far); alerts start after 24 hours "
+                    "and at least 200 finished ten-minute windows.")
 
     # 11. Memory. The budget is a sizing estimate, not an enforced limit: compare it with the RAM
     # and with what the daemons really use.

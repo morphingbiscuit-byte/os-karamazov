@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+import ipaddress
 import json
 import logging
 import os
@@ -655,6 +656,7 @@ class HeuristicEngine:
         self.maintenance_interval = max(1.0, float(maintenance_interval))
         self._clock = clock
         self._last_batch_size = 0
+        self.event_errors = 0
         # Routers on flash storage save less often (heuristics.json ml.reservoir_save_sec).
         self.reservoir_save_interval = max(60.0, float(reservoir_save_interval))
         self._next_reservoir_save = clock() + self.reservoir_save_interval
@@ -668,6 +670,16 @@ class HeuristicEngine:
             reservoir.save()
         except OSError as exc:
             LOGGER.warning("Could not save the self-learning sample: %s", exc)
+
+    def save_adaptive(self, only_if_due: bool = False) -> None:
+        """Persist what the adaptive model learned; a failed save is retried at the next interval."""
+        adaptive = getattr(self.detectors, "adaptive", None)
+        if adaptive is None or (only_if_due and not adaptive.save_due()):
+            return
+        try:
+            adaptive.save()
+        except Exception as exc:  # noqa: BLE001 - a full disk must not end detection
+            LOGGER.warning("Could not save the adaptive model: %s", exc)
 
     def process_event(self, event: dict[str, Any]) -> list[Finding]:
         """Score one telemetry event, dispatch graduated responses, and persist findings."""
@@ -698,7 +710,12 @@ class HeuristicEngine:
         events = self.reader.poll_events(max_events=max_events)
         self._last_batch_size = len(events)
         for event in events:
-            all_findings.extend(self.process_event(event))
+            try:
+                all_findings.extend(self.process_event(event))
+            except Exception:  # noqa: BLE001 - one bad event must not end detection
+                self.event_errors += 1
+                if self.event_errors <= 10 or self.event_errors % 1000 == 0:
+                    LOGGER.exception("Skipped an event that could not be processed (%d so far)", self.event_errors)
         return all_findings
 
     def run_loop(
@@ -718,6 +735,7 @@ class HeuristicEngine:
             if now >= self._next_reservoir_save:
                 self._next_reservoir_save = now + self.reservoir_save_interval
                 self.save_ml_reservoir()
+            self.save_adaptive(only_if_due=True)
             # Sleep only when the reader had nothing; a busy batch with no findings is not idle.
             if self._last_batch_size == 0:
                 time.sleep(poll_interval)
@@ -756,6 +774,33 @@ def build_ml_hooks(cfg: dict[str, Any]) -> tuple[Any, Any]:
     if ml_cfg.get("self_learning", False) is True:
         reservoir = live_model.FlowReservoir(model_path.parent / live_model.RESERVOIR_FILE)
     return model.flow_score, reservoir
+
+
+def build_adaptive_model(cfg: dict[str, Any], zone_map: ZoneMap) -> Any:
+    """The per-device model that keeps learning, or None when it is off or cannot start."""
+    ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
+    if ml_cfg.get("enabled", True) is False or ml_cfg.get("adaptive", False) is not True:
+        return None
+    # A catch-all such as 0.0.0.0/0 in a zone must not turn the whole internet into local devices.
+    local = [net for zone in zone_map.zones.values() for net in zone.networks if net.prefixlen >= 8]
+
+    def is_local(ip: str) -> bool:
+        addr = ipaddress.ip_address(ip)
+        return any(addr.version == net.version and addr in net for net in local)
+
+    try:
+        _import_live_model()  # puts the ml directory on the path
+        import adaptive_model  # noqa: PLC0415
+
+        return adaptive_model.AdaptiveModel(
+            Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent / adaptive_model.STATE_FILE,
+            is_local=is_local,
+            max_hosts=_cfg_int(ml_cfg, "adaptive_max_hosts", 256, 16, 1024),
+            max_known=256,
+        )
+    except Exception as exc:  # noqa: BLE001 - the other checks run without it
+        LOGGER.warning("Adaptive model unavailable (%s: %s); the other checks run without it", type(exc).__name__, exc)
+        return None
 
 
 def _load_heuristics_config(config_path: Path) -> dict[str, Any]:
@@ -832,6 +877,7 @@ def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
     scorer, reservoir = build_ml_hooks(cfg)
     kwargs["ml_scorer"] = scorer
     kwargs["ml_sample_sink"] = reservoir.add if reservoir is not None else None
+    kwargs["adaptive"] = build_adaptive_model(cfg, kwargs["zone_map"])
     detectors = HeuristicDetectors(**kwargs)
     detectors.ml_reservoir = reservoir  # type: ignore[attr-defined]
     return detectors
@@ -902,6 +948,7 @@ def main(argv: list[str] | None = None) -> int:
             engine.run_loop(stop_event=stop_event)
     finally:
         engine.save_ml_reservoir()
+        engine.save_adaptive()
         reader.close()
         db.close()
     return 0

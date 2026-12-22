@@ -57,6 +57,18 @@ function renderStatus(st) {
 		else
 			learnText = _('Collecting normal traffic: %d samples over %s hours').format(learn.samples || 0, String(learn.span_hours || 0));
 	}
+	var ad = st.adaptive || {};
+	var adText = _('Off');
+	if (ad.enabled) {
+		if (ad.phase === 'watching')
+			adText = _('Watching %d devices').format(ad.devices || 0);
+		else if (ad.phase === 'unreadable')
+			adText = _('Saved state cannot be read');
+		else
+			adText = _('Learning; alerts start after about 24 hours');
+		if (ad.errors)
+			adText += ' ' + _('(%d events could not be used, see the system log)').format(ad.errors);
+	}
 	var modeText = !st.enabled ? _('Off') : (st.mode === 'enforce' ? _('Enforce (blocks)') : _('Monitor (records only)'));
 
 	var services = E('ul', { 'style': 'margin:0' });
@@ -84,6 +96,7 @@ function renderStatus(st) {
 			services,
 			E('p', {}, [ E('strong', {}, _('Firewall table')), ' ',
 				st.firewall_table_loaded ? _('loaded (runs before firewall4)') : _('not loaded') ]),
+			E('p', {}, [ E('strong', {}, _('Device behaviour')), ' ', adText ]),
 			E('p', {}, [ E('strong', {}, _('Self-learning')), ' ', learnText ]),
 			E('p', {}, [ E('strong', {}, _('Feeds')), ' ',
 				String((s.feeds && s.feeds.active_feed_count) || 0) + ' ' + _('active') ])

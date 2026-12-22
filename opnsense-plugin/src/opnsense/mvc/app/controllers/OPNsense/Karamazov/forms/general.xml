@@ -97,6 +97,12 @@
         <help>Mark wrong findings with the False alarm button on the Threats page. When at least three of the machine-learning findings in a zone are marked and their share is more than three times normal, or the model floods a zone with alerts, Karamazov switches back to the previous model. Checked whenever you mark a finding and on every watchdog cycle, at most once an hour. Recommended: on.</help>
     </field>
     <field>
+        <id>karamazov.general.mlAdaptive</id>
+        <label>Watch every device for unusual behaviour</label>
+        <type>checkbox</type>
+        <help>On by default. Karamazov learns how each device on your network normally behaves (how many places it contacts, how much it sends, how regularly it calls out) and keeps learning. It alerts when a device clearly departs from its own past. It learns for the first 24 hours and stays quiet, then aims for about two alerts a day for the whole network; the first days and big changes, such as a new provider, can bring more. These findings only alert, they never block by themselves. A device that was already infected during the first day looks normal to it. Addresses are stored hashed.</help>
+    </field>
+    <field>
         <id>karamazov.general.mlSelfLearning</id>
         <label>Learn what normal traffic looks like here</label>
         <type>checkbox</type>

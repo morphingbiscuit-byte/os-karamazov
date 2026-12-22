@@ -20,7 +20,9 @@
   "ml": {
     "enabled": true,
     "model_path": "/var/db/karamazov/models/active.karamazovml",
-    "self_learning": {{ (OPNsense.Karamazov.general.mlSelfLearning|default('0') == '1')|lower }}
+    "self_learning": {{ (OPNsense.Karamazov.general.mlSelfLearning|default('0') == '1')|lower }},
+    "adaptive": {{ (OPNsense.Karamazov.general.mlAdaptive|default('1') == '1')|lower }},
+    "adaptive_max_hosts": 512
   },
   "tuning": {
     "beacon_min_callbacks": {{ OPNsense.Karamazov.heuristics.beaconMinCallbacks|default('10')|int }},
