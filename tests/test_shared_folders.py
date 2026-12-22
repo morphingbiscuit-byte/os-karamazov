@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC = REPO_ROOT / "opnsense-plugin" / "src"
@@ -83,16 +84,26 @@ class TestPlantedLinks(unittest.TestCase):
 
 
 class TestModelsStayReadableForTheEngine(unittest.TestCase):
-    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0, "needs root to give a folder to another group")
     def test_files_that_root_writes_are_readable_for_the_folder_group_only(self) -> None:
+        """Only root may give a file to a foreign group, so the group change itself is recorded and not performed."""
         with tempfile.TemporaryDirectory() as tmp:
-            os.chown(tmp, 0, 65534)
+            other = os.stat(tmp).st_gid + 1
+            real = os.stat
+
+            def folder_of_another_group(path, *args, **kwargs):  # type: ignore[no-untyped-def]
+                st = real(path, *args, **kwargs)
+                if str(path) != tmp:
+                    return st
+                return os.stat_result((*st[:5], other, *st[6:10]))
+
             model, text = Path(tmp) / "active.karamazovml", Path(tmp) / "calibration.json"
-            trainer._atomic_write_bytes(model, b"x")
-            live_model._atomic_write_text(text, "{}")
-            for path in (model, text):
-                st = path.stat()
-                self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)), (0, 65534, 0o640), path.name)
+            for path, write in ((model, lambda: trainer._atomic_write_bytes(model, b"x")),
+                                (text, lambda: live_model._atomic_write_text(text, "{}"))):
+                with self.subTest(file=path.name), mock.patch.object(os, "stat", folder_of_another_group), \
+                        mock.patch.object(os, "fchown") as fchown:
+                    write()
+                    self.assertEqual([c.args[1:] for c in fchown.call_args_list], [(-1, other)])
+                self.assertEqual(stat.S_IMODE(real(path).st_mode), 0o640, path.name)
 
     def test_in_a_folder_of_its_own_group_a_file_stays_private(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
