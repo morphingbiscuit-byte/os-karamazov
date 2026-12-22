@@ -11,6 +11,7 @@ versions on the same traffic. They do not predict how many notices a real networ
 | The same for a company | `tests/bench_office.py SEED DEVICES` | 200 or 400 devices, 16 kinds of attack, days with a new application, a new provider, a large backup |
 | What changes over a long time? | `tests/bench_year.py SEED DEVICES` | 13 months in one stream, with a restart each month |
 | Can hostile traffic make the engine slow, large or blind? | `tests/bench_worst.py` | 11 scenarios, each on an engine that has learned two ordinary days |
+| Are attacks reported that no rule or list names? | `tests/bench_zero_day.py --networks SEEDS --attacks N` | Generated attacks of 22 families, each different, and harmless look-alikes. Eight families are held out of the tuning |
 | Can a packet crash the packet inspection? | `tests/fuzz/run.sh SECONDS` | Generated packets and policy files, with memory and undefined behaviour checks |
 
 ## Rules for a measurement

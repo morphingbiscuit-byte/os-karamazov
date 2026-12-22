@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from flow_rules import FlowRules
+from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
 
@@ -595,6 +596,8 @@ class HeuristicDetectors:
             exfil_ratio=self.exfil_ratio,
             exfil_bytes=self.exfil_threshold_bytes,
         )
+        self.stealth_rules = StealthRules(
+            self.flow_rules, state_path=flow_rules_state and flow_rules_state.with_name(STEALTH_RULES_FILE))
         self._nxdomain_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._dga_names: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._txt_null_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
@@ -715,7 +718,7 @@ class HeuristicDetectors:
         return [
             self._mk_finding(
                 f, r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
-            for r in self.flow_rules.observe(f)
+            for r in (*self.flow_rules.observe(f), *self.stealth_rules.observe(f))
             if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
         ]
 
