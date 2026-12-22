@@ -112,6 +112,8 @@ jobs:
             pkg install -y bash python3 ndpi pkgconf
           run: |
             set -eu
+            # Resets of blocked connections, which only FreeBSD itself can show to work.
+            sh tests/freebsd_rst.sh
             # Generic x86-64 code so the binaries run on any amd64 firewall, not only newer CPUs.
             # full: every component, Active DPI built against nDPI.
             bash deploy/build_pkg.sh --cpu=generic --with-ndpi
