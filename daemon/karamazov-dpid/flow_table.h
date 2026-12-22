@@ -38,6 +38,7 @@ typedef struct flow_entry {
     uint64_t bytes;
     void *ndpi_flow;
     uint64_t risk_flags;
+    uint64_t reported_ms;   /* when this flow was last reported */
     uint32_t hash_slot;
     int32_t lru_prev;
     int32_t lru_next;
@@ -46,6 +47,7 @@ typedef struct flow_entry {
     uint8_t in_use;
     uint8_t detection_done;
     uint8_t action;
+    uint8_t reported_action; /* what was reported then; 0 = nothing yet */
 } flow_entry_t;
 
 typedef struct flow_table flow_table_t;
@@ -60,6 +62,8 @@ void flow_key_normalize_bidirectional(flow_key_t *key);
  * Allocate a fixed-capacity flow table with pre-allocated entry pool and
  * open-addressed bucket index array (>= 2x capacity, power of two).
  * Returns NULL on invalid capacity (0 or > INT32_MAX / 2) or OOM.
+ * Each table hashes with its own random seed, so nobody outside can pick addresses and
+ * ports that all land in the same bucket.
  */
 flow_table_t *flow_table_create(size_t capacity);
 

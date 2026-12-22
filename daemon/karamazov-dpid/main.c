@@ -81,9 +81,18 @@ typedef struct dpid_stats {
     uint64_t iface_dropped;
 } dpid_stats_t;
 
+#ifdef HAVE_PCAP
+static pcap_t *g_pcap = NULL;
+#endif
+
 static void handle_signal(int sig) {
     (void)sig;
     g_running = 0;
+#ifdef HAVE_PCAP
+    if (g_pcap != NULL) {
+        pcap_breakloop(g_pcap); /* without this a quiet interface never notices the stop */
+    }
+#endif
 }
 
 static uint64_t now_monotonic_ms(void) {
@@ -191,7 +200,8 @@ static void sanitize_json_field(const char *src, char *dst, size_t dst_cap) {
     dst[out_i] = '\0';
 }
 
-static void emit_telemetry_json(int telemetry_fd,
+static void emit_telemetry_json(ipc_link_t *telemetry,
+                                uint64_t now_ms,
                                 const parsed_packet_t *pkt,
                                 const dpi_result_t *res,
                                 policy_action_t act,
@@ -205,7 +215,7 @@ static void emit_telemetry_json(int telemetry_fd,
     char line[1024];
     int n;
 
-    if (telemetry_fd < 0 || pkt == NULL || res == NULL) {
+    if (telemetry == NULL || pkt == NULL || res == NULL) {
         return;
     }
 
@@ -227,7 +237,7 @@ static void emit_telemetry_json(int telemetry_fd,
                  safe_sni, safe_ja4, res->risk_score, res->payload_entropy,
                  policy_action_name(act), rule_id);
     if (n > 0 && (size_t)n < sizeof(line)) {
-        (void)enforcer_send_line(telemetry_fd, line);
+        (void)ipc_link_send(telemetry, line, now_ms);
     }
 }
 
@@ -374,6 +384,7 @@ static int enter_capsicum_sandbox(int pcap_fd,
     if (run_dir_fd >= 0) {
         cap_rights_init(&rights,
                         CAP_LOOKUP,
+                        CAP_CONNECTAT,
                         CAP_CREATE,
                         CAP_WRITE,
                         CAP_FTRUNCATE,
@@ -422,8 +433,8 @@ int main(int argc, char **argv) {
 
     int pcap_fd = -1;
     int raw_fd = -1;
-    int enforcer_fd = -1;
-    int telemetry_fd = -1;
+    ipc_link_t enforcer = { -1, -1, NULL, 0u };
+    ipc_link_t telemetry = { -1, -1, NULL, 0u };
     int run_dir_fd = -1;
     int exit_code = 1;
     uint64_t last_stats_ms = 0ULL;
@@ -519,21 +530,22 @@ int main(int argc, char **argv) {
         }
     }
     pcap_fd = pcap_fileno(pcap);
+    g_pcap = pcap;
     raw_fd = open_raw_ipv4_socket();
 #else
     (void)iface;
 #endif
 
-    enforcer_fd = enforcer_connect_unix(enforcer_sock);
-    telemetry_fd = enforcer_connect_unix(dpi_sock);
     run_dir_fd = open(run_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    ipc_link_init(&enforcer, run_dir_fd, enforcer_sock);
+    ipc_link_init(&telemetry, run_dir_fd, dpi_sock);
 
     if (drop_privileges_to_user(drop_user) != 0) {
         goto cleanup;
     }
 
-    if (enter_capsicum_sandbox(pcap_fd, raw_fd, enforcer_fd,
-                               telemetry_fd, run_dir_fd) != 0) {
+    if (enter_capsicum_sandbox(pcap_fd, raw_fd, enforcer.fd,
+                               telemetry.fd, run_dir_fd) != 0) {
         goto cleanup;
     }
 
@@ -558,35 +570,38 @@ int main(int argc, char **argv) {
                 stats.packets_parsed++;
                 flow = flow_table_get_or_insert(ft, &pkt.key, now_ms, &is_new);
                 if (flow != NULL) {
+                    flow->packets++;
+                    flow->bytes += hdr->len;
+                }
+                if (flow != NULL && policy_needs_inspection(flow)) {
                     dpi_result_t res;
                     int rule_id = -1;
                     policy_action_t act;
-
-                    (void)is_new;
-                    flow->packets++;
-                    flow->bytes += hdr->len;
+                    int report;
 
                     if (dpi_engine_inspect(eng, flow, &pkt, frame, now_ms, &res) == 0) {
                         act = policy_match(&policy, &res, &rule_id);
                         flow->action = (uint8_t)act;
 
-                        if (act != KARAMAZOV_ACT_ALLOW) {
+                        report = policy_should_report(flow, act, now_ms);
+                        if (report) {
                             stats.alerts_total++;
-                            emit_telemetry_json(telemetry_fd, &pkt, &res, act, rule_id);
+                            emit_telemetry_json(&telemetry, now_ms, &pkt, &res, act, rule_id);
                         }
-                        if (act == KARAMAZOV_ACT_DROP_RST || act == KARAMAZOV_ACT_BAN) {
+                        if (policy_should_reset(&pkt, act)) {
                             send_dual_tcp_rst(raw_fd, &pkt, frame, &stats);
                         }
-                        if (act == KARAMAZOV_ACT_BAN && enforcer_fd >= 0) {
+                        if (act == KARAMAZOV_ACT_BAN && report &&
+                            policy_ban_address(&pkt) != NULL) {
                             char ip_buf[INET6_ADDRSTRLEN];
                             char json_buf[256];
-                            format_ip_addr(pkt.ip_version, pkt.dst_ip,
+                            format_ip_addr(pkt.ip_version, policy_ban_address(&pkt),
                                            ip_buf, sizeof(ip_buf));
                             if (enforcer_format_ban_json(
                                     ip_buf, 900u,
                                     res.sni[0] != '\0' ? res.sni : res.app_name,
                                     json_buf, sizeof(json_buf)) == 0) {
-                                if (enforcer_send_line(enforcer_fd, json_buf) == 0) {
+                                if (ipc_link_send(&enforcer, json_buf, now_ms) == 0) {
                                     stats.bans_sent_total++;
                                 }
                             }
@@ -596,7 +611,7 @@ int main(int argc, char **argv) {
             } else {
                 stats.packets_dropped++;
             }
-        } else if (rc == -1) {
+        } else if (rc == -1 || rc == PCAP_ERROR_BREAK) {
             break;
         }
 
@@ -636,18 +651,15 @@ int main(int argc, char **argv) {
 cleanup:
 #ifdef HAVE_PCAP
     if (pcap != NULL) {
+        g_pcap = NULL;
         pcap_close(pcap);
     }
 #endif
     if (raw_fd >= 0) {
         close(raw_fd);
     }
-    if (enforcer_fd >= 0) {
-        close(enforcer_fd);
-    }
-    if (telemetry_fd >= 0) {
-        close(telemetry_fd);
-    }
+    ipc_link_close(&enforcer);
+    ipc_link_close(&telemetry);
     if (run_dir_fd >= 0) {
         close(run_dir_fd);
     }

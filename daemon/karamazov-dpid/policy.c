@@ -292,6 +292,72 @@ policy_action_t policy_match(const policy_set_t *ps,
     return KARAMAZOV_ACT_ALLOW;
 }
 
+int policy_should_report(flow_entry_t *flow, policy_action_t act, uint64_t now_ms) {
+    if (flow == NULL || act == KARAMAZOV_ACT_ALLOW) {
+        return 0;
+    }
+    if (flow->reported_action == (uint8_t)act &&
+        now_ms - flow->reported_ms < KARAMAZOV_REPORT_AGAIN_MS) {
+        return 0;
+    }
+    flow->reported_action = (uint8_t)act;
+    flow->reported_ms = now_ms;
+    return 1;
+}
+
+int policy_needs_inspection(const flow_entry_t *flow) {
+    const uint16_t tls = 91u, quic = 188u; /* nDPI's numbers, used by the portable engine too */
+
+    if (flow == NULL) {
+        return 0;
+    }
+    return !(flow->packets > KARAMAZOV_INSPECT_PACKETS && flow->detection_done != 0u &&
+             flow->action <= (uint8_t)KARAMAZOV_ACT_ALERT &&
+             (flow->master_proto == tls || flow->app_proto == tls ||
+              flow->master_proto == quic || flow->app_proto == quic));
+}
+
+int policy_should_reset(const parsed_packet_t *pkt, policy_action_t act) {
+    const uint8_t rst_flag = 0x04u;
+
+    return pkt != NULL && (act == KARAMAZOV_ACT_DROP_RST || act == KARAMAZOV_ACT_BAN) &&
+           (pkt->tcp_flags & rst_flag) == 0u;
+}
+
+/* Addresses that are never a server on the internet: private, shared, loopback, link-local, multicast. */
+static int is_local_address(uint8_t ip_version, const uint8_t ip[16]) {
+    if (ip_version == 4u) {
+        return ip[0] == 0u || ip[0] == 10u || ip[0] == 127u || ip[0] >= 224u ||
+               (ip[0] == 100u && (ip[1] & 0xC0u) == 64u) ||
+               (ip[0] == 169u && ip[1] == 254u) ||
+               (ip[0] == 172u && (ip[1] & 0xF0u) == 16u) ||
+               (ip[0] == 192u && ip[1] == 168u);
+    }
+    return (ip[0] & 0xE0u) != 0x20u; /* everything outside 2000::/3 */
+}
+
+const uint8_t *policy_ban_address(const parsed_packet_t *pkt) {
+    int src_local;
+    int dst_local;
+    int src_service;
+    int dst_service;
+
+    if (pkt == NULL) {
+        return NULL;
+    }
+    src_local = is_local_address(pkt->ip_version, pkt->src_ip);
+    dst_local = is_local_address(pkt->ip_version, pkt->dst_ip);
+    if (src_local != dst_local) {
+        return src_local ? pkt->dst_ip : pkt->src_ip;
+    }
+    src_service = pkt->src_port != 0u && pkt->src_port < 1024u;
+    dst_service = pkt->dst_port != 0u && pkt->dst_port < 1024u;
+    if (src_local || src_service == dst_service) {
+        return NULL;
+    }
+    return src_service ? pkt->src_ip : pkt->dst_ip;
+}
+
 const char *policy_action_name(policy_action_t act) {
     switch (act) {
     case KARAMAZOV_ACT_ALLOW:

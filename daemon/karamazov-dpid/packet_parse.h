@@ -35,7 +35,7 @@ typedef struct parsed_packet {
  *
  * Returns 0 on success and populates *out (including out->key).
  * Returns -1 on NULL input, invalid bounds, unsupported EtherType,
- * malformed header lengths, or ext_depth > 8.
+ * malformed header lengths, ext_depth > 8, or a fragment other than the first.
  */
 int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
 
