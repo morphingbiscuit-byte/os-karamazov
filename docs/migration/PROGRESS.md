@@ -318,7 +318,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - Four lines of work were merged and tested together: less delay, the packet reader in Rust, rules that follow new contacts, and
   generated test cases with the fixes they led to. The first-day checks, the rule of three devices, false alarm marks that
   end and the memory of confirmed attacks came on top.
-- 712 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- 719 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - All figures of `README.md` were measured again on simulated traffic: 65 attacks at home (seeds 11 to 13, 61, 62), 52 slower and quieter
   ones (seeds 61 to 64), 32 in a company of 200 devices (seeds 205, 206) and 31 in 13 months with 60 devices (seeds 301, 302).
   The last run gives 12% and 20% more false notices than 1.5.2.

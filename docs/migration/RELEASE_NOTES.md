@@ -39,6 +39,9 @@ New since 1.5.2:
 - Fixed on OPNsense: the web proxy scan did not unpack downloads sent with `Content-Encoding: deflate`, `br` or `zstd` and called
   them clean. gzip and deflate are now unpacked and scanned, the proxy asks servers for gzip only, and a download that cannot be
   unpacked gets a block page (Monitor mode only logs it).
+- Fixed on OPNsense: the scanner for files that Suricata stores never learned who sent a harmful file, and could remove a slow
+  download half written, so that it was not recognised. Harmful files are now reported with their addresses. **In Enforce mode
+  this scanner can therefore now block the sender**, which it never did before.
 - Fixed on OPNsense: a request with a very long character reference was not checked by the web proxy filter.
 - Fixed on OPNsense: `karamazov-dpid` could not send the TCP resets of a blocking app rule, because the FreeBSD sandbox refuses
   them. A small separate process now sends them and accepts nothing else (checked on FreeBSD 15). The ban itself was not affected.
