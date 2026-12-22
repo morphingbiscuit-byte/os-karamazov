@@ -1,0 +1,108 @@
+/* karamazov-dpid with the real nDPI library: plain TLS, HTTP and DNS must be recognised with the server name.
+ * Built by "make -C daemon/karamazov-dpid test-ndpi". */
+#include "dpi_engine.h"
+#include "flow_table.h"
+#include "packet_parse.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint8_t *put16(uint8_t *p, unsigned v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+    return p + 2;
+}
+
+static size_t client_hello(uint8_t *out, const char *name) {
+    size_t n = strlen(name), ext = n + 9u, body = 2u + 32u + 1u + 4u + 2u + 2u + ext;
+    uint8_t *p = out;
+    *p++ = 0x16;
+    p = put16(put16(p, 0x0301), (unsigned)(body + 4u));
+    *p++ = 1;
+    *p++ = 0;
+    p = put16(put16(p, (unsigned)body), 0x0303);
+    for (int i = 0; i < 32; i++) {
+        *p++ = (uint8_t)(i * 7 + 3);
+    }
+    *p++ = 0;
+    p = put16(put16(p, 2), 0x1301);
+    p = put16(p, 0x0100);
+    p = put16(put16(put16(put16(p, (unsigned)ext), 0), (unsigned)(n + 5u)), (unsigned)(n + 3u));
+    *p++ = 0;
+    p = put16(p, (unsigned)n);
+    memcpy(p, name, n);
+    return (size_t)(p - out) + n;
+}
+
+static size_t frame(uint8_t *f, int proto, unsigned port, int back, unsigned flags, const uint8_t *data, size_t len) {
+    static const uint8_t pc[4] = { 192, 0, 2, 10 }, server[4] = { 198, 51, 100, 7 };
+    size_t head = proto == 6 ? 20u : 8u;
+    uint8_t *ip = f + 14, *l4 = ip + 20;
+    memset(f, 0, 14u + 20u + head);
+    put16(f + 12, 0x0800);
+    ip[0] = 0x45;
+    put16(ip + 2, (unsigned)(20u + head + len));
+    ip[8] = 64;
+    ip[9] = (uint8_t)proto;
+    memcpy(ip + 12, back ? server : pc, 4);
+    memcpy(ip + 16, back ? pc : server, 4);
+    put16(l4, back ? port : 40000);
+    put16(l4 + 2, back ? 40000 : port);
+    if (proto == 6) {
+        l4[7] = l4[11] = flags == 2u ? 0 : 1; /* sequence numbers after the handshake */
+        l4[12] = 0x50;
+        l4[13] = (uint8_t)flags;
+        put16(l4 + 14, 1000);
+    } else {
+        put16(l4 + 4, (unsigned)(8u + len));
+    }
+    if (len > 0u) {
+        memcpy(l4 + head, data, len);
+    }
+    return 34u + head + len;
+}
+
+static int recognised(const char *what, int proto, unsigned port, const uint8_t *data, size_t len, const char *app, const char *name) {
+    uint8_t f[2048];
+    dpi_result_t res;
+    parsed_packet_t pkt;
+    int is_new;
+    static const unsigned handshake[3][2] = { { 0, 0x02 }, { 1, 0x12 }, { 0, 0x10 } };
+    dpi_engine_t *eng = dpi_engine_create();
+    flow_table_t *ft = flow_table_create(16);
+    if (eng == NULL || ft == NULL) {
+        abort();
+    }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+    memset(&res, 0, sizeof(res));
+    for (int i = proto == 6 ? 0 : 3; i < 4; i++) {
+        size_t n = i < 3 ? frame(f, proto, port, (int)handshake[i][0], handshake[i][1], NULL, 0)
+                         : frame(f, proto, port, 0, 0x18, data, len);
+        flow_entry_t *flow;
+        if (parse_l2_l3_l4(f, (uint32_t)n, &pkt) != 0) {
+            abort();
+        }
+        flow = flow_table_get_or_insert(ft, &pkt.key, 1000u + (uint64_t)i, &is_new);
+        if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u + (uint64_t)i, &res) != 0) {
+            abort();
+        }
+    }
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+    int ok = strstr(res.app_name, app) != NULL && strcmp(res.sni, name) == 0;
+    printf("%s %s: application \"%s\", name \"%s\"\n", ok ? "ok  " : "FAIL", what, res.app_name, res.sni);
+    return ok ? 0 : 1;
+}
+
+int main(void) {
+    static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
+    static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
+    uint8_t hello[512];
+    size_t n = client_hello(hello, "tls.example");
+    int bad = recognised("TLS", 6, 443, hello, n, "TLS", "tls.example") +
+              recognised("HTTP", 6, 80, (const uint8_t *)http, sizeof(http) - 1u, "HTTP", "web.example") +
+              recognised("DNS", 17, 53, dns, sizeof(dns) - 1u, "DNS", "dns.example");
+    return bad == 0 ? 0 : 1;
+}

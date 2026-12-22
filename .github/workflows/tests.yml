@@ -47,10 +47,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Fuzz for three minutes per target
+      - name: Recognise plain traffic with nDPI, then fuzz for three minutes per target
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang
+          sudo apt-get install -y clang libndpi-dev libpcap-dev pkg-config
+          make -C daemon/karamazov-dpid test-ndpi HAVE_NDPI=1 CC=clang
           tests/fuzz/run.sh 180
 
   rust:
