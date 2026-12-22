@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Build the README figure (light and dark SVG) from one description.
+"""Build the README figures (SVG) from one description.
 
 Run from anywhere:  python3 docs/figures/build_figures.py
-The SVGs are committed; rerun this after changing the wording or layout.
+The SVGs are committed; a test fails when they differ from what this script writes.
 
-Style: a plain technical flowchart in the manner of journal figures. Black and white,
-1 px lines, unfilled standard shapes (terminator, decision diamond, process box),
-regular-weight serif text and a "Fig. 1." caption.
-
-Why SVG and not Mermaid: the GitHub mobile app shows Mermaid blocks as source code
-and ignores theme-specific <picture> sources, so the README embeds these files with
-<picture> and falls back to the light file, which carries its own white background.
+Rules for these figures:
+  * No version number in a picture, so a release never has to redraw one.
+  * The opening board carries its own dark ground and serves both GitHub themes. The other
+    figures come in a light and a dark file for <picture>. The GitHub mobile app ignores
+    theme-specific sources and shows the light file, which has its own ground.
+  * Canvases are narrow (720 to 880 units) and essential text is 20 units or more, so the
+    figures can still be read on a phone.
+  * Plain shapes and system fonts only: no scripts, no outside resources, no filters.
+  * Red means stopped and blue means passed, everywhere.
 """
 
 from __future__ import annotations
@@ -20,165 +22,172 @@ from xml.sax.saxutils import escape
 
 OUT = Path(__file__).resolve().parent
 
-FONT = "'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif"
+SANS = "-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', 'Liberation Sans', Helvetica, Arial, sans-serif"
 
+HERO = {"bg": "#161B3D", "panel": "#212852", "ink": "#FFFFFF", "soft": "#B9C2EA", "line": "#4A5488",
+        "pass": "#8FB2FF", "stop": "#FF6B4A", "on_stop": "#161B3D"}
 THEMES = {
-    "light": {"bg": "#ffffff", "ink": "#000000", "soft": "#444444"},
-    "dark": {"bg": "#0d0d0d", "ink": "#ececec", "soft": "#b4b4b4"},
+    "light": {"bg": "#F5F7FD", "panel": "#FFFFFF", "ink": "#161B3D", "soft": "#4C5580", "line": "#C3CBE8",
+              "pass": "#2F5BD0", "stop": "#C93A1B", "on_stop": "#FFFFFF"},
+    "dark": {"bg": "#12162F", "panel": "#1D2347", "ink": "#F2F4FF", "soft": "#B0B9E0", "line": "#48528A",
+             "pass": "#8FB2FF", "stop": "#FF6B4A", "on_stop": "#12162F"},
 }
-
-W = 640
-CX = 188                 # x of the main column
-SIDE_L = 380             # left edge of the right-hand outcomes
-SIDE_W = 196
-SW = 1                   # every line and border
-FS = 15                  # body text size
-LH = 18                  # line height
 
 
 class Fig:
-    def __init__(self, t: dict[str, str]) -> None:
-        self.t = t
-        self.p: list[str] = []
+    """A small SVG writer: every helper adds one group of plain shapes."""
 
-    def add(self, s: str) -> None:
-        self.p.append(s)
+    def __init__(self, width: int, height: int, theme: dict[str, str], title: str, desc: str) -> None:
+        self.w, self.h, self.t, self.title, self.desc = width, height, theme, title, desc
+        self.parts: list[str] = []
 
-    def text(self, x, y, rows, size=FS, anchor="middle", fill=None, style=""):
-        fill = fill or self.t["ink"]
-        rows = [rows] if isinstance(rows, str) else rows
-        y0 = y - (len(rows) - 1) * LH / 2          # rows centred on y
-        for i, r in enumerate(rows):
-            st = f' font-style="{style}"' if style else ""
-            self.add(f'<text x="{x}" y="{y0 + i * LH + size * 0.34:.1f}" font-size="{size}" '
-                     f'text-anchor="{anchor}" fill="{fill}"{st}>{escape(r)}</text>')
+    def add(self, markup: str) -> None:
+        self.parts.append(markup)
 
-    def shape(self, d: str, dash: str | None = None) -> None:
-        da = f' stroke-dasharray="{dash}"' if dash else ""
-        self.add(f'<path d="{d}" fill="none" stroke="{self.t["ink"]}" stroke-width="{SW}"{da}/>')
+    def text(self, x: float, y: float, words: str, size: int = 21, color: str = "ink", weight: int = 400,
+             anchor: str = "start") -> None:
+        self.add(f'<text x="{x}" y="{y}" font-size="{size}" font-weight="{weight}" text-anchor="{anchor}" '
+                 f'fill="{self.t[color]}">{escape(words)}</text>')
 
-    def arrow(self, pts, dash=None, label=None, at=None, anchor="start"):
-        d = "M " + " L ".join(f"{x} {y}" for x, y in pts)
-        da = f' stroke-dasharray="{dash}"' if dash else ""
-        self.add(f'<path d="{d}" fill="none" stroke="{self.t["ink"]}" stroke-width="{SW}"{da} '
-                 f'marker-end="url(#a)"/>')
-        if label:
-            self.text(at[0], at[1], label, 13, anchor, self.t["soft"], "italic")
+    def lines(self, x: float, y: float, rows: list[str], leading: int = 28, **style) -> None:
+        for i, row in enumerate(rows):
+            self.text(x, y + i * leading, row, **style)
 
-    # Standard flowchart symbols --------------------------------------------------------
-    def terminator(self, cx, cy, w, rows):
-        h = 22 + LH * len(rows)
-        r = h / 2
-        x0, x1, y0, y1 = cx - w / 2, cx + w / 2, cy - h / 2, cy + h / 2
-        self.shape(f"M {x0 + r} {y0} H {x1 - r} A {r} {r} 0 0 1 {x1 - r} {y1} "
-                   f"H {x0 + r} A {r} {r} 0 0 1 {x0 + r} {y0} Z")
-        self.text(cx, cy, rows)
-        return h
+    def box(self, x: float, y: float, w: float, h: float, fill: str = "panel", stroke: str = "line",
+            radius: int = 10) -> None:
+        self.add(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{radius}" fill="{self.t[fill]}" '
+                 f'stroke="{self.t[stroke]}" stroke-width="2"/>')
 
-    def process(self, cx, cy, w, rows):
-        h = 22 + LH * len(rows)
-        self.shape(f"M {cx - w / 2} {cy - h / 2} h {w} v {h} h {-w} Z")
-        self.text(cx, cy, rows)
-        return h
+    def path(self, d: str, color: str = "pass", width: int = 5, dash: str = "") -> None:
+        dashed = f' stroke-dasharray="{dash}"' if dash else ""
+        self.add(f'<path d="{d}" fill="none" stroke="{self.t[color]}" stroke-width="{width}" '
+                 f'stroke-linecap="round" stroke-linejoin="round"{dashed}/>')
 
-    def decision(self, cx, cy, w, h, rows):
-        self.shape(f"M {cx} {cy - h / 2} L {cx + w / 2} {cy} L {cx} {cy + h / 2} "
-                   f"L {cx - w / 2} {cy} Z")
-        self.text(cx, cy, rows)
+    def arrow_head(self, x: float, y: float, towards: str, color: str = "pass") -> None:
+        d = {"right": f"M {x - 11} {y - 9} L {x} {y} L {x - 11} {y + 9}",
+             "down": f"M {x - 9} {y - 11} L {x} {y} L {x + 9} {y - 11}"}[towards]
+        self.path(d, color)
+
+    def stop_mark(self, x: float, y: float) -> None:
+        self.add(f'<circle cx="{x}" cy="{y}" r="17" fill="{self.t["stop"]}"/>')
+        self.path(f"M {x - 6} {y - 6} L {x + 6} {y + 6} M {x + 6} {y - 6} L {x - 6} {y + 6}", "on_stop", 4)
+
+    def svg(self) -> str:
+        return (f'<svg xmlns="http://www.w3.org/2000/svg" width="{self.w}" height="{self.h}" '
+                f'viewBox="0 0 {self.w} {self.h}" role="img" aria-labelledby="t d" font-family="{SANS}">\n'
+                f'<title id="t">{escape(self.title)}</title>\n<desc id="d">{escape(self.desc)}</desc>\n'
+                f'<rect width="{self.w}" height="{self.h}" rx="18" fill="{self.t["bg"]}"/>\n'
+                + "\n".join(self.parts) + "\n</svg>\n")
 
 
-def build(theme: str) -> str:
-    t = THEMES[theme]
-    f = Fig(t)
-    G = 26                       # vertical gap between symbols
-    DW, DH = 250, 96             # decision diamond size
-    y = 34
+def hero() -> str:
+    """Name, promise, and four kinds of traffic meeting the three places where Karamazov acts."""
+    f = Fig(880, 520, HERO, "Karamazov",
+            "Next-generation firewall features for OPNsense and OpenWrt. Four kinds of traffic meet three "
+            "checks: a phishing domain stops at DNS, a known botnet address stops at the firewall, regular "
+            "calls to a new server pass and are reported, and everyday traffic passes.")
+    f.text(48, 104, "Karamazov", size=84, weight=800)
+    f.text(50, 152, "Next-generation firewall features for OPNsense and OpenWrt.", size=26, color="soft")
 
-    # Start
-    h = f.terminator(CX, y + 20, 220, ["Device opens a connection"])
-    y += h
-    f.arrow([(CX, y), (CX, y + G)])
-    y += G
+    gates = ((436, "DNS"), (554, "Firewall"), (680, "Watch"))
+    top, step = 262, 62
+    for x, name in gates:
+        f.text(x, top - 44, name, size=21, weight=700, anchor="middle")
+        f.add(f'<rect x="{x - 7}" y="{top - 28}" width="14" height="{step * 3 + 56}" rx="7" fill="{HERO["line"]}"/>')
+    lanes = (("Phishing domain", 436, "stopped"), ("Known botnet address", 554, "stopped"),
+             ("Regular calls, new server", 0, "reported"), ("Everyday traffic", 0, "passes"))
+    for i, (label, stop_at, result) in enumerate(lanes):
+        y = top + i * step
+        f.text(48, y + 7, label, size=22, weight=600)
+        if stop_at:
+            f.path(f"M 350 {y} H {stop_at - 22}", "stop")
+            f.stop_mark(stop_at, y)
+        else:
+            f.path(f"M 350 {y} H 728", "pass")
+            f.arrow_head(730, y, "right")
+        if result == "reported":
+            f.add(f'<circle cx="680" cy="{y}" r="14" fill="{HERO["bg"]}" stroke="{HERO["pass"]}" stroke-width="5"/>')
+        f.text(748, y + 7, result, size=22, weight=600, color="stop" if stop_at else "pass")
+    return f.svg()
 
-    # Three inline checks, each with a "yes" exit to the right
-    checks = [
-        (["Domain on a", "DNS block list?"], ["Blocked by DNS", "(\u201cdoes not exist\u201d)"]),
-        (["Address banned, in a", "feed or on your list?"], ["Dropped by", "the firewall"]),
-        (["Suricata rule", "matches? (OPNsense)"], ["Dropped by", "Suricata"]),
-    ]
-    for rows, outcome in checks:
-        cy = y + DH / 2
-        f.decision(CX, cy, DW, DH, rows)
-        f.arrow([(CX + DW / 2, cy), (SIDE_L, cy)], label="yes",
-                at=((CX + DW / 2 + SIDE_L) / 2, cy - 11), anchor="middle")
-        f.terminator(SIDE_L + SIDE_W / 2, cy, SIDE_W, outcome)
-        y += DH
-        f.arrow([(CX, y), (CX, y + G)], label="no", at=(CX + 8, y + G / 2))
-        y += G
 
-    # Allowed
-    h = f.process(CX, y + 20, 250, ["Connection allowed at full speed"])
-    y += h
-    f.arrow([(CX, y), (CX, y + G + 14)], dash="4 3", label="copy of traffic and events",
-            at=(CX + 8, y + (G + 14) / 2))
-    y += G + 14
+def connection_flow(theme: str) -> str:
+    """The order of the checks, top to bottom, with every way out on the right."""
+    f = Fig(720, 960, THEMES[theme], "How Karamazov checks a connection",
+            "A connection passes three checks in order: a DNS block list, the firewall block lists (bans, "
+            "threat feeds and your own list) and, on OPNsense, Suricata. A match stops it. Otherwise it goes "
+            "through at full speed while a copy goes to the background checks: behaviour rules, app "
+            "detection, the models and file scanning. In Monitor mode, the default, findings are only "
+            "recorded. In Enforce mode the connection can be cut or the address banned.")
+    x = 72
+    f.text(40, 52, "A device opens a connection", size=24, weight=700)
+    f.path(f"M {x} 72 V 502")
+    checks = ((130, "1  DNS block list", "optional", "no such name"),
+              (244, "2  Firewall block lists", "bans, threat feeds, your own list", "dropped"),
+              (358, "3  Suricata", "OPNsense only", "dropped"))
+    for y, name, note, outcome in checks:
+        f.box(40, y - 38, 400, 80)
+        f.text(62, y - 3, name, size=23, weight=700)
+        f.text(62, y + 26, note, size=20, color="soft")
+        f.path(f"M 442 {y + 2} H 474", "stop")
+        f.stop_mark(494, y + 2)
+        f.text(522, y + 9, outcome, size=20, color="stop", weight=600)
+    f.text(96, 440, "no match", size=20, color="soft")
+    f.arrow_head(x, 502, "down")
+    f.text(40, 540, "It goes through at full speed", size=24, weight=700, color="pass")
+    f.path(f"M {x} 562 V 610", dash="3 12")
+    f.arrow_head(x, 614, "down")
+    f.text(96, 596, "a copy, so checks never slow it down", size=20, color="soft")
+    f.box(40, 630, 640, 118)
+    f.text(62, 667, "4  Background checks", size=23, weight=700)
+    f.lines(62, 699, ["behaviour rules, device and connection models,", "app detection, file scanning on OPNsense"],
+            size=20, color="soft")
+    f.path(f"M {x + 128} 750 V 792 M 520 750 V 792")
+    f.arrow_head(x + 128, 794, "down")
+    f.arrow_head(520, 794, "down")
+    f.box(40, 808, 312, 112)
+    f.text(62, 846, "Monitor (default)", size=23, weight=700)
+    f.lines(62, 876, ["record the finding,", "block nothing"], leading=27, size=20, color="soft")
+    f.box(368, 808, 312, 112, stroke="stop")
+    f.text(390, 846, "Enforce", size=23, weight=700, color="stop")
+    f.lines(390, 876, ["cut the connection or ban,", "if the evidence is enough"], leading=27, size=20, color="soft")
+    return f.svg()
 
-    # Background checks
-    rows = ["Background checks: behaviour,", "app detection, anomaly model,",
-            "file scanning (scored)"]
-    h = f.process(CX, y + (22 + LH * 3) / 2, 250, rows)
-    y += h
-    f.arrow([(CX, y), (CX, y + G)])
-    y += G
 
-    # Zone mode
-    ZW, ZH = 170, 74
-    cy = y + ZH / 2
-    f.decision(CX, cy, ZW, ZH, ["Zone mode?"])
-    f.arrow([(CX + ZW / 2, cy), (SIDE_L, cy)], label="Enforce",
-            at=((CX + ZW / 2 + SIDE_L) / 2, cy - 11), anchor="middle")
-    f.terminator(SIDE_L + SIDE_W / 2, cy, SIDE_W, ["Connection cut or", "address banned"])
-    y += ZH
-    f.arrow([(CX, y), (CX, y + G)], label="Monitor (default)", at=(CX + 8, y + G / 2))
-    y += G
-    h = f.terminator(CX, y + 20, 220, ["Logged only"])
-    y += h
+def evidence(theme: str) -> str:
+    """Why unusual behaviour alone never blocks: a block needs two kinds of evidence."""
+    f = Fig(720, 404, THEMES[theme], "What an automatic block needs",
+            "An automatic block needs two kinds of evidence about the same outside address within 24 hours. "
+            "One must be a threat list, an exact virus match or a severe intrusion rule. The other must be "
+            "of a different kind, for example unusual behaviour. One kind alone is only reported.")
+    f.text(40, 54, "A block needs both, on one address, within 24 hours", size=24, weight=700)
+    f.box(40, 84, 296, 152)
+    f.text(62, 122, "A known threat", size=23, weight=700)
+    f.lines(62, 156, ["threat list,", "exact virus match or", "severe intrusion rule"], size=21, color="soft")
+    f.text(360, 176, "+", size=46, weight=700, anchor="middle")
+    f.box(384, 84, 296, 152)
+    f.text(406, 122, "Another kind", size=23, weight=700)
+    f.lines(406, 156, ["for example a device", "that starts calling it", "on a regular timer"], size=21, color="soft")
+    f.path("M 188 238 V 266 H 532 V 238 M 360 266 V 290", "stop")
+    f.arrow_head(360, 294, "down", "stop")
+    f.box(210, 308, 300, 58, fill="stop", stroke="stop")
+    f.text(360, 345, "Blocked, in Enforce mode", size=22, weight=700, color="on_stop", anchor="middle")
+    return f.svg()
 
-    # Note and caption
-    y += 34
-    f.text(W / 2, y, "Protected addresses (the firewall, its DNS servers and gateways, "
-           "marked networks) are never banned.", 13, fill=t["soft"])
-    y += 30
-    f.add(f'<text x="{W / 2}" y="{y}" font-size="14" text-anchor="middle" fill="{t["ink"]}">'
-          'Fig. 1. How Karamazov checks a connection.</text>')
-    y += 26
 
-    height = int(y)
-    head = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{height}" '
-        f'viewBox="0 0 {W} {height}" role="img" aria-labelledby="t d" '
-        f'font-family="{FONT}" font-weight="400">'
-        '<title id="t">Fig. 1. How Karamazov checks a connection</title>'
-        '<desc id="d">Flowchart. A connection passes three checks in order: a DNS block list, '
-        'the firewall block lists (bans, threat feeds and your own list) and, on OPNsense, '
-        'Suricata. A match at any check blocks or drops it. Otherwise it is allowed at full '
-        'speed while a copy goes to background checks (behaviour, app detection, anomaly '
-        'model, file scanning). In Enforce mode a scored finding cuts the connection or bans '
-        'the address; in Monitor mode, the default, it is only logged. Protected addresses '
-        'are never banned.</desc>'
-        f'<defs><marker id="a" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" '
-        f'markerHeight="7" markerUnits="userSpaceOnUse" orient="auto">'
-        f'<path d="M0,1.5 L10,5 L0,8.5 z" fill="{t["ink"]}"/></marker></defs>'
-        f'<rect width="{W}" height="{height}" fill="{t["bg"]}"/>'
-    )
-    return head + "".join(f.p) + "</svg>\n"
+def figures() -> dict[str, str]:
+    """File name to SVG text, for everything this script writes."""
+    out = {"hero.svg": hero()}
+    for theme in THEMES:
+        out[f"connection-flow-{theme}.svg"] = connection_flow(theme)
+        out[f"evidence-{theme}.svg"] = evidence(theme)
+    return out
 
 
 def main() -> None:
-    for theme in THEMES:
-        path = OUT / f"connection-flow-{theme}.svg"
-        path.write_text(build(theme), encoding="utf-8")
-        print(f"wrote {path.relative_to(OUT.parent.parent)}")
+    for name, svg in figures().items():
+        (OUT / name).write_text(svg, encoding="utf-8")
+        print(f"wrote docs/figures/{name}")
 
 
 if __name__ == "__main__":

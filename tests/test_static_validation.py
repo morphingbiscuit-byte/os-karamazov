@@ -2007,6 +2007,51 @@ def _find_bash_binary() -> str | None:
     return None
 
 
+class TestReadmeFigures(unittest.TestCase):
+    """The README pictures are current, safe to show on GitHub, and described for screen readers."""
+
+    FIGURES = REPO_ROOT / "docs" / "figures"
+
+    def _generated(self) -> dict[str, str]:
+        spec = importlib.util.spec_from_file_location("build_figures", self.FIGURES / "build_figures.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.figures()
+
+    def test_committed_figures_match_the_script(self) -> None:
+        generated = self._generated()
+        self.assertEqual({p.name for p in self.FIGURES.glob("*.svg")}, set(generated))
+        for name, svg in generated.items():
+            self.assertEqual((self.FIGURES / name).read_text(encoding="utf-8"), svg,
+                             f"{name} is out of date: run docs/figures/build_figures.py")
+
+    def test_figures_have_no_active_or_outside_content(self) -> None:
+        for name, svg in self._generated().items():
+            root = ET.fromstring(svg)
+            tags = {el.tag.rsplit("}", 1)[-1] for el in root.iter()}
+            self.assertLessEqual(tags, {"svg", "title", "desc", "rect", "circle", "path", "text"}, name)
+            self.assertNotIn("href", svg, name)
+            self.assertNotRegex(svg, r"\d+\.\d+\.\d+", f"{name} must not carry a version number")
+
+    def test_readme_images_exist_and_are_described(self) -> None:
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        images = re.findall(r"<img\b[^>]*>", text)
+        self.assertTrue(images)
+        for tag in images:
+            self.assertRegex(tag, r'alt="[^"]{8,}"', tag)
+        for src in re.findall(r'(?:src|srcset)="([^"]+)"', text):
+            if not src.startswith("https://"):
+                self.assertTrue((REPO_ROOT / src).is_file(), f"README points to a missing file: {src}")
+
+    def test_readme_section_links_and_folds_are_whole(self) -> None:
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        anchors = {re.sub(r"[^a-z0-9 -]", "", h.lower()).replace(" ", "-")
+                   for h in re.findall(r"^#{2,3} (.+)$", text, re.M)}
+        for target in re.findall(r'(?:href="|\]\()#([^")]+)', text):
+            self.assertIn(target, anchors)
+        self.assertEqual(text.count("<details>"), text.count("</details>"))
+
+
 class TestTask11PackagingAndDocs(unittest.TestCase):
     """Static validation and script checks for packaging, install, uninstall, and docs."""
 
