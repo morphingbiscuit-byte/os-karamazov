@@ -2033,6 +2033,19 @@ class TestReadmeFigures(unittest.TestCase):
             self.assertNotIn("href", svg, name)
             self.assertNotRegex(svg, r"\d+\.\d+\.\d+", f"{name} must not carry a version number")
 
+    def test_figures_are_thin_black_lines_on_white(self) -> None:
+        for name, svg in self._generated().items():
+            self.assertLessEqual(set(re.findall(r"#[0-9A-Fa-f]{3,8}", svg)), {"#000", "#FFF"}, name)
+            self.assertLessEqual({float(w) for w in re.findall(r'stroke-width="([^"]+)"', svg)}, {1.2}, name)
+
+    def test_figures_and_tables_are_numbered_in_order(self) -> None:
+        text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        captions = [int(n) for n in re.findall(r"<b>Fig\. (\d+)\.</b>", text)]
+        self.assertEqual(captions, list(range(1, len(re.findall(r'src="docs/figures/', text)) + 1)))
+        self.assertLessEqual({int(n) for n in re.findall(r"Fig\. (\d+)", text)}, set(captions))
+        numerals = re.findall(r"TABLE ([IVX]+)<br>", text)
+        self.assertEqual(numerals, ["I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"][:len(numerals)])
+
     def test_readme_images_exist_and_are_described(self) -> None:
         text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
         images = re.findall(r"<img\b[^>]*>", text)
