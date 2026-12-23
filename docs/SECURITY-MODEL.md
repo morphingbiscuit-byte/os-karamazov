@@ -61,8 +61,12 @@
   - Rejects non-HTTPS URLs, embedded URL credentials, control characters, IPv6 scope IDs (`%`), `.local`/`.internal`/`.arpa` hostnames, non-443 ports, and DNS answers resolving to loopback/private/link-local/transition (`64:ff9b::/96`, `2002::/16`, `100::/64`) ranges.
   - Pins TCP socket connections to the pre-validated IP (`_PinnedHTTPSConnection`) while preserving TLS SNI to defeat DNS rebinding.
   - Caps redirects (`MAX_REDIRECTS=3`), re-validates redirect targets, and strips sensitive headers (`Authorization`, `X-Apikey`, `Cookie`, etc.) across host/port changes.
+- **One locked process per file (`scan_load.py`):**
+  - The file scanner and the web proxy scanner take files apart in a process that is made for one file and ends with it. Before it reads the first byte, it gives up opening files, making connections and starting programs: capability mode (`cap_enter`) on FreeBSD, and resource limits for open files, processes, memory (4 GiB) and processor time. An error in a parser, in YARA or in a C library then ends one scan, and the file store does not get the same file again.
+  - The process returns a verdict of limited size, and the service writes the quarantine and tells the enforcer. A process that a file has taken over can still give a wrong verdict for that file, see the lists and rules, and talk to ClamAV over the connections it was given for this scan.
+  - Plain text of up to 64 KiB that carries no file is still checked in the web proxy scanner itself, without parsers for documents or archives.
 - **Archive-Bomb & Quarantine Hardening (`file_heuristics.py`, `quarantine.py`):**
-  - Inspects PE, ELF, PDF, OLE2, OOXML, and ZIP/GZIP headers in memory without unpacking archives to disk.
+  - Inspects PE, ELF, PDF, OLE2, OOXML, RTF, ISO and archives in memory without unpacking them to disk. Every reader has fixed limits for sizes, counts and depth; `tests/test_file_contents.py` gives them damaged files and files built to take long.
   - Flags compression ratios `> 100:1` or nested archive depth `> 3`.
   - Quarantines payloads under `/var/db/karamazov/quarantine/` (`0700 _karamazov`) as non-executable `0600` `.karamazovq` blobs capped at a 500 MiB ring buffer. No Web UI or API endpoint allows downloading raw quarantined bytes.
 
