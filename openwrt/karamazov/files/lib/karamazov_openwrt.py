@@ -38,7 +38,7 @@ FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 DPI_STATS = Path("/var/run/karamazov/dpi-stats.json")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 Runner = Callable[[list[str]], str]
 
