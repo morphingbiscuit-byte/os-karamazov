@@ -43,6 +43,8 @@ CALLBACK_SEC = HOUR
 WAKE_SEC = 10.0
 FIRSTS = 16
 KNOCK_SEC = 60.0          # a sleeping back door calls at once when its packet arrives
+PING_EXTRA = 100          # allows for the headers of packets that were split on the way
+PING_FILL = 22            # network cards fill small packets up to 60 or 64 bytes, and Suricata counts that in answers only
 UPLOAD_SLOT, UPLOAD_SLOTS = 1800.0, 24
 SLOW_UPLOAD, SLOW_UPLOAD_CONNECTIONS, SLOW_UPLOAD_HOURS = 2_000_000, 8, 4
 SETTLED_UPLOAD = 1_000_000
@@ -173,6 +175,9 @@ class StealthRules:
                 port == 53 and (not inside or f["proto"] != "TCP" and self.asked.get(rules._id(src)) == math.inf)):
             return []
         replies = f.get("pkts_in")
+        if replies and f["proto"] in ("ICMP", "IPV6-ICMP") and inside != rules.is_inside(dst) and (
+                0 < f["bytes_out"] + PING_EXTRA + PING_FILL * replies < f["bytes_in"] and replies <= (f.get("pkts_out") or 0)):
+            return [self._ping_answers(f, inside)]
         failed = replies == 0 or (replies == 1 and f["proto"] == "TCP" and f["bytes_in"] < 100)
         if not inside:
             if not failed and f["proto"] == "TCP" and (port < 1024 or 8000 <= port < 9000):
@@ -380,6 +385,13 @@ class StealthRules:
     def _woken_found(self, f: dict[str, Any]) -> dict[str, Any]:
         return self._found(f, "c2_beacon", "T1205", 74, "lookup_wake", "This device is no name server. It got a name lookup, did not answer, "
                             f"and within seconds contacted a new outside address on port {f['dst_port']}, as a sleeping back door does", {})
+
+    def _ping_answers(self, f: dict[str, Any], asked: bool) -> dict[str, Any]:
+        """An honest answer to a ping repeats what it was sent (RFC 792), so all answers together are never larger."""
+        extra = abs(f["bytes_in"] - f["bytes_out"])
+        return self._found(f, "c2_beacon", "T1095", 78, "ping_answers", (
+            "An outside address answered this device's pings" if asked else f"{f['dst_ip']} answered pings from this outside address") +
+            f" with {extra} bytes more than it was sent. A real answer repeats what was sent, so these pings carry something else", {"extra_bytes": extra})
 
     def _knocked(self, f: dict[str, Any], where: str, device: str) -> bool:
         if f.get("app_proto") == "bittorrent":

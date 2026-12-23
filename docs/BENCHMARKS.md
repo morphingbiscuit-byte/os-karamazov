@@ -99,6 +99,15 @@ new programs of this kind, so a present-day network may see more of these notice
 A rule for one connection held open all day to a new address on a web port was examined and not added. In capture 44, four
 computers held such connections for 4 to 43 hours to addresses that fewer than three devices used, and none of them is marked as infected.
 
+Three further changes were measured for 2.3 and not made (simulated on 2026-12-23):
+
+- Calls of any size that go on day and night: on the scenarios of an independent check, 4 to 18 of 24 bots on a computer with
+  many other services, but also 1 to 23 of 24 computers with several new cloud programs.
+- Listing regular calls without a notice: it would have hidden 71 of the 102 bots noticed among 140, against 47 of the 51
+  harmless programs noticed among 100. Nothing in the connection records separates the two.
+- Calls on two days with a rest in between: 15 instead of 6 of 16 bots that work in office hours only, but also 16 instead of 3
+  of 16 harmless programs on devices that are switched off at night.
+
 Not seen: calls to a service in use whose size changes every time or that rest for more than 5 hours, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 

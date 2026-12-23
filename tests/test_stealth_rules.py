@@ -383,6 +383,24 @@ class TestStealthRules(unittest.TestCase):
         later = [flow(f["ts"] + 2 * HOUR, cloud, CAM, up=700) for f in calls_of(p)]
         self.assertNotIn("service_calls", during(p, 32, *calls_of(p), *later))
 
+    def test_answers_to_pings_that_are_larger_than_the_pings(self) -> None:
+        def ping(src=PC, dst=BAD, count=5, back=None, up=420, down=420, proto="ICMP"):
+            p = morning()
+            return "ping_answers" in during(p, 1, flow(p.t + 60, dst, src, 0, up, down, count if back is None else back, proto, pkts_out=count))
+        for title, kw, told in (
+                ("output of a command, asked for from outside", {"src": BAD, "dst": PC, "down": 6000}, True),
+                ("a command in the answer", {"down": 900}, True), ("many small answers", {"count": 30, "up": 30 * 84, "down": 30 * 120}, True), ("IPv6", {"down": 900, "proto": "IPV6-ICMP"}, True),
+                ("an honest answer", {}, False), ("one from outside", {"src": BAD, "dst": PC}, False),
+                ("a server that shortens large answers", {"up": 7000}, False), ("more fragments on the way back", {"up": 9000, "down": 9080}, False),
+                ("empty pings filled up by the network card", {"count": 3600, "up": 3600 * 42, "down": 3600 * 60}, False),
+                ("with a mark for the virtual network", {"count": 30, "up": 30 * 42, "down": 30 * 64}, False),
+                ("two devices answered", {"back": 10, "down": 840}, False), ("between local devices", {"dst": NAS, "down": 900}, False),
+                ("not a ping", {"proto": "UDP", "down": 900}, False)):
+            with self.subTest(title):
+                self.assertEqual(ping(**kw), told)
+        p = morning()  # no count of the packets sent
+        self.assertNotIn("ping_answers", p.see(flow(p.t + 60, BAD, PC, 0, 420, 900, 5, "ICMP")))
+
     def test_much_more_sent_to_services_in_use(self) -> None:
         def send(p, total, src=PC):
             got = during(p, 4, *(flow(p.t + i * 600, USUAL, src, up=total // 10, down=9000) for i in range(10)))

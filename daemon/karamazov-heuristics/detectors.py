@@ -663,6 +663,7 @@ class HeuristicDetectors:
         f["bytes_in"] = _parse_int(get("bytes_in") if "bytes_in" in event else (flow_obj.get("bytes_toclient") or 0))
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
+        f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
         if not _DETAIL_KEYS.isdisjoint(event):
