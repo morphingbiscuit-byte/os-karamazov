@@ -9,8 +9,9 @@ No setting has to be changed for the upgrade.
 - **An internet outage is one notice.** When many devices lose their connections at the same moment, the list says so once instead of
   naming each device.
 - **Fewer notices about administrators.** The devices that somebody administers inside the network are remembered apart from outside
-  addresses, so a busy day outside no longer pushes them out of memory. In 75 simulated days of a company with 60 devices, two runs gave
-  167 and 179 false notices instead of 187 and 214.
+  addresses, so a busy day outside no longer pushes them out of memory.
+  In 75 simulated days of a company with 60 devices, two runs gave 160 and 179 false notices instead of 187 and 213 with 2.1.0. The
+  five attacks in them were reported in the same minute as before, and no ordinary traffic qualified for a block.
 - **Two more signs of a quiet back door**: a device that is no name server is asked something over UDP port 53, with or without an
   answer, and at once contacts a new outside address; and a connection to an address right after the first ping to it. In simulation, on one network used for development, 132 instead of 121 of 152 attack cases and 21 instead of 29 of 64
   harmless cases were reported. These findings only report, they never block.
