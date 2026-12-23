@@ -37,7 +37,6 @@ Known limits: those of 2.0.0 below. In addition, one device that keeps contactin
 gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
 While three other devices already cause many notices, an attack of a few hours that only the device model sees may appear in the list
 without a notice (146 instead of 149 of 184 simulated attacks were told).
-On OPNsense, partial downloads that a crash of Suricata leaves in the `tmp` folder of its file store are no longer removed.
 
 ## New in 2.0.0
 

@@ -578,6 +578,8 @@ RECORD_WAIT_SEC = 2.0
 # Suricata builds files in tmp/ and moves them when complete. What it left there this long ago is from a crash.
 UNFINISHED_KEEP_SEC = 6 * 3600.0
 MAX_RECORDS_PER_FILE = 16
+MAX_NAMES_PER_REMOVAL = 32
+MAX_KEPT = 65536
 _STORED_NAME_RE = re.compile(r"[0-9a-f]{64}\Z")
 _RECORD_NAME_RE = re.compile(r"([0-9a-f]{64})\.\d+\.\d+\.json\Z")
 
@@ -610,12 +612,31 @@ def _meta_from_record(raw: bytes) -> dict[str, str] | None:
     return {k: v for k, v in meta.items() if v}
 
 
-def _unlink_all(paths: Iterable[Path]) -> None:
+def _unlink_all(paths: Iterable[Path]) -> list[Path]:
+    """Delete what may be deleted here; returns the paths that only the owner of the folder can delete."""
+    refused: list[Path] = []
     for path in paths:
         try:
             path.unlink(missing_ok=True)
+        except PermissionError:
+            refused.append(path)
         except OSError:
             pass
+    return refused
+
+
+def removal_requests(paths: Iterable[Path]) -> list[tuple[dict[str, Any], list[Path]]]:
+    """Commands that ask the enforcer to delete stored files and records, each with the paths it covers."""
+    by_hash: dict[str, list[Path]] = {}
+    for path in paths:
+        if _STORED_NAME_RE.match(path.name) or _RECORD_NAME_RE.match(path.name):
+            by_hash.setdefault(path.name[:64], []).append(path)
+    out: list[tuple[dict[str, Any], list[Path]]] = []
+    for sha256, group in by_hash.items():
+        for i in range(0, len(group), MAX_NAMES_PER_REMOVAL):
+            part = group[i:i + MAX_NAMES_PER_REMOVAL]
+            out.append(({"action": "drop_stored", "sha256": sha256, "names": [p.name[64:] for p in part]}, part))
+    return out
 
 
 class FilestoreWatcher:
@@ -631,8 +652,12 @@ class FilestoreWatcher:
         max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
         ban_ttl: int = DEFAULT_BAN_TTL_SEC,
         allow_internal_ban: bool = False,
+        remover: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.filestore_dir = Path(filestore_dir)
+        # On OPNsense the store belongs to root and is read-only here. The enforcer deletes on request.
+        self.remover = remover
+        self._kept: dict[Path, tuple[int, int]] = {}  # done, but not deleted yet: inode and change time
         self.scanner = scanner or PipelineScanner(max_scan_bytes=max_scan_bytes)
         self.quarantine = quarantine
         self.enforcer_sender = enforcer_sender
@@ -722,16 +747,51 @@ class FilestoreWatcher:
                 return None
         return metas[:MAX_RECORDS_PER_FILE]
 
+    @staticmethod
+    def _mark(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.lstat()
+        except OSError:
+            return None
+        return st.st_ino, st.st_ctime_ns
+
+    def _remove(self, paths: Iterable[Path]) -> None:
+        """Delete files that are done with; one that cannot be deleted now is not scanned again."""
+        refused = _unlink_all(paths)
+        if refused:
+            self._ask_removal(refused)
+        for path in refused:
+            mark = self._mark(path)
+            if mark is not None and len(self._kept) < MAX_KEPT:
+                self._kept[path] = mark
+
+    def _ask_removal(self, paths: list[Path]) -> None:
+        if self.remover is None:
+            return
+        for request, _ in removal_requests(paths):
+            answer = self.remover(request)
+            if not isinstance(answer, dict) or answer.get("ok") is not True:
+                return  # the enforcer is not there or does not agree: next time
+
+    def _retry_kept(self) -> None:
+        if not self._kept:
+            return
+        self._kept = {p: m for p, m in self._kept.items() if self._mark(p) == m}
+        self._ask_removal(list(self._kept))
+        self._kept = {p: m for p, m in self._kept.items() if self._mark(p) == m}
+
     def _process_stored(self, file_path: Path, records: list[Path], root_resolved: Path) -> ScanVerdict | None:
         metas = self._read_records(file_path, records, root_resolved)
         if metas is None:
             return None
-        try:
-            return self.process_file(file_path, metas)
-        finally:
-            _unlink_all(records)
+        return self.process_file(file_path, metas, records)
 
-    def process_file(self, file_path: Path, metas: list[dict[str, str]] | None = None) -> ScanVerdict | None:
+    def process_file(
+        self,
+        file_path: Path,
+        metas: list[dict[str, str]] | None = None,
+        records: Iterable[Path] = (),
+    ) -> ScanVerdict | None:
         """Scan a single spooled file, quarantine/enforce if malicious, and clean spool."""
         try:
             root_resolved = self.filestore_dir.resolve()
@@ -744,15 +804,7 @@ class FilestoreWatcher:
 
         meta_path = Path(f"{file_path}.meta")
         if file_path.is_symlink():
-            try:
-                file_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if meta_path.is_symlink() or meta_path.exists():
-                try:
-                    meta_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            self._remove((file_path, meta_path, *records))
             return None
 
         if not file_path.is_file():
@@ -809,14 +861,7 @@ class FilestoreWatcher:
                     self._act_on(verdict, one.get("src_ip", ""), one.get("dst_ip", ""))
             return verdict
         finally:
-            try:
-                file_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            try:
-                meta_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            self._remove((file_path, meta_path, *records))
 
     def _act_on(self, verdict: ScanVerdict, src_ip: str, dst_ip: str) -> None:
         """Report a harmful file, and block if the mode allows it."""
@@ -858,6 +903,7 @@ class FilestoreWatcher:
         candidates: list[Path] = []
         records: dict[Path, list[Path]] = {}
         self._drop_unfinished()
+        self._retry_kept()
         for dirpath, dirnames, filenames in os.walk(self.filestore_dir, followlinks=False):
             dp = Path(dirpath)
             dirnames[:] = sorted(d for d in dirnames if not (dp / d).is_symlink()
@@ -867,11 +913,12 @@ class FilestoreWatcher:
                     continue
                 entry = dp / fname
                 if entry.is_symlink():
-                    try:
-                        entry.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    _unlink_all((entry,))
                     continue
+                if entry in self._kept:
+                    if self._mark(entry) == self._kept[entry]:
+                        continue
+                    del self._kept[entry]
                 try:
                     if not entry.parent.resolve().is_relative_to(root_resolved):
                         continue
@@ -898,7 +945,7 @@ class FilestoreWatcher:
                 verdicts.append(verdict)
         for file_path, left in records.items():  # the file was scanned before this record came
             if not file_path.exists():
-                _unlink_all(left)
+                self._remove(left)
         return verdicts
 
     def _drop_unfinished(self) -> None:
@@ -909,7 +956,8 @@ class FilestoreWatcher:
                        if not e.is_dir(follow_symlinks=False) and now - e.stat(follow_symlinks=False).st_mtime > UNFINISHED_KEEP_SEC]
         except OSError:
             return
-        _unlink_all(old)
+        if _unlink_all(old) and self.remover is not None:
+            self.remover({"action": "drop_unfinished"})
 
     def watch(
         self,
@@ -1059,6 +1107,7 @@ def main(argv: list[str] | None = None) -> int:
         # Without a sender nothing is cut or banned. Monitor mode still scans, quarantines and reports.
         enforcer_sender=default_enforcer_sender if enforcing(cfg) else None,
         verdict_sender=default_verdict_sender,
+        remover=default_enforcer_sender,
         max_scan_bytes=max_scan_bytes,
         ban_ttl=_cfg_int(cfg, "ban_ttl", DEFAULT_BAN_TTL_SEC, 60, 86400),
         allow_internal_ban=cfg.get("allow_internal_ban", False) is True,

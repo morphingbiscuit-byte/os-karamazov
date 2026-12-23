@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -60,7 +61,14 @@ ESCALATION_FACTOR = 4
 MAX_ESCALATION_STEPS = 8
 MAX_OFFENDER_TARGETS = 65536
 
-ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table", "ping"})
+ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table", "ping",
+                             "drop_stored", "drop_unfinished"})
+# Suricata's file store. It belongs to root; the file scanner asks for the removal of what it has scanned.
+FILESTORE_DIR = "/var/spool/karamazov/filestore"
+UNFINISHED_KEEP_SEC = 6 * 3600.0
+MAX_NAMES_PER_REMOVAL = 32
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_STORED_SUFFIX_RE = re.compile(r"(?:\.[0-9]{1,20}\.[0-9]{1,20}\.json)?\Z")
 
 TARGET_ALLOWLIST_RE = re.compile(r"^[0-9a-fA-F.:/]{2,49}\Z")
 REASON_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_.:-]")
@@ -149,6 +157,64 @@ def default_cmd_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
         timeout=command_timeout(argv),
         check=False,
     )
+
+
+def _open_store(sub: str) -> int:
+    """Open a folder of the file store without following a link at either step."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    top = os.open(FILESTORE_DIR, flags)
+    try:
+        return os.open(sub, flags, dir_fd=top)
+    finally:
+        os.close(top)
+
+
+def drop_stored(sha256: Any, names: Any) -> dict[str, Any]:
+    """Delete a stored file ("") or its records (".<seconds>.<id>.json"). Nothing else can be named."""
+    if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+        return {"ok": False, "status": "invalid_name"}
+    if (not isinstance(names, list) or not 0 < len(names) <= MAX_NAMES_PER_REMOVAL
+            or not all(isinstance(n, str) and _STORED_SUFFIX_RE.match(n) for n in names)):
+        return {"ok": False, "status": "invalid_name"}
+    dropped = 0
+    try:
+        folder = _open_store(sha256[:2])
+        try:
+            for name in names:
+                try:
+                    os.unlink(sha256 + name, dir_fd=folder)
+                    dropped += 1
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(folder)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return {"ok": False, "status": "store_error", "error": str(exc)}
+    return {"ok": True, "status": "dropped", "count": dropped}
+
+
+def drop_unfinished(now: float | None = None) -> dict[str, Any]:
+    """Delete what a crash of Suricata left in the store's tmp/ hours ago."""
+    limit = (time.time() if now is None else now) - UNFINISHED_KEEP_SEC
+    dropped = 0
+    try:
+        folder = _open_store("tmp")
+        try:
+            for name in os.listdir(folder):
+                try:
+                    st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                    if not stat.S_ISDIR(st.st_mode) and st.st_mtime < limit:
+                        os.unlink(name, dir_fd=folder)
+                        dropped += 1
+                except FileNotFoundError:  # Suricata finished it just now
+                    pass
+        finally:
+            os.close(folder)
+    except OSError as exc:
+        return {"ok": False, "status": "store_error", "error": str(exc)}
+    return {"ok": True, "status": "dropped", "count": dropped}
 
 
 def load_protected_nets(
@@ -1048,6 +1114,10 @@ class KaramazovEnforcer:
             return self.reload_feed_table()
         if action == "reload_custom_table":
             return self.reload_custom_table()
+        if action == "drop_stored":
+            return drop_stored(cmd.get("sha256"), cmd.get("names"))
+        if action == "drop_unfinished":
+            return drop_unfinished()
         if action == "ping":
             # Read-only liveness check for the setup page: proves the daemon is serving requests.
             with self._lock:
