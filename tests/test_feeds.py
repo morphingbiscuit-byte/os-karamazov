@@ -1572,14 +1572,19 @@ class TestOneUpdateAtATime(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             args = ["--staging-root", f"{tmp}/s", "--feeds-dir", f"{tmp}/f", "--rollback"]
             out = io.StringIO()
+            left = Path(tmp) / "s" / "karamazov-stage-old"
+            left.mkdir(parents=True)
+            (left / "list.txt").write_text("x")
             with contextlib.redirect_stdout(out), update_feeds._only_one(Path(tmp) / "s") as alone:
                 self.assertTrue(alone)
                 self.assertEqual(update_feeds.main(args), 1)
+                self.assertTrue(left.is_dir())
             self.assertIn("Another feed update is running", out.getvalue())
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 update_feeds.main(args)
             self.assertEqual(json.loads(out.getvalue()), {"ok": False, "restored": []})
+            self.assertFalse(left.exists())
 
 
 class TestSmallPython(unittest.TestCase):

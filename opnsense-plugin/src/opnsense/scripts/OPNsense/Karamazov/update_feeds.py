@@ -2113,6 +2113,9 @@ def main(argv: list[str] | None = None) -> int:
         if not alone:
             print(json.dumps({"ok": False, "errors": ["Another feed update is running"]}))
             return 1
+        # What an update left behind that was stopped halfway. On OpenWrt these files are in memory.
+        for left in Path(args.staging_root).glob("karamazov-stage-*"):
+            shutil.rmtree(left, ignore_errors=True)
         return _update(args)
 
 
