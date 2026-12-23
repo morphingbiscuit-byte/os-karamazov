@@ -281,8 +281,8 @@ class Incidents:
     # Blocking -----------------------------------------------------------------------------------
 
     def _note(self, target: str, source: str, f: Any) -> None:
-        if not target or f.evidence.get("learning") is True:
-            return
+        if not target or f.evidence.get("learning") is True or f.evidence.get("tunnelled") is True:
+            return  # a tunnelled or encapsulated packet carries a source the sender outside chose
         if source == "antivirus" and f.evidence.get("exact") is not True:
             source = "file check"  # a guess from the shape of a file, not a known piece of malware
         self.pointing.put(target, self.pointing.get(target) or {})[source] = f.ts
@@ -305,8 +305,8 @@ class Incidents:
         never = self._never(f, target)
         if never:
             return never
-        if SOURCES.get(f.detector) == "decoy" and target == f.src_ip:
-            return ""  # nobody has a reason to touch a decoy
+        if SOURCES.get(f.detector) == "decoy" and target == f.src_ip and f.evidence.get("tunnelled") is not True and self.is_own(f.src_ip):
+            return ""  # no device here has a reason to touch a decoy. An outside address may be forged
         if SOURCES.get(f.detector) == "threat list" and f.evidence.get("source") == "custom":
             return ""  # the administrator listed this domain by hand: an instruction, not a guess
         agree = {s for s, ts in self.pointing.get(target, {}).items() if abs(f.ts - ts) < QUIET_SEC}

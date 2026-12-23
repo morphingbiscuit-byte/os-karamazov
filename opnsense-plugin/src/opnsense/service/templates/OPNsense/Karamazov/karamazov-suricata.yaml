@@ -65,6 +65,17 @@ outputs:
       max-open-files: 256
       max-size: 100mb
 
+# Suricata reads the inner addresses of tunnels, which a sender on the internet can choose, so a forged packet could be
+# blamed on any address. The UDP tunnels are turned off here; GRE and IP-in-IP have no switch, so the heuristics engine
+# refuses to block on a tunnelled packet by itself (see incidents.py).
+decoder:
+  teredo:
+    enabled: no
+  vxlan:
+    enabled: no
+  geneve:
+    enabled: no
+
 app-layer:
   protocols:
     tls:
