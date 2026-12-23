@@ -307,8 +307,25 @@ class TestFindingsDatabaseTrouble(unittest.TestCase):
             db = engine_mod.open_findings_db(self.path)
         self.assertIsNone(db)
         handled: list = []
-        self.engine(db, handled).process_event({})
+        eng = self.engine(db, handled)
+        eng.process_event({})
         self.assertEqual(len(handled), 2)
+        # What was in the way is gone: findings are stored without a restart.
+        self.path.rmdir()
+        now, stop = [0.0], threading.Event()
+        eng.db_path, eng._clock = self.path, lambda: now[0]
+
+        def poll() -> list:
+            now[0] += 200
+            if now[0] > 1000:
+                stop.set()
+            return []
+        eng.poll_once = poll
+        with patch.object(engine_mod, "wait_for_events"), self.assertLogs("karamazov-heuristics", "WARNING"):
+            eng.run_loop(stop_event=stop)
+        self.addCleanup(eng.db.close)
+        eng.process_event({})
+        self.assertEqual(eng.db.count_findings(), 2)
 
 
 def _manifest_deps(have_ndpi: str) -> dict[str, str]:

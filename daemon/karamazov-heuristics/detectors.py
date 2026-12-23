@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from flow_rules import FlowRules, plain_ping
+from login_rules import OUTSIDE_LOGINS, OpenTunnels
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
@@ -527,6 +528,10 @@ _NO_DETAILS: dict[str, Any] = {
 }
 
 
+# The behaviours that Incidents may let block without a second kind of evidence, if the kernel recorded the connections.
+MAY_BLOCK = OUTSIDE_LOGINS | {"flood"}
+
+
 class HeuristicDetectors:
     """Stateful bounded sliding-window behavioral detectors plus the domain blocklist check."""
 
@@ -639,6 +644,7 @@ class HeuristicDetectors:
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._automated_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._open_tunnels = OpenTunnels()
         self._automated_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
 
     def _extract_fields(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -663,8 +669,13 @@ class HeuristicDetectors:
         f["bytes_in"] = _parse_int(get("bytes_in") if "bytes_in" in event else (flow_obj.get("bytes_toclient") or 0))
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
+        f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
+        # Only the kernel's own table shows that a connection really passed here. Suricata reports what it
+        # reads on the line, which is good enough for a notice and not for a block without any other evidence.
+        f["kernel"] = get("source") == "conntrack" and not self._open_tunnels()
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
+        f["timed"] = bool(flow_obj.get("start"))  # otherwise begun is a guess
         # Suricata decapsulates GRE, VXLAN, Teredo and IP-in-IP and reports the inner addresses, which a sender outside
         # can choose. It marks such packet-derived events with pkt_src; flow records carry no mark. Findings from a
         # tunnel never block by themselves and never confirm another finding, because the source may be forged.
@@ -758,7 +769,8 @@ class HeuristicDetectors:
         return [
             self._mk_finding(
                 {**f, **r["of"]} if "of" in r else f,  # it is about a connection whose record came before this one
-                r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
+                r["detector"], r["mitre_id"], r["score"], r["summary"],
+                {**r["evidence"], "about": r["about"], **({"by_kernel": True} if f["kernel"] and r["evidence"].get("behaviour") in MAY_BLOCK else {})})
             for r in (*self.flow_rules.observe(f), *self.stealth_rules.observe(f))
             if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
         ]
@@ -1378,6 +1390,9 @@ class HeuristicDetectors:
                     evidence={**a["evidence"], **(moved if a["evidence"].get("behaviour") in ADDRESS_BEHAVIOURS else {})},
                 )
                 for a in alerts
+                # Lookups at a name server that several devices use are many and regular as a matter of course.
+                if a["dst_port"] != 53 or a["evidence"].get("behaviour") not in ADDRESS_BEHAVIOURS | {"repeated_login"}
+                or not self.stealth_rules.only_looks_up(a["src_ip"], a["dst_ip"])
             ]
         except Exception:  # noqa: BLE001 - a model error must not end detection, nor switch the model off
             errors = self.adaptive.counts["errors"] = self.adaptive.counts["errors"] + 1

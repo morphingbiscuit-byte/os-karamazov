@@ -354,6 +354,10 @@ class TestUciAndRenderers(unittest.TestCase):
         # Thresholds are forced into order: alert <= short <= long.
         self.assertEqual(cfg["thresholds"], {"alert": 50, "ban_short": 50, "ban_long": 95})
         self.assertFalse(cfg["crowdsec_push"])
+        self.assertIs(cfg["block_behaviour"], False)  # settings of an older version do not have it
+        for value, on in (("1", True), ("0", False), ("perhaps", False)):
+            uci = kow.parse_uci_show(UCI_SHOW + f"\nkaramazov.main.block_behaviour='{value}'\n")
+            self.assertIs(kow.render_heuristics(uci, self.facts)["block_behaviour"], on)
         self.assertEqual(cfg["dns_resolver_ip"], "192.168.1.1")
         self.assertTrue(cfg["ml"]["self_learning"])
         self.assertEqual(cfg["ml"]["reservoir_save_sec"], 3600)
@@ -851,6 +855,7 @@ class TestPackageFiles(unittest.TestCase):
             REPO_ROOT / "daemon" / "karamazov-heuristics" / "sources.py",
             REPO_ROOT / "daemon" / "karamazov-heuristics" / "engine.py",
             REPO_ROOT / "daemon" / "karamazov-enforcer" / "karamazov_enforcer.py",
+            REPO_ROOT / "daemon" / "karamazov-enforcer" / "root_helper.py",
         ]
         for f in files:
             ast.parse(f.read_text(encoding="utf-8"), filename=str(f), feature_version=(3, 10))

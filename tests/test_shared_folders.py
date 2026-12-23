@@ -118,6 +118,25 @@ class TestModelsStayReadableForTheEngine(unittest.TestCase):
 
 
 class TestServiceScripts(unittest.TestCase):
+    def test_what_would_keep_the_database_closed_is_set_aside(self) -> None:
+        own = SERVICE_USER.read_text(encoding="utf-8")
+        for name, text, call in (("OPNsense", own[own.index("karamazov_database()"):own.index("# karamazov_service_user <")], "karamazov_database"),
+                                 ("OpenWrt", INIT[INIT.index("set_aside_database() {"):INIT.index("prepare_dirs() {")], 'set_aside_database "$karamazov_db"')):
+            for uid, left in ((os.getuid(), {"karamazov.db", "karamazov.db-wal"}), (os.getuid() + 1, set())):
+                with self.subTest(name, uid=uid), tempfile.TemporaryDirectory() as tmp:
+                    folder = Path(tmp)
+                    (folder / "secret").write_text("untouched", encoding="utf-8")
+                    for file in ("karamazov.db", "karamazov.db-wal"):
+                        (folder / file).write_text(file, encoding="utf-8")
+                    (folder / "karamazov.db-shm").symlink_to(folder / "secret")
+                    script = f'karamazov_db="{tmp}"; log() {{ :; }}; logger() {{ :; }}; id() {{ echo {uid}; }}\n{text}\n{call}\n'
+                    subprocess.run(["sh", "-c", script], check=True, timeout=20)
+                    self.assertEqual({p.name for p in folder.glob("karamazov.db*")}, left)
+                    self.assertEqual(len(list(folder.glob(".karamazov.db*"))), 3 - len(left))
+                    self.assertEqual((folder / "secret").read_text(encoding="utf-8"), "untouched")
+        self.assertIn("\tset_aside_database /var/db/karamazov\n", INIT)
+        self.assertIn("&& karamazov_database &&", (SRC / "etc" / "rc.d" / "karamazov_heuristics").read_text(encoding="utf-8"))
+
     def test_ownership_changes_never_follow_links(self) -> None:
         files = [p for p in (*WRT.rglob("*"), *(SRC / "etc" / "rc.d").iterdir(), SERVICE_USER, REPO_ROOT / "deploy" / "install.sh")
                  if p.is_file() and p.suffix != ".py"]

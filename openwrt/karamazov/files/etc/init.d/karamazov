@@ -23,6 +23,19 @@ log() {
 	logger -t karamazov "$*"
 }
 
+# With a link or someone else's file in one of these places SQLite could not store a finding again, and in the
+# sticky folder the service cannot remove it.
+set_aside_database() {
+	local m
+	for m in karamazov.db karamazov.db-wal karamazov.db-shm; do
+		case "$(ls -ldn "$1/$m" 2>/dev/null | awk '{ print substr($1, 1, 1), $3 }')" in
+			""|"- $(id -u "$SVC_USER")") ;;
+			*) log "$m was not made by the service; set aside"
+			   mv -f "$1/$m" "$1/.$m.$(date +%s).$$" ;;
+		esac
+	done
+}
+
 prepare_dirs() {
 	local m
 	mkdir -p /var/run/karamazov /var/db/karamazov/feeds /var/db/karamazov/custom \
@@ -40,6 +53,7 @@ prepare_dirs() {
 	# add its own files but cannot swap one of root's for a link. Settings are read-only for it.
 	chown -h "root:$SVC_USER" /var/run/karamazov /var/db/karamazov "$STATE/models"
 	chmod 1770 /var/run/karamazov /var/db/karamazov "$STATE/models"
+	set_aside_database /var/db/karamazov
 	chown -hR "root:$SVC_USER" "$RUN_ETC" /var/db/karamazov/feeds /var/db/karamazov/custom \
 		/var/db/karamazov/staging /var/db/karamazov/enforcer
 	chmod 0750 "$RUN_ETC" /var/db/karamazov/feeds /var/db/karamazov/custom \

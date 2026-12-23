@@ -36,7 +36,7 @@ DB_PATH = Path("/var/db/karamazov/karamazov.db")
 FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 
 Runner = Callable[[list[str]], str]
 
@@ -62,6 +62,7 @@ DEFAULTS: dict[str, str] = {
     "short_ban_ttl": "900",
     "long_ban_ttl": "86400",
     "allow_internal_ban": "0",
+    "block_behaviour": "0",
     "syslog_server": "",
     "syslog_port": "514",
     "db_max_mb": "16",
@@ -374,6 +375,7 @@ def render_heuristics(uci: dict[str, Any], facts: dict[str, list[str]]) -> dict[
         "short_ban_ttl": _int(opts, "short_ban_ttl", 60, 86400),
         "long_ban_ttl": _int(opts, "long_ban_ttl", 3600, 30 * 86400),
         "allow_internal_ban": _bool(opts, "allow_internal_ban"),
+        "block_behaviour": _bool(opts, "block_behaviour"),
         # No CrowdSec on a stock router: a failed cscli call would roll every ban back.
         "crowdsec_push": False,
         "enforcer_sock": ENFORCER_SOCK,

@@ -47,6 +47,7 @@ The root `Makefile` uses GNU make (`make` on Linux, `gmake` on FreeBSD); `opnsen
 make test                         # hygiene + both C suites + all Python tests
 python3 tests/run_all.py          # same checks plus XML, PHP, shell and DOM-sink scans, one report
 python3 tests/run_all.py --require-c   # fail instead of skip when no C compiler is installed
+python3 -B -m unittest test_root_helper   # in tests/: the root helper test starts as root, through sudo if you are not root
 ```
 
 ### C tests with sanitizers
