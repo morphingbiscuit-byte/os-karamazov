@@ -777,6 +777,10 @@ class TestPackageFiles(unittest.TestCase):
         self.assertIn('procd_set_param file "$RUN_ETC/heuristics.json" "$RUN_ETC/protected-nets.conf"', heur)
         self.assertIn("SVC_USER=karamazov", text)
         self.assertIn("no_new_privs", text)
+        # A service that crashed several times is still started again.
+        respawn = re.findall(r"procd_set_param respawn (.+)", text)
+        self.assertEqual(len(respawn), text.count("procd_open_instance") - 1)  # the feed update runs once
+        self.assertTrue(all(r.split()[2] == "0" for r in respawn), respawn)
         # Stopped or switched off means not blocking: firewall table and DNS list both go.
         stopped = text.split("service_stopped() {", 1)[1].split("\n}", 1)[0]
         self.assertIn("nft delete table inet karamazov", stopped)

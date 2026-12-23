@@ -130,7 +130,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 |---|---|---|
 | Suricata IPS (4 queues) | ~1.8 GiB | Inline `pf` divert port 8000 |
 | ClamAV `clamd` | ~1.4 GiB | Local Unix socket (or remote TCP offload) |
-| `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table, zero hot-path `malloc` |
+| `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table; the oldest connections are forgotten early when nDPI's data for them exceeds a sixteenth of the memory (8 to 64 MiB) |
 | `karamazov-ml` | `~574 KiB` (`< 1 MiB`) | 64-tree iForest (`~511 KiB`) + 64-tree GBDT (`~63 KiB`) |
 | `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons; large downloads through the proxy add to it, see section 5 |
 | `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | Root IPC server + periodic self-test |

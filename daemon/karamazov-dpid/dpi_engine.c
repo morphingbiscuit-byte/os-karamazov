@@ -45,6 +45,56 @@
 /* The host name is a fixed array in older nDPI and a heap string in newer releases; read it
  * through a pointer and stop at the first NUL or this many bytes, whichever comes first. */
 #define KZ_HOST_SCAN_MAX 256u
+
+/* What nDPI and the flows hold, so that a flood of new flows cannot take the router's memory. Which function
+ * hands the allocator to nDPI depends on its release, and the build probes for it (KARAMAZOV_NDPI_ALLOC). */
+#ifndef KARAMAZOV_NDPI_ALLOC
+#define KARAMAZOV_NDPI_ALLOC 0
+#endif
+#define KZ_UNSEEN_PER_FLOW 4096u /* assumed where nDPI's own allocations cannot be counted */
+#ifdef __FreeBSD__
+#include <malloc_np.h>
+#else
+#include <malloc.h>
+#endif
+
+static size_t g_held;
+
+static void *counted(void *p) {
+    g_held += malloc_usable_size(p);
+    return p;
+}
+
+static void uncount(size_t size) { /* never below zero, which would read as an enormous amount */
+    g_held -= size < g_held ? size : g_held;
+}
+
+static void *counted_calloc(size_t n, size_t size) {
+    return counted(calloc(n, size));
+}
+
+#if KARAMAZOV_NDPI_ALLOC > 0
+static void counted_free(void *p) {
+    uncount(malloc_usable_size(p));
+    free(p);
+}
+
+static void *counted_malloc(size_t size) {
+    return counted(malloc(size));
+}
+#endif
+
+#if KARAMAZOV_NDPI_ALLOC == 2
+static void *counted_realloc(void *p, size_t size) {
+    size_t before = malloc_usable_size(p);
+    void *q = realloc(p, size);
+    if (q != NULL) {
+        uncount(before);
+        (void)counted(q);
+    }
+    return q;
+}
+#endif
 #endif
 
 /*
@@ -274,10 +324,18 @@ void dpi_engine_forget_flow(flow_entry_t *flow) {
     }
 }
 
+size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes) {
+    const uint64_t least = 8ULL << 20, most = 64ULL << 20;
+    uint64_t share = physical_bytes / 16u;
+
+    return (size_t)(share < least ? least : (share > most ? most : share));
+}
+
 struct dpi_engine {
 #ifdef HAVE_NDPI
     struct ndpi_detection_module_struct *ndpi;
     uint32_t flow_struct_size;
+    size_t held_by_itself;
 #else
     int initialized;
 #endif
@@ -290,6 +348,16 @@ dpi_engine_t *dpi_engine_create(void) {
     if (eng == NULL) {
         return NULL;
     }
+
+#if KARAMAZOV_NDPI_ALLOC == 2
+    ndpi_set_memory_alloction_functions(counted_malloc, counted_free, counted_calloc, counted_realloc,
+                                        NULL, NULL, counted_malloc, counted_free);
+#elif KARAMAZOV_NDPI_ALLOC == 1
+    set_ndpi_malloc(counted_malloc);
+    set_ndpi_free(counted_free);
+    set_ndpi_flow_malloc(counted_malloc);
+    set_ndpi_flow_free(counted_free);
+#endif
 
     /* Three init signatures: 4.x takes prefs, 5.0 a global context, later releases add a
      * licence type. The Makefile probes for the licence form (KARAMAZOV_NDPI_LICENSE_ARG). */
@@ -343,8 +411,13 @@ dpi_engine_t *dpi_engine_create(void) {
         free(eng);
         return NULL;
     }
+    eng->held_by_itself = g_held;
 
     return eng;
+}
+
+size_t dpi_engine_flow_memory(const dpi_engine_t *eng) {
+    return (eng != NULL && g_held > eng->held_by_itself) ? g_held - eng->held_by_itself : 0u;
 }
 
 void dpi_engine_destroy(dpi_engine_t *eng) {
@@ -360,6 +433,9 @@ void dpi_engine_destroy(dpi_engine_t *eng) {
 
 void dpi_engine_free_flow(void *ndpi_flow) {
     if (ndpi_flow != NULL) {
+#if KARAMAZOV_NDPI_ALLOC == 0
+        uncount(malloc_usable_size(ndpi_flow) + KZ_UNSEEN_PER_FLOW);
+#endif
         ndpi_free_flow((struct ndpi_flow_struct *)ndpi_flow);
     }
 }
@@ -387,10 +463,13 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     out->vlan_id = pkt->vlan_id;
 
     if (flow->ndpi_flow == NULL) {
-        flow->ndpi_flow = calloc(1u, eng->flow_struct_size);
+        flow->ndpi_flow = counted_calloc(1u, eng->flow_struct_size);
         if (flow->ndpi_flow == NULL) {
             return -1;
         }
+#if KARAMAZOV_NDPI_ALLOC == 0
+        g_held += KZ_UNSEEN_PER_FLOW;
+#endif
     }
 
     nflow = (struct ndpi_flow_struct *)flow->ndpi_flow;
@@ -654,6 +733,11 @@ dpi_engine_t *dpi_engine_create(void) {
         eng->initialized = 1;
     }
     return eng;
+}
+
+size_t dpi_engine_flow_memory(const dpi_engine_t *eng) {
+    (void)eng; /* this engine keeps nothing for a flow */
+    return 0u;
 }
 
 void dpi_engine_destroy(dpi_engine_t *eng) {

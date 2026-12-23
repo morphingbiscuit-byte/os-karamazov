@@ -141,7 +141,9 @@ start_service() {
 	# The daemons read these files at start only: restart them when a reload changed the content.
 	procd_set_param file "$RUN_ETC/protected-nets.conf" "$RUN_ETC/heuristics.json"
 	confine karamazov-enforcer
-	procd_set_param respawn 3600 5 5
+	# The last number is how many crashes procd accepts before it leaves a service off for good.
+	# 0 means no such end: whoever can crash a service must not be able to switch it off.
+	procd_set_param respawn 3600 5 0
 	procd_set_param stderr 1
 	procd_close_instance
 
@@ -157,7 +159,7 @@ start_service() {
 	procd_set_param nice "$NICE"
 	# At that priority a busy router needs longer to save what was learned; procd kills it after 5 s.
 	procd_set_param term_timeout 30
-	procd_set_param respawn 3600 5 5
+	procd_set_param respawn 3600 15 0
 	procd_set_param stderr 1
 	procd_close_instance
 
@@ -180,7 +182,7 @@ start_service() {
 		procd_set_param env PATH="$PATH"
 		confine karamazov-collect
 		procd_set_param nice "$NICE"
-		procd_set_param respawn 3600 5 5
+		procd_set_param respawn 3600 15 0
 		procd_set_param stderr 1
 		procd_close_instance
 	fi
@@ -195,7 +197,7 @@ start_service() {
 			procd_set_param file /etc/karamazov/dpi-policy.conf
 			procd_set_param no_new_privs 1
 			procd_set_param nice "$NICE"
-			procd_set_param respawn 3600 5 5
+			procd_set_param respawn 3600 15 0
 			procd_set_param stderr 1
 			procd_close_instance
 		else
