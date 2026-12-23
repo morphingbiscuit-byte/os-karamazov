@@ -337,7 +337,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 
 ## Quiet botnets and fewer repeated notices (2.1.0)
 
-- 751 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- 773 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - Simulated: 65 of 65 attacks at home (seeds 11 to 13, 61, 62), 48 of 52 slower and quieter ones (seeds 61 to 64), 32 of 32 in a company
   of 200 devices (seeds 205, 206) and 31 of 31 in 13 months with 60 devices (seeds 301, 302), as with 2.0.0. The last run gave 974 and
   1,115 false notices instead of 1,160 and 1,395. No ordinary traffic qualified for a block.
@@ -346,9 +346,15 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   instead of 71, 219 and 96, comes from joining the same behaviour of many devices. The first day got 9 notices more.
 - Generated scenarios showed that the first form of that joining could hide a device behind three noisy ones for good. It was changed:
   it starts again after a day, repeated logins inside the network are always told, and the 8th, 16th, 32nd and 64th device is told.
-- `tests/freebsd_services.sh` starts the behaviour engine, the file scanner and the ICAP server as `_karamazov` on FreeBSD 15.0 and 15.1.
+- `tests/freebsd_services.sh` starts the behaviour engine, the file scanner, the ICAP server and the watchdog as `_karamazov` on FreeBSD 15.0
+  and 15.1, and runs the jobs of the web UI, which give up root. The checks of files, owners and links pass on both.
   On 15.1 a real Suricata 8.0.9 loads all 65 supplied rules, its stored file is quarantined and its events reach the engine.
-- Not verified: a physical router, an OPNsense appliance, a real company network.
+- Generated input: 11.45 million distinct packets, records and files without a crash; 0 of 300,126 ordinary generated files and none of
+  4,162 real Linux programs blocked; 688 of 828 generated attack scenarios noticed.
+- OpenWrt 23.05.6 (x86-64 image in QEMU, packages built with the official SDK): the upgrade from 2.0.0 keeps the settings, also without
+  `python3-decimal`. Learning, detection, a block after a second kind of evidence, refusal of own addresses, the false alarm and real
+  attack buttons, stop and start were tried.
+- Not verified: a physical router, an OPNsense appliance, `deploy/install.sh` on FreeBSD, a real company network.
 
 ## Next steps
 

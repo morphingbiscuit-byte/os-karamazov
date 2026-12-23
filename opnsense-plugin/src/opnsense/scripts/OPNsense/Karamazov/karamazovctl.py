@@ -700,14 +700,19 @@ def _manage_local_clamav(rc_conf_dir: Path, enabled: bool) -> list[dict[str, Any
 def _service_cmd(action: str, service_name: str) -> dict[str, Any]:
     if action not in ("start", "stop", "restart", "status"):
         raise ValueError(f"Unsupported service action: {action}")
-    proc = subprocess.run(
-        ["/usr/sbin/service", service_name, action],
-        shell=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["/usr/sbin/service", service_name, action],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        # One slow service must not keep the other services and lists from being applied.
+        return {"service": service_name, "action": action, "returncode": 124, "stdout": "",
+                "stderr": f"service {service_name} {action} took longer than 30 seconds"}
     return {
         "service": service_name,
         "action": action,
