@@ -115,6 +115,47 @@ class Files(unittest.TestCase):
             with self.subTest(title):
                 self.assertTrue(self.scan.scan_bytes(data, "image.img.gz").malicious)
 
+    def test_one_weak_sign_does_not_block(self) -> None:
+        """Of 71,000 files of published packages, 86 of 925 Windows programs and five files of WordPress itself were blocked."""
+        r = random.Random(3)
+        pdf = files._pdf(r, b"/Type/Catalog/OpenAction 5 0 R")
+        php = b"<?php\nif ($_GET['a'] == 1) { %s }\n"
+        for title, name, data in (
+                ("space between functions", "tool.exe", files.pe(r, ("GetProcAddress", "LoadLibraryA", "VirtualAlloc")) + files.OLD_COMPILER * 9),
+                ("runtime for debugging", "inject.exe", files.pe(r, files.INJECT[:3])),
+                ("packed, asks for downloads", "tool.exe", files.pe(r, ("VirtualProtect", "WinHttpOpen", "IsDebuggerPresent"), (("UPX0", 0xE0000080), ("UPX1", 0xE0000040)), True)),
+                ("build tool that knows macros", "cmake.exe", files.pe(r, ("_VBA_PROJECT", "Workbook_Open", "Auto_Open"))),
+                ("other names that end alike", "file.php", php % b"WP_Filesystem($c); curl_exec($h); $db->exec($q); Shell::system($x);"),
+                ("a check of the input", "server.php", php % b"assert(isset($_REQUEST[$p]));"),
+                ("runs a program of its own", "tool.php", b"<?php $p = proc_open($c, $d, $e); $o = shell_exec('git log'); // " + files.prose(r, 9)),
+                ("/JS by chance", "manual.pdf", pdf + b"stream\n\x01/JS\x87f\xb0/AA\xd2/JS\xb4H\xe8\nendstream"),
+                ("small and empty", "db.zip", files.zipped(r, [("app.db", bytes(900_000))])),
+                ("small and empty", "db.gz", gzip.compress(bytes(900_000), mtime=0)),
+                ("small and empty", "db.bz2", bz2.compress(bytes(900_000)))):
+            with self.subTest(title, name=name):
+                v = self.scan.scan_bytes(data, name)
+                self.assertFalse(v.malicious, (v.signature, v.details))
+
+    def test_signs_together_still_block(self) -> None:
+        r = random.Random(4)
+        php = b"<?php\n%s\n" + files.prose(r, 40)
+        cases = [("large and empty", "a.zip", files.zipped(r, [("a", bytes(1_300_000))]))]
+        if self.yara:
+            cases += [
+                ("start of shell code", "a.exe", files.pe(r, ("VirtualAlloc",)) + bytes.fromhex("fce8820000006089e5")),
+                ("injects and downloads", "a.exe", files.pe(r, (*files.INJECT[:3], "URLDownloadToFileA"))),
+                ("replaces a process", "a.exe", files.pe(r, files.INJECT[:4])),
+                ("packed and injecting", "a.exe", files.pe(r, ("CreateRemoteThread",), (("UPX0", 0x60000080),))),
+                ("decoded input", "a.php", php % b"@system(base64_decode($_POST['c']));"),
+                ("input of any kind", "a.php", php % b"passthru ( $_SERVER['HTTP_X'] );"),
+                ("in two steps", "a.php", b"<?php $c = $_REQUEST['c']; system($c);"),
+                ("every way to run a program", "a.php", php % b"$c = $_GET['c']; if ($a) shell_exec($c); elseif ($b) passthru($c); elseif ($d) system($c); else popen($c, 'r');"),
+                ("starts a program", "a.pdf", files._pdf(r, b"/AcroForm 4 0 R/OpenAction<</S/Launch/F(a.exe)>>")),
+                ("script that attacks the reader", "a.pdf", files._pdf(r, b"/AcroForm 4 0 R/S/JavaScript/JS(util.printf(\"%45000f\", 1))"))]
+        for title, name, data in cases:
+            with self.subTest(title):
+                self.assertTrue(self.scan.scan_bytes(data, name).malicious)
+
     def test_files_built_to_tire_out_the_unpacking(self) -> None:
         for name, data in (("empty parts", gzip.compress(b"") * 200000), ("large", bz2.compress(bytes(40 << 20))),
                            ("names", b"powershell " * 200000), ("comments", b"<?php " + b"/* " * 300000)):
