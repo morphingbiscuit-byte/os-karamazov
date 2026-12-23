@@ -21,7 +21,7 @@ import urllib.parse
 import zlib
 
 try:
-    from file_heuristics import is_archive
+    from file_heuristics import only_text
     from quarantine import QuarantineVault
     from scan_load import ScanProcesses, Shares, client_key, physical_memory
     from scanner import (
@@ -34,7 +34,7 @@ try:
         load_avd_config,
     )
 except ImportError:  # pragma: no cover
-    from .file_heuristics import is_archive
+    from .file_heuristics import only_text
     from .quarantine import QuarantineVault
     from .scan_load import ScanProcesses, Shares, client_key, physical_memory
     from .scanner import (
@@ -65,7 +65,7 @@ MAX_CONN_DEADLINE_SEC = 120.0
 # A request gets more time while its body arrives at this speed at least, up to the longest time.
 MIN_BYTES_PER_SEC = 8192
 LONGEST_REQUEST_SEC = 600.0
-# Bodies up to this size, and what they unpack to, are scanned in the server itself; the rest in processes.
+# Text up to this size, also once unpacked, is scanned in the server itself; everything else in processes.
 LIGHT_BODY_BYTES = 64 * 1024
 LIGHT_UNPACKED_BYTES = 256 * 1024
 MEMORY_WAIT_SEC = 5.0
@@ -783,6 +783,8 @@ class KaramazovICAPServer:
         self._busy = Shares(self.max_workers, max(1, self.max_workers // 4))
         self._memory = Shares(memory, memory // 2)
         self._scans = Shares(scans, max(1, scans - 1))
+        # Small files take milliseconds. They do not wait for large ones.
+        self._small_scans = Shares(2 * scans + 2, 2 * scans)
         # First of all, while this process holds no socket and no other thread of its own.
         self._processes = ScanProcesses(self._heavy_scan, self._before_scan)
 
@@ -1007,7 +1009,7 @@ class KaramazovICAPServer:
         if len(msg.body) <= LIGHT_BODY_BYTES:
             rule_hit = detect_reqmod_exploit(msg.req_hdr, msg.body)
         else:
-            rule_hit = self._in_process(msg, {"req_hdr": msg.req_hdr.decode("latin-1")})
+            rule_hit, _ = self._in_process(msg, {"req_hdr": msg.req_hdr.decode("latin-1")})
         if rule_hit is None:
             return None
         filename, _ = _extract_filename_and_mime(msg.req_hdr, b"")
@@ -1020,21 +1022,24 @@ class KaramazovICAPServer:
     def _judge_respmod(self, msg: _ICAPMessage) -> bytes | None:
         """The answer that refuses this download, or None."""
         filename, declared_mime = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
-        client_ip = _normalize_valid_ip(msg.headers.get("x-client-ip", "")) or ""
         if len(msg.body) <= LIGHT_BODY_BYTES:
             bodies, unread = _decode_content(msg.res_hdr, msg.body, LIGHT_UNPACKED_BYTES)
-            if unread != _TOO_LARGE_UNPACKED and not any(is_archive(b) for b in bodies):
-                return self._respmod_answer(msg, filename, self._scan_bodies(bodies, unread, filename, declared_mime, client_ip))
-        info = {"res_hdr": msg.res_hdr.decode("latin-1"), "filename": filename, "mime": declared_mime, "client": client_ip}
-        return self._respmod_answer(msg, filename, self._in_process(msg, info))
+            if unread != _TOO_LARGE_UNPACKED and all(only_text(b) for b in bodies):
+                return self._respmod_answer(msg, filename, *self._scan_bodies(bodies, unread, filename, declared_mime))
+        info = {"res_hdr": msg.res_hdr.decode("latin-1"), "filename": filename, "mime": declared_mime}
+        found, body = self._in_process(msg, info, 2 if b"content-encoding" in msg.res_hdr.lower() else 1)
+        return self._respmod_answer(msg, filename, found, body)
 
-    def _in_process(self, msg: _ICAPMessage, info: dict[str, str]) -> Any:
-        """What _heavy_scan(info, body) returns, when it is this client's turn."""
+    def _in_process(self, msg: _ICAPMessage, info: dict[str, str], clamd: int = 0) -> tuple[Any, bytes]:
+        """What _heavy_scan() returns, when it is this client's turn. clamd: how many times it may have to ask ClamAV."""
         who = client_key(msg.headers.get("x-client-ip", ""))
-        if not self._scans.take(who, 1, SCAN_WAIT_SEC):
+        shares = self._small_scans if len(msg.body) <= LIGHT_BODY_BYTES else self._scans
+        if not shares.take(who, 1, SCAN_WAIT_SEC):
             raise _Unscannable(_BUSY, "503 Service Unavailable")
+        connect = getattr(self.scanner, "clamd_connections", None)
+        connections = connect(clamd) if connect is not None and clamd else []
         try:
-            return self._processes.run(info, msg.body, SCAN_TIMEOUT_SEC)
+            return self._processes.run(info, msg.body, SCAN_TIMEOUT_SEC, connections, self.max_body_bytes)
         except (OSError, EOFError, ValueError) as exc:
             LOGGER.exception("A scan did not finish")
             if not self._processes.alive():  # the watchdog starts this service again
@@ -1042,65 +1047,61 @@ class KaramazovICAPServer:
                 self._stop_event.set()
             raise _Unscannable(_FAILED, "500 Internal Server Error") from exc
         finally:
-            self._scans.give(who, 1)
+            for conn in connections:
+                conn.close()
+            shares.give(who, 1)
 
     def _handle_respmod(self, msg: _ICAPMessage) -> bytes:
         return self._judge_respmod(msg) or self._pass(msg, "res-hdr", msg.res_hdr)
 
-    def _respmod_answer(self, msg: _ICAPMessage, filename: str, found: dict[str, str] | None) -> bytes | None:
+    def _respmod_answer(self, msg: _ICAPMessage, filename: str, found: dict[str, Any] | None, body: bytes) -> bytes | None:
+        """body: the harmful file."""
         if found is None:
             return None
         if "unread" in found:
             return self._refuse_unscanned(msg, found["unread"])
+        if body and self.quarantine is not None:
+            try:
+                self.quarantine.quarantine_bytes(
+                    body,
+                    filename=filename,
+                    reason=found["signature"],
+                    stage=found["stage"],
+                    score=found["score"],
+                    src_ip=_normalize_valid_ip(msg.headers.get("x-client-ip", "")) or "",
+                )
+            except (OSError, ValueError) as exc:
+                LOGGER.error("Quarantine write failed (verdict still applies): %s", exc)
         return self._refuse(msg, "res-hdr", msg.res_hdr, filename, found["signature"], found["reason"])
 
     def _before_scan(self) -> None:
-        """In the process that makes the others: read changed hash lists once, not in every scan."""
-        refresh = getattr(self.scanner, "refresh_hash_files", None)
-        if refresh is not None:
-            refresh()
+        """In the process that makes the others: read changed lists and rules once, not in every scan."""
+        prepare = getattr(self.scanner, "prepare", None)
+        if prepare is not None:
+            prepare()
 
-    def _heavy_scan(self, info: dict[str, str], body: bytearray) -> Any:
+    def _heavy_scan(self, info: dict[str, str], body: bytearray, clamd: list[socket.socket]) -> tuple[Any, bytes]:
         """In a process of its own."""
         if "req_hdr" in info:
-            return detect_reqmod_exploit(info["req_hdr"].encode("latin-1"), bytes(body))
+            return detect_reqmod_exploit(info["req_hdr"].encode("latin-1"), bytes(body)), b""
+        client = getattr(self.scanner, "clamd_client", None)
+        if client is not None:
+            client.ready = clamd
         bodies, unread = _decode_content(info["res_hdr"].encode("latin-1"), body, self.max_body_bytes)
-        return self._scan_bodies(bodies, unread, info["filename"], info["mime"], info["client"])
+        return self._scan_bodies(bodies, unread, info["filename"], info["mime"])
 
-    def _scan_bodies(self, bodies: list[bytes | bytearray], unread: str, filename: str, declared_mime: str,
-                     client_ip: str) -> dict[str, str] | None:
-        for body in bodies:
-            found = self._scan_body(bytes(body), filename, declared_mime, client_ip)
-            if found is not None:
-                return found
-        return {"unread": unread} if unread else None
-
-    def _scan_body(self, body: bytes, filename: str, declared_mime: str, client_ip: str) -> dict[str, str] | None:
-        """Why this body is refused, or None if nothing was found."""
-        verdict = self.scanner.scan_bytes(
-            body,
-            filename=filename,
-            declared_mime=declared_mime,
-        )
-        if verdict.malicious:
-            if self.quarantine is not None:
-                try:
-                    self.quarantine.quarantine_bytes(
-                        body,
-                        filename=filename,
-                        reason=verdict.signature,
-                        stage=verdict.stage,
-                        score=verdict.score,
-                        src_ip=client_ip,
-                    )
-                except (OSError, ValueError) as exc:
-                    LOGGER.error("Quarantine write failed (verdict still applies): %s", exc)
-            return {"signature": verdict.signature, "reason": f"Malware detected at stage {verdict.stage}"}
-
-        cdr_reason = _cdr_lite_reason(verdict) if self.cdr_lite_block else None
-        if cdr_reason is not None:
-            return {"signature": f"CDRLite.{cdr_reason}", "reason": f"Blocked by CDR-Lite policy ({cdr_reason})"}
-        return None
+    def _scan_bodies(self, bodies: list[bytes | bytearray], unread: str, filename: str,
+                     declared_mime: str) -> tuple[dict[str, Any] | None, bytes]:
+        """Why the first bad one of these bodies is refused, and that body if it is to be kept."""
+        for body in map(bytes, bodies):
+            verdict = self.scanner.scan_bytes(body, filename=filename, declared_mime=declared_mime)
+            if verdict.malicious:
+                return {"signature": verdict.signature, "reason": f"Malware detected at stage {verdict.stage}",
+                        "stage": verdict.stage, "score": verdict.score}, body
+            cdr_reason = _cdr_lite_reason(verdict) if self.cdr_lite_block else None
+            if cdr_reason is not None:
+                return {"signature": f"CDRLite.{cdr_reason}", "reason": f"Blocked by CDR-Lite policy ({cdr_reason})"}, b""
+        return ({"unread": unread} if unread else None), b""
 
     def _answer(self, conn: socket.socket, msg: _ICAPMessage) -> bool:
         """Read and judge one message, and answer it. Returns whether the connection can be used again.
