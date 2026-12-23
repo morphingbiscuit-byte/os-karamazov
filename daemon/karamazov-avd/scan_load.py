@@ -114,7 +114,7 @@ class ScanProcesses:
         signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody waits for the scans
         keep = control.fileno()
         os.closerange(3, keep)
-        os.closerange(keep + 1, max(keep + 1, resource.getrlimit(resource.RLIMIT_NOFILE)[0]))
+        os.closerange(keep + 1, 65536)  # the limit itself may be "none"
         while True:
             _, fds, _, _ = socket.recv_fds(control, 1, 1)
             if not fds:

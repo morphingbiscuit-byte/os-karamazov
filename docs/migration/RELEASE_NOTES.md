@@ -31,6 +31,12 @@ No setting has to be changed for the upgrade.
   A clock that was ahead once no longer stops learning.
 - Maintenance ports of routers and cameras (2323, 7547, 8291, 37215) count as remote administration inside the network.
 - Fixed: the packet inspector ignored a stop while it was still loading.
+- **The web proxy scanner on OPNsense divides its work among the clients.** Many slow or very large downloads by one device no longer
+  make Squid stop asking the scanner. A download that cannot be scanned gives a page with the reason, and other clients keep being
+  served. Large files are scanned in processes of their own. An ordinary page of 20 kB took 5 ms instead of 25 ms in our test.
+- Fixed: binary uploads over 256 KB, such as photos, were often refused as command injection, and uploads over 25 MB failed. The first
+  256 KB of an upload are examined, the rest passes.
+- Fixed: a client on a slow line got a large scanned download cut off.
 - The setup check reads the models and statistics only if they are ordinary files, and wrong values in them no longer end it.
 
 ## New in 2.1.0
