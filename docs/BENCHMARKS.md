@@ -78,6 +78,34 @@ seed 2. In capture 44 of the public CTU-13 recordings, days one and two after th
 Not seen: traffic hidden in ordinary use of a service with irregular times and sizes, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 
+## Ordinary files
+
+A file rule that blocks ordinary software does harm of its own, so the file scanner (without ClamAV and without downloaded rules) was
+run over the files of published Ubuntu 24.04 packages, Python wheels for Windows and npm packages. The files were only read. Groups 1
+and 2 showed the faults and were used to correct the rules. Group 3 was collected afterwards and was not used for that.
+
+| Blocked files | Before | After |
+| --- | --- | --- |
+| Groups 1 and 2: Windows programs and libraries | 94 of 3,862 | 4 of 3,862 |
+| Groups 1 and 2: the same kind, packed with UPX for this test | 24 of 24 | 0 of 24 |
+| Groups 1 and 2: PHP files | 53 of 16,059 | 0 of 16,059 |
+| Groups 1 and 2: PDF files | 34 of 5,065 | 4 of 5,065 |
+| Group 3: Windows programs and libraries | 10 of 746 | 1 of 746 |
+| Group 3: the same kind, packed with UPX for this test | 62 of 62 | 0 of 62 |
+| Group 3: PHP files (`.php`) | 4 of 6,075 | 0 of 6,075 |
+| Group 3: PDF files | 3 of 484 | 0 of 484 |
+| Group 3: other files | 4 of 29,991 | 1 of 29,991 |
+
+What had blocked them was one common property each: filler bytes between functions, the end of a function name (`WP_Filesystem(` ends
+like `system(`), the letters `/JS` that turn up by chance in packed data, a script in a PDF form, or a small file that packs well.
+The one program still blocked is an analysis library that contains the names of the calls it looks for. The other file is a script
+of less than 4 KB that runs a command from a variable.
+
+Of the generated stand-ins for bad files (`tests/sparring/files.py`), 120,098 of 140,017 were blocked before and after,
+the same number for every kind. They contain
+no real malware, so this does not show how many real samples are found. A web shell in a larger file that first copies its input to a
+variable, and a program that is only packed, are now at most suspicious here and are left to ClamAV and the downloaded rules.
+
 ## Performance
 
 - Time per event is measured inside the engine, without the cost of making the traffic. The processor and the number
