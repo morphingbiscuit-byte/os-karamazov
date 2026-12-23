@@ -337,7 +337,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 
 ## Quiet botnets and fewer repeated notices (2.1.0)
 
-- 782 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- 783 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - Simulated: 65 of 65 attacks at home (seeds 11 to 13, 61, 62), 48 of 52 slower and quieter ones (seeds 61 to 64), 32 of 32 in a company
   of 200 devices (seeds 205, 206) and 31 of 31 in 13 months with 60 devices (seeds 301, 302), as with 2.0.0. The last run gave 974 and
   1,115 false notices instead of 1,160 and 1,395. No ordinary traffic qualified for a block.
