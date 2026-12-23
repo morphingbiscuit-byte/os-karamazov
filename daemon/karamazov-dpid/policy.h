@@ -76,9 +76,10 @@ int policy_should_reset(const parsed_packet_t *pkt, policy_action_t act);
 #define PEER_ASKED 1u     /* our side sent its number */
 #define PEER_CONFIRMED 2u /* it was acknowledged */
 #define PEER_DOUBTED 3u   /* a listed name came in a packet that does not fit this connection */
+#define PEER_ANSWERS 4u   /* the other direction: one of the next packets has to acknowledge it */
 
-/* Call it for every packet, before policy_ban_address(). */
-void policy_watch_peer(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+/* Call it for every packet, before policy_ban_address(). Each direction of a connection is a flow of its own. */
+void policy_watch_peer(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
 
 /*
  * The address a ban rule is about: the one outside address of the packet, or the server's side
@@ -86,7 +87,7 @@ void policy_watch_peer(flow_entry_t *flow, const parsed_packet_t *pkt, const uin
  * (both addresses are local, or neither side looks like the server) or the address is not confirmed:
  * always for UDP, where a name comes in the first packet, and for a TCP connection whose beginning was not seen.
  */
-const uint8_t *policy_ban_address(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+const uint8_t *policy_ban_address(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
 
 /* Return lowercase string representation of a policy_action_t. */
 const char *policy_action_name(policy_action_t act);

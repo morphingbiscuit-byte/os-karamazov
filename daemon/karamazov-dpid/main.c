@@ -631,7 +631,7 @@ int main(int argc, char **argv) {
                 if (flow != NULL) {
                     flow->packets++;
                     flow->bytes += hdr->len;
-                    policy_watch_peer(flow, &pkt, frame);
+                    policy_watch_peer(ft, flow, &pkt, frame);
                 }
                 if (flow != NULL && (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame))) {
                     dpi_result_t res;
@@ -651,7 +651,7 @@ int main(int argc, char **argv) {
                         if (policy_should_reset(&pkt, act) && send_dual_tcp_rst(raw_fd, &pkt, frame, &stats)) {
                             dpi_engine_note_reset(eng, flow, &pkt, frame);
                         }
-                        const uint8_t *banned = act == KARAMAZOV_ACT_BAN && report ? policy_ban_address(flow, &pkt, frame) : NULL;
+                        const uint8_t *banned = act == KARAMAZOV_ACT_BAN && report ? policy_ban_address(ft, flow, &pkt, frame) : NULL;
                         if (banned != NULL) {
                             char ip_buf[INET6_ADDRSTRLEN];
                             char json_buf[256];

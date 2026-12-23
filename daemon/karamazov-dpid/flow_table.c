@@ -315,6 +315,19 @@ int flow_table_evict_oldest(flow_table_t *ft) {
     return 1;
 }
 
+flow_entry_t *flow_table_find(const flow_table_t *ft, const flow_key_t *key) {
+    size_t slot = (size_t)flow_key_hash(ft, key) & ft->bucket_mask;
+
+    while (ft->buckets[slot] != FLOW_SLOT_EMPTY) {
+        flow_entry_t *e = &ft->entries[ft->buckets[slot]];
+        if (flow_key_equal(&e->key, key)) {
+            return e;
+        }
+        slot = (slot + 1u) & ft->bucket_mask;
+    }
+    return NULL;
+}
+
 flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
                                        const flow_key_t *key,
                                        uint64_t now_ms,

@@ -1209,10 +1209,17 @@ static void set_addresses(parsed_packet_t *pkt, int family, const char *src, uin
     pkt->dst_port = dport;
     CHECK(inet_pton(family, src, pkt->src_ip) == 1);
     CHECK(inet_pton(family, dst, pkt->dst_ip) == 1);
+    memcpy(pkt->key.src_ip, pkt->src_ip, 16u);
+    memcpy(pkt->key.dst_ip, pkt->dst_ip, 16u);
+    pkt->key.src_port = sport;
+    pkt->key.dst_port = dport;
+    pkt->key.ip_version = pkt->ip_version;
+    pkt->key.proto = 6u;
 }
 
-static const uint8_t *tcp_packet(flow_entry_t *flow, parsed_packet_t *pkt, uint8_t flags, uint32_t seq, uint32_t ack) {
+static const uint8_t *tcp_packet(flow_table_t *ft, parsed_packet_t *pkt, uint8_t flags, uint32_t seq, uint32_t ack) {
     static uint8_t frame[64];
+    flow_entry_t *flow;
 
     memset(frame, 0, sizeof(frame));
     pkt->l4_offset = 34u;
@@ -1221,23 +1228,26 @@ static const uint8_t *tcp_packet(flow_entry_t *flow, parsed_packet_t *pkt, uint8
         frame[38u + i] = (uint8_t)(seq >> (24u - 8u * i));
         frame[42u + i] = (uint8_t)(ack >> (24u - 8u * i));
     }
-    policy_watch_peer(flow, pkt, frame);
-    return policy_ban_address(flow, pkt, frame);
+    flow = flow_table_get_or_insert(ft, &pkt->key, 1u, NULL);
+    policy_watch_peer(ft, flow, pkt, frame);
+    return policy_ban_address(ft, flow, pkt, frame);
 }
 
 /* Whom a ban rule means in a whole connection from a to b: 1 for a, 2 for b, 0 for nobody. */
 static int bans(int family, const char *a, uint16_t aport, const char *b, uint16_t bport) {
     parsed_packet_t there, back;
-    flow_entry_t flow;
+    flow_table_t *ft = flow_table_create(64u);
     const uint8_t *one, *two;
 
-    memset(&flow, 0, sizeof(flow));
+    CHECK(ft != NULL);
+    if (ft == NULL) { return 0; }
     set_addresses(&there, family, a, aport, b, bport);
     set_addresses(&back, family, b, bport, a, aport);
-    CHECK(tcp_packet(&flow, &there, 0x02u, 0xFFFFFFFFu, 0u) == NULL);
-    (void)tcp_packet(&flow, &back, 0x12u, 5000u, 0u); /* its acknowledgement: the other side's number + 1 */
-    one = tcp_packet(&flow, &there, 0x18u, 0u, 5001u);
-    two = tcp_packet(&flow, &back, 0x18u, 5001u, 100u);
+    CHECK(tcp_packet(ft, &there, 0x02u, 0xFFFFFFFFu, 0u) == NULL);
+    (void)tcp_packet(ft, &back, 0x12u, 5000u, 0u); /* its acknowledgement: the other side's number + 1 */
+    one = tcp_packet(ft, &there, 0x18u, 0u, 5001u);
+    two = tcp_packet(ft, &back, 0x18u, 5001u, 100u);
+    flow_table_destroy(ft);
     CHECK((one == NULL) == (two == NULL));
     if (one == NULL) {
         return 0;
@@ -1248,7 +1258,7 @@ static int bans(int family, const char *a, uint16_t aport, const char *b, uint16
 
 static void test_ban_address(void) {
     parsed_packet_t in, out;
-    flow_entry_t flow;
+    flow_table_t *ft = flow_table_create(64u);
 
     /* The outside address, whichever side began. */
     CHECK(bans(AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u) == 2);
@@ -1264,33 +1274,35 @@ static void test_ban_address(void) {
     /* Packets with a made-up source: whoever sent them never saw our side's number. */
     set_addresses(&in, AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 80u);
     set_addresses(&out, AF_INET, "192.168.1.5", 80u, "203.0.113.9", 50000u);
-    memset(&flow, 0, sizeof(flow));
-    CHECK(tcp_packet(&flow, &in, 0x18u, 1u, 1u) == NULL); /* one packet with a name, no connection */
-    CHECK(tcp_packet(&flow, &out, 0x04u, 1u, 0u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x02u, 7u, 0u) == NULL);
-    CHECK(tcp_packet(&flow, &out, 0x12u, 9000u, 8u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 0u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9000u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9002u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x08u, 8u, 9001u) == NULL); /* no ACK flag: the number means nothing */
-    CHECK(tcp_packet(&flow, &in, 0x14u, 8u, 9001u) == NULL);
-    CHECK(tcp_packet(&flow, &out, 0x12u, 9000u, 8u) == NULL); /* sent again */
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9001u) == in.src_ip);
-    CHECK(tcp_packet(&flow, &out, 0x12u, 9000u, 8u) == out.dst_ip); /* and a late copy changes nothing */
-    CHECK(tcp_packet(&flow, &in, 0x18u, 9u, 9001u + (1u << 19)) == in.src_ip);
+    CHECK(ft != NULL);
+    if (ft == NULL) { return; }
+    CHECK(tcp_packet(ft, &in, 0x18u, 1u, 1u) == NULL); /* one packet with a name, no connection */
+    CHECK(tcp_packet(ft, &out, 0x04u, 1u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x02u, 7u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9000u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9002u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x08u, 8u, 9001u) == NULL); /* no ACK flag: the number means nothing */
+    CHECK(tcp_packet(ft, &in, 0x14u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == NULL); /* sent again */
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == in.src_ip);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == out.dst_ip); /* and a late copy changes nothing */
+    CHECK(tcp_packet(ft, &in, 0x18u, 9u, 9001u + (1u << 19)) == in.src_ip);
     /* One in an open connection: no ban from there on, and a new connection counts again. */
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 0x77777777u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9001u) == NULL);
-    CHECK(tcp_packet(&flow, &out, 0x18u, 9001u, 8u) == NULL);
-    CHECK(tcp_packet(&flow, &out, 0x12u, 12000u, 8u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9001u) == NULL);
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 12001u) == in.src_ip);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 0x77777777u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x18u, 9001u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x02u, 7u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 12000u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 12001u) == in.src_ip);
 
     /* UDP: the name comes in the first packet (QUIC, DNS). */
-    flow.peer_state = PEER_CONFIRMED;
     in.l4_proto = out.l4_proto = 17u;
-    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 12001u) == NULL);
-    CHECK(tcp_packet(&flow, &out, 0x18u, 8u, 12001u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 12001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x18u, 8u, 12001u) == NULL);
+    flow_table_destroy(ft);
 }
 
 static void test_flow_actions(void) {
@@ -1406,9 +1418,9 @@ static void test_random_frames_through_the_chain(void) {
             CHECK(flow != NULL);
             (void)dpi_engine_inspect(eng, flow, &pkt, frame, (uint64_t)round, &res);
             {
-                flow_entry_t any = { .peer_state = (uint8_t)(round % 4) };
-                policy_watch_peer(&any, &pkt, frame);
-                (void)policy_ban_address(&any, &pkt, frame);
+                flow_entry_t any = { .peer_state = (uint8_t)(round % 5) };
+                policy_watch_peer(ft, &any, &pkt, frame);
+                (void)policy_ban_address(ft, &any, &pkt, frame);
             }
         }
         free(frame);
