@@ -383,6 +383,71 @@ class TestStealthRules(unittest.TestCase):
         later = [flow(f["ts"] + 2 * HOUR, cloud, CAM, up=700) for f in calls_of(p)]
         self.assertNotIn("service_calls", during(p, 32, *calls_of(p), *later))
 
+    def test_answers_to_pings_that_are_larger_than_the_pings(self) -> None:
+        def ping(src=PC, dst=BAD, count=5, back=None, up=420, down=420, proto="ICMP"):
+            p = morning()
+            return "ping_answers" in during(p, 1, flow(p.t + 60, dst, src, 0, up, down, count if back is None else back, proto, pkts_out=count))
+        for title, kw, told in (
+                ("output of a command, asked for from outside", {"src": BAD, "dst": PC, "down": 6000}, True),
+                ("a command in the answer", {"down": 900}, True), ("many small answers", {"count": 30, "up": 30 * 84, "down": 30 * 120}, True), ("IPv6", {"down": 900, "proto": "IPV6-ICMP"}, True),
+                ("an honest answer", {}, False), ("one from outside", {"src": BAD, "dst": PC}, False),
+                ("a server that shortens large answers", {"up": 7000}, False), ("more fragments on the way back", {"up": 9000, "down": 9080}, False),
+                ("empty pings filled up by the network card", {"count": 3600, "up": 3600 * 42, "down": 3600 * 60}, False),
+                ("with a mark for the virtual network", {"count": 30, "up": 30 * 42, "down": 30 * 64}, False),
+                ("two devices answered", {"back": 10, "down": 840}, False), ("between local devices", {"dst": NAS, "down": 900}, False),
+                ("not a ping", {"proto": "UDP", "down": 900}, False)):
+            with self.subTest(title):
+                self.assertEqual(ping(**kw), told)
+        p = morning()  # no count of the packets sent
+        self.assertNotIn("ping_answers", p.see(flow(p.t + 60, BAD, PC, 0, 420, 900, 5, "ICMP")))
+    def test_several_devices_change_to_an_unknown_name_server(self) -> None:
+        def ask(p, dst=BAD, devices=(CAM, PC, NAS), n=12, after=0.0):
+            return during(p, 5, *(flow(p.t + after + i * 300, dst, src, 53, up=80, down=200, pkts_in=1, proto="UDP") for src in devices for i in range(n)))
+        self.assertIn("new_name_server", ask(morning()))
+        self.assertNotIn("new_name_server", ask(morning(), devices=(CAM, PC)))
+        self.assertNotIn("new_name_server", ask(morning(), n=5), "asked in passing")
+        self.assertNotIn("new_name_server", ask(morning(), dst="9.9.9.9"), "changed on purpose")
+        p = morning()
+        ask(p, devices=(CAM,))
+        during(p, 26)
+        self.assertNotIn("new_name_server", ask(p), "in use here for a day")
+        self.assertTrue(p.stealth.asked_by_many(BAD))
+        self.assertFalse(p.stealth.asked_by_many(USUAL))
+        with tempfile.TemporaryDirectory() as tmp:
+            p = morning(folder=Path(tmp))
+            ask(p, devices=(CAM, PC))
+            p.save()
+            with self.assertNoLogs("karamazov-heuristics.stealth_rules", "WARNING"):
+                p.start()
+            self.assertIn("new_name_server", ask(p, devices=(NAS,)))
+            p.save()
+            path = Path(tmp) / "stealth-rules.json"
+            self.assertNotIn(BAD, path.read_text())
+            st = json.loads(path.read_text())
+            del st["name_servers"], st["name_servers_from"]  # the state of 2.2
+            path.write_text(json.dumps(st))
+            p.start()
+            self.assertNotIn("new_name_server", ask(p), "after an update every name server would be new")
+
+    def test_the_model_does_not_judge_lookups_at_a_shared_name_server(self) -> None:
+        d = HeuristicDetectors()
+        alert = {"src_ip": PC, "vlan_zone": "", "dst_ip": BAD, "dst_port": 53, "mitre_id": "T1048", "score": 70, "summary": "x",
+                 "evidence": {"behaviour": "transfer"}}
+
+        class Model:
+            counts: dict = {}
+
+            def observe(self, f):
+                return [alert]
+        d.adaptive = Model()
+        event = {"dst_ip": BAD, "src_ip": PC, "ts": 5e5}
+        d._mk_finding = lambda f, **kw: kw["evidence"]["behaviour"]
+        self.assertEqual(d._detect_adaptive({**event, "proto": "UDP"}), ["transfer"])
+        d.stealth_rules.name_servers.put(d.flow_rules._id(BAD), (0.0, ["a", "b", "c"]))
+        self.assertEqual(d._detect_adaptive({**event, "proto": "UDP"}), [])
+        alert["dst_port"] = 443
+        self.assertEqual(d._detect_adaptive({**event, "proto": "UDP"}), ["transfer"])
+
     def test_much_more_sent_to_services_in_use(self) -> None:
         def send(p, total, src=PC):
             got = during(p, 4, *(flow(p.t + i * 600, USUAL, src, up=total // 10, down=9000) for i in range(10)))
@@ -464,7 +529,7 @@ class TestStealthRules(unittest.TestCase):
         self.assertIn(self.p.rules._id(PC), s.devices)
         self.assertLessEqual(len(s.devices), 3)
         for table in (s.users, s.callers, s.zones, s.spreads, *(t for w in s.devices.values() for t in (w.contacts, w.pools, w.zones, w.dead, w.habits, w.ports)),
-                      s.regulars):
+                      s.regulars, s.name_servers):
             self.assertLessEqual(len(table), table.cap)
         self.assertLessEqual(max(len(v) for w in s.devices.values() for v in w.today.values()), 256)
 

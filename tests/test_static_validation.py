@@ -2150,6 +2150,7 @@ class TestTask11PackagingAndDocs(unittest.TestCase):
         for expected_path in (
             "/usr/local/sbin/karamazov-dpid",
             "/usr/local/libexec/karamazov/karamazov_enforcer.py",
+            "/usr/local/libexec/karamazov/root_helper.py",
             "/usr/local/libexec/karamazov/karamazov-heuristics/",
             "/usr/local/libexec/karamazov/karamazov-avd/",
             "/usr/local/libexec/karamazov/karamazov-ml/",

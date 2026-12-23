@@ -25,7 +25,7 @@ LOGGER = logging.getLogger("karamazov-heuristics.detectors")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Printable ASCII without the characters the patterns below look for. Only "javascript:" can still be in it.
-_HARMLESS_RE = re.compile(r"[ !#-&(-;?-\[\]-~]*")
+_HARMLESS_RE = re.compile(r"""[^\x00-\x1f"'<=>\\\x7f-\U0010ffff]*""")
 _XSS_CHAR_RE = re.compile(r'[<>"\'\\]')
 _EVENT_HANDLER_RE = re.compile(r"(?i)\b(on[a-z]+)\s*=")
 _JS_URI_RE = re.compile(r"(?i)javascript\s*:")
@@ -663,6 +663,7 @@ class HeuristicDetectors:
         f["bytes_in"] = _parse_int(get("bytes_in") if "bytes_in" in event else (flow_obj.get("bytes_toclient") or 0))
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
+        f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
         if not _DETAIL_KEYS.isdisjoint(event):
@@ -1371,6 +1372,9 @@ class HeuristicDetectors:
                     evidence={**a["evidence"], **(moved if a["evidence"].get("behaviour") in ADDRESS_BEHAVIOURS else {})},
                 )
                 for a in alerts
+                # Lookups at a name server that several devices use are many and regular as a matter of course.
+                if a["dst_port"] != 53 or a["evidence"].get("behaviour") not in ADDRESS_BEHAVIOURS | {"repeated_login"}
+                or not self.stealth_rules.asked_by_many(a["dst_ip"])
             ]
         except Exception:  # noqa: BLE001 - a model error must not end detection, nor switch the model off
             errors = self.adaptive.counts["errors"] = self.adaptive.counts["errors"] + 1
