@@ -627,7 +627,7 @@ int main(int argc, char **argv) {
                     flow->packets++;
                     flow->bytes += hdr->len;
                 }
-                if (flow != NULL && policy_needs_inspection(flow)) {
+                if (flow != NULL && (policy_needs_inspection(flow) || dpi_engine_begins_again(flow, &pkt, frame))) {
                     dpi_result_t res;
                     int rule_id = -1;
                     policy_action_t act;

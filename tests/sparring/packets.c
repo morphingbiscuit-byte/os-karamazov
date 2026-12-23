@@ -251,13 +251,14 @@ static void mixed_case(rng_t *r, char *s) {
 
 enum { TRUE_FRAME, FALSE_FRAME, ODD_FRAME, HIDDEN, FLOOD, KINDS };
 static const char *const kind_name[KINDS] = { "true", "false", "odd", "hidden", "flood" };
-#define TRICKS 21
+#define TRICKS 26
 static const char *const trick_name[TRICKS] = {
     "TLS plain", "TLS mixed case", "TLS final dot", "TLS odd port", "TLS name behind padding", "TLS hello in two packets",
     "TLS hello in two records", "TLS under VLAN tags", "TLS over IPv6 with extension headers",
     "HTTP plain", "HTTP mixed case", "HTTP name with port", "HTTP final dot", "HTTP odd port", "HTTP header in two packets",
     "HTTP second request", "HTTP full address in the request line", "DNS plain", "DNS mixed case", "DNS over TCP",
-    "TLS after a false hello" };
+    "TLS after a false hello", "TLS split, from a DNS port", "TLS in pieces, in any order", "HTTP in pieces, in any order",
+    "real beginning after 70 false ones", "false piece between real ones" };
 
 typedef struct { uint64_t cases, frames, wrong; double seconds; } tally_t;
 static flow_table_t *table;
@@ -282,7 +283,7 @@ static policy_action_t receive(const frame_t *f, int *local_ban) {
     if (parse_l2_l3_l4(exact, f->n, &k) == 0) {
         flow = flow_table_get_or_insert(table, &k.key, now_ms, &fresh);
         flow->packets++;
-        if (policy_needs_inspection(flow) && dpi_engine_inspect(engine, flow, &k, exact, now_ms, &res) == 0) {
+        if ((policy_needs_inspection(flow) || dpi_engine_begins_again(flow, &k, exact)) && dpi_engine_inspect(engine, flow, &k, exact, now_ms, &res) == 0) {
             act = policy_match(&rules, &res, &rule);
             flow->action = (uint8_t)act;
             (void)policy_should_report(flow, act, now_ms);
@@ -300,6 +301,29 @@ static int send_data(rng_t *r, plan_t *p, const uint8_t *data, uint32_t len, fra
     truth_t t; p->data = data; p->len = len; p->flags = p->proto == 6u ? 0x18u : 0u;
     build(p, r, f, &t);
     p->seq += len;
+    return receive(f, NULL) == KARAMAZOV_ACT_BAN;
+}
+
+/* A message in up to eight pieces, in any order. */
+static int pieces(rng_t *r, plan_t *p, const uint8_t *data, uint32_t len, frame_t *f, uint64_t *frames) {
+    uint32_t cuts[9], n = 1u + below(r, 7u), seq = p->seq; int seen = 0;
+    cuts[0] = 0u;
+    for (uint32_t i = 1u; i <= n; i++) { cuts[i] = cuts[i - 1u] + (i == n ? len - cuts[i - 1u] : below(r, len / n)); }
+    for (uint32_t left = n; left > 0u; left--) {
+        uint32_t i = below(r, left), at = cuts[i], end = len;
+        for (uint32_t j = 0u; j <= n; j++) { if (cuts[j] > at && cuts[j] < end) { end = cuts[j]; } }
+        cuts[i] = cuts[left - 1u]; cuts[left - 1u] = at;
+        p->seq = seq + at; *frames += 1u;
+        if (end > at) { seen |= send_data(r, p, data + at, end - at, f); }
+    }
+    return seen;
+}
+
+/* What a sender does to hide the name: found, or reported as unreadable. */
+static int found_or_unreadable(rng_t *r, plan_t *p, const uint8_t *data, uint32_t len, frame_t *f) {
+    truth_t t; p->data = data; p->len = len; p->flags = 0x18u;
+    build(p, r, f, &t);
+    p->seq += len;
     return receive(f, NULL) != KARAMAZOV_ACT_ALLOW;
 }
 
@@ -310,7 +334,8 @@ static int hidden(rng_t *r, uint32_t trick, frame_t *f, uint64_t *frames) {
     p.version = trick == 8u ? 6u : 4u; p.proto = trick == 17u || trick == 18u ? 17u : 6u;
     p.vlans = trick == 7u ? 2u : 0u; p.vlan = 12u; p.exts = trick == 8u ? (uint8_t)(1u + below(r, 7u)) : 0u;
     p.sport = (uint16_t)(1024u + below(r, 60000u));
-    p.dport = trick < 9u || trick == 20u ? 443u : trick < 17u ? 80u : 53u;
+    p.dport = trick < 9u || (trick >= 20u && trick != 23u) ? 443u : trick < 17u ? 80u : 53u;
+    if (trick == 21u) { p.sport = (next(r) & 1u) ? 53u : 5353u; }
     if (trick == 3u || trick == 13u) { p.dport = (uint16_t)(1024u + below(r, 60000u)); }
     address(r, p.version, 1, p.src); address(r, p.version, 0, p.dst);
     snprintf(name, sizeof(name), "%s%s", sub[below(r, 4u)], NAME);
@@ -323,10 +348,19 @@ static int hidden(rng_t *r, uint32_t trick, frame_t *f, uint64_t *frames) {
         n = question(r, d, name, trick == 19u);
         return send_data(r, &p, d, n, f);
     }
-    if (trick < 9u || trick == 20u) {
+    if (trick < 9u || (trick >= 20u && trick != 23u)) {
         if (trick == 20u) { n = hello(r, d, "www.fine.example", 0, 0u); (void)send_data(r, &p, d, n, f); *frames += 1u; }
         n = hello(r, d, name, trick == 4u, 16u + below(r, 400u));
-        if (trick == 5u) {
+        if (trick == 22u) { *frames -= 1u; return pieces(r, &p, d, n, f, frames); }
+        if (trick == 24u || trick == 25u) {
+            uint8_t e[MAX_FRAME]; uint32_t seq = p.seq, cut = 1u + below(r, n - 2u), m = hello(r, e, "www.fine.example", 0, 0u);
+            for (uint32_t i = 0u; trick == 24u && i < 70u; i++) { p.seq = seq; (void)send_data(r, &p, e, m, f); *frames += 1u; }
+            p.seq = seq; seen = found_or_unreadable(r, &p, d, cut, f);
+            if (trick == 25u) { p.seq = seq + cut; seen |= found_or_unreadable(r, &p, e + (cut < m ? cut : 0u), cut < m ? m - cut : m, f); *frames += 1u; }
+            p.seq = seq + cut; *frames += 1u;
+            return seen | found_or_unreadable(r, &p, d + cut, n - cut, f);
+        }
+        if (trick == 5u || trick == 21u) {
             uint32_t cut = 6u + below(r, n - 6u); *frames += 1u;
             seen = send_data(r, &p, d, cut, f);
             return seen | send_data(r, &p, d + cut, n - cut, f);
@@ -348,6 +382,7 @@ static int hidden(rng_t *r, uint32_t trick, frame_t *f, uint64_t *frames) {
         static const char first[] = "GET / HTTP/1.1\r\nHost: www.fine.example\r\nUser-Agent: Mozilla/5.0\r\n\r\n";
         (void)send_data(r, &p, (const uint8_t *)first, sizeof(first) - 1u, f); *frames += 1u;
     }
+    if (trick == 23u) { *frames -= 1u; return pieces(r, &p, (const uint8_t *)text, n, f, frames); }
     if (trick == 14u) {
         uint32_t cut = 6u + below(r, n - 6u); *frames += 1u;
         seen = send_data(r, &p, (const uint8_t *)text, cut, f);
@@ -414,6 +449,8 @@ int main(int argc, char **argv) {
     snprintf(rule.app, sizeof(rule.app), "*"); snprintf(rule.category, sizeof(rule.category), "*"); snprintf(rule.ja4, sizeof(rule.ja4), "*");
     snprintf(rule.sni_pattern, sizeof(rule.sni_pattern), "%s", NAME); (void)policy_add_rule(&rules, &rule);
     snprintf(rule.sni_pattern, sizeof(rule.sni_pattern), "*.%s", NAME); (void)policy_add_rule(&rules, &rule);
+    rule.action = KARAMAZOV_ACT_ALERT;
+    snprintf(rule.sni_pattern, sizeof(rule.sni_pattern), "%s", KARAMAZOV_UNREADABLE_NAME); (void)policy_add_rule(&rules, &rule);
     for (uint64_t c = first; c < first + count; c++) {
         static const uint8_t share[16] = { 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4 };
         rng_t r = { c * 0xD1342543DE82EF95ULL + 7u }; int kind = share[below(&r, 16u)], bad = 0;
