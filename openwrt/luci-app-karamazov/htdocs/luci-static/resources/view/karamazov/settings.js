@@ -26,7 +26,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'mode', _('Mode'),
-			_('Monitor records what it finds and what it would have blocked. Enforce also blocks, but only when two different kinds of evidence point at the same address, or a domain is on your own list.'));
+			_('Monitor records what it finds and what it would have blocked. Enforce also blocks, but only when two different kinds of evidence point at the same address, or a domain is on your own list. The Blocking tab has a further exception that is off.'));
 		o.value('monitor', _('Monitor (records only)'));
 		o.value('enforce', _('Enforce (blocks)'));
 		o.default = 'monitor';
@@ -80,6 +80,10 @@ return view.extend({
 
 		o = s.taboption('blocking', form.Flag, 'allow_internal_ban', _('Allow blocking devices on my network'),
 			_('Off: only outside addresses are ever blocked.'));
+
+		o = s.taboption('blocking', form.Flag, 'block_behaviour', _('Block password guessing and floods on behaviour alone'),
+			_('Off: they are only reported. On: Enforce also blocks fast password guessing from the internet and the target of a very large flood from your network without a second kind of evidence. This can shut out an innocent address for 15 minutes or longer, for example one from which a script opens many short SSH connections.'));
+		o.default = '0';
 
 		o = s.taboption('blocking', form.DynamicList, 'protected_net', _('Never block'),
 			_('The router itself, its DNS servers and its gateways are protected automatically.'));

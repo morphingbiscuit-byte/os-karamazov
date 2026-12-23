@@ -808,6 +808,7 @@ class HeuristicEngine:
         is_protected: Callable[[str], bool] = lambda _ip: False,
         marks_path: Path | None = None,
         db_path: Path | None = None,
+        block_behaviour: bool = False,
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
@@ -834,7 +835,8 @@ class HeuristicEngine:
         self.marks_path = marks_path or (db.db_path.with_name(MARKS_FILE) if isinstance(db, TelemetryDB) else None)
         self._marks_stamp: tuple[int, ...] | None = None
         self._released_at = 0.0
-        self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination, self.detectors.is_inside)
+        self.incidents = Incidents(is_protected, self.detectors.flow_rules.known_destination, self.detectors.is_inside,
+                                   block_behaviour)
         self._take_over_marks()
         self.read_marks()
         self.read_attacks()
@@ -939,7 +941,7 @@ class HeuristicEngine:
         for finding in findings:
             verdict = self.incidents.judge(finding, self.responder.ban_target(finding), self._outside(finding))
             repeat = verdict.news == "repeat"
-            if not verdict.hold and SOURCES.get(finding.detector) == "traffic":
+            if not verdict.hold and SOURCES.get(finding.detector) == "traffic" and "block_reason" not in finding.evidence:
                 self.detectors.flow_rules.remember(finding)  # a list, a signature or a virus match agrees
             if repeat and not verdict.write:
                 continue
@@ -1269,6 +1271,7 @@ def main(argv: list[str] | None = None) -> int:
         max_db_bytes=_cfg_int(cfg, "max_db_bytes", DEFAULT_MAX_DB_BYTES, 1024 * 1024, DEFAULT_MAX_DB_BYTES),
         reservoir_save_interval=_cfg_int(cfg.get("ml", {}), "reservoir_save_sec", int(RESERVOIR_SAVE_INTERVAL_SEC), 60, 86400),
         is_protected=protected_addresses(cfg),
+        block_behaviour=cfg.get("block_behaviour", False) is True,
     )
 
     stop_event = threading.Event()
