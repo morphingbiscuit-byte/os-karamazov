@@ -59,7 +59,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 
 ## 7. Active AV, ICAP & Quarantine (`Services -> Karamazov NGFW -> Active AV`)
 
-- **5-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`), CDR-Lite active content blocking, and optional hash-only VirusTotal enrichment (`vtEnabled` + masked `vtApiKey`, never transmitting raw file bytes). Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
+- **5-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`) and CDR-Lite active content blocking. Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
 - **Quarantine Vault Table:** Displays SHA-256, filename, detection stage, heuristic score, timestamp, and file size. Supports **Delete** (single SHA-256 verified entry) and **Purge Vault**. Raw payload downloads are intentionally disabled in both UI and API.
 
 ## 8. Rules & Lists (`Services -> Karamazov NGFW -> Rules & Lists`)

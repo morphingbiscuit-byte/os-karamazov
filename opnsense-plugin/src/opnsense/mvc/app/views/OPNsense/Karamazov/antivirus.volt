@@ -11,7 +11,7 @@
     <div class="content-box __mb">
         <div class="content-box-main">
             <h2>{{ lang._('File scanning') }}</h2>
-            <p class="text-muted">{{ lang._('Files that cross the firewall are checked in stages: file type and structure, YARA rules, ClamAV signatures, and optionally a VirusTotal lookup by hash (the file itself is never uploaded). Files that fail are moved to quarantine.') }}</p>
+            <p class="text-muted">{{ lang._('Files that cross the firewall are checked in stages: file type and structure, YARA rules and ClamAV signatures. Files that fail are moved to quarantine.') }}</p>
         </div>
     </div>
 

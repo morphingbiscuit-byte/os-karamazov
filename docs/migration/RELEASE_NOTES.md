@@ -19,6 +19,8 @@ No setting has to be changed for the upgrade.
 - **Strip active content** in the web proxy scanner refuses fewer harmless files. A PDF is refused when it starts a program, or when it runs a
   script and holds no form, and a script needs more than one suspicious sign. Of 697 PDF files from published packages 2 are refused
   instead of 81. The help text now says that the setting also blocks every program for Windows and Linux.
+- The settings for VirusTotal are gone from the page: no version has ever made such a lookup. The documentation no longer says that files are
+  compared with similar malware, because no list for that is supplied.
 
 ## New in 2.3.0
 
