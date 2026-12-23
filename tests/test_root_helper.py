@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -193,7 +194,6 @@ class TestWhatAnIntruderLeavesBehind(unittest.TestCase):
                 self.assertTrue(path.is_socket())
 
 
-@unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "needs root on Linux")
 class TestWithoutRoot(unittest.TestCase):
     """The real program with the account `nobody` and a pfctl that writes down who ran it."""
 
@@ -306,6 +306,23 @@ class TestWithoutRoot(unittest.TestCase):
             return self.ask(action="ban", ip="203.0.113.7")["status"]
         except (OSError, ValueError):
             return "no answer"
+
+
+class TestWithoutRootThroughSudo(unittest.TestCase):
+    """The class above needs root to start with. Another user runs it through sudo."""
+
+    def test_it(self) -> None:
+        if sys.platform != "linux" or shutil.which("sudo") is None or subprocess.run(["sudo", "-n", "true"], capture_output=True).returncode:
+            self.skipTest("needs Linux and root, or sudo without a password")
+        run = subprocess.run(["sudo", "-n", sys.executable, "-B", "-m", "unittest", "test_root_helper.TestWithoutRoot"],
+                             cwd=Path(__file__).parent, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertRegex(run.stderr, r"Ran [1-9]\d* tests? in [\s\S]*\nOK\n")
+
+
+def load_tests(loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None) -> unittest.TestSuite:
+    unused = TestWithoutRootThroughSudo if sys.platform == "linux" and os.geteuid() == 0 else TestWithoutRoot
+    return unittest.TestSuite(t for group in tests for t in group if not isinstance(t, unused))
 
 
 if __name__ == "__main__":
