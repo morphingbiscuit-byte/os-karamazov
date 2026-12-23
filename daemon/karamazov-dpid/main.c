@@ -103,6 +103,8 @@ static void handle_signal(int sig) {
 #ifdef HAVE_PCAP
     if (g_pcap != NULL) {
         pcap_breakloop(g_pcap); /* without this a quiet interface never notices the stop */
+    } else {
+        _exit(0); /* still loading, or already done: there is nothing to save */
     }
 #endif
 }
