@@ -972,12 +972,17 @@ def parse_sha256_hashes(raw_text: str, fmt: str = "sha256_txt") -> list[str]:
     return hashes
 
 
+# The same line ends as str.splitlines(), found one at a time: a list of all lines costs more memory than the result.
+_LINE_RE = re.compile("[^\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
+
+
 def parse_domain_list(raw_text: str) -> list[str]:
     """Extract validated domain names from domain feeds."""
     _check_not_html_or_empty(raw_text, "Domain blocklist")
     domains: list[str] = []
     seen: set[str] = set()
-    for raw_line in raw_text.splitlines():
+    for found in _LINE_RE.finditer(raw_text):
+        raw_line = found.group()
         line = raw_line.split("#", 1)[0].strip().lower()
         if not line:
             continue
