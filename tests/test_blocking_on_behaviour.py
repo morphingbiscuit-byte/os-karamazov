@@ -6,7 +6,9 @@ Offline tests: no sockets, no services, no attack traffic. Public addresses are 
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import sys
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -17,7 +19,7 @@ import inbound_sim  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from flow_rules import Capped, FlowRules  # noqa: E402
 from incidents import Incidents  # noqa: E402
-from login_rules import LoginRules  # noqa: E402
+from login_rules import LoginRules, OpenTunnels  # noqa: E402
 from responder import GraduatedResponder  # noqa: E402
 from sources import parse_conntrack_line  # noqa: E402
 
@@ -158,7 +160,8 @@ class TestGuessingFromOutside(unittest.TestCase):
 
     def test_only_the_kernel_can_prove_a_connection(self):
         """Records of Suricata lead to notices only."""
-        read = HeuristicDetectors()._extract_fields
+        rules = HeuristicDetectors()
+        read, rules._open_tunnels = rules._extract_fields, lambda: False
         self.assertTrue(read(parse_conntrack_line("[DESTROY] tcp 6 src=8.8.4.4 dst=10.9.0.9 sport=4000 dport=22 packets=9 bytes=1500 "
                                                   "src=10.9.0.9 dst=8.8.4.4 sport=22 dport=4000 packets=9 bytes=2000"))["kernel"])
         for source in (None, "", {"ip": "8.8.4.4"}, "suricata"):
@@ -170,6 +173,26 @@ class TestGuessingFromOutside(unittest.TestCase):
             net.see({**flow(net.t, TV, OTHER, 81, 60, 0, 0, age=0), "begun": net.t, "timed": True, "kernel": False})
         net.see({**flow(net.t, TV, OTHER, 81, 60, 0, 0, age=0), "begun": net.t, "timed": True})
         self.assertEqual(net.banned(), set())
+
+    def test_no_block_where_the_router_ends_an_open_tunnel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def device(name, kind, flags="0x1003", more=""):
+                (Path(tmp) / name).mkdir()
+                for file, text in (("type", kind), ("flags", flags), ("uevent", f"{more}INTERFACE={name}\n")):
+                    (Path(tmp) / name / file).write_text(f"{text}\n")
+            device("eth0", 1)
+            device("wg0", 65534, more="DEVTYPE=wireguard\n")
+            device("sit0", 776, "0x80")
+            (Path(tmp) / "bonding_masters").write_text("bond0\n")
+            self.assertFalse(OpenTunnels(tmp)())
+            for name, kind, more in (("6in4-wan6", 776, ""), ("gre4-x", 778, ""), ("vx0", 1, "DEVTYPE=vxlan\n"), ("ds-wan", 769, "")):
+                device(name, kind, more=more)
+                self.assertTrue(OpenTunnels(tmp)(), name)
+                shutil.rmtree(Path(tmp) / name)
+        self.assertTrue(OpenTunnels(tmp)())  # cannot be read
+        rules = HeuristicDetectors()
+        rules._open_tunnels = lambda: True
+        self.assertFalse(rules._extract_fields({"event_type": "flow", "source": "conntrack"})["kernel"])
 
     def test_not_on_the_learning_day_nor_what_began_there(self):
         net = Net(days=.2)

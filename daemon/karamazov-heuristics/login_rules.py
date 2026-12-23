@@ -13,6 +13,8 @@ from collections import deque
 from functools import lru_cache
 import ipaddress
 import math
+from pathlib import Path
+import time
 from typing import Any
 
 OUTSIDE_LOGINS = frozenset({"outside_logins", "guessed_login"})
@@ -47,6 +49,38 @@ def talked(f: dict[str, Any]) -> bool:
     its first answer several times and also answers wrong acknowledgements, and a caller can make those answers larger with
     IP options. Only records of the kernel's connection table count."""
     return f.get("kernel") is True and f["bytes_in"] > EMPTY * (f.get("pkts_in") or math.inf)
+
+
+class OpenTunnels:
+    """Whether this router ends a tunnel without keys (GRE, IP in IP, 6in4, VXLAN and the like). Its records then do not
+    prove well enough who called. VPNs with keys (WireGuard, OpenVPN) do not count. True also when it cannot be found out."""
+    KINDS = frozenset({768, 769, 776, 778, 823})  # ip(6) tunnels, 6in4, GRE for IPv4 and IPv6, as in linux/if_arp.h
+    NAMES = frozenset({"vxlan", "geneve", "gretap", "ip6gretap", "erspan", "ip6erspan", "fou"})
+    EVERY = 30.0
+
+    def __init__(self, root: str = "/sys/class/net") -> None:
+        self.root, self.asked, self.answer = Path(root), -math.inf, True
+
+    def __call__(self) -> bool:
+        now = time.monotonic()
+        if now - self.asked >= self.EVERY:
+            self.asked = now
+            try:
+                self.answer = any(map(self._open, self.root.iterdir()))
+            except (OSError, ValueError):
+                self.answer = True
+        return self.answer
+
+    def _open(self, device: Path) -> bool:
+        if not device.is_dir():  # bonding_masters is a file
+            return False
+        try:
+            if not int((device / "flags").read_text(), 16) & 1:
+                return False  # not switched on, like the empty sit0 and gre0 that the kernel modules bring
+            kind = next((x[8:].strip() for x in (device / "uevent").read_text().splitlines() if x.startswith("DEVTYPE=")), "")
+            return kind in self.NAMES or int((device / "type").read_text()) in self.KINDS
+        except FileNotFoundError:
+            return False  # it has just gone
 
 
 class LoginRules:
