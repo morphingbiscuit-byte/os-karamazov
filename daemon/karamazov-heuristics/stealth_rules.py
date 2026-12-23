@@ -50,7 +50,8 @@ LONG_LABEL, DNS_NAMES = 16, 20
 KINDS = ("out", "in", "failed", "admin", "logins", "sent")
 UNKNOWN = 10 ** 15  # more than can be exceeded
 ADDRESSES = ("out", "in", "failed", "admin")
-ADMIN_PORTS = SENSITIVE_PORTS | AUTH_PORTS | {5555}  # 5555: Android debugging
+# Android debugging, and the maintenance ports of routers and cameras that botnets on the inside try
+ADMIN_PORTS = SENSITIVE_PORTS | AUTH_PORTS | {2323, 5555, 7547, 8291, 37215}
 ADMIN_MIN, ADMIN_TIMES = 4, 2
 # A login that was refused is short and small, whatever the protocol.
 LOGIN_UP, LOGIN_DOWN, LOGIN_AGE, LOGINS_MIN, LOGINS_TIMES = 5000, 8000, 30, 20, 3

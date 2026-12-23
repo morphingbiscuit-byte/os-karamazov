@@ -238,10 +238,12 @@ class TestStealthRules(unittest.TestCase):
         self.assertEqual(ask("slow.co.uk", 40, start=self.p.t + 2 * DAY), {"dns_volume"})
 
     def test_new_ways_into_local_devices_count_against_the_devices_own_days(self) -> None:
-        def reach(p, n):
-            return during(p, 20, *(flow(p.t + i * 3 * HOUR, f"10.9.0.{50 + i}", PC, 22) for i in range(n)))
+        def reach(p, n, port=22):
+            return during(p, 20, *(flow(p.t + i * 3 * HOUR, f"10.9.0.{50 + i}", PC, port) for i in range(n)))
         self.assertNotIn("new_admin", reach(morning(), 3))
-        self.assertIn("new_admin", reach(morning(), 5))
+        for port in (22, 2323, 7547, 8291, 37215):
+            self.assertIn("new_admin", reach(morning(), 5, port), port)
+        self.assertNotIn("new_admin", reach(morning(), 5, 8080))
         admin = morning()  # someone who looks after other devices meets some every day
         for day in range(4):
             during(admin, 24, *(flow(admin.t + i * HOUR, f"10.9.{day + 1}.{i}", PC, 22) for i in range(3)))
