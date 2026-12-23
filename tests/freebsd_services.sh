@@ -201,7 +201,7 @@ timeout 60 "${ui}/query_db.py" events --limit=1 >/dev/null 2>&1
 timeout 60 "${ui}/self_test.py" --json >/dev/null 2>&1
 check "root's file kept its owner" owner root:wheel "${db}/roots-own-file"
 check "and its content" [ "$(cat "${db}/roots-own-file")" = private ]
-as_user "rm -f ${db}/karamazov.db-shm"
+rm -f "${db}/karamazov.db-shm" # the folder is sticky, so the service user cannot
 service karamazov_heuristics start >/dev/null || bad "karamazov_heuristics starts again"
 service karamazov_watchdog start >/dev/null || bad "karamazov_watchdog starts again"
 wait_for "[ -S ${run}/eve.sock ]" || bad "the engine listens after that"
