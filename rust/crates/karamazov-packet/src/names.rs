@@ -353,7 +353,8 @@ fn scan_http(p: &[u8]) -> Scan {
     };
     let mut rest = p.get(from..).unwrap_or(&[]);
     // RFC 9110, section 5.6.2: token
-    let letters = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
+    // No `contains` here: on 32-bit processors it calls a function of Rust's library, which the packages do not carry.
+    let letters = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".iter().any(|c| c == b);
     let size = rest.iter().position(|b| !letters(b)).unwrap_or(rest.len());
     if size > METHOD_MAX {
         return Scan::No;
