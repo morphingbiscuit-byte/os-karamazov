@@ -24,6 +24,7 @@ import time
 from typing import Any, Callable, Iterable, Sequence
 
 from attack_memory import FACTOR, AttackMemory, median, shape, with_devices
+from login_rules import LoginRules
 
 LOGGER = logging.getLogger("karamazov-heuristics.flow_rules")
 
@@ -266,6 +267,8 @@ class FlowRules:
         self.cleared: frozenset[str] = frozenset()  # of these, the ones the administrator released
         self.attackers: frozenset[str] = frozenset()  # destinations of confirmed attacks
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
+        self.logins = LoginRules(Capped)
+        self.starts: Capped = Capped(256)        # (device, destination) -> (start of a minute, unanswered connections since)
         self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
         self._moving: set[str] = set()           # devices that talk mainly to new addresses
@@ -494,6 +497,18 @@ class FlowRules:
         return found
 
     def _from_outside(self, f: dict[str, Any]) -> list[dict[str, Any]]:
+        found = self.logins.observe(f, self.learning) if self.is_inside(f["dst_ip"]) else None
+        if found is not None:
+            behaviour, evidence = found
+            made_up = ". The address may be made up, because nothing shows that the service answered with data" if "unconfirmed" in evidence else ""
+            if behaviour == "guessed_login":
+                return [self._found("lateral_recon", "T1078", 88, behaviour, f, "An outside address that was guessing passwords here "
+                                    f"less than a day ago now had a {evidence['service']} session that moved {evidence['bytes'] / 1e6:.1f} MB. "
+                                    f"It may have found a password{made_up}", evidence)]
+            return [self._found("lateral_recon", "T1110", 82, behaviour, f, f"An outside address opened {evidence['connections']} short "
+                                f"{evidence['service']} connections here within ten minutes and altogether to {evidence['devices']} local "
+                                f"{'address' if evidence['devices'] == 1 else 'addresses'} within the hour, as when passwords are guessed{made_up}",
+                                evidence, about="logins")]
         tried = self.outside.get(f["src_ip"])
         if tried is None:
             tried = {}
@@ -667,8 +682,12 @@ class FlowRules:
                     say("lateral_recon", "T1021", 80, "lateral_movement", summary=f"This device reached for remote "
                         f"administration on {n} local addresses it had not used before", evidence={"new_targets": n}, about=str(port))
             return out
+        calls = self._calls(me, key, f) if replies == 0 and f["proto"] == "TCP" and f.get("kernel") else 0
         if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
             out.append(self._flood(f))
+            # Not UDP, where pictures and measurements are sent without any answer.
+            if f["proto"] == "TCP" and port and where not in self.network and key not in dev.known:  # so a block takes nothing away from anybody
+                out[-1]["evidence"].update(never_answered=True, calls=calls)
         elif replies == 0 and up >= FLOOD_BYTES and up >= FLOOD_RATE * (f.get("age") or 1) and not self._is_group(dst):
             old = (me, key, "flood")
             if self.learning:
@@ -743,6 +762,17 @@ class FlowRules:
         if out:
             self._remember(where, me, out)
         return out
+
+    def _calls(self, device: str, key: tuple[str, int], f: dict[str, Any]) -> int:
+        """How many unanswered connections to a destination began within a minute, 0 when that is not known. The time of the
+        record does not say it: the kernel clears many old connections at the same moment."""
+        if not f.get("timed"):
+            return 0
+        since, n = self.starts.get((device, key), (-math.inf, 0))
+        if f["begun"] - since >= 60:
+            since, n = f["begun"], 0
+        self.starts.put((device, key), (since, n + 1))
+        return n + 1
 
     def _flood(self, f: dict[str, Any], common: bool = True) -> dict[str, Any]:
         found = self._found("lateral_recon", "T1498", 78, "flood", f, "This device sends one address a flood of traffic "
@@ -872,7 +902,7 @@ class FlowRules:
             return f["proto"] == "TCP" and f["dst_port"] not in USUAL_PORTS
         if behaviour == "repeated_login":
             return f["dst_port"] != 445  # programs open file shares again and again
-        return behaviour in ("port_scan", "host_sweep", "login_sweep", "flood", "dns_volume")  # not mail_burst: a mail server looks the same on its first day
+        return behaviour in ("port_scan", "host_sweep", "login_sweep", "flood", "dns_volume", "outside_logins", "guessed_login")  # not mail_burst: a mail server looks the same on its first day
 
     def _found(self, detector: str, mitre: str, score: int, behaviour: str, f: dict[str, Any], summary: str = "",
                evidence: dict[str, Any] | None = None, about: str | None = None) -> dict[str, Any]:

@@ -14,6 +14,7 @@ import glob
 import ipaddress
 import json
 import os
+import pwd
 import stat
 import sys
 import time
@@ -35,6 +36,7 @@ DEFAULT_PATHS = {
     "dpi_stats": "/var/run/karamazov/dpi-stats.json",
     "dns_pending": "/var/db/karamazov/dns-reload.pending",
     "ndpi_glob": "/usr/local/lib/libndpi.so*",
+    "db": "/var/db/karamazov/karamazov.db",
     "model_dir": "/var/db/karamazov/models",
 }
 
@@ -145,6 +147,22 @@ def _adaptive_status(model_dir: Path) -> dict[str, Any]:
     import adaptive_model  # noqa: PLC0415
 
     return adaptive_model.adaptive_status(model_dir)
+
+
+def _foreign_database_file(db: Path) -> str:
+    """The database, or a file SQLite keeps beside it, when it is a link or not the service user's: then nothing is stored."""
+    try:
+        owner = pwd.getpwnam("_karamazov").pw_uid
+    except KeyError:
+        return ""
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            info = os.lstat(f"{db}{suffix}")
+        except OSError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != owner:
+            return f"{db.name}{suffix}"
+    return ""
 
 
 def _enforcer_ping(sock: Path) -> dict[str, Any]:
@@ -425,6 +443,11 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         status = "ok" if (calibrated or not learning) else "info"
         rep.add("ml", "Anomaly model", status, detail,
                 "" if learning else "Optional: Settings, Machine learning, turn on self-learning.")
+
+    if enabled and modules.get("heuristics", True) and (foreign := _foreign_database_file(p["db"])):
+        rep.add("findings_db", "Findings", "fail", f"New findings may not be stored: {foreign} is a link or was not made by Karamazov.",
+                "Dashboard: Restart karamazov_heuristics, which sets it aside. Nothing in normal use makes such a file, so check "
+                "what else runs on the firewall.")
 
     # The per-device model saves its state every six hours; that file is all this page can see of it.
     if general.get("mlAdaptive") is True and enabled and modules.get("heuristics", True):

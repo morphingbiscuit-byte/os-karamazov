@@ -66,12 +66,16 @@ class CollectorTests(unittest.TestCase):
         return struct.pack("=HH", len(value) + 4, kind) + value + b"\0" * (-len(value) % 4)
 
     def message(self, src: str = "192.168.1.5", dst: str = "203.0.113.9", proto: int = 6, times: tuple = (),
-                kind: int = 0x102, counters: bool = True) -> bytes:
+                kind: int = 0x102, counters: bool = True, answers: tuple = ()) -> bytes:
         a, nested = self.attr, 0x8000
         s, d = ipaddress.ip_address(src), ipaddress.ip_address(dst)
         first = 1 if s.version == 4 else 3
         body = a(1 | nested, a(1 | nested, a(first, s.packed) + a(first + 1, d.packed)) + a(2 | nested, a(1, bytes([proto]))
                  + a(2, struct.pack("!H", 51000)) + a(3, struct.pack("!H", 443))))
+        if answers:  # the device that answers, its port, and to whom
+            s, d = ipaddress.ip_address(answers[0]), ipaddress.ip_address(answers[2])
+            body += a(2 | nested, a(1 | nested, a(1, s.packed) + a(2, d.packed)) + a(2 | nested, a(1, bytes([proto]))
+                      + a(2, struct.pack("!H", answers[1])) + a(3, struct.pack("!H", 51000))))
         if counters:
             body += a(9 | nested, a(1, struct.pack("!Q", 12)) + a(2, struct.pack("!Q", 3400)))
             body += a(10 | nested, a(1, struct.pack("!Q", 10)) + a(2, struct.pack("!Q", 1 << 33)))
@@ -86,6 +90,14 @@ class CollectorTests(unittest.TestCase):
         got = sources.parse_conntrack_message(self.message(times=(1700000000, 1700000042)), now=lambda: 1700000050.0)
         self.assertEqual(got[0]["flow"].pop("start"), 1700000000.0)  # the command gives whole seconds only
         self.assertEqual(got, [sources.parse_conntrack_line(line)])
+
+    def test_kernel_message_names_the_device_behind_a_forwarded_port(self) -> None:
+        def parse(**kw) -> dict:
+            return sources.parse_conntrack_message(self.message(**kw), now=lambda: 99.0)[0]
+        got = parse(src="8.8.4.4", dst="9.9.9.9", answers=("192.168.1.20", 22, "8.8.4.4"))
+        self.assertEqual((got["src_ip"], got["dest_ip"], got["dest_port"]), ("8.8.4.4", "192.168.1.20", 22))
+        got = parse(dst="9.9.9.9", answers=("192.168.1.1", 53, "192.168.1.5"))  # a lookup the router answers itself
+        self.assertEqual((got["dest_ip"], got["dest_port"]), ("9.9.9.9", 443))
 
     def test_kernel_message_variants(self) -> None:
         def parse(**kw) -> list:
