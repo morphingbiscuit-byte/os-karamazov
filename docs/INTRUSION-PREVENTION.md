@@ -38,6 +38,9 @@ of the package, because their licences differ from the licence of this project.
 2. `karamazov-ipsd` puts TCP data in order, takes HTTP requests, TLS server names and DNS questions apart, and compares
    them with the rules. A second version of data that was already seen is dropped, so that a device cannot be shown
    something else than the program.
+   Data that a device throws away, because its timestamp is old or it has a signature nobody asked for, is not counted
+   as read. In `prevent`, the mark for urgent data is cleared, because most programs leave such a byte out.
+   When a packet is missing for more than a second, reading goes on behind it, and again from the gap if it comes late.
 3. An attack is answered with a reset in place of the packet. The device never sees the end of the request.
 
 The first 60 packets of a connection pass before fw4 may offload it. After that, flow offloading works as before. When

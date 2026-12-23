@@ -464,15 +464,22 @@ def render_ips_nft(mode: str, wan: list[str], extra: bool = False) -> str:
     tcp = "\t\tct state != established return\n\t\tmeta l4proto != tcp return\n"
     # The answer to a caller from outside shows later that the caller really is at its address.
     proof = f"\t\toifname {outside} tcp flags & (syn | ack) == (syn | ack) limit rate 500/second burst 500 packets {answer}\n"
-    called = (f"\t\tiifname {outside} meta l4proto udp ct direction original ct original packets 1-4 {ask}\n" + tcp +
+    # A receiver leaves a byte that is marked as urgent out of the data, so it would read something else than the
+    # program. Without the mark, both read the same.
+    urgent = "tcp flags & urg == urg @th,104,8 set @th,104,8 & 0xdf\n" if mode == "prevent" else ""
+    called = (f"\t\tiifname {outside} meta l4proto udp ct direction original ct original packets 1-4 {ask}\n"
+              # The first packet of all is read if it can carry data (TCP Fast Open).
+              f"\t\tiifname {outside} ct state new tcp flags & (syn | ack) == syn tcp option fastopen exists {ask}\n" + tcp +
               "\t\ttcp flags & (syn | rst) != 0 return\n"
+              + (f"\t\tiifname {outside} ct direction original ct original packets 1-1000 {urgent}" if urgent else "") +
               f"\t\tiifname {outside} ct direction original ct original packets 1-1000 {ask}\n")
     answers = f"\t\toifname {outside} ct direction reply ct reply packets 1-12 {answer}\n"
-    calls = f"\t\ttcp dport {IPS_ENCRYPTED} return\n\t\tct direction original ct original packets 1-24 {ask}\n"
+    clear = f"\t\tct direction original ct original packets 1-24 {urgent}" if urgent else ""
+    calls = f"\t\ttcp dport {IPS_ENCRYPTED} return\n{clear}\t\tct direction original ct original packets 1-24 {ask}\n"
     if extra:
         calls = (f"\t\tct direction reply tcp sport != {IPS_ENCRYPTED} ct reply packets 1-12 {answer}\n"
                  f"\t\ttcp dport {IPS_ENCRYPTED} ct original packets 5-4294967295 return\n"
-                 f"\t\tct direction original ct original packets 1-24 {ask}\n")
+                 f"{clear}\t\tct direction original ct original packets 1-24 {ask}\n")
     rules = {
         "ips_input": start + called if wan else "",
         "ips_forward": (proof + called + answers if wan else tcp + "\t\ttcp flags & (syn | rst) != 0 return\n") + calls,

@@ -84,7 +84,7 @@ class TestFirewall(unittest.TestCase):
             for line in kow.render_ips_nft("prevent", ["eth1"], extra).splitlines():
                 if "queue num" in line:
                     # Not "packets < n": without packet counters that would be every packet.
-                    self.assertRegex(line, r"packets 1-\d+ queue|limit rate 500/second", line)
+                    self.assertRegex(line, r"packets 1-\d+ queue|limit rate 500/second|ct state new .* tcp option fastopen exists queue", line)
 
     def test_off_takes_the_chains_away_and_works_when_there_are_none(self) -> None:
         text = kow.render_ips_nft("off", ["eth1"])
@@ -96,6 +96,15 @@ class TestFirewall(unittest.TestCase):
         text = kow.render_ips_nft("detect", [])
         self.assertNotIn("{  }", text)
         self.assertEqual(text.count("log group"), 1)
+
+    def test_the_urgent_mark_is_cleared_before_a_packet_is_read(self) -> None:
+        for extra in (False, True):
+            lines = kow.render_ips_nft("prevent", ["eth1"], extra).splitlines()
+            for i, line in enumerate(lines):
+                if "ct original packets" in line and "queue num" in line and "udp" not in line:
+                    start = line.split("queue num")[0]
+                    self.assertEqual(lines[i - 1], start + "tcp flags & urg == urg @th,104,8 set @th,104,8 & 0xdf")
+            self.assertNotIn("urg", kow.render_ips_nft("detect", ["eth1"], extra))
 
     def test_nft_accepts_the_chains(self) -> None:
         nft = shutil.which("nft")

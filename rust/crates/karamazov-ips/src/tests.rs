@@ -477,7 +477,7 @@ fn requests_are_brought_to_one_form() {
     ] {
         assert_eq!(String::from_utf8_lossy(&normal(from.as_bytes())), to);
     }
-    assert_eq!(decode(b"a+b%26", true), b"a b&");
+    assert_eq!(decode(b"a+b%26", true, false), b"a b&");
 }
 
 #[test]

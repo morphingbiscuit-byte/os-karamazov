@@ -21,7 +21,9 @@ enum State {
 pub enum Event {
     /// Everything was read, nothing new to look at.
     Nothing,
-    /// The start line and the headers are complete.
+    /// The start line is complete, the headers are not.
+    Line,
+    /// The start line and the headers are complete, or more of very long headers.
     Head,
     /// More of the body, which begins at this place of `body`.
     Body(usize),
@@ -29,7 +31,7 @@ pub enum Event {
 
 type Span = (usize, usize);
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Message {
     state: State,
     response: bool,
@@ -46,6 +48,18 @@ pub struct Message {
     first_line: Span,
     status: Span,
     scanned: usize,
+    /// Only the start line can be looked at so far.
+    partial: bool,
+    /// The headers are longer than what is kept.
+    long: bool,
+    length: Option<u64>,
+    chunked: bool,
+    /// The body begins like JSON.
+    pub json: bool,
+}
+
+fn blank(b: u8) -> bool {
+    b == b' ' || b == b'\t'
 }
 
 /// Whether data that begins like this is a request. The method can be any word: small servers accept them all.
@@ -56,11 +70,12 @@ pub fn is_request(data: &[u8]) -> Option<bool> {
         .take(16)
         .position(|b| !b.is_ascii_alphabetic() && *b != b'_' && *b != b'-');
     match end {
+        // Some servers accept more than one space.
         Some(n) => Some(
             n >= 3
-                && data[n] == b' '
+                && blank(data[n])
                 && matches!(
-                    data.get(n + 1),
+                    data[n..].iter().find(|b| !blank(**b)),
                     None | Some(b'/' | b'*' | b'h' | b'H' | b'.' | b'?')
                 ),
         ),
@@ -111,6 +126,11 @@ impl Message {
             first_line: (0, 0),
             status: (0, 0),
             scanned: 0,
+            partial: false,
+            long: false,
+            length: None,
+            chunked: false,
+            json: false,
         }
     }
 
@@ -120,6 +140,20 @@ impl Message {
 
     pub fn response(&self) -> bool {
         self.response
+    }
+
+    /// Whether headers and body can be looked at.
+    pub fn has_headers(&self) -> bool {
+        !self.partial
+    }
+
+    /// The connection ended. Some servers answer a request that lacks the empty line then.
+    pub fn finish(&mut self) -> Event {
+        if self.state != State::Head || self.is_done() || self.head.is_empty() {
+            return Event::Nothing;
+        }
+        self.take_apart();
+        Event::Head
     }
 
     pub fn method(&self) -> &[u8] {
@@ -162,6 +196,8 @@ impl Message {
                             continue;
                         }
                         *self = Message::new(self.response);
+                    } else if self.long && self.head.len() == MAX_HEAD {
+                        self.shorten();
                     }
                     let room = MAX_HEAD - self.head.len();
                     let before = self.head.len();
@@ -173,11 +209,21 @@ impl Message {
                         return (at, Event::Head);
                     }
                     if self.head.len() == MAX_HEAD {
-                        // A head this long is looked at as far as it goes; the rest counts as body.
+                        // A head this long is looked at in parts. Without an end of its first line it counts as body.
                         at += room;
                         self.take_apart();
-                        self.state = State::Rest;
+                        self.long = self.first_line.1 < MAX_HEAD / 2;
+                        self.state = if self.long { State::Head } else { State::Rest };
+                        self.scanned = MAX_HEAD;
                         return (at, Event::Head);
+                    }
+                    if !self.partial && !self.long && self.head.contains(&b'\n') {
+                        // A server may answer already now.
+                        self.take_apart();
+                        self.partial = true;
+                        self.state = State::Head;
+                        self.scanned = self.head.len();
+                        return (data.len(), Event::Line);
                     }
                     return (data.len(), Event::Nothing);
                 }
@@ -244,6 +290,26 @@ impl Message {
         (data.len(), Event::Nothing)
     }
 
+    /// Of a long head, keeps the first line and the end.
+    fn shorten(&mut self) {
+        let mut head = self.head[self.first_line.0..self.first_line.1].to_vec();
+        head.extend_from_slice(b"\r\n");
+        head.extend_from_slice(&self.head[MAX_HEAD - MAX_HEAD / 8..]);
+        self.head = head;
+        self.scanned = self.head.len();
+    }
+
+    /// Bytes of the body that went by unseen.
+    pub fn skip(&mut self, bytes: u64) {
+        if let State::Body(left) = self.state {
+            self.state = if left > bytes {
+                State::Body(left - bytes)
+            } else {
+                State::Rest
+            };
+        }
+    }
+
     /// The views stay valid until the next message begins.
     fn head_later(&mut self) {
         self.scanned = 0;
@@ -252,6 +318,10 @@ impl Message {
 
     /// Adds to the body and returns where the new part begins. Of a long body only the last part is kept.
     fn keep(&mut self, new: &[u8]) -> usize {
+        if self.body.iter().all(u8::is_ascii_whitespace) {
+            let first = new.iter().find(|b| !b.is_ascii_whitespace());
+            self.json = matches!(first, Some(b'{' | b'[' | b'"'));
+        }
         // In small steps, so that nothing that spans two of them is lost.
         if self.body.len() + new.len() > MAX_BODY {
             let excess = (self.body.len() + new.len() - MAX_BODY / 2).min(self.body.len());
@@ -280,6 +350,7 @@ impl Message {
 
     fn take_apart(&mut self) {
         let head = std::mem::take(&mut self.head);
+        self.partial = false;
         let line_end = |from: usize| {
             head[from..]
                 .iter()
@@ -289,7 +360,7 @@ impl Message {
         let end = line_end(0);
         self.first_line = trim(&head, (0, end));
         let line = self.first_line;
-        let first_space = head[..line.1].iter().position(|&b| b == b' ').unwrap_or(line.1);
+        let first_space = head[..line.1].iter().position(|&b| blank(b)).unwrap_or(line.1);
         if self.response {
             let from = (first_space + 1).min(line.1);
             self.status = (from, (from + 3).min(line.1));
@@ -299,7 +370,7 @@ impl Message {
             // The last word is the version. Spaces before it belong to the target, as some servers see it.
             let to = head[from..line.1]
                 .iter()
-                .rposition(|&b| b == b' ')
+                .rposition(|&b| blank(b))
                 .map_or(line.1, |n| from + n);
             let version = head[(to + 1).min(line.1)..line.1]
                 .to_ascii_lowercase()
@@ -309,7 +380,7 @@ impl Message {
         }
         let mut at = (end + 1).min(head.len());
         self.headers = (at, head.len());
-        let (mut length, mut chunked) = (None, false);
+        let (mut length, mut chunked) = (self.length, self.chunked);
         while at < head.len() {
             let end = line_end(at);
             if let Some(colon) = head[at..end].iter().position(|&b| b == b':') {
@@ -330,6 +401,7 @@ impl Message {
             }
             at = end + 1;
         }
+        (self.length, self.chunked) = (length, chunked);
         let upgrade = self.response && head[self.status.0..self.status.1] == *b"101";
         self.state = match (chunked, length) {
             (true, _) => State::ChunkSize,
@@ -378,8 +450,11 @@ fn chunk_size(line: &[u8]) -> Option<u64> {
     u64::from_str_radix(std::str::from_utf8(&line[..digits]).ok()?, 16).ok()
 }
 
-/// Decodes %xx once; with `plus` a plus sign becomes a space.
-pub fn decode(text: &[u8], plus: bool) -> Vec<u8> {
+/// The most bytes that become one when a text is decoded.
+pub const MOST_CODED: usize = 6;
+
+/// Decodes %xx once. `plus`: a plus sign becomes a space. `json`: \uXXXX and \/ are decoded too.
+pub fn decode(text: &[u8], plus: bool, json: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     let digit = |i: usize| text.get(i).and_then(|&b| (b as char).to_digit(16));
     let mut i = 0;
@@ -393,6 +468,27 @@ pub fn decode(text: &[u8], plus: bool) -> Vec<u8> {
                 out.push(b' ');
                 i += 1;
             }
+            (b'\\', ..) if json => match (text.get(i + 1), text.get(i + 2..i + 6)) {
+                (Some(b'u'), Some([b'0', b'0', ..])) if digit(i + 4) < Some(8) => {
+                    match (digit(i + 4), digit(i + 5)) {
+                        (Some(a), Some(b)) => out.push((a * 16 + b) as u8),
+                        _ => out.extend_from_slice(&text[i..i + 6]),
+                    }
+                    i += 6;
+                }
+                (Some(b'/'), _) => {
+                    out.push(b'/');
+                    i += 2;
+                }
+                (Some(b'\\'), _) => {
+                    out.extend_from_slice(b"\\\\");
+                    i += 2;
+                }
+                _ => {
+                    out.push(b'\\');
+                    i += 1;
+                }
+            },
             (b, ..) => {
                 out.push(b);
                 i += 1;
@@ -414,7 +510,7 @@ pub fn normal(target: &[u8]) -> Vec<u8> {
             .map_or(&b"/"[..], |n| &after[n..]);
     }
     let question = text.iter().position(|&b| b == b'?').unwrap_or(text.len());
-    let path = decode(&text[..question], false);
+    let path = decode(&text[..question], false, false);
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
     let mut parts: Vec<usize> = Vec::new();
     for part in path.split(|&b| b == b'/') {
@@ -437,7 +533,7 @@ pub fn normal(target: &[u8]) -> Vec<u8> {
     if out.is_empty() || matches!(path.last(), Some(b'/')) {
         out.push(b'/');
     }
-    out.extend_from_slice(&decode(&text[question..], false));
+    out.extend_from_slice(&decode(&text[question..], false, false));
     out
 }
 

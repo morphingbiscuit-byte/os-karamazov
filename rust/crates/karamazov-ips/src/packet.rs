@@ -21,6 +21,14 @@ pub struct Packet<'a> {
     pub seq: u32,
     pub ack: u32,
     pub flags: u8,
+    /// The sender's clock, from the timestamps option.
+    pub stamp: Option<u32>,
+    /// The clock value of the other side that this packet answers.
+    pub echo: Option<u32>,
+    /// Carries a signature option (MD5 or AO). A receiver without a key for it throws the packet away.
+    pub signed: bool,
+    /// The place of a byte that most receivers leave out of the data, because it is marked as urgent.
+    pub urgent: Option<usize>,
     /// Length of the IP header with its extensions, where the TCP or UDP header begins.
     pub l4: usize,
     pub payload: &'a [u8],
@@ -30,6 +38,7 @@ pub const FIN: u8 = 1;
 pub const SYN: u8 = 2;
 pub const RST: u8 = 4;
 pub const ACK: u8 = 16;
+pub const URG: u8 = 32;
 
 fn be16(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
@@ -49,6 +58,27 @@ pub fn v4(b: [u8; 4]) -> [u8; 16] {
 
 pub fn is_v4(ip: &[u8; 16]) -> bool {
     ip[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+}
+
+/// Both clock values and whether there is a signature.
+fn options(mut o: &[u8]) -> (Option<u32>, Option<u32>, bool) {
+    let (mut stamp, mut echo, mut signed) = (None, None, false);
+    while let [kind, rest @ ..] = o {
+        let len = match (kind, rest.first()) {
+            (0, _) => break,
+            (1, _) => 1,
+            (_, Some(&n)) if n >= 2 => usize::from(n),
+            _ => break,
+        };
+        let Some(option) = o.get(..len) else { break };
+        match (kind, len) {
+            (8, 10) => (stamp, echo) = (be32(option, 2), be32(option, 6)),
+            (19 | 29, _) => signed = true,
+            _ => {}
+        }
+        o = &o[len..];
+    }
+    (stamp, echo, signed)
 }
 
 /// `None` for anything but a complete TCP or UDP packet.
@@ -109,19 +139,30 @@ pub fn parse(data: &[u8]) -> Option<Packet<'_>> {
             if header < 20 {
                 return None;
             }
+            let (stamp, echo, signed) = options(seg.get(20..header)?);
+            let (flags, payload) = (*seg.get(13)?, seg.get(header..)?);
+            let urgent = usize::from(be16(seg, 18)?);
             Some(Packet {
                 proto: Proto::Tcp,
+                urgent: (flags & URG != 0 && (1..=payload.len()).contains(&urgent)).then(|| urgent - 1),
+                stamp,
+                echo,
+                signed,
                 src,
                 dst,
                 seq: be32(seg, 4)?,
                 ack: be32(seg, 8)?,
-                flags: *seg.get(13)?,
+                flags,
                 l4,
-                payload: seg.get(header..)?,
+                payload,
             })
         }
         17 => Some(Packet {
             proto: Proto::Udp,
+            stamp: None,
+            echo: None,
+            signed: false,
+            urgent: None,
             src,
             dst,
             seq: 0,
