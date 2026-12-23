@@ -12,7 +12,8 @@ config karamazov 'main'
 	option dns_events '0'
 	# Deep packet inspection, if the karamazov-dpid package is installed.
 	option dpi '0'
-	option dpi_interface 'br-lan'
+	# The network adapters it reads, 16 at most: one "list dpi_interface" line for each.
+	list dpi_interface 'br-lan'
 
 	# Learn what normal traffic looks like on this network (off by default).
 	option ml_adaptive '1'
@@ -50,10 +51,12 @@ config karamazov 'main'
 	#option syslog_server '192.168.1.2'
 	#option syslog_port '514'
 
-# Zones: a mode per part of your network. Anything not in a zone uses monitor.
+# Zones: a mode (disabled, monitor or enforce) per part of your network. Anything not in a zone uses the
+# mode at the top, and that mode is also the most any zone can do.
 #config zone
 #	option name 'guests'
 #	option mode 'enforce'
+#	list interface 'guest'
 #	list network '192.168.2.0/24'
 
 # Your own feeds (https only): type is ip or domain.

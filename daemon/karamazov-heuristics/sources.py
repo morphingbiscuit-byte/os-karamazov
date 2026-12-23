@@ -107,6 +107,8 @@ def normalize_dpid_event(obj: Any) -> Optional[dict[str, Any]]:
             "rule_id": obj.get("rule_id") if isinstance(obj.get("rule_id"), int) else -1,
         },
     }
+    if isinstance(obj.get("in_iface"), str):
+        event["in_iface"] = obj["in_iface"][:32]
     if isinstance(obj.get("vlan"), int):
         event["vlan"] = [obj["vlan"]]
     sni = str(obj.get("sni") or "")[:256]

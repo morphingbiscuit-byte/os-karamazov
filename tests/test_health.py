@@ -143,6 +143,25 @@ class TestHealth(unittest.TestCase):
         self.assertEqual(out["dpi"]["status"], "ok")
         self.assertEqual(out["ml_devices"]["status"], "info")
 
+    def test_the_check_names_the_watched_interfaces(self) -> None:
+        self._healthy()
+        (self.root / "dpid.conf").write_text("iface=igb1 vlan0.20 pppoe0\n", encoding="utf-8")
+
+        def told(*rows: object, **more: int) -> dict:
+            Path(self.paths["dpi_stats"]).write_text(
+                json.dumps({"capture": True, "packets_total": 90, "interfaces": list(rows), **more}), encoding="utf-8")
+            return self._run()["dpi"]
+
+        a, b = {"name": "igb1", "state": "watching", "dropped": 1}, {"name": "vlan0.20", "state": "watching", "dropped": 9}
+        out = told(a, b)
+        self.assertEqual((out["status"], "Watching igb1, vlan0.20;" in out["detail"]), ("ok", True))
+        out = told(a, {"name": "pppoe0", "state": "missing"}, {"name": "odd0", "state": "unreadable"})
+        self.assertEqual(out["status"], "warn")
+        self.assertIn("Watching igb1, but not pppoe0 (not there or down), odd0 (a kind it cannot read).", out["detail"])
+        self.assertIn("most on vlan0.20", told(a, b, kernel_dropped=10)["detail"])
+        self.assertEqual(told({"name": "<b>"}, 5, {"name": None})["status"], "ok")
+        self.assertIn("Watching igb1, vlan0.20, pppoe0;", told()["detail"])  # not told yet
+
     def test_missing_config_is_a_failure_with_a_fix(self) -> None:
         out = self._run()
         self.assertEqual(out["config"]["status"], "fail")
