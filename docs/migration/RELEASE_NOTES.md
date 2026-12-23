@@ -30,6 +30,10 @@ No setting has to be changed for the upgrade.
 - Fixed: a damaged self-learning file could stop the engine or the status command, and on OpenWrt links in its folder were followed.
   A clock that was ahead once no longer stops learning.
 - Maintenance ports of routers and cameras (2323, 7547, 8291, 37215) count as remote administration inside the network.
+- **The packet inspector has a limit on the memory for connections**: a sixteenth of the memory of the device, between 8 and 64 MiB.
+  When it is reached, the connections that have been silent longest are forgotten. A flood of new connections can no longer take the
+  memory of a small router.
+- On OpenWrt, a service that ends unexpectedly several times is started again every time. It was left off after five times before.
 - Fixed: the packet inspector ignored a stop while it was still loading.
 - **The web proxy scanner on OPNsense divides its work among the clients.** Many slow or very large downloads by one device no longer
   make Squid stop asking the scanner. A download that cannot be scanned gives a page with the reason, and other clients keep being
