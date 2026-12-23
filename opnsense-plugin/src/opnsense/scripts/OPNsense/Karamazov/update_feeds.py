@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 import codecs
 import csv
 from dataclasses import dataclass, field
@@ -583,16 +584,23 @@ def load_protected_nets(
     return frozenset(loaded)
 
 
-def _overlaps_protected(net: IPNetwork, protected_nets: Iterable[IPNetwork]) -> bool:
-    if any(net.overlaps(base) for base in IMMUTABLE_PROTECTED_NETS):
-        return True
-    if any(net.overlaps(priv) for priv in PRIVATE_INTERNAL_NETS):
-        return True
-    if any(net.overlaps(tr) for tr in _SSRF_TRANSITION_NETS):
-        return True
-    if net.version == 6 and net.overlaps(_V4_MAPPED_V6_NET):
-        return True
-    return any(net.overlaps(prot) for prot in protected_nets)
+def _protected_test(protected_nets: Iterable[IPNetwork]) -> Callable[[IPNetwork], bool]:
+    """A test whether a network overlaps a protected one. Joined ranges and a binary search: lists are long."""
+    spans: dict[int, list[list[int]]] = {4: [], 6: []}
+    everything = {*IMMUTABLE_PROTECTED_NETS, *PRIVATE_INTERNAL_NETS, *_SSRF_TRANSITION_NETS, _V4_MAPPED_V6_NET, *protected_nets}
+    for net in sorted(everything, key=lambda n: (n.version, int(n.network_address))):
+        first, last, have = int(net.network_address), int(net.broadcast_address), spans[net.version]
+        if have and first <= have[-1][1]:
+            have[-1][1] = max(last, have[-1][1])
+        else:
+            have.append([first, last])
+    starts = {version: [first for first, _ in have] for version, have in spans.items()}
+
+    def overlaps(net: IPNetwork) -> bool:
+        at = bisect_right(starts[net.version], int(net.broadcast_address)) - 1
+        return at >= 0 and spans[net.version][at][1] >= int(net.network_address)
+
+    return overlaps
 
 
 def _check_not_html_or_empty(text: str, label: str) -> None:
@@ -623,7 +631,7 @@ def parse_and_filter_ip_blocklist(
 ) -> tuple[list[str], int]:
     """Parse IPv4/IPv6 CIDRs, reject corrupt/HTML feeds, and strip protected overlaps."""
     _check_not_html_or_empty(raw_text, "IP blocklist")
-    protected_tuple = tuple(protected_nets)
+    is_protected = _protected_test(protected_nets)
     accepted: list[str] = []
     seen: set[str] = set()
     stripped_count = 0
@@ -653,7 +661,7 @@ def parse_and_filter_ip_blocklist(
             stripped_count += 1
             continue
 
-        if _overlaps_protected(net, protected_tuple):
+        if is_protected(net):
             stripped_count += 1
             continue
 
@@ -1641,9 +1649,10 @@ class FeedUpdater:
                     url, secret = _resolve_feed_url(feed)
                     payload = self._download(url, max_bytes, headers=headers)
                     payload_sha = self._verify_integrity(feed, payload, stage_dir)
+                    payload_size = len(payload)
 
                     if target in CACHED_TARGETS:
-                        text = payload.decode("utf-8", errors="replace")
+                        text, payload = payload.decode("utf-8", errors="replace"), b""  # frees the memory early
                         if feed.get("allow_empty") and not text.strip():
                             entries = []  # a list its publisher has emptied, not a broken download
                         elif target == "pf_blocklist":
@@ -1653,11 +1662,15 @@ class FeedUpdater:
                             raw_domains = parse_phishtank_csv(text) if fmt == "csv" else parse_domain_list(text)
                             entries, dropped = feed_guard.filter_domains(raw_domains, guard_domains)
                             result.guarded_domains += len(dropped)
+                            del raw_domains
                         else:
                             entries = parse_sha256_hashes(text, fmt=fmt)
+                        text = ""
                         previous = cache.load(fid)
+                        previous_count = int(previous.get("count", 0)) if previous else 0
+                        previous = None
                         problem = feed_guard.shrink_problem(
-                            len(entries), int(previous.get("count", 0)) if previous else 0,
+                            len(entries), previous_count,
                             allow_empty=bool(feed.get("allow_empty")),
                         )
                         if problem:
@@ -1700,7 +1713,7 @@ class FeedUpdater:
                     feed_records[fid] = {
                         "status": "updated",
                         "sha256": payload_sha,
-                        "bytes": len(payload),
+                        "bytes": payload_size,
                         "target": target,
                         "fetched_at": int(time.time()),
                     }
@@ -1797,9 +1810,10 @@ class FeedUpdater:
                 staged_hashes.write_text("\n".join(sorted(set(sha256_hashes))) + "\n", encoding="utf-8")
                 swap_pairs.append((staged_hashes, self.feeds_dir / "karamazov-sha256.txt"))
 
+            domains = sorted(set(domains))
             if domains or emptied("domain_list", self.feeds_dir / "karamazov-domains.txt"):
                 staged_domains = stage_dir / "karamazov-domains.txt"
-                staged_domains.write_text("\n".join(sorted(set(domains))) + "\n", encoding="utf-8")
+                staged_domains.write_text("\n".join(domains) + "\n", encoding="utf-8")
                 swap_pairs.append((staged_domains, self.feeds_dir / "karamazov-domains.txt"))
 
             for clam_name, clam_bytes in clamav_artifacts.items():
@@ -1839,7 +1853,7 @@ class FeedUpdater:
                 "ip_cidr_count": len(set(ip_entries)),
                 "suricata_rule_count": len(suricata_rules),
                 "sha256_hash_count": len(set(sha256_hashes)),
-                "domain_count": len(set(domains)),
+                "domain_count": len(domains),
                 "feeds": feed_records,
             }
             staged_meta = stage_dir / "feeds_metadata.json"

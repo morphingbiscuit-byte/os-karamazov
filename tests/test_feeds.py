@@ -1,5 +1,6 @@
 import ast
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -1514,6 +1515,24 @@ class TestClamavSignatureFiles(unittest.TestCase):
         self.assertEqual(update_feeds.DEFAULT_CLAMAV_DIR, Path("/var/db/clamav"), "where clamd reads databases")
         with self.assertRaises(update_feeds.FeedValidationError):
             update_feeds.validate_clamav_payload(f"{'d' * 48}:1:Odd.Length\n".encode(), "clamav_hdb")
+
+
+class TestLongLists(unittest.TestCase):
+    def test_protected_networks_and_guarded_names(self) -> None:
+        import feed_guard  # noqa: E402
+        import update_feeds  # noqa: E402
+
+        nets = [ipaddress.ip_network(n) for n in ("203.0.113.64/26", "203.0.113.64/28", "2001:db8:1::/48")]
+        for text, kept in (("203.0.113.63", True), ("203.0.113.64", False), ("203.0.113.127", False), ("203.0.113.128", True),
+                           ("203.0.112.0/23", False), ("10.1.2.3", False), ("100.128.0.0/10", True), ("100.64.0.0/9", False),
+                           ("2001:db8:1::9", False), ("2001:db8:2::/48", True), ("::ffff:9.9.0.0/120", False)):
+            entries, stripped = update_feeds.parse_and_filter_ip_blocklist(text, nets)
+            self.assertEqual((len(entries), stripped), (1, 0) if kept else (0, 1), text)
+        kept_names, dropped = feed_guard.filter_domains(
+            ["bad.example", "Good.Example.", "example", "www.good.example", "x.good.example", "notgood.example"],
+            frozenset({"www.good.example"}))
+        self.assertEqual(dropped, ["good.example", "example", "www.good.example"])
+        self.assertEqual(kept_names, ["bad.example", "x.good.example", "notgood.example"])
 
 
 class TestSmallPython(unittest.TestCase):

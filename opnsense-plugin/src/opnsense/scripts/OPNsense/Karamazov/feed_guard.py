@@ -68,11 +68,12 @@ def load_guard_domains(path: Path = GUARD_DOMAINS_FILE) -> frozenset[str]:
 
 def filter_domains(domains: Iterable[str], guard: frozenset[str]) -> tuple[list[str], list[str]]:
     """Drop entries equal to a guarded name or a parent of one (blocking it would block the guard)."""
+    protected = {".".join(labels[i:]) for labels in (g.split(".") for g in guard) for i in range(len(labels))}
     kept: list[str] = []
     dropped: list[str] = []
     for d in domains:
-        name = d.lower().rstrip(".")
-        if name in guard or any(g.endswith("." + name) for g in guard):
+        name = d if d.islower() and d[-1] != "." else d.lower().rstrip(".")
+        if name in protected:
             dropped.append(name)
         else:
             kept.append(name)
