@@ -24,6 +24,8 @@ MAX_ARCHIVE_RATIO = 100.0
 MAX_SINGLE_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024
 MAX_GZIP_PROBE_CHUNK = 64 * 1024
 MAX_GZIP_PROBE_TOTAL = 64 * 1024 * 1024
+MAX_GZIP_PROBE_CLAIMED = 1024 * 1024 * 1024  # when the file itself says that it is a bomb
+GZIP_PIECE, MAX_GZIP_STREAMS = 16 * 1024, 1024
 MAX_NESTED_ZIP_PROBE_BYTES = 2 * 1024 * 1024
 MAX_NESTED_ZIP_PROBES = 64
 MAX_NESTED_ZIP_CUMULATIVE_BYTES = 16 * 1024 * 1024
@@ -738,36 +740,34 @@ def _inspect_zip_bytes(data: bytes, depth: int, state: dict[str, object]) -> Non
 
 
 def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
-    """Safely probe GZIP ratio > 100:1 without allocating large output buffers."""
-    comp_len = max(len(data), 1)
-    isize_ratio = 0.0
+    """Whether the data unpacks to more than 100 times its size, and the ratio seen. Memory stays small.
+
+    The size in the last four bytes proves nothing: other bytes stand there when a download stopped early or something
+    was appended, as OpenWrt does with its images. It only decides how far to unpack to find out.
+    """
+    size, claimed = max(len(data), 1), 0
     if len(data) >= 18:
-        isize = struct.unpack_from("<I", data, len(data) - 4)[0]
-        isize_ratio = isize / float(comp_len)
-        if isize_ratio > MAX_ARCHIVE_RATIO:
-            return True, isize_ratio
-
-    probe_cap = min(comp_len * 101 + 1024, MAX_GZIP_PROBE_TOTAL)
-    decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    total_out = 0
-    pending = data
+        claimed = struct.unpack_from("<I", data, len(data) - 4)[0]
+    cap = min(size * 101 + 1024, MAX_GZIP_PROBE_CLAIMED if claimed > MAX_ARCHIVE_RATIO * size else MAX_GZIP_PROBE_TOTAL)
+    total_out = pos = 0
     try:
-        while pending and total_out < probe_cap:
-            chunk = decomp.decompress(pending, max_length=MAX_GZIP_PROBE_CHUNK)
-            total_out += len(chunk)
-            if total_out / float(comp_len) > MAX_ARCHIVE_RATIO:
-                return True, total_out / float(comp_len)
-            pending = decomp.unconsumed_tail
-            if not chunk and pending:
+        for _ in range(MAX_GZIP_STREAMS):  # one file may hold several streams, one after the other
+            if not data.startswith(b"\x1f\x8b", pos) or total_out >= cap:
                 break
-        if total_out == 0:
-            tail = decomp.flush(MAX_GZIP_PROBE_CHUNK)
-            total_out += len(tail)
+            stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            while not stream.eof and pos < len(data) and total_out < cap:
+                pending, chunk = data[pos:pos + GZIP_PIECE], b""
+                pos += len(pending)
+                while not stream.eof and (pending or len(chunk) == MAX_GZIP_PROBE_CHUNK) and total_out < cap:
+                    chunk = stream.decompress(pending, MAX_GZIP_PROBE_CHUNK)
+                    pending = stream.unconsumed_tail
+                    total_out += len(chunk)
+                    if total_out > MAX_ARCHIVE_RATIO * size:
+                        return True, total_out / size
+            pos -= len(stream.unused_data)
     except zlib.error:
-        return (isize_ratio > MAX_ARCHIVE_RATIO), isize_ratio
-
-    ratio = max(isize_ratio, total_out / float(comp_len))
-    return (ratio > MAX_ARCHIVE_RATIO), ratio
+        pass
+    return False, total_out / size
 
 
 def _judge_members(unpacked: Unpacked) -> tuple[int, list[str]]:
