@@ -272,6 +272,37 @@ class TestFlowRules(unittest.TestCase):
                 found = [x["evidence"] for f in seen for x in r.observe(f)]
                 self.assertTrue(any(e["behaviour"] == name and e.get("known_attack") and e["learning"] for e in found))
 
+    def test_a_flood_in_one_connection(self) -> None:
+        flood = {"port": 27015, "proto": "UDP", "up": 60_000_000, "down": 0, "pkts_in": 0, "age": 30}
+        r = rules()
+        t = learned(r) + 3600
+        found = r.observe(flow(t, dst=BAD, **flood))
+        self.assertEqual(names(found), {"flood"})
+        self.assertNotIn("known_attack", found[0]["evidence"])
+        for title, kw in {"answered": {"pkts_in": 900, "down": 50_000}, "slow": {"age": 3000}, "small": {"up": 400_000, "age": 1}}.items():
+            with self.subTest(title):
+                self.assertNotIn("flood", names(r.observe(flow(t + 60, dst=BAD, **{**flood, **kw}))))
+        for group in ("239.1.2.3", "ff0e::1"):
+            self.assertEqual(r.observe(flow(t + 90, dst=group, **flood)), [])
+        r = rules()  # a camera that has always sent its picture blindly to a server
+        first = r.observe(flow(1000, dst=BAD, **flood))
+        self.assertTrue(first[0]["evidence"]["learning"])
+        self.assertNotIn("flood", names(r.observe(flow(learned(r) + 60, dst=BAD, **flood))))
+
+    def test_data_sent_in_pings(self) -> None:
+        def ping(t, count, size, age):
+            return flow(t, dst=BAD, port=0, proto="ICMP", up=count * size, down=count * size, pkts_in=count, age=age)
+
+        for title, records, told in (
+                ("large pings", [(5_000, 1400, 60)], True), ("small pings", [(2_000, 84, 20)] * 6, True),
+                ("one a second for ten hours", [(36_000, 84, 36_000)], False), ("the same, largest packets", [(36_000, 1500, 36_000)], False),
+                ("a check with large packets", [(500, 1500, 500)], False)):
+            with self.subTest(title):
+                r = rules()
+                t = learned(r) + 3600
+                found = [x for i, record in enumerate(records) for x in r.observe(ping(t + i * 30, *record))]
+                self.assertEqual("upload" in names(found), told)
+
     def test_many_local_devices_in_a_few_minutes(self) -> None:
         r = rules()
         found = [r.observe(flow(1000 + i * 8, dst=f"10.9.0.{i + 20}", port=445)) for i in range(40)]

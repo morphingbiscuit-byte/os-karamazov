@@ -14,6 +14,9 @@ No setting has to be changed for the upgrade.
 - **Two more signs of a quiet back door**: a device that is no name server is asked something over UDP port 53, with or without an
   answer, and at once contacts a new outside address; and a connection to an address right after the first ping to it. In simulation, on one network used for development, 132 instead of 121 of 152 attack cases and 21 instead of 29 of 64
   harmless cases were reported. These findings only report, they never block.
+- **Malware that calls a service already in use at irregular times** is recognised if its calls are about the same size and go on day and
+  night. A harmless new program that does this on a single device can give a notice; it never leads to blocking by itself.
+- **A flood inside one connection and data sent in pings** are noticed. Both only report.
 - **Threat feeds are downloaded and unpacked without root.** Each download runs in a process of its own, as `_karamazov_feed` on
   OPNsense and as `karamazov` on OpenWrt. Archives, JSON, CSV and YARA rules are read there as well. Root checks what comes back
   and installs it.
@@ -70,6 +73,9 @@ Known limits: those of 2.0.0 below. In addition, one device that keeps contactin
 gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
 While three other devices already cause many notices, an attack of a few hours that only the device model sees may appear in the list
 without a notice (146 instead of 149 of 184 simulated attacks were told).
+The rule about a connection back after an unanswered packet needs the records of connections in the order in which they began.
+Suricata writes them when they time out, so with real records the rule usually stays silent. The simulated figures above, which come
+from records in perfect order, are therefore too good for this kind of attack.
 
 ## New in 2.0.0
 

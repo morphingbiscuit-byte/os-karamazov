@@ -58,6 +58,8 @@ DEAD_CALLS, DEAD_ADDRESSES = 12, 4
 SLOW_MAIL = 6
 SLOW_PORTS = 8            # in a day; flow_rules.py looks for as many within two hours
 HABIT_CALLS, HABIT_SPAN = 16, HOUR
+PAUSE, NONSTOP_CALLS = 5 * HOUR, 12  # people sleep longer than this, and their programs with them
+NONSTOP_TELL = DAY + 3 * HOUR  # a program just installed on several devices is on the list of each by then
 SENT_MIN, SENT_TIMES = 500_000_000, 5  # videos and photos of a day are often 100 MB
 
 
@@ -85,7 +87,8 @@ class _Watched:
         self.today: dict[str, set[str]] = {kind: set() for kind in ADDRESSES}
         self.logins = self.sent = 0          # today: short logins to local devices, bytes sent to services in use
         self.dead: SmallCapped = SmallCapped(16)       # port -> last calls to addresses that never answered
-        self.habits: SmallCapped = SmallCapped(128)    # (service in use, size class) -> last calls
+        self.habits: SmallCapped = SmallCapped(128)    # (service in use, size class) -> its beginning (inf once
+        # it has paused), last calls
         self.sent_checked = 0                # what it was when last compared with the other devices
         self.mail: set[str] = set()          # today: new mail servers contacted directly
         self.ports: SmallCapped = SmallCapped(32)      # today: local address -> ports that did not answer
@@ -395,30 +398,45 @@ class StealthRules:
                     f"on its busiest recent day it was {usual / 1e6:.0f} MB", {"bytes_out": watched.sent, "usual": usual}, about="")
         size = math.log(max(1, up)) * 4
         for key in ((where, 0, int(size)), (where, 1, int(size + 0.5))):
-            calls = watched.habits.get(key) or array("d")
+            calls = watched.habits.get(key)
+            if calls is None:
+                watched.habits.put(key, array("d", (begun, begun)))
+                continue
             watched.habits.put(key, calls)
-            if calls and begun - calls[-1] < VISIT_GAP / 2:
+            since = begun - calls[-1]
+            if since < VISIT_GAP / 2:
                 continue
+            if since > PAUSE:
+                calls[0] = math.inf
             calls.append(begun)
-            if len(calls) > HABIT_CALLS:
-                del calls[0]
-            if len(calls) < HABIT_CALLS or calls[-1] - calls[0] < HABIT_SPAN:
+            n = len(calls) - 1
+            if n < NONSTOP_CALLS:
                 continue
-            gaps = _gaps(calls)
-            every, timing = _spread(gaps)
-            if every < VISIT_GAP or timing > 0.45:
+            if n > HABIT_CALLS:
+                del calls[1]
+                n = HABIT_CALLS
+            nonstop, span = begun - calls[0] >= DAY, begun - calls[1]
+            gaps, every, timing = [], 0.0, math.inf
+            if n == HABIT_CALLS and span >= HABIT_SPAN:
+                gaps = [b - a for a, b in zip(calls[1:], calls[2:])]  # calls are in order
+                every, timing = _spread(gaps)
+            regular = every >= VISIT_GAP and timing <= 0.45
+            if not regular and not nonstop:
                 continue
             regulars = self.regulars.get(where) or {}
             self.regulars.put(where, regulars)
             if device not in regulars and len(regulars) < MANY_USE:
-                began = t - (calls[-1] - calls[0])
+                began = t - (begun - calls[0] if nonstop else span)
                 regulars[device] = 0.0 if began < self.regulars_from + LEARN_SEC else t
             # Programs that several devices run call their service like this; so did this one, if it began long ago.
             if len(regulars) > 1 or t - regulars.get(device, 0.0) > WATCH or not regulars[device]:
                 continue
-            if timing < 0.3 and max(gaps) < 3 * every and min(gaps) > 0.15 * every:
+            if regular and timing < 0.3 and max(gaps) < 3 * every and min(gaps) > 0.15 * every:
                 say("c2_beacon", "T1102", 60, "service_calls", f"This device has begun to call a service in use here about every {every / 60:.0f} "
-                    "minutes in the same way each time", {"callbacks": len(calls), "interval_sec": round(every), "spread": round(timing, 3)})
+                    "minutes in the same way each time", {"callbacks": n, "interval_sec": round(every), "spread": round(timing, 3)})
+            elif begun - calls[0] >= NONSTOP_TELL:
+                say("c2_beacon", "T1102", 60, "service_calls", "This device has begun to call a service in use here by day and by night, in the "
+                    "same way each time and never pausing for long", {"callbacks": n, "hours": round((begun - calls[0]) / HOUR)})
 
     def _shared(self, where: str, device: str) -> bool:
         users = self.users.get(where) or []

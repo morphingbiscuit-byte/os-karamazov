@@ -117,7 +117,8 @@ def main():
     seeds = list(range(int(a), int(b) + 1)) if b else [int(s) for s in args.networks.split(",")]
     attacks, alike = (sim.ATTACKS, sim.LOOKALIKES) if args.held_out else (sim.TUNED, sim.TUNED_LOOKALIKES)
     if args.only:
-        attacks, alike = ([f for f in args.only.split(",") if f in table] for table in (sim.ATTACKS, sim.LOOKALIKES))
+        attacks, alike = ([f for f in args.only.split(",") if f in table] for table in (
+            sim.ATTACKS | getattr(sim, "LATER_ATTACKS", {}), sim.LOOKALIKES | getattr(sim, "LATER_LOOKALIKES", {})))
     rows, ordinary, began = [], [], time.time()
     for seed in seeds:
         SIM = FlowSim(seed=seed)

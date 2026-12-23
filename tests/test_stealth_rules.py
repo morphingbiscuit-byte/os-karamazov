@@ -318,6 +318,27 @@ class TestStealthRules(unittest.TestCase):
         # The usual address of these tests is called evenly by all devices since the first day.
         self.assertNotIn("service_calls", calls(morning(), dst=USUAL))
 
+        def calls_of(p, src=PC, hours=30, asleep=None, up=lambda: 700):
+            rng, t, out = random.Random(12), p.t, []
+            while (t := t + rng.choice((200, 1200, 6000)) * rng.uniform(.5, 1.5)) < p.t + hours * HOUR:
+                if asleep is None or not asleep <= (t - p.t) / HOUR < asleep + 7:
+                    out.append(flow(t, cloud, src, up=up() + rng.randrange(20)))
+            return out
+
+        def irregular(p, src=PC, hours=30, **kw):
+            return during(p, hours, *calls_of(p, src, hours, **kw))
+        self.assertIn("service_calls", irregular(used()))
+        self.assertNotIn("service_calls", irregular(used(), hours=20))
+        self.assertNotIn("service_calls", irregular(used(), hours=40, asleep=12))  # a program that rests when its owner does
+        rng = random.Random(13)
+        self.assertNotIn("service_calls", irregular(used(), up=lambda: rng.lognormvariate(8, 2)))
+        p = used()
+        irregular(p, CAM)
+        self.assertNotIn("service_calls", irregular(p))
+        p = used()  # a new program, started on two devices within two hours
+        later = [flow(f["ts"] + 2 * HOUR, cloud, CAM, up=700) for f in calls_of(p)]
+        self.assertNotIn("service_calls", during(p, 32, *calls_of(p), *later))
+
     def test_much_more_sent_to_services_in_use(self) -> None:
         def send(p, total, src=PC):
             got = during(p, 4, *(flow(p.t + i * 600, USUAL, src, up=total // 10, down=9000) for i in range(10)))
