@@ -132,7 +132,9 @@ class Incidents:
         is_protected: Callable[[str], bool] = lambda _ip: False,
         known_destination: Callable[[str], bool] = lambda _ip: False,
         is_own: Callable[[str], bool] = _inside,
+        block_behaviour: bool = False,
     ) -> None:
+        self.block_behaviour = block_behaviour is True  # the administrator allows blocks on behaviour alone, see _proven
         self.is_protected, self.known_destination, self.is_own = is_protected, known_destination, is_own
         self.open: Capped = Capped(1024)
         self.seen: Capped = Capped(8192)
@@ -337,7 +339,7 @@ class Incidents:
         """Why this behaviour is enough for a block by itself, "" when it is not."""
         ev = f.evidence
         behaviour = ev.get("behaviour")
-        if ev.get("by_kernel") is not True:
+        if not self.block_behaviour or ev.get("by_kernel") is not True:
             return ""
         if behaviour in OUTSIDE_LOGINS and target == f.src_ip and ev.get("by_this_address", ev.get("connections", TRIES)) >= TRIES:
             return "guesses passwords here"

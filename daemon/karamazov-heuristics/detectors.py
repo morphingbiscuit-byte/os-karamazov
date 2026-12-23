@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from flow_rules import FlowRules, plain_ping
-from login_rules import OUTSIDE_LOGINS
+from login_rules import OUTSIDE_LOGINS, OpenTunnels
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
@@ -644,6 +644,7 @@ class HeuristicDetectors:
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._automated_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._open_tunnels = OpenTunnels()
         self._automated_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
 
     def _extract_fields(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -671,7 +672,7 @@ class HeuristicDetectors:
         f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
         # Only the kernel's own table shows that a connection really passed here. Suricata reports what it
         # reads on the line, which is good enough for a notice and not for a block without any other evidence.
-        f["kernel"] = get("source") == "conntrack"
+        f["kernel"] = get("source") == "conntrack" and not self._open_tunnels()
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
         f["timed"] = bool(flow_obj.get("start"))  # otherwise begun is a guess
