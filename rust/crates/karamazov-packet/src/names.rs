@@ -234,7 +234,8 @@ pub(crate) fn hello_name(p: &[u8], total: usize) -> Scan {
 
 fn scan_tls(p: &[u8]) -> Scan {
     let mut hello = [0u8; NAME_BYTES];
-    let (mut at, mut have, mut broken) = (0, 0, false);
+    let (mut at, mut have, mut broken, mut open) = (0, 0, false, false);
+    let mut passed = false; // over a record of another kind, just now
     while at < p.len() && have < NAME_BYTES {
         if have >= 4
             && have >= 4 + (usize::from(hello[1]) << 16 | usize::from(hello[2]) << 8 | usize::from(hello[3]))
@@ -242,6 +243,18 @@ fn scan_tls(p: &[u8]) -> Scan {
             break;
         }
         let rest = p.get(at..).unwrap_or(&[]);
+        match between(rest) {
+            Some(0) => {}
+            Some(size) => {
+                at += size;
+                passed = true;
+                continue;
+            }
+            None => {
+                open = true;
+                break;
+            }
+        }
         if !matches!(rest, [0x16] | [0x16, 3, ..]) {
             broken = true;
             break;
@@ -258,14 +271,16 @@ fn scan_tls(p: &[u8]) -> Scan {
             to.copy_from_slice(from);
         }
         have += part;
+        passed = false;
         if part < size {
+            open = true;
             break;
         }
         at += 5 + part;
     }
     let early = if broken { Scan::No } else { Scan::More };
     if have == 0 {
-        return early;
+        return if passed && at == p.len() { Scan::No } else { early };
     }
     if hello[0] != 1 || (have > 1 && hello[1] > 3) || (have > 4 && hello[4] < 3) {
         return Scan::No;
@@ -277,7 +292,35 @@ fn scan_tls(p: &[u8]) -> Scan {
     match hello_name(hello.get(..have.min(total)).unwrap_or(&[]), total) {
         Scan::More if broken => Scan::Bad,
         Scan::More => Scan::Sure,
+        // A client that knows what the server will ask for can send its second ClientHello with the first one.
+        _ if have >= total && (open || have > total || follows(p.get(at..).unwrap_or(&[]))) => Scan::Bad,
         found => found,
+    }
+}
+
+/// The size of a record that a server passes over in front of a second ClientHello and between its parts: a change of
+/// ciphers or a warning. 0: another record. `None`: it is not complete.
+fn between(p: &[u8]) -> Option<usize> {
+    let whole: &[u8] = match p {
+        [0x14, ..] => &[0x14, 3, 0, 0, 1, 1],
+        [0x15, ..] => &[0x15, 3, 0, 0, 2, 1, 0],
+        _ => return Some(0),
+    };
+    let same = |(i, (a, b)): (usize, (&u8, &u8))| a == b || i == 2 || i == 6;
+    if !p.iter().zip(whole).enumerate().all(same) {
+        return Some(0);
+    }
+    (p.len() >= whole.len()).then_some(whole.len())
+}
+
+/// Whether another handshake message comes next.
+fn follows(mut p: &[u8]) -> bool {
+    loop {
+        match between(p) {
+            Some(0) => return p.first() == Some(&0x16),
+            Some(size) => p = p.get(size..).unwrap_or(&[]),
+            None => return true,
+        }
     }
 }
 
@@ -412,7 +455,7 @@ fn scan_http(p: &[u8]) -> Scan {
 }
 
 fn scan(p: &[u8]) -> Scan {
-    if p.first() == Some(&0x16) {
+    if matches!(p.first(), Some(0x14..=0x16)) {
         scan_tls(p)
     } else {
         scan_http(p)
@@ -538,6 +581,7 @@ impl NameReader {
             s.gap = 0;
             f.slot = i as u8 | if f.slot >= ONE_READ { MORE_READ } else { 0 };
             f.ticket = s.ticket;
+            f.len = u16::MAX; // while it is read: where it must end
             s.note_gap(at, p);
             s.put(at, p);
         }
@@ -774,10 +818,12 @@ impl NameReader {
                 f.give_up(seq, p.len())
             }
             Scan::More | Scan::Sure => {
+                let old = usize::from(f.len).saturating_sub(at);
                 f.go_to(found.reading(), seq, p.len());
                 self.open(f, 0, p);
                 if let Some(s) = self.owned(f).filter(|_| !first && !forward) {
                     s.gap = s.gap.max(1); // more of it may have passed already, so its end is no harmless one
+                    f.len = old as u16; // the server has these bytes: this may repeat them, but not hide what follows
                 }
                 Reading::Going
             }
@@ -832,7 +878,7 @@ fn next_part(f: &mut NameFlow, s: &mut NameSlot, seq: u32, at: usize, p: &[u8]) 
         f.state = found.reading();
         return Reading::Going;
     }
-    if s.gap != 0 && s.more_after() {
+    if (s.gap != 0 && s.more_after()) || s.len > f.len {
         s.used = 0;
         return f.give_up(seq, p.len());
     }
@@ -853,7 +899,7 @@ fn next_part(f: &mut NameFlow, s: &mut NameSlot, seq: u32, at: usize, p: &[u8]) 
 mod tests {
     use super::*;
     extern crate std;
-    use std::{boxed::Box, vec::Vec};
+    use std::{boxed::Box, vec, vec::Vec};
 
     const NAME: &[u8] = b"blocked.example";
 
@@ -1183,6 +1229,83 @@ mod tests {
     }
 
     /// The client did not take the reset that ended its connection, and goes on for a while.
+    #[test]
+    fn a_second_client_hello_is_read() {
+        // After a HelloRetryRequest OpenSSL takes the name of the second one, with these records before it.
+        const CIPHERS: &[u8] = &[0x14, 3, 3, 0, 1, 1];
+        const WARNING: &[u8] = &[0x15, 3, 3, 0, 2, 1, 90];
+        let (first, second) = (record(&hello(b"first.example")), record(&hello(NAME)));
+        let pieces = hello(NAME);
+        let pieces = [&record(&pieces[..3])[..], CIPHERS, WARNING, &record(&pieces[3..])].concat();
+        for between in [
+            &[][..],
+            CIPHERS,
+            WARNING,
+            &[CIPHERS, CIPHERS, WARNING, CIPHERS].concat(),
+        ] {
+            for second in [&second, &pieces] {
+                let all = [&first[..], between, second].concat();
+                let line = Line::parts(&all, &[(0, first.len()), (first.len(), all.len())]);
+                assert_eq!(line.result(), (vec![&b"first.example"[..], NAME], 0));
+                let line = Line::parts(&all, &[(0, all.len())]);
+                assert_eq!(line.result(), (vec![], 1)); // both at once
+                for cut in first.len() + 1..all.len() {
+                    let line = Line::parts(&all, &[(0, first.len()), (first.len(), cut), (cut, all.len())]);
+                    assert_eq!(line.result(), (vec![&b"first.example"[..], NAME], 0), "{cut}");
+                    let line = Line::parts(&all, &[(0, cut), (cut, all.len())]);
+                    assert!(
+                        line.unreadable == 1 || line.names.contains(&NAME.to_vec()),
+                        "{cut}"
+                    );
+                }
+            }
+        }
+        // What clients send in the same places otherwise says nothing.
+        for after in [
+            CIPHERS,
+            &[CIPHERS, &[0x17, 3, 3, 0, 1, 7]].concat(),
+            &[0x17, 3, 3],
+            WARNING,
+        ] {
+            let line = Line::parts(&[&first, after].concat(), &[(0, first.len() + after.len())]);
+            assert_eq!(line.result(), (vec![&b"first.example"[..]], 0));
+            let line = Line::parts(
+                &[&first, after].concat(),
+                &[(0, first.len()), (first.len(), first.len() + after.len())],
+            );
+            assert_eq!(line.result(), (vec![&b"first.example"[..]], 0));
+            assert_eq!(line.flow.state, PLAIN);
+        }
+    }
+
+    #[test]
+    fn a_beginning_from_behind_does_not_hide_what_follows() {
+        let (first, second) = (record(&hello(b"first.example")), record(&hello(NAME)));
+        let all = [&first[..], &second].concat();
+        let n = first.len();
+        for made_up in 1..n {
+            for cut in 1..second.len() {
+                // The server has these bytes, so it ignores them. For us they would take the real beginning in.
+                let mut line = Line::parts(&all, &[(0, n)]);
+                line.at(n - made_up, &second[..made_up]);
+                line.at(n, &second[..cut]);
+                line.at(n + cut, &second[cut..]);
+                let seen =
+                    line.unreadable > 0 || line.names.contains(&NAME.to_vec()) || line.flow.state >= READING;
+                assert!(seen, "{made_up} {cut}");
+            }
+        }
+        // The same message again in smaller parts is no lie.
+        let line = Line::parts(
+            &all,
+            &[(0, n), (0, 30), (30, n), (n, n + 30), (n + 30, all.len())],
+        );
+        assert_eq!(
+            line.result(),
+            (vec![&b"first.example"[..], b"first.example", NAME], 0)
+        );
+    }
+
     #[test]
     fn what_comes_after_the_end_does_not_spoil_the_next_connection() {
         for real in [record(&hello(NAME)), request(NAME)] {

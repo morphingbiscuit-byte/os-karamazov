@@ -476,16 +476,52 @@ static int hello_name(const uint8_t *p, uint32_t have, uint32_t total, char name
     return SCAN_NAMELESS;
 }
 
+#define NOT_WHOLE UINT32_MAX
+
+/* The size of a record that a server passes over in front of a second ClientHello and between its parts: a change of
+ * ciphers or a warning. 0: another record. NOT_WHOLE: it is not complete. */
+static uint32_t between(const uint8_t *p, uint32_t n) {
+    static const uint8_t whole[2][7] = { { 0x14u, 3u, 0u, 0u, 1u, 1u }, { 0x15u, 3u, 0u, 0u, 2u, 1u, 0u } };
+    uint32_t i, kind, size;
+
+    if (n == 0u || (p[0] != 0x14u && p[0] != 0x15u)) { return 0u; }
+    kind = p[0] - 0x14u;
+    size = 6u + kind;
+    for (i = 1u; i < n && i < size; i++) {
+        if (p[i] != whole[kind][i] && i != 2u && i != 6u) { return 0u; }
+    }
+    return n < size ? NOT_WHOLE : size;
+}
+
+/* Whether another handshake message comes next. */
+static int follows(const uint8_t *p, uint32_t n) {
+    uint32_t size;
+
+    while ((size = between(p, n)) != 0u) {
+        if (size == NOT_WHOLE) { return 1; }
+        p += size;
+        n -= size;
+    }
+    return n != 0u && p[0] == 0x16u;
+}
+
 static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
     uint8_t hello[NAME_BYTES];
     uint32_t at = 0u, have = 0u, total = 0u;
-    int broken = 0, sure, found;
+    int broken = 0, open = 0, passed = 0, sure, found; /* passed: over a record of another kind, just now */
 
     while (at < n && have < NAME_BYTES) {
         uint32_t size, part;
         if (have >= 4u) {
             total = 4u + (((uint32_t)hello[1] << 16) | ((uint32_t)hello[2] << 8) | hello[3]);
             if (have >= total) { break; }
+        }
+        size = between(p + at, n - at);
+        if (size == NOT_WHOLE) { open = 1; break; }
+        if (size != 0u) {
+            at += size;
+            passed = 1;
+            continue;
         }
         if (p[at] != 0x16u || (n - at > 1u && p[at + 1u] != 3u)) { broken = 1; break; }
         if (n - at < 5u) { break; }
@@ -496,16 +532,19 @@ static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
         if (part > NAME_BYTES - have) { part = NAME_BYTES - have; }
         memcpy(hello + have, p + at, part);
         have += part;
-        if (part < size) { break; }
+        passed = 0;
+        if (part < size) { open = 1; break; }
         at += part;
     }
-    if (have == 0u) { return broken ? SCAN_NO : SCAN_MORE; }
+    if (have == 0u) { return broken || (passed && at == n) ? SCAN_NO : SCAN_MORE; }
     if (hello[0] != 1u || (have > 1u && hello[1] > 3u) || (have > 4u && hello[4] < 3u)) { return SCAN_NO; }
     sure = have > 5u;
     if (!sure) { return broken ? SCAN_NO : SCAN_MORE; }
     total = 4u + (((uint32_t)hello[1] << 16) | ((uint32_t)hello[2] << 8) | hello[3]);
     found = hello_name(hello, have < total ? have : total, total, name);
     if (found == SCAN_MORE) { return broken ? SCAN_BAD : SCAN_SURE; }
+    /* A client that knows what the server will ask for can send its second ClientHello with the first one. */
+    if (have >= total && (open || have > total || follows(p + at, n - at))) { return SCAN_BAD; }
     return found;
 }
 
@@ -603,7 +642,7 @@ static int scan_http(const uint8_t *p, uint32_t n, char name[256]) {
 }
 
 static int scan(const uint8_t *p, uint32_t n, char name[256]) {
-    return p[0] == 0x16u ? scan_tls(p, n, name) : scan_http(p, n, name);
+    return p[0] - 0x14u <= 2u ? scan_tls(p, n, name) : scan_http(p, n, name);
 }
 
 static name_slot_t *slot_of(name_reader_t *r, const name_flow_t *f) {
@@ -651,6 +690,7 @@ static int open_slot(name_reader_t *r, name_flow_t *f, uint32_t at, const uint8_
     s->gap = 0u;
     f->slot = (uint8_t)(best | (f->slot >= ONE_READ ? MORE_READ : 0u));
     f->ticket = s->ticket;
+    f->len = UINT16_MAX; /* while it is read: where it must end */
     note_gap(s, at, p, n);
     (void)put(s, at, p, n);
     return NAME_READING;
@@ -693,7 +733,7 @@ static int next_part(name_flow_t *f, name_slot_t *s, uint32_t seq, const uint8_t
         f->state = found == SCAN_SURE ? FLOW_SURE : FLOW_READING;
         return NAME_READING;
     }
-    if (s->gap != 0u && more_after(s)) { return give_up(f, s, seq, n); }
+    if ((s->gap != 0u && more_after(s)) || s->len > f->len) { return give_up(f, s, seq, n); }
     s->done = 1u; /* kept, to see whether a byte comes again with another value */
     if (f->slot < ONE_READ) { f->slot |= ONE_READ; }
     f->mark = (uint16_t)((f->start + s->len) >> 8);
@@ -850,10 +890,14 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         return give_up(f, NULL, seq, n);
     }
     if (found == SCAN_MORE || found == SCAN_SURE) {
+        uint32_t old = (uint32_t)f->len - (uint32_t)off; /* only used if it is not negative */
         go_to(f, found == SCAN_SURE ? FLOW_SURE : FLOW_READING, seq, n);
         found = open_slot(reader, f, 0u, p, n);
         s = slot_of(reader, f);
-        if (!first && !forward && s != NULL && s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+        if (!first && !forward && s != NULL) {
+            if (s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+            f->len = (uint16_t)old; /* the server has these bytes: this may repeat them, but not hide what follows */
+        }
         return found;
     }
     go_to(f, found == SCAN_NO ? FLOW_PLAIN : FLOW_NAMED, seq, n);

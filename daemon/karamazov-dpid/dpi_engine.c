@@ -279,6 +279,15 @@ struct dpi_engine {
 #endif
 };
 
+#ifdef KARAMAZOV_QUIC
+/* A first fragment that ends with the UDP header, on the port of HTTP/3: no client sends such small ones, and what the rest
+ * holds is not seen. */
+static int hides_quic(const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t *size = frame + pkt->l4_offset + 4u;
+    return pkt->l4_proto == 17u && pkt->payload_len == 0u && pkt->dst_port == 443u && (size[0] != 0u || size[1] > 8u);
+}
+#endif
+
 /* The server name of a TLS or HTTP connection over TCP, also from several segments, or of a QUIC connection. */
 static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame, dpi_result_t *out) {
     char name[256];
@@ -292,6 +301,7 @@ static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_
     if (pkt->l4_proto == 17u) {
         found = read_quic(&eng->quic, &flow->name, frame + pkt->payload_offset, pkt->payload_len, name);
         out->quic_begins = found != NAME_NOTHING;
+        if (hides_quic(pkt, frame)) { found = NAME_UNREADABLE; }
     }
 #endif
     if (found == NAME_FOUND) {
@@ -306,7 +316,7 @@ static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_
 static int begins_with_tls(const dpi_engine_t *eng, const flow_entry_t *flow, const uint8_t *payload) {
     const name_slot_t *s = &eng->names.slot[flow->name.slot % NAME_SLOTS];
     int several = flow->name.ticket != 0u && s->used != 0u && s->ticket == flow->name.ticket && s->start == flow->name.start;
-    return (several ? s->data[0] : payload[0]) == 0x16u;
+    return (several ? s->data[0] : payload[0]) - 0x14u <= 2u;
 }
 
 int dpi_engine_quic_close(const dpi_engine_t *eng, const flow_entry_t *flow, int to_server, uint8_t out[QUIC_CLOSE_BYTES]) {
@@ -343,7 +353,7 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
 
 #ifdef KARAMAZOV_QUIC
     if (pkt->l4_proto == 17u) { /* a new connection on the same ports, or one that is not read to its end */
-        return flow->name.len != 0u || quic_may_begin(p, pkt->payload_len);
+        return flow->name.len != 0u || quic_may_begin(p, pkt->payload_len) || hides_quic(pkt, frame);
     }
 #endif
     if (pkt->l4_proto != 6u) { return 0; }
@@ -359,7 +369,7 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
      * with three such bytes by chance. */
     while (letters < 3u && letters < pkt->payload_len &&
            ((p[letters] | 0x20u) - 'a' < 26u || p[letters] == '\r' || p[letters] == '\n')) { letters++; }
-    return flow->name.state >= NAME_STATE_READING || NAME_STATE_BEGINS(flow->name.state) || p[0] == 0x16u || behind < (1u << 20) ||
+    return flow->name.state >= NAME_STATE_READING || NAME_STATE_BEGINS(flow->name.state) || p[0] - 0x14u <= 2u || behind < (1u << 20) ||
            letters == 3u || letters == pkt->payload_len;
 }
 

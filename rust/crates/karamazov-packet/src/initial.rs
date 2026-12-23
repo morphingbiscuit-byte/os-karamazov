@@ -358,9 +358,9 @@ impl Keys {
         Some([a, b, c, d, e])
     }
 
-    fn tag(aes: &Aes, head: [&[u8]; 2], secret: &[u8], counter: [u8; 16]) -> [u8; 16] {
+    fn tag(aes: &Aes, head: [&[u8]; 3], secret: &[u8], counter: [u8; 16]) -> [u8; 16] {
         let mut sum = Ghash::new(aes.encrypt([0; 16]));
-        // The two parts of the header are one text.
+        // The parts of the header are one text.
         let mut block = [0u8; 16];
         let mut used = 0;
         for byte in head.iter().copied().flatten() {
@@ -392,7 +392,8 @@ impl Keys {
     /// `packet`: an Initial packet from its first byte to its last, `at`: where the packet number begins. The contents,
     /// which end up in `out`, or `None` if the packet was not made with these keys: a server ignores it too. A packet
     /// with more than `out` holds gives an empty text. `next`: one more than the highest packet number so far, which
-    /// the few bytes of the number in the packet are completed with (RFC 9000, appendix A.3), and is changed.
+    /// the few bytes of the number in the packet are completed with (RFC 9000, appendix A.3), and is changed. The server
+    /// may not have had the packets before this one, so the number is also tried as it is.
     pub(crate) fn open<'a>(
         &self,
         packet: &[u8],
@@ -409,19 +410,17 @@ impl Keys {
             *keep = byte ^ key;
             number = number << 8 | u32::from(*keep);
         }
-        let number = whole_number(*next, number, size)?;
         let body = packet.get(at + size..)?;
         let (secret, tag) = body.split_at(body.len().checked_sub(16)?);
         let aes = Aes::new(&self.key);
-        let counter = self.counter(number);
         // The header as it was before its protection: first byte, the rest, packet number.
-        let mut head = [0u8; 1200];
-        let plain = head.get_mut(..at)?;
-        plain.copy_from_slice(packet.get(..at)?);
-        *plain.first_mut()? = first;
-        if Self::tag(&aes, [plain, tail.get(..size)?], secret, counter) != *tag {
-            return None;
-        }
+        let head = [&[first][..], packet.get(1..at)?, tail.get(..size)?];
+        let whole = whole_number(*next, number, size);
+        let mut numbers = [whole, (whole != Some(number)).then_some(number)]
+            .into_iter()
+            .flatten();
+        let number = numbers.find(|n| Self::tag(&aes, head, secret, self.counter(*n)) == *tag)?;
+        let counter = self.counter(number);
         *next = (*next).max(number.saturating_add(1));
         let out = out.get_mut(..secret.len()).unwrap_or(&mut []);
         Self::cipher(&aes, counter, secret, out);
@@ -441,7 +440,7 @@ impl Keys {
         Self::cipher(&aes, counter, text, packet.get_mut(at + 4..end)?);
         let tag = Self::tag(
             &aes,
-            [packet.get(..at + 4)?, &[]],
+            [packet.get(..at + 4)?, &[], &[]],
             packet.get(at + 4..end)?,
             counter,
         );
@@ -495,7 +494,7 @@ mod tests {
         let head: [u8; 20] = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
         let counter = hex("cafebabefacedbaddecaf88800000001");
         assert_eq!(
-            Keys::tag(&aes, [&head[..7], &head[7..]], &secret, counter),
+            Keys::tag(&aes, [&head[..7], &head[7..], &[]], &secret, counter),
             hex("5bc94fbc3221a5db94fae95ae7121a47")
         );
     }
