@@ -49,6 +49,9 @@ Known limits: those of 2.0.0 below. In addition, one device that keeps contactin
 gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
 While three other devices already cause many notices, an attack of a few hours that only the device model sees may appear in the list
 without a notice (146 instead of 149 of 184 simulated attacks were told).
+The rule about a connection back after an unanswered packet needs the records of connections in the order in which they began.
+Suricata writes them when they time out, so with real records the rule usually stays silent. The simulated figures above, which come
+from records in perfect order, are therefore too good for this kind of attack.
 
 ## New in 2.0.0
 
