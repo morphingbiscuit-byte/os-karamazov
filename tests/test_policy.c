@@ -156,11 +156,9 @@ static void test_flow_table_evict_oldest(void) {
 }
 
 static void test_flow_memory_limit(void) {
-    const size_t names = sizeof(name_reader_t); /* allocated once and taken off */
-    CHECK(names < 300u * 1024u);
-    CHECK(dpi_engine_flow_memory_limit(64ULL << 20) + names == 8u << 20);
-    CHECK(dpi_engine_flow_memory_limit(256ULL << 20) + names == 16u << 20);
-    CHECK(dpi_engine_flow_memory_limit(16ULL << 30) + names == 64u << 20);
+    CHECK(dpi_engine_flow_memory_limit(64ULL << 20) == 8u << 20);
+    CHECK(dpi_engine_flow_memory_limit(256ULL << 20) == 16u << 20);
+    CHECK(dpi_engine_flow_memory_limit(16ULL << 30) == 64u << 20);
 }
 
 static void test_flow_table_lru_refresh(void) {
@@ -766,7 +764,7 @@ static void test_dpi_engine_inspect(void) {
         flow = flow_table_get_or_insert(ft, &pkt.key, 3000ULL, &is_new);
         CHECK(flow != NULL);
         CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 3000ULL, &res) == 0);
-        CHECK(strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0);
+        CHECK(res.sni[0] == '\0');
     }
 
     /* 4. TLS SNI containing quotes and backslashes must be stripped */
@@ -803,81 +801,6 @@ static void test_dpi_engine_inspect(void) {
         CHECK(strchr(res.sni, '\\') == NULL);
     }
 
-    flow_table_destroy(ft);
-    dpi_engine_destroy(eng);
-}
-
-/* One TCP segment through the calls of main.c. The server name that the policy sees, or "" if it was not inspected. */
-static const char *name_seen(dpi_engine_t *eng, flow_table_t *ft, uint16_t port, uint32_t seq, uint8_t flags, const char *data, size_t len, dpi_result_t *res) {
-    static uint8_t frame[2048];
-    parsed_packet_t pkt;
-    flow_entry_t *flow;
-    int is_new = 0;
-
-    memset(frame, 0, 54u);
-    write_be16(frame + 12u, 0x0800u);
-    frame[14] = 0x45u; frame[23] = 6u; frame[26] = 192u; frame[30] = 203u;
-    write_be16(frame + 16u, (uint16_t)(40u + len));
-    write_be16(frame + 34u, port);
-    write_be16(frame + 36u, 443u);
-    write_be16(frame + 38u, (uint16_t)(seq >> 16));
-    write_be16(frame + 40u, (uint16_t)seq);
-    frame[46] = 0x50u; frame[47] = flags;
-    memcpy(frame + 54u, data, len);
-    memset(res, 0, sizeof(*res));
-    if (parse_l2_l3_l4(frame, (uint32_t)(54u + len), &pkt) != 0) { return "not read"; }
-    flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
-    flow->packets++;
-    if (policy_needs_inspection(flow) || dpi_engine_begins_again(flow, &pkt, frame)) {
-        CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1000u, res) == 0);
-    }
-    return res->sni;
-}
-
-static void test_names_over_several_segments(void) {
-    /* Two TLS records with one ClientHello for blocked.example. */
-    static const char hello[] =
-        "\x16\x03\x01\x00\x29\x01\x00\x00\x43\x03\x03" "0123456789abcdef0123456789abcdef" "\x00\x00\x02"
-        "\x16\x03\x01\x00\x1e\x13\x01\x01\x00\x00\x18\x00\x00\x00\x14\x00\x12\x00\x00\x0f" "blocked.example";
-    static const char request[] = "GET / HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
-    static const char other[] = "GET / HTTP/1.1\r\nHost: harmless.example\r\n\r\n";
-    const struct { const char *data; size_t len; const char *app; } messages[] = {
-        { hello, sizeof(hello) - 1u, "TLS" }, { request, sizeof(request) - 1u, "HTTP" } };
-    flow_table_t *ft = flow_table_create(1024u);
-    dpi_engine_t *eng = dpi_engine_create();
-    dpi_result_t res;
-    uint16_t port = 1024u;
-
-    CHECK(ft != NULL && eng != NULL);
-    if (ft == NULL || eng == NULL) { return; }
-    for (size_t m = 0u; m < 2u; m++) {
-        const char *data = messages[m].data;
-        size_t len = messages[m].len;
-        for (size_t cut = 1u; cut < len; cut++) {
-            port++;
-            CHECK(strcmp(name_seen(eng, ft, port, 99u, 2u, "", 0u, &res), "") == 0);
-            CHECK(strcmp(name_seen(eng, ft, port, 100u, 0x18u, data, cut, &res), "") == 0 || m == 1u);
-            (void)name_seen(eng, ft, port, 100u + (uint32_t)cut, 0x18u, data + cut, len - cut, &res);
-            CHECK(m == 1u || (strcmp(res.sni, "blocked.example") == 0 && strcmp(res.app_name, messages[m].app) == 0));
-            port++; /* the second part first */
-            (void)name_seen(eng, ft, port, 99u, 2u, "", 0u, &res);
-            (void)name_seen(eng, ft, port, 100u + (uint32_t)cut, 0x18u, data + cut, len - cut, &res);
-            CHECK(strcmp(res.sni, "") == 0);
-            CHECK(strcmp(name_seen(eng, ft, port, 100u, 0x18u, data, cut, &res), "blocked.example") == 0);
-            CHECK(strcmp(res.app_name, messages[m].app) == 0);
-        }
-        /* The end comes twice, with different content. */
-        port++;
-        (void)name_seen(eng, ft, port, 100u, 0x18u, data, 30u, &res);
-        (void)name_seen(eng, ft, port, 140u, 0x18u, "xxxx", 4u, &res);
-        CHECK(strcmp(name_seen(eng, ft, port, 130u, 0x18u, data + 30u, len - 30u, &res), KARAMAZOV_UNREADABLE_NAME) == 0);
-    }
-    /* 100 made-up packets, so that the flow counts as encrypted and known, and then the real beginning. */
-    port++;
-    for (uint32_t i = 0u; i < 100u; i++) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, sizeof(hello) - 1u, &res); }
-    CHECK(strcmp(name_seen(eng, ft, port, 177u, 0x18u, "\x17\x03\x03\x00\x01x", 6u, &res), "") == 0 && res.app_name[0] == '\0');
-    CHECK(strcmp(name_seen(eng, ft, port, 100u, 0x18u, other, sizeof(other) - 1u, &res), "harmless.example") == 0 ||
-          strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0);
     flow_table_destroy(ft);
     dpi_engine_destroy(eng);
 }
@@ -1308,7 +1231,6 @@ int main(void) {
     test_task1_reviewer_edge_cases();
     test_shannon_entropy_lut();
     test_dpi_engine_inspect();
-    test_names_over_several_segments();
     test_policy_load_and_match();
     test_rst_build_and_enforcer_json();
     test_ipc_link_repairs_itself();

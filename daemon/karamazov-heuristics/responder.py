@@ -14,6 +14,7 @@ import socket
 from typing import Any, Callable
 
 from detectors import Finding, sanitize_telemetry_text
+from login_rules import hunts
 
 LOGGER = logging.getLogger("karamazov-heuristics.responder")
 ALERT_ONLY_DETECTOR_PREFIX = "ml_"
@@ -289,7 +290,12 @@ class GraduatedResponder:
 
     def ban_target(self, finding: Finding) -> str:
         """The address a block for this finding would hit, "" when there is none."""
-        return _select_ban_target(finding.src_ip, finding.dst_ip, self.allow_internal_ban, self.is_inside)[0] or ""
+        return self._target(finding)[0] or ""
+
+    def _target(self, finding: Finding) -> tuple[str | None, bool]:
+        if self.allow_internal_ban and hunts(finding) and self.is_inside(finding.src_ip):
+            return finding.src_ip, True  # blocking one of its many victims would stop nothing
+        return _select_ban_target(finding.src_ip, finding.dst_ip, self.allow_internal_ban, self.is_inside)
 
     def handle_finding(self, finding: Finding, hold: str = "", ship: bool = True) -> dict[str, Any]:
         """Apply VLAN zone policy and graduated score thresholds to a Finding.
@@ -350,12 +356,7 @@ class GraduatedResponder:
         ttl = self.long_ban_ttl if is_long else self.short_ban_ttl
         crowdsec_push = bool(is_long) and self.crowdsec_push
 
-        target_ip, use_allow_internal = _select_ban_target(
-            finding.src_ip,
-            finding.dst_ip,
-            allow_internal_ban=self.allow_internal_ban,
-            is_inside=self.is_inside,
-        )
+        target_ip, use_allow_internal = self._target(finding)
         enforced = False
         if target_ip is not None:
             reason = _sanitize_enforcer_reason(finding.detector, finding.mitre_id)

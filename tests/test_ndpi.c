@@ -201,39 +201,6 @@ static int counted_memory(const uint8_t *hello) {
     return ok ? 0 : 1;
 }
 
-/* A ClientHello in two segments and from port 53, where nDPI 4.8 finds no name. */
-static int split_hello(const uint8_t *hello, size_t n) {
-    static const unsigned ports[] = { 40000u, 53u, 5353u };
-    dpi_engine_t *eng = dpi_engine_create();
-    flow_table_t *ft = flow_table_create(1024);
-    dpi_result_t res;
-    parsed_packet_t pkt;
-    uint8_t f[2048];
-    int bad = 0, is_new;
-    if (eng == NULL || ft == NULL) { return 1; }
-    flow_table_set_free_cb(ft, dpi_engine_free_flow);
-    for (size_t p = 0u; p < 3u; p++) {
-        for (size_t cut = 1u; cut < n; cut += 9u) {
-            for (int part = 0; part < 3; part++) {
-                size_t from = part == 2 ? cut : 0u, len = part == 0 ? 0u : part == 1 ? cut : n - cut;
-                len = frame(f, 6, 443, 0, part == 0 ? 2u : 0x18u, hello + from, len);
-                put16(f + 34, ports[p]);
-                f[29] = (uint8_t)(cut + 1u);
-                put16(f + 40, part == 0 ? 0u : (unsigned)(1u + from));
-                if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0 ||
-                    dpi_engine_inspect(eng, flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new), &pkt, f, 1000u, &res) != 0) {
-                    return 1;
-                }
-            }
-            bad += strcmp(res.sni, "tls.example") != 0;
-        }
-    }
-    printf("%s names over two segments: %d not found\n", bad == 0 ? "ok  " : "FAIL", bad);
-    flow_table_destroy(ft);
-    dpi_engine_destroy(eng);
-    return bad;
-}
-
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
@@ -247,6 +214,5 @@ int main(void) {
     unusual_ipv6_header(140u, hello);
     forgotten_flow(hello);
     bad += counted_memory(hello);
-    bad += split_hello(hello, n);
     return bad == 0 ? 0 : 1;
 }

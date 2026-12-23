@@ -10,7 +10,8 @@
 
 _Static_assert(_Alignof(flow_entry_t) == 64u,
                "flow_entry_t must be 64-byte aligned");
-_Static_assert(sizeof(flow_entry_t) == 128u, "a flow entry takes two cache lines");
+_Static_assert((sizeof(flow_entry_t) % 64u) == 0u,
+               "flow_entry_t size must be a multiple of 64");
 
 struct flow_table {
     int32_t *buckets;

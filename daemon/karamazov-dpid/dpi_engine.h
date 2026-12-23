@@ -46,18 +46,12 @@ void dpi_engine_destroy(dpi_engine_t *eng);
  */
 void dpi_engine_free_flow(void *ndpi_flow);
 
-/* res->sni when a connection begins with a TLS ClientHello or an HTTP request whose server name cannot be told: bytes that
- * came twice with different content, a gap that is not filled, wrong lengths, or a beginning of more than 4 KiB.
- * No real server has it (RFC 2606). */
-#define KARAMAZOV_UNREADABLE_NAME "unreadable.invalid"
-
 /* Bytes that nDPI holds for flows at present. */
 size_t dpi_engine_flow_memory(const dpi_engine_t *eng);
 
 /*
  * How many it may hold: a sixteenth of the memory, between 8 and 64 MiB. A flow takes about 1 KiB, but one
  * that begins a TLS handshake and never goes on takes several, and anybody inside can begin 65536 of them.
- * The buffers for names in several segments (296 KiB, allocated at the start) are taken off this limit.
  */
 size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes);
 
@@ -66,12 +60,6 @@ size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes);
  * says that no later packet of it is inspected. The entry with its verdict stays in the table.
  */
 void dpi_engine_forget_flow(flow_entry_t *flow);
-
-/*
- * For a flow whose packets are no longer inspected: whether this one may be, or belong to, a TLS ClientHello, or lies
- * not after what was read last. The packets until then may have been made up, for us and not for the server.
- */
-int dpi_engine_begins_again(const flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
 
 /*
  * Inspect a parsed packet within an active flow entry and populate *out.

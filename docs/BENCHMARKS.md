@@ -13,6 +13,7 @@ versions on the same traffic. They do not predict how many notices a real networ
 | Can hostile traffic make the engine slow, large or blind? | `tests/bench_worst.py` | 11 scenarios, each on an engine that has learned two ordinary days |
 | Are attacks reported that no rule or list names? | `tests/bench_zero_day.py --networks SEEDS --attacks N` | Generated attacks of 22 families, each different, and harmless look-alikes. Eight families are held out of the tuning |
 | Are quiet bots reported, also behind a service in use? | `tests/bench_zero_day.py --quiet --held-out --networks SEEDS --attacks N` | Bots active for two days among ordinary traffic, 20 families, and 10 harmless look-alikes. Five and four families are held out |
+| Is somebody who works from outside taken for a password guesser? | `tests/inbound_sim.py SEED CASES` | 6 kinds of guessing, 9 of honest use, 2 known limits |
 | Can a packet crash the packet inspection? | `tests/fuzz/run.sh SECONDS` | Generated packets and policy files, with memory and undefined behaviour checks |
 
 ## Rules for a measurement
@@ -111,6 +112,73 @@ Three further changes were measured for 2.3 and not made (simulated on 2026-12-2
 Not seen: calls to a service in use whose size changes every time or that rest for more than 5 hours, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 
+## Blocking on behaviour alone
+
+Measured on 2026-12-23 for 2.3.0. "Before" is the state of 2.3 without the three rules in section 4 of `ARCHITECTURE.md`. Everything
+except capture 44 is simulated.
+
+A block weighs more than a notice, so a behaviour was only considered if no harmless look-alike showed it in 600 development cases
+(networks 561 to 563) and if the reason does not depend on the kind of device. The table is for networks 571 to 573, on which no limit
+was chosen, with records in the order in which Suricata writes them. The families of scenarios are the same as in development, so it
+shows how the rules do on new networks and not on unknown attacks. The run was repeated after a review had made the rules stricter; a
+first version would have blocked 31.
+
+| Cases | Before | After |
+| --- | --- | --- |
+| Attacks noticed | 1,191 of 1,440 | 1,191 of 1,440 |
+| Attacks that Enforce would block | 0 | 19: 12 of a bot that hunts for SSH servers, 7 floods |
+| Harmless look-alikes noticed | 364 of 744 | 364 of 744 |
+| Harmless look-alikes that Enforce would block | 0 | 0 |
+
+By device, attacks blocked: camera 6 of 221, network storage 3 of 96, printer 3 of 36, thermostat 2 of 25, television 5 of 163, and none
+of 520 on laptops, 182 on phones and 197 on servers. The rules do not read the kind of device. The scenarios run floods and hunting on
+the first group only, so the figures say nothing about how the rules do on computers. Look-alikes noticed, the same before and after:
+camera 20 of 53, laptop 164 of 347, network storage 14 of 47, phone 69 of 131, server 83 of 119, television 7 of 29, thermostat 6 of 11.
+Servers get more false notices than other devices.
+
+| Other checks | Before | After |
+| --- | --- | --- |
+| Capture 44 of CTU-13, 66.8 hours: outside addresses that Enforce would block | 0 | 22, all for password guessing |
+| Company of 60 devices, 75 days, seed 31: false notices | 183 | 184 |
+| The same: ordinary traffic that Enforce would block | 0 | 0 |
+| The same: time per event, two and three runs | 73 to 74 µs | 73 to 81 µs |
+
+The recording has no labels for password guessing. The connections of several of the 22 addresses were read by hand and are many, short
+and alike. The recording was also used to choose limits, so it is no independent proof.
+
+`tests/inbound_sim.py 9 200`, records as Suricata writes them: all 1,200 cases of guessing are reported and 1,099 would be blocked; the
+other 101 go slowly over several devices. None of 1,800 cases of honest use is reported. With the records of the kernel, which have no
+TCP flags, 499 of the 1,200 would be blocked, those at SSH and RDP. The sizes of the honest cases are assumed. Two known limits:
+guessing with long pauses is never found (0 of 200), and a script that opens many short SSH connections from an address without an
+earlier session with data is taken for guessing and would be blocked (200 of 200).
+
+Forged addresses, checked in a closed test network with OpenSSH 9.6, vsftpd 3.0.5, the connection tracking of Linux and Suricata 7.0.3:
+
+| Bytes and packets of the service's answers | Kernel | Suricata | Taken as proof |
+| --- | --- | --- | --- |
+| SSH, wrong password | 3,687 in 12 | 3,921 in 13, PSH | yes, both |
+| FTP, wrong password | 448 in 7 | 546 in 7, PSH | Suricata only |
+| Forged address, first answer repeated | not recorded in full | 444 in 6 | no |
+| The same with IP options in the call | not recorded in full | 684 in 6 | no |
+| Forged address with wrong acknowledgements | not recorded in full | 714 in 11 | no |
+
+The third to fifth rows show why neither the number of answers nor more than 60 bytes per answer proves that an address is real. In
+the kernel records of the test the repeated answers were missing, because its tracking looked only at incoming calls.
+
+Examined and not made:
+
+- Blocking for data in ping answers: it would have blocked neighbouring addresses of the university in capture 44.
+- Blocking all contacts of a device that took part in a flood: it would have blocked an address of a social network in capture 44.
+- Blocking the target of a flood over UDP: pictures and measurements that are sent without any answer look the same.
+- Blocking on the number of answers or on the state of the connection alone: a server also answers a forged address, and the kernel
+  accepts an acknowledgement that is within about 66,000 of the right number.
+- Blocking an address that visits five servers here: somebody who looks after them does the same.
+- Blocking the contact of a device that searches the inside network: it would stop more attacks, but remote monitoring and inventory
+  programs look the same.
+
+Of the 1,440 attacks, 249 are not noticed and 1,172 are reported and not blocked, unless a threat list, an antivirus match or a severe
+Suricata alert confirms them.
+
 ## Ordinary files
 
 A file rule that blocks ordinary software does harm of its own, so the file scanner (without ClamAV and without downloaded rules) was
@@ -194,23 +262,6 @@ the same.
 Copying only the start of each packet was measured too and not adopted. Moving 3 GB over the loopback interface took
 as much processor time with 256 captured bytes per packet as with whole packets, and rules on server names would miss
 names in later parts of a request.
-
-The rules added in 2.2 and 2.3 made each event 3 to 4% more expensive than in 2.1.0. Version 2.4 takes that back and
-more. The method was the same, on 2026-12-23, except that connections were recorded as late as Suricata records them
-and that instructions were counted for 30,000 events in the later part of each recording, when all rules are active.
-The traffic is **simulated**. The findings and state files were the same, byte for byte,
-as those of 2.3.0 before its release, on all 1,949,399 events.
-
-| Simulated network | Instructions per event | | | Memory of the engine after the whole recording | | |
-| --- | --- | --- | --- | --- | --- | --- |
-| | 2.1.0 | 2.3.0 | 2.4 | 2.1.0 | 2.3.0 | 2.4 |
-| Company, 69 devices | 363,000 | 377,000 | 339,000 (-6%) | 48 MB | 49 MB | 46 MB |
-| Office, 211 devices | 368,000 | 382,000 | 347,000 (-6%) | 94 MB | 97 MB | 86 MB |
-| Home, 22 devices | 481,000 | 498,000 | 425,000 (-12%) | 29 MB | 30 MB | 29 MB |
-| Attacks mixed in | 754,000 | 778,000 | 617,000 (-18%) | | | |
-| Quiet botnets mixed in | 718,000 | 741,000 | 595,000 (-17%) | | | |
-
-The percentages compare 2.4 with 2.1.0.
 
 ## Where to drop listed addresses
 
