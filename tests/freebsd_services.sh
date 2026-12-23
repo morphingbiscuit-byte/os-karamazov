@@ -130,7 +130,10 @@ outputs:
 stream: {checksum-validation: no, reassembly: {depth: 0}}
 app-layer: {protocols: {http: {enabled: yes, libhtp: {default-config: {personality: IDS, request-body-limit: 0, response-body-limit: 0}}}}}
 pcap: [{interface: lo0, checksum-checks: no}]
+# Suricata would switch off checksum offloading, which lo0 does not support completely.
+capture: {disable-offloading: no}
 YAML
+  ifconfig lo0 | grep options >"${work}/lo0"
   suricata -c "${work}/s.yaml" --pcap=lo0 -k none -l /var/log/suricata \
     -S /usr/local/etc/suricata/rules.d/karamazov-custom.rules >"${work}/suricata" 2>&1 &
   suri=$!
@@ -146,7 +149,13 @@ PY
   (cd "${work}/www" && exec /usr/local/bin/python3 -m http.server --bind 127.0.0.1 8099 >/dev/null 2>&1) &
   web=$!
   wait_for "sockstat -4l | grep -q ':8099 '"
-  fetch -qo /dev/null http://127.0.0.1:8099/b.exe || bad "the download works"
+  check "Suricata left the settings of lo0 alone" [ "$(ifconfig lo0 | grep options)" = "$(cat "${work}/lo0")" ]
+  if ! timeout 20 fetch -qo /dev/null http://127.0.0.1:8099/b.exe; then
+    bad "the download works"
+    ifconfig lo0
+    netstat -s -p tcp | grep -i checksum
+    netstat -s -p ip | grep -i checksum
+  fi
   check "Suricata's stored file was scanned and quarantined" wait_for "[ \"\$(find ${db}/quarantine -type f | wc -l)\" -gt ${before} ]"
   check "nothing is left in the store" wait_for "[ -z \"\$(find ${fs} -type f ! -path '*/tmp/*')\" ]"
   check "the engine has a stream from Suricata" sh -c "sockstat -u | grep -E 'suricata|python' | grep -q eve.sock"

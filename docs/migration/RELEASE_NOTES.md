@@ -8,9 +8,10 @@ No setting has to be changed for the upgrade.
 
 - **Fewer repeated notices.** What many devices do on the same day (more connections than usual, many unanswered ones) is told for
   the first three devices and again when the 8th, 16th, 32nd and 64th follows. A regular contact, or a transfer that does not grow,
-  with a neighbouring address of one already told gives no second notice. Everything stays in the list of findings. On the public
-  recording of a university network (CTU-13, 67 hours) the three days gave 80, 98 and 60 notices instead of 71, 219 and 96, and the infected
-  computer was reported at the same hour (31).
+  with a neighbouring address of one already told gives no second notice. Repeated logins inside your network are always told.
+  Everything stays in the list of findings. On the public recording of a university network (CTU-13, 67 hours) the three days gave
+  80, 103 and 70 notices instead of 71, 219 and 96, and the infected computer was reported at the same hour (31). The rules were
+  adjusted with this recording, so other networks may gain less.
 - **Quiet botnets are recognised more often:** slow password guessing, slow port scans, calls for a control server that is gone,
   direct mail to many servers, new regular calls or very large uploads to a service that is already in use, and a connection back
   after an unanswered packet from outside. These rules only report. In simulation 90.5% of 600 quiet attacks were reported (73.2%
@@ -19,6 +20,10 @@ No setting has to be changed for the upgrade.
 - **Less processor time and memory.** The behaviour engine executes about 17 to 21% fewer instructions for each connection of a
   simulated company or office and needs 49 MB instead of 60 MB with 69 devices, 89 MB instead of 116 MB with 211. The packet inspector takes about 0.2 instead of
   1.2 microseconds for a packet of an unencrypted download. The OpenWrt package no longer needs `python3-decimal`.
+- **Fewer rights on OPNsense.** The behaviour engine, the file scanner and the ICAP server no longer run as root but as the user
+  `_karamazov`, as on OpenWrt. The learned state, the database and the quarantine are handed over at the first start. The enforcer and
+  the packet inspector still run as root, because they change the firewall and capture packets. This was tested on FreeBSD 15.0 and
+  15.1, not on an OPNsense appliance. The scanner was tested together with a real Suricata on Linux only.
 - Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
 - Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
   Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
