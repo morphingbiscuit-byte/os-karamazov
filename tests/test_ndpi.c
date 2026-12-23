@@ -168,6 +168,39 @@ static void forgotten_flow(const uint8_t *hello) {
     printf("ok   forgotten flow\n");
 }
 
+/* Unfinished TLS starts make nDPI store the most. What it holds is counted, and returns to nothing with the flows. */
+static int counted_memory(const uint8_t *hello) {
+    enum { FLOWS = 500 };
+    dpi_engine_t *eng = dpi_engine_create();
+    flow_table_t *ft = flow_table_create(FLOWS);
+    uint8_t f[2048];
+    dpi_result_t res;
+    int is_new;
+    size_t full, left;
+    if (eng == NULL || ft == NULL || dpi_engine_flow_memory(eng) != 0u) {
+        abort();
+    }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+    for (unsigned i = 0; i < FLOWS; i++) {
+        parsed_packet_t pkt;
+        size_t n = frame(f, 6, 443, 0, 0x18, hello, 40);
+        put16(f + 34, 10000u + i);
+        if (parse_l2_l3_l4(f, (uint32_t)n, &pkt) != 0 ||
+            dpi_engine_inspect(eng, flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new), &pkt, f, 1000u, &res) != 0) {
+            abort();
+        }
+    }
+    full = dpi_engine_flow_memory(eng);
+    while (flow_table_evict_oldest(ft)) {
+    }
+    left = dpi_engine_flow_memory(eng);
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+    int ok = full > FLOWS * 1024u && left < full / 50u;
+    printf("%s flow memory: %zu bytes for %d flows, %zu after them\n", ok ? "ok  " : "FAIL", full, (int)FLOWS, left);
+    return ok ? 0 : 1;
+}
+
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
@@ -180,5 +213,6 @@ int main(void) {
     unusual_ipv6_header(139u, hello);
     unusual_ipv6_header(140u, hello);
     forgotten_flow(hello);
+    bad += counted_memory(hello);
     return bad == 0 ? 0 : 1;
 }

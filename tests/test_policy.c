@@ -119,6 +119,48 @@ static void test_flow_table_capacity_and_lru_eviction(void) {
     CHECK(g_free_cb_calls == 264u);
 }
 
+static void test_flow_table_evict_oldest(void) {
+    flow_table_t *ft = flow_table_create(8u);
+    int is_new = 0;
+    CHECK(ft != NULL);
+    if (ft == NULL) {
+        return;
+    }
+    g_free_cb_calls = 0u;
+    flow_table_set_free_cb(ft, test_free_cb);
+    CHECK(flow_table_evict_oldest(ft) == 0);
+    for (uint32_t i = 0u; i < 5u; i++) {
+        flow_key_t k = make_ipv4_key(i, 10u);
+        flow_entry_t *e = flow_table_get_or_insert(ft, &k, 1000ULL + i, &is_new);
+        CHECK(e != NULL);
+        if (e != NULL) {
+            e->ndpi_flow = malloc(16u);
+        }
+    }
+    CHECK(flow_table_evict_oldest(ft) == 1);
+    CHECK(flow_table_evict_oldest(ft) == 1);
+    CHECK(flow_table_count(ft) == 3u && flow_table_evictions(ft) == 2ULL && g_free_cb_calls == 2u);
+    for (uint32_t i = 2u; i < 5u; i++) { /* the newest stay */
+        flow_key_t k = make_ipv4_key(i, 10u);
+        CHECK(flow_table_get_or_insert(ft, &k, 2000ULL, &is_new) != NULL && is_new == 0);
+    }
+    while (flow_table_evict_oldest(ft)) {
+    }
+    CHECK(flow_table_count(ft) == 0u && g_free_cb_calls == 5u);
+    for (uint32_t i = 0u; i < 20u; i++) { /* every place can be used again */
+        flow_key_t k = make_ipv4_key(100u + i, 10u);
+        CHECK(flow_table_get_or_insert(ft, &k, 3000ULL + i, &is_new) != NULL && is_new == 1);
+    }
+    CHECK(flow_table_count(ft) == 8u);
+    flow_table_destroy(ft);
+}
+
+static void test_flow_memory_limit(void) {
+    CHECK(dpi_engine_flow_memory_limit(64ULL << 20) == 8u << 20);
+    CHECK(dpi_engine_flow_memory_limit(256ULL << 20) == 16u << 20);
+    CHECK(dpi_engine_flow_memory_limit(16ULL << 30) == 64u << 20);
+}
+
 static void test_flow_table_lru_refresh(void) {
     flow_table_t *ft = flow_table_create(4u);
     CHECK(ft != NULL);
@@ -1179,6 +1221,8 @@ static void test_random_frames_through_the_chain(void) {
 
 int main(void) {
     test_flow_table_capacity_and_lru_eviction();
+    test_flow_table_evict_oldest();
+    test_flow_memory_limit();
     test_flow_table_lru_refresh();
     test_flow_table_sweep_idle();
     test_packet_parse_bounds_and_invalid();
