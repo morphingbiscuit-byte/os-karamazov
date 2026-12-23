@@ -10,6 +10,7 @@ import struct
 import subprocess
 import sys
 import unittest
+from array import array
 from collections import deque
 from unittest import mock
 
@@ -18,6 +19,7 @@ DAEMON = REPO_ROOT / "daemon"
 sys.path.insert(0, str(DAEMON / "karamazov-ml"))
 sys.path.insert(0, str(DAEMON / "karamazov-heuristics"))
 
+import adaptive_model  # noqa: E402
 import attack_memory  # noqa: E402
 import detectors  # noqa: E402
 import engine  # noqa: E402
@@ -42,7 +44,22 @@ class SanitizerTests(unittest.TestCase):
             self.assertEqual(fast, [detectors.sanitize_telemetry_text(t, 9) for t in texts])
 
 
+    def test_remembered_text_is_cleaned_the_same(self) -> None:
+        rng = random.Random(8)
+        for value in ["".join(rng.choices(self.PARTS, k=rng.randrange(40))) for _ in range(3000)] + [None, 5, 1.0, True, ["x"], "a" * 65]:
+            for length in (4, 64):
+                self.assertEqual(detectors._clean_short(value, length), detectors.sanitize_telemetry_text(value, length))
+
+
 class PlainEventTests(unittest.TestCase):
+    def test_start_of_a_connection(self) -> None:
+        late = detectors.time.time() + 1e6  # what is not a time counts as now
+        for raw, ts, expected in ((1000.5, 2000.0, 1000.5), (2000.5, 2000.0, 1990.0), (0.0, 2000.0, 1990.0), (None, 2000.0, 1990.0),
+                                  (float("nan"), 2000.0, 1990.0), (float("inf"), 2000.0, 1990.0), ("no time", 2000.0, 1990.0),
+                                  ("1970-01-01T00:20:00+00:00", 2000.0, 1200.0)):
+            self.assertEqual(detectors._started(raw, ts, 10), expected, raw)
+        self.assertGreater(detectors._started(-1e16, late, 10), 1e9)
+
     def test_skipped_detectors_find_nothing_without_details(self) -> None:
         found = {"plain": [], "full": []}
         for name, keys in (("plain", detectors._DETAIL_KEYS), ("full", detectors._DETAIL_KEYS | {"event_type"})):
@@ -85,6 +102,31 @@ class TableTests(unittest.TestCase):
         for devices in ([], [["a", 1, []]], [["a", 1, []], ["b\"]", 2, [["x", 443, 5]]]]):
             text = attack_memory.with_devices({"version": 1, "t": 2.5}, iter(devices))
             self.assertEqual(text, json.dumps({"version": 1, "t": 2.5, "devices": devices}, separators=(",", ":")))
+
+
+class CompactRecordTests(unittest.TestCase):
+    def test_account_of_the_last_hour(self) -> None:
+        """Compared with adding up all connections again, also when their records come late."""
+        rng = random.Random(9)
+        for _ in range(50):
+            device, slots, ts = flow_rules._Device(0.0, 8), {}, 1_700_000_000.0
+            for _ in range(200):
+                ts += rng.choice([0, 1, 40, 400, 5000])
+                at = ts - rng.choice([0, 0, 0, 700])
+                up, down = rng.randrange(10**9), rng.randrange(10**9)
+                now = int(at // 300)
+                slots.setdefault(max([now, *slots]), []).append((up, down, 1))
+                slots = {s: rows for s, rows in slots.items() if s >= now - 12}
+                got = flow_rules.FlowRules._sent(device, "x", at, up, down)
+                self.assertEqual(got, tuple(map(sum, zip(*(row for rows in slots.values() for row in rows)))))
+                self.assertEqual({type(x) for x in got}, {int})
+                self.assertEqual(len(device.sent["x"]), 3 + 4 * len(slots))
+
+    def test_destination_records_keep_their_form_in_the_state_file(self) -> None:
+        row = [12.3, 4, -1, 123456789012, 99.9, 60.0, 0.5, 7, True, 30.0, 0.2]
+        text = json.dumps(row)
+        self.assertEqual(json.dumps(adaptive_model._record_row(array("d", row))), text)
+        self.assertEqual(json.dumps(adaptive_model._record_row(array("d", json.loads(text)))), text)
 
 
 class ReaderTests(unittest.TestCase):

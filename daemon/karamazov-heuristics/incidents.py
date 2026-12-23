@@ -10,7 +10,6 @@ import time
 from typing import Any, Callable, Iterable
 
 from flow_rules import Capped
-from login_rules import TRIES, hunts
 from marks import MODEL, Marks, _network, finding_key, size_field, size_of
 
 QUIET_SEC = 86400.0        # an incident closes after a day without anything new
@@ -43,13 +42,6 @@ SOURCES = {
     "deception_canary": "decoy", "av_verdict": "antivirus", "ids_alert": "signature", "dpi_verdict": "packet inspection",
 }
 CONFIRMING = frozenset({"threat list", "antivirus", "signature"})
-# Some behaviour needs no second opinion, because no ordinary program shows it and a wrong block would cost little.
-# None of it depends on what kind of device it is or on what the model learned. See _proven.
-OUTSIDE_LOGINS = frozenset({"outside_logins", "guessed_login"})
-MADE_UP = "the address may be made up"
-CONTROL = frozenset({"beacon", "lasting_contact", "moving_beacon", "knock_back", "connect_back", "ping_first", "lookup_wake"})
-FAST_FLOOD = 1000  # unanswered connections in a minute, more than a web page can make a browser open
-BLOCK_SCORE = 75   # a short block
 SERVICE_PORTS = frozenset({53, 123, 853})
 
 
@@ -81,13 +73,13 @@ class _Seen:
     blocks: bool = False  # it was once good enough to block, so it may block again when the ban ran out
     told: float = 0.0     # when it became a finding of its own
     size: float = 0.0     # as the stored finding says
-    acted: bool = False   # a block was asked for
     unsaid: float = 0.0   # a habit of many devices, listed at this time without a notice
 
 
-def _told_key(f: Any) -> tuple[str, ...]:
+def _told_key(f: Any, key: tuple[str, ...] = ()) -> tuple[str, ...]:
     """The start-up summary is not enough: what goes on since then is told once more. A mark covers both."""
-    return (*finding_key(f), "since the start") if f.evidence.get("since_start") is True else finding_key(f)
+    key = key or finding_key(f)
+    return (*key, "since the start") if f.evidence.get("since_start") is True else key
 
 
 def _inside(ip: str) -> bool:
@@ -120,8 +112,6 @@ def _group(f: Any, outside: bool) -> str:
         return "start-up"
     if ev.get("shared") is True:
         return "shared since the start"  # several devices use it: worth listing, not worth a notice
-    if ev.get("behaviour") == "guessed_login":
-        return f.dst_ip  # about the device that may have been entered, not one more probe
     # What goes on since the first day is no change, although right after that day most addresses still count as new.
     if ev.get("since_start") is not True and (ev.get("widespread") is True or ev.get("behaviour") == "network_change"):
         return "network change"
@@ -140,7 +130,6 @@ class Incidents:
         self.seen: Capped = Capped(8192)
         self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: (last time, size)}, size -1: not told
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
-        self.hunting: Capped = Capped(1024)     # device -> last time it tried remote administration on many outside addresses
         self.marks = Marks()
         self.marked_rows: dict[tuple[str, ...], int] = {}  # marked findings that are still stored
         self.attacks: frozenset[tuple[str, ...]] = frozenset()  # confirmed by the administrator
@@ -153,14 +142,13 @@ class Incidents:
     def judge(self, f: Any, target: str | None = None, outside: bool = False) -> Verdict:
         """target: the address a block would hit. outside: the finding is about an address on the internet."""
         target = f.dst_ip if target is None else target
-        key, told_key = finding_key(f), _told_key(f)
-        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f)
+        key = finding_key(f)
+        told_key = _told_key(f, key)
+        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f, key)
         if silence is not None and silence.kind != "mark" and f.dst_ip in self.attackers:
             silence = None  # what others taught about this destination is wrong
-        if f.evidence.get("unconfirmed") is not True and (silence is None or source not in CONFIRMING):  # quiet, but still evidence for something else
+        if silence is None or source not in CONFIRMING:  # quiet, but still evidence for something else
             self._note(target, source, f)
-        if silence is None and not outside:
-            self._harm(f)
         if silence is not None:
             old = self.quiet.get(key)
             if old is None:
@@ -187,13 +175,8 @@ class Incidents:
             self.seen.move_to_end(told_key)
             self._told_nearby(f)  # it goes on, so it is remembered
             if not old.blocks and not self._hold(f, target):
-                if not old.acted:
-                    old.written, old.acted = 0.0, True  # act on it now, not at the next write
-                if "block_reason" in f.evidence:
-                    return self._again(old, f, "")  # decided anew each time: the sign it rests on may end or be marked
-                old.blocks = True
-            return self._again(old, f, self._never(f, target) if old.blocks else
-                               MADE_UP if f.evidence.get("unconfirmed") is True else "needs a second kind of evidence")
+                old.blocks, old.written = True, 0.0  # act on it now, not at the next write
+            return self._again(old, f, self._never(f, target) if old.blocks else "needs a second kind of evidence")
 
         group = _group(f, outside)
         inc = self.open.get(group)
@@ -202,7 +185,7 @@ class Incidents:
         self.open.put(group, inc)
         behaviour = str(f.evidence.get("behaviour") or f.detector)
         news = "" if f.evidence.get("shared") is True else "incident" if not inc.behaviours else "escalation" if (
-            (behaviour not in inc.behaviours or again) and (group == f.src_ip or behaviour == "guessed_login") and f.evidence.get("slow") is not True) else ""
+            (behaviour not in inc.behaviours or again) and group == f.src_ip and f.evidence.get("slow") is not True) else ""
         quiet = self._told_nearby(f, bool(news) and group == f.src_ip) and not again
         if quiet:
             news = ""  # listed, but no notice of its own
@@ -211,7 +194,7 @@ class Incidents:
             inc.behaviours.add(behaviour)
         hold = self._hold(f, target)
         told = max(f.ts, mark.ts + 1.0) if mark is not None and again else f.ts  # after the mark, also for a late event
-        self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, not hold and "block_reason" not in f.evidence, told, size_of(f), not hold,
+        self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, not hold, told, size_of(f),
                                         f.ts if quiet and not (_place(f, self.is_own) or ("", ""))[1] else 0.0))
         return Verdict(inc.id, news, hold)
 
@@ -221,7 +204,7 @@ class Incidents:
         place = _place(f, self.is_own)
         if place is None:
             return False
-        near, known, told_before = self._many(f)
+        near, known, told_before = self._many(f, place)
         mine = near.get(f.src_ip)
         if told_before or known:
             if mine is None:
@@ -234,9 +217,9 @@ class Incidents:
             self.places.put(place, near)
         return known
 
-    def _many(self, f: Any) -> tuple[dict[str, tuple[float, float]], bool, bool]:
+    def _many(self, f: Any, place: tuple[str, str, int] | None = None) -> tuple[dict[str, tuple[float, float]], bool, bool]:
         """Devices with the same story, whether one more is no news, and whether this device was told itself."""
-        place = _place(f, self.is_own) or ("", "", 0)
+        place = place or _place(f, self.is_own) or ("", "", 0)
         keep = REPEAT_SEC if place[1] else HABIT_SEC
         near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < keep}
         size, mine, alone = size_of(f), near.get(f.src_ip), place[0] == "transfer"
@@ -280,11 +263,9 @@ class Incidents:
         for f, row, count, incident, blocks, outside, target, *told in rows:
             source = SOURCES.get(f.detector, "other")
             # Findings of 1.4 and older were judged by other rules.
-            if incident and f.evidence.get("unconfirmed") is not True and not (source in CONFIRMING and self.marks.covering(f)):
+            if incident and not (source in CONFIRMING and self.marks.covering(f)):
                 self._note(target, source, f)
-                if not outside and not self.marks.covering(f):
-                    self._harm(f)
-            self.seen.put(_told_key(f), _Seen(f.ts, row, count, 0.0, blocks and "block_reason" not in f.evidence,  # the mode may have changed
+            self.seen.put(_told_key(f), _Seen(f.ts, row, count, 0.0, blocks,  # the mode may have changed
                                                 told[0] if told else f.ts, size_of(f)))
             if incident:
                 group = _group(f, outside)
@@ -312,10 +293,6 @@ class Incidents:
             return "no address to block"
         if f.evidence.get("learning") is True:
             return "still learning this network"
-        if f.evidence.get("unconfirmed") is True:
-            return MADE_UP
-        if f.evidence.get("behaviour") in OUTSIDE_LOGINS and f.evidence.get("since_start") is True:
-            return "has done so since the first day"
         if f.evidence.get("widespread") is True or f.evidence.get("behaviour") == "network_change":
             return "seen on many devices at once"
         if self.is_protected(target) or f.dst_port in SERVICE_PORTS:
@@ -332,35 +309,6 @@ class Incidents:
             return ""  # nobody has a reason to touch a decoy
         if SOURCES.get(f.detector) == "threat list" and f.evidence.get("source") == "custom":
             return ""  # the administrator listed this domain by hand: an instruction, not a guess
-        why = self._proven(f, target)
-        if why:
-            f.evidence["block_reason"], f.score = why, max(f.score, BLOCK_SCORE)
-            return ""
         agree = {s for s, ts in self.pointing.get(target, {}).items() if abs(f.ts - ts) < QUIET_SEC}
         agree.discard("name")  # the lists judge the same server name, so this would count it twice
         return "" if len(agree) > 1 and agree & CONFIRMING else "needs a second kind of evidence"
-
-    def _harm(self, f: Any) -> None:
-        """Remember a device that attacks strangers: it tries remote administration all over the internet."""
-        ev = f.evidence
-        if ev.get("learning") is True or ev.get("widespread") is True or not f.src_ip or not f.dst_ip or self.is_own(f.dst_ip):
-            return
-        if hunts(f):
-            self.hunting.put(f.src_ip, max(f.ts, self.hunting.get(f.src_ip, f.ts)))
-
-    def _proven(self, f: Any, target: str) -> str:
-        """Why this behaviour is enough for a block by itself, "" when it is not."""
-        ev = f.evidence
-        behaviour = ev.get("behaviour")
-        if behaviour in OUTSIDE_LOGINS and target == f.src_ip and ev.get("by_this_address", ev.get("connections", TRIES)) >= TRIES:
-            return "guesses passwords here"
-        if target == f.src_ip and hunts(f):
-            return "tries remote administration all over the internet"  # only when blocking own devices is switched on
-        if target != f.dst_ip:
-            return ""
-        if behaviour == "flood" and ev.get("never_answered") is True and ev.get("calls", 0) >= FAST_FLOOD:
-            return "target of a flood from here, never answered"
-        # Not after a flood: one unanswered burst is too weak a sign against everything else a device does.
-        if behaviour in CONTROL and ev.get("since_start") is not True and abs(f.ts - self.hunting.get(f.src_ip, -QUIET_SEC)) < QUIET_SEC:
-            return "contact of a device that attacks others"
-        return ""

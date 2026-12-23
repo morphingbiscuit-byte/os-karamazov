@@ -939,7 +939,7 @@ class HeuristicEngine:
         for finding in findings:
             verdict = self.incidents.judge(finding, self.responder.ban_target(finding), self._outside(finding))
             repeat = verdict.news == "repeat"
-            if not verdict.hold and SOURCES.get(finding.detector) == "traffic" and "block_reason" not in finding.evidence:
+            if not verdict.hold and SOURCES.get(finding.detector) == "traffic":
                 self.detectors.flow_rules.remember(finding)  # a list, a signature or a virus match agrees
             if repeat and not verdict.write:
                 continue
