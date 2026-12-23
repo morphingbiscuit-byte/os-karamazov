@@ -27,6 +27,13 @@ No setting has to be changed for the upgrade.
   The learned state, the database and the quarantine are handed over at the first start. The enforcer and
   the packet inspector still run as root, because they change the firewall and capture packets. This was tested on FreeBSD 15.0 and
   15.1, on the latter together with Suricata 8.0.9, not on an OPNsense appliance.
+- Fixed on OPNsense: **the file scanner blocked ordinary files**: Windows programs with filler bytes that older compilers leave between
+  functions, tools packed with UPX, a few core files of WordPress, PDF forms with scripts and small archives that pack very well. A
+  match now needs several signs together. In published packages that were not used to correct the rules, blocked files fell from 10
+  to 1 of 746 Windows programs, from 4 to 0 of 6,075 PHP files and from 3 to 0 of 484 PDF files. The same number of generated
+  harmless stand-ins for bad files is blocked, which says little about real malware. The price: a program that is only packed, and a
+  web shell in a larger file that first copies its input to a variable, are at most called suspicious and are left to ClamAV and
+  the downloaded rules.
 - Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
 - Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
   archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
