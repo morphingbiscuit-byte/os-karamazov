@@ -17,7 +17,7 @@ printf 'ban|7|HTTP|*|*.example|*|40\nalert|*|*|Web|a?b*|*|0\n' > "$work/policy/s
 # shellcheck disable=SC2086
 clang $flags -I"$src" "$here/fuzz_dpid.c" $core -lm -o "$work/fuzz_dpid"
 # shellcheck disable=SC2086
-clang $flags -I"$src" "$here/fuzz_policy.c" "$src/policy.c" -o "$work/fuzz_policy"
+clang $flags -I"$src" "$here/fuzz_policy.c" "$src/policy.c" "$src/flow_table.c" -o "$work/fuzz_policy"
 # shellcheck disable=SC2046
 if printf '#include <ndpi_api.h>\n' | clang $(pkg-config --cflags libndpi 2>/dev/null) -D_DEFAULT_SOURCE -x c -fsyntax-only - 2>/dev/null; then
     # shellcheck disable=SC2046,SC2086
