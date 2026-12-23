@@ -2,6 +2,27 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.2.0
+
+No setting has to be changed for the upgrade.
+
+- **An internet outage is one notice.** When many devices lose their connections at the same moment, the list says so once instead of
+  naming each device.
+- **Fewer notices about administrators.** The devices that somebody administers inside the network are remembered apart from outside
+  addresses, so a busy day outside no longer pushes them out of memory. In 75 simulated days of a company with 60 devices, two runs gave
+  167 and 179 false notices instead of 187 and 214.
+- **Two more signs of a quiet back door**: a device that is no name server is asked something over UDP port 53, with or without an
+  answer, and at once contacts a new outside address; and a connection to an address right after the first ping to it. In simulation, on one network used for development, 132 instead of 121 of 152 attack cases and 21 instead of 29 of 64
+  harmless cases were reported. These findings only report, they never block.
+- **Threat feeds are downloaded and unpacked without root.** Each download runs in a process of its own, as `_karamazov_feed` on
+  OPNsense and as `karamazov` on OpenWrt. Archives, JSON, CSV and YARA rules are read there as well. Root checks what comes back
+  and installs it.
+- Every feed, not only address and domain lists, keeps its last good copy when a download fails. When Suricata refuses a new rule list,
+  only that list is put back. The other lists stay up to date.
+- Fixed: a kept copy of a feed could contain networks that you protected after it was made.
+- Fixed: the packet inspector ignored a stop while it was still loading.
+- The setup check reads the models and statistics only if they are ordinary files, and wrong values in them no longer end it.
+
 ## New in 2.1.0
 
 No setting has to be changed for the upgrade.

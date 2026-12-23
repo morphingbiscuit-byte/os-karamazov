@@ -36,7 +36,7 @@ DB_PATH = Path("/var/db/karamazov/karamazov.db")
 FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "2.1.0"
+VERSION = "2.2.0"
 
 Runner = Callable[[list[str]], str]
 
