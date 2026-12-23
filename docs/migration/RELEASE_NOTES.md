@@ -8,11 +8,13 @@ No setting has to be changed for the upgrade.
 
 - **Password guessing from the internet is noticed.** This covers SSH, FTP, Telnet, SMB, RDP and VNC that can be reached from outside. A
   session that moves data within a day after guessing gives a notice of its own, because the password may have been found.
-- **On OpenWrt, two kinds of behaviour can block in Enforce mode** without a second kind of evidence, for 15 minutes at first: password
-  guessing from outside at SSH and RDP (at FTP, Telnet and VNC it is mostly only reported), and an outside address that a device here
-  floods over TCP and that never answered. On OPNsense, and on a router that ends a tunnel without keys
-  (GRE, 6in4, DS-Lite, VXLAN), both are reported and not blocked. Nothing changes in Monitor mode, where the
-  list shows what would have been blocked. `docs/SECURITY-MODEL.md` names the harmless cases that these rules can get wrong.
+- **Blocking on this behaviour is optional and off.** 2.3 reports password guessing and floods, and does not block them by themselves. On
+  OpenWrt, **Block password guessing and floods on behaviour alone** (`block_behaviour`) lets Enforce block them for 15 minutes at first:
+  fast guessing at SSH and RDP (at FTP, Telnet and VNC it is mostly only reported), and an outside address that a device here floods
+  over TCP and that never answered. It can shut out an innocent address, above all somebody who opens 30 short SSH
+  connections in ten minutes from a new place, by a script or by hand: enter such addresses under **Never block** before you switch it on.
+  `docs/SECURITY-MODEL.md` names the other harmless cases. On OPNsense,
+  and on a router that ends a tunnel without keys (GRE, 6in4, DS-Lite, VXLAN), both are always only reported.
 - On OpenWrt, connections to a forwarded port are now listed for the device behind it and no longer for the router's outside address.
 - **The firewall service on OPNsense runs without root**, as `_karamazov_enf`. A small helper with root does only five things for it
   and checks each request again: addresses that you protected are refused there too, and the number of blocked addresses is limited.

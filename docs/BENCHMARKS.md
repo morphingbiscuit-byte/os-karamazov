@@ -114,6 +114,9 @@ address, uploads below 500 MB to a service in use, and a back door that is woken
 
 ## Blocking on behaviour alone
 
+This blocking is optional on OpenWrt and off by default (`block_behaviour`). "After" and "would block" below mean with it switched on. Switched
+off, the rules report the same and block nothing.
+
 Measured on 2026-12-23 for 2.3.0. "Before" is the state of 2.3 without the two rules in section 4 of `ARCHITECTURE.md`. Everything
 except capture 44 is simulated.
 
@@ -146,6 +149,10 @@ Servers get more false notices than other devices.
 
 The recording has no labels for password guessing. It shows 22 addresses that are reported for it, 8 of them
 with answers large enough for a block; the connections of several were read by hand and are many, short and alike. The recording was also used to choose limits, so it is no independent proof.
+
+A second set of scenarios, developed apart from the rules, with networks not used before (simulated, 565 to 568): 29 of 2,256 attacks would
+be blocked, among them 13 of 16 SYN floods and 16 of 16 cases of password guessing. So would 7 of 1,200 harmless cases, all of one kind:
+somebody works on several servers here from a new address with many short SSH commands (7 of 16).
 
 `tests/inbound_sim.py 9 200`: all 1,200 cases of guessing are reported, and with the records of the kernel 499 would be blocked, those
 at SSH and RDP that are fast enough. None of 1,800 cases of honest use is reported. The sizes of the honest cases are assumed. Two known

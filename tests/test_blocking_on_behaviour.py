@@ -17,6 +17,7 @@ sys.path.insert(0, str(REPO_ROOT / "tests"))
 
 import inbound_sim  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
+from engine import HeuristicEngine  # noqa: E402
 from flow_rules import Capped, FlowRules  # noqa: E402
 from incidents import Incidents  # noqa: E402
 from login_rules import LoginRules, OpenTunnels  # noqa: E402
@@ -35,9 +36,9 @@ def flow(ts, src=PC, dst=USUAL, port=443, up=500, down=5000, pkts_in=6, proto="T
 class Net:
     """The rules, incidents and the responder, after two ordinary days."""
 
-    def __init__(self, days=2, own=False, protected=()):
+    def __init__(self, days=2, own=False, protected=(), allowed=True):
         self.rules = FlowRules(lambda ip: ip.startswith("10."))
-        self.inc = Incidents(lambda ip: ip in protected, self.rules.known_destination, self.rules.is_inside)
+        self.inc = Incidents(lambda ip: ip in protected, self.rules.known_destination, self.rules.is_inside, allowed)
         self.sent = []
         self.responder = GraduatedResponder(zone_modes={"LAN": "enforce"}, allow_internal_ban=own,
                                             enforcer_sender=lambda p: self.sent.append(p) or {"ok": True})
@@ -69,6 +70,26 @@ class Net:
             self.t += every
             out += self.see(flow(self.t, src, dst, port, size * .4, size * .6, answers) | kw)
         return out
+
+
+class TestSetting(unittest.TestCase):
+    def test_off_by_default_and_then_nothing_is_blocked(self):
+        self.assertFalse(Incidents().block_behaviour)
+        self.assertFalse(Incidents(block_behaviour="1").block_behaviour)
+        self.assertFalse(HeuristicEngine().incidents.block_behaviour)
+        self.assertTrue(HeuristicEngine(block_behaviour=True).incidents.block_behaviour)
+        for allowed in (False, True):
+            net = Net(allowed=allowed)
+            seen = net.guess()
+            net.t += 60
+            seen += net.see(flow(net.t, BAD, NAS, 22, 90_000, 400_000, 300))
+            for _ in range(1100):
+                net.t += .05
+                seen += net.see({**flow(net.t + 30, TV, OTHER, 80, 60, 0, 0, age=0), "begun": net.t, "timed": True})
+            self.assertLessEqual({"outside_logins", "guessed_login", "flood"}, {b for b, _ in seen})  # reported in both cases
+            self.assertEqual(net.banned(), {BAD, OTHER} if allowed else set())
+            if not allowed:
+                self.assertEqual({why for _, why in seen}, {NEEDS})
 
 
 class TestGuessingFromOutside(unittest.TestCase):
