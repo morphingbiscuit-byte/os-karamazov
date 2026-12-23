@@ -28,4 +28,7 @@ jobs:
             pkg install -y "py${v}-sqlite3"
             pkg install -y suricata || echo "suricata is not available"
           run: |
-            timeout -k 10 300 sh tests/freebsd_services.sh --throwaway-machine
+            rc=0
+            timeout -k 10 200 sh tests/freebsd_install.sh --throwaway-machine || rc=1
+            timeout -k 10 300 sh tests/freebsd_services.sh --throwaway-machine || rc=1
+            exit $rc
