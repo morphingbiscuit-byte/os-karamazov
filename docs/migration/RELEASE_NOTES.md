@@ -20,6 +20,10 @@ No setting has to be changed for the upgrade.
 - **Less processor time and memory.** The behaviour engine executes about 17 to 21% fewer instructions for each connection of a
   simulated company or office and needs 49 MB instead of 60 MB with 69 devices, 89 MB instead of 116 MB with 211. The packet inspector takes about 0.2 instead of
   1.2 microseconds for a packet of an unencrypted download. The OpenWrt package no longer needs `python3-decimal`.
+- **Fewer rights on OPNsense.** The behaviour engine, the file scanner and the ICAP server no longer run as root but as the user
+  `_karamazov`, as on OpenWrt. The learned state, the database and the quarantine are handed over at the first start. The enforcer and
+  the packet inspector still run as root, because they change the firewall and capture packets. This was tested on FreeBSD 15.0 and
+  15.1, not on an OPNsense appliance. The scanner was tested together with a real Suricata on Linux only.
 - Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
 - Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
   Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
