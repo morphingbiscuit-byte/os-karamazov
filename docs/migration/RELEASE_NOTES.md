@@ -2,6 +2,18 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.4.0
+
+No setting has to be changed for the upgrade.
+
+- **Website names that arrive in several packets are read.** Application policies and the behaviour engine now see the server name of a
+  TLS or HTTP connection when the first message is cut into several packets or TLS records. The buffers for this take 296 KiB, are
+  allocated once at the start and are part of the existing memory limit.
+- **A name that cannot be told is shown as `unreadable.invalid`**: bytes that came twice with different content, a gap that stays open,
+  wrong lengths, or a first message of more than 4 KiB. A policy rule can match this name. In simulated web traffic with 1 percent
+  packet loss, 0.02 percent of the connections got it.
+- Not read are names hidden by Encrypted Client Hello, names in QUIC beyond what nDPI reads, and a second HTTP request inside one packet.
+
 ## New in 2.3.0
 
 No setting has to be changed for the upgrade.
