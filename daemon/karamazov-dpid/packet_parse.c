@@ -690,6 +690,7 @@ static int open_slot(name_reader_t *r, name_flow_t *f, uint32_t at, const uint8_
     s->gap = 0u;
     f->slot = (uint8_t)(best | (f->slot >= ONE_READ ? MORE_READ : 0u));
     f->ticket = s->ticket;
+    f->len = UINT16_MAX; /* while it is read: where it must end */
     note_gap(s, at, p, n);
     (void)put(s, at, p, n);
     return NAME_READING;
@@ -732,7 +733,7 @@ static int next_part(name_flow_t *f, name_slot_t *s, uint32_t seq, const uint8_t
         f->state = found == SCAN_SURE ? FLOW_SURE : FLOW_READING;
         return NAME_READING;
     }
-    if (s->gap != 0u && more_after(s)) { return give_up(f, s, seq, n); }
+    if ((s->gap != 0u && more_after(s)) || s->len > f->len) { return give_up(f, s, seq, n); }
     s->done = 1u; /* kept, to see whether a byte comes again with another value */
     if (f->slot < ONE_READ) { f->slot |= ONE_READ; }
     f->mark = (uint16_t)((f->start + s->len) >> 8);
@@ -889,10 +890,14 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         return give_up(f, NULL, seq, n);
     }
     if (found == SCAN_MORE || found == SCAN_SURE) {
+        uint32_t old = (uint32_t)f->len - (uint32_t)off; /* only used if it is not negative */
         go_to(f, found == SCAN_SURE ? FLOW_SURE : FLOW_READING, seq, n);
         found = open_slot(reader, f, 0u, p, n);
         s = slot_of(reader, f);
-        if (!first && !forward && s != NULL && s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+        if (!first && !forward && s != NULL) {
+            if (s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+            f->len = (uint16_t)old; /* the server has these bytes: this may repeat them, but not hide what follows */
+        }
         return found;
     }
     go_to(f, found == SCAN_NO ? FLOW_PLAIN : FLOW_NAMED, seq, n);

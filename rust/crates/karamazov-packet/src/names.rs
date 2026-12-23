@@ -581,6 +581,7 @@ impl NameReader {
             s.gap = 0;
             f.slot = i as u8 | if f.slot >= ONE_READ { MORE_READ } else { 0 };
             f.ticket = s.ticket;
+            f.len = u16::MAX; // while it is read: where it must end
             s.note_gap(at, p);
             s.put(at, p);
         }
@@ -817,10 +818,12 @@ impl NameReader {
                 f.give_up(seq, p.len())
             }
             Scan::More | Scan::Sure => {
+                let old = usize::from(f.len).saturating_sub(at);
                 f.go_to(found.reading(), seq, p.len());
                 self.open(f, 0, p);
                 if let Some(s) = self.owned(f).filter(|_| !first && !forward) {
                     s.gap = s.gap.max(1); // more of it may have passed already, so its end is no harmless one
+                    f.len = old as u16; // the server has these bytes: this may repeat them, but not hide what follows
                 }
                 Reading::Going
             }
@@ -875,7 +878,7 @@ fn next_part(f: &mut NameFlow, s: &mut NameSlot, seq: u32, at: usize, p: &[u8]) 
         f.state = found.reading();
         return Reading::Going;
     }
-    if s.gap != 0 && s.more_after() {
+    if (s.gap != 0 && s.more_after()) || s.len > f.len {
         s.used = 0;
         return f.give_up(seq, p.len());
     }
@@ -1273,6 +1276,34 @@ mod tests {
             assert_eq!(line.result(), (vec![&b"first.example"[..]], 0));
             assert_eq!(line.flow.state, PLAIN);
         }
+    }
+
+    #[test]
+    fn a_beginning_from_behind_does_not_hide_what_follows() {
+        let (first, second) = (record(&hello(b"first.example")), record(&hello(NAME)));
+        let all = [&first[..], &second].concat();
+        let n = first.len();
+        for made_up in 1..n {
+            for cut in 1..second.len() {
+                // The server has these bytes, so it ignores them. For us they would take the real beginning in.
+                let mut line = Line::parts(&all, &[(0, n)]);
+                line.at(n - made_up, &second[..made_up]);
+                line.at(n, &second[..cut]);
+                line.at(n + cut, &second[cut..]);
+                let seen =
+                    line.unreadable > 0 || line.names.contains(&NAME.to_vec()) || line.flow.state >= READING;
+                assert!(seen, "{made_up} {cut}");
+            }
+        }
+        // The same message again in smaller parts is no lie.
+        let line = Line::parts(
+            &all,
+            &[(0, n), (0, 30), (30, n), (n, n + 30), (n + 30, all.len())],
+        );
+        assert_eq!(
+            line.result(),
+            (vec![&b"first.example"[..], b"first.example", NAME], 0)
+        );
     }
 
     #[test]
