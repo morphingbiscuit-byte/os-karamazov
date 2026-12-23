@@ -64,7 +64,8 @@ def pieces(folder):
     os.makedirs(folder, exist_ok=True)
     tls = hello(b"abc.example")
     split = b"\x16\3\1" + struct.pack("!H", 40) + tls[5:45] + b"\x16\3\1" + struct.pack("!H", len(tls) - 45) + tls[45:]
-    web = b"GET http://a@b.test/ HTTP/1.1\r\n\r\n", b"POST /a HTTP/1.1\r\nAccept: */*\r\nHost: abc.test\r\n\r\n"
+    web = b"GET http://a@b.test/ HTTP/1.1\r\n\r\n", b"POST /a HTTP/1.1\r\nAccept: */*\r\nHost: abc.test\r\n\r\n", \
+        b"\r\nX-A ftp://a.test/ HTTP/1.1\r\nHost: A.test\r\n\r\n", b"CONNECT a.test:443 HTTP/1.1\r\nHost:\r\n b.test\r\n\r\n"
     for number, text in enumerate((tls, split, *web)):
         for count in range(1, 5):
             size = len(text) // count + 1

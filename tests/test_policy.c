@@ -878,6 +878,14 @@ static void test_names_over_several_segments(void) {
     CHECK(strcmp(name_seen(eng, ft, port, 177u, 0x18u, "\x17\x03\x03\x00\x01x", 6u, &res), "") == 0 && res.app_name[0] == '\0');
     CHECK(strcmp(name_seen(eng, ft, port, 100u, 0x18u, other, sizeof(other) - 1u, &res), "harmless.example") == 0 ||
           strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0);
+    /* What follows the name need not be a port. */
+    static const char *const hosts[][2] = { { "blocked.example:80:80", "blocked.example" }, { "blocked.example:x", "blocked.example" },
+        { "blocked.example.:80", "blocked.example" }, { "name:80:80", "name" }, { "2001:db8::1", "2001:db8::1" }, { "[2001:db8::1]:80", "[2001:db8::1]:80" } };
+    for (size_t i = 0u; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+        char text[128];
+        int size = snprintf(text, sizeof(text), "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", hosts[i][0]);
+        CHECK(strcmp(name_seen(eng, ft, ++port, 100u, 0x18u, text, (size_t)size, &res), hosts[i][1]) == 0);
+    }
     flow_table_destroy(ft);
     dpi_engine_destroy(eng);
 }
