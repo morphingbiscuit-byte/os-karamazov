@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -42,6 +43,7 @@ _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import feed_guard  # noqa: E402
+import isolate  # noqa: E402
 
 LOGGER = logging.getLogger("karamazov-feeds")
 
@@ -810,7 +812,7 @@ def _lex_yara_source(raw_yara: str) -> tuple[str, int, int]:
             if cur_word:
                 last_token = cur_word.lower()
                 cur_word = ""
-            if last_token == "include":  # yarac runs as root and would open any local file
+            if last_token == "include":  # yarac would open any local file
                 raise FeedValidationError("YARA include is not allowed")
             in_string = True
             out.append(ch)
@@ -1333,6 +1335,35 @@ CACHED_TARGETS: dict[str, Callable[[list[str], list[str], list[str]], list[str]]
     "domain_list": lambda _ips, doms, _hashes: doms,
     "av_hashes": lambda _ips, _doms, hashes: hashes,
 }
+COUNTED_TARGETS = (*CACHED_TARGETS, "ioc_feed", "suricata_rules")
+CLAMAV_FILES = ("karamazov-daily.cvd", "karamazov-clamav.hdb", "karamazov-clamav.hsb", "karamazov-clamav.ndb")
+
+
+def _pack_iocs(found: tuple[list[str], list[str], list[str]]) -> bytes:
+    return "\n".join(f"{kind} {v}" for kind, values in zip(("ip", "domain", "sha256"), found) for v in values).encode("utf-8")
+
+
+def _unpack_iocs(data: bytes) -> tuple[list[str], list[str], list[str]]:
+    found: tuple[list[str], list[str], list[str]] = ([], [], [])
+    for line in data.decode("utf-8", errors="replace").splitlines():
+        kind, _, value = line.partition(" ")
+        _classify_ioc_value(kind, value, *found)
+    return found
+
+
+def _split_kept(target: str, entries: list[str]) -> tuple[
+        list[str], list[str], list[str], list[str], list[str], list[tuple[str, bytes]]]:
+    """The last good copy of one feed as addresses, domains, hashes, Suricata rules, YARA text and ClamAV files."""
+    if target == "ioc_feed":
+        pairs = [e.split(" ", 1) for e in entries if " " in e]
+        ips, doms, hashes = ([v for k, v in pairs if k == kind] for kind in ("ip", "domain", "sha256"))
+        return ips, doms, hashes, [], [], []
+    if target == "clamav_db":
+        parts = [e.split(" ", 1) for e in entries if " " in e]
+        return [], [], [], [], [], [(n, base64.b64decode(b, validate=True)) for n, b in parts if n in CLAMAV_FILES]
+    order = ("pf_blocklist", "domain_list", "av_hashes", "suricata_rules", "yara_compiled")
+    ips, doms, hashes, rules, yara = (list(entries) if target == t else [] for t in order)
+    return ips, doms, hashes, rules, yara, []
 
 
 class FeedUpdater:
@@ -1418,12 +1449,41 @@ class FeedUpdater:
             headers=headers,
         )
 
+    def _fetch_feed(self, feed: dict[str, Any], max_bytes: int) -> bytes:
+        """Download one feed. Its key is read in the process that downloads and never leaves it."""
+        def prepare() -> tuple[dict[str, str] | None, str, str]:
+            return (_build_api_auth_headers(feed), *_resolve_feed_url(feed))
+
+        def work(ready: tuple[dict[str, str] | None, str, str]) -> bytes:
+            headers, url, secret = ready
+            try:
+                return self._download(url, max_bytes, headers=headers)
+            except Exception as exc:  # noqa: BLE001
+                raise FeedDownloadError(str(exc).replace(secret, "[REDACTED]") if secret else str(exc)) from None
+
+        return isolate.run_isolated(work, prepare=prepare, max_bytes=max_bytes, timeout_sec=MAX_DOWNLOAD_SEC + 60)
+
+    def _apart(self, work: Callable[[], bytes], max_bytes: int = MAX_ALLOWED_FEED_BYTES, timeout_sec: float = 120.0) -> bytes:
+        """Unpack or read a download without root. What comes back is checked again like the download itself."""
+        return isolate.run_isolated(lambda _ready: work(), max_bytes=max_bytes, timeout_sec=timeout_sec)
+
+    def _compile_yara(self, source: bytes) -> bytes:
+        """yarac without root and without files: it reads the rules from a pipe and writes to one."""
+        def work() -> bytes:
+            proc = subprocess.run([self.yarac_bin, "/dev/stdin", "/dev/stdout"], input=source, capture_output=True,
+                                  timeout=60.0, check=False)
+            if proc.returncode != 0 or not proc.stdout:
+                raise FeedValidationError(proc.stderr.decode("utf-8", errors="replace"))
+            return proc.stdout
+
+        return self._apart(work)
+
     def _verify_integrity(self, feed: dict[str, Any], payload: bytes, stage_dir: Path) -> str:
         actual_sha256 = hashlib.sha256(payload).hexdigest()
         expected_sha = str(feed.get("sha256") or "").strip().lower()
 
         if feed.get("checksum_url"):
-            csum_bytes = self._download(str(feed["checksum_url"]), 65536)
+            csum_bytes = self._apart(lambda: self._download(str(feed["checksum_url"]), 65536), 65536)
             expected_sha = _parse_checksum_text(csum_bytes.decode("utf-8", errors="replace"))
 
         if expected_sha:
@@ -1433,7 +1493,7 @@ class FeedUpdater:
                 )
 
         if feed.get("signature_url"):
-            sig_bytes = self._download(str(feed["signature_url"]), 65536)
+            sig_bytes = self._apart(lambda: self._download(str(feed["signature_url"]), 65536), 65536)
             if self.signature_verifier is not None:
                 if not self.signature_verifier(payload, sig_bytes, feed):
                     raise FeedSecurityError(f"Signature verification failed for {feed['id']}")
@@ -1486,6 +1546,12 @@ class FeedUpdater:
         if has_yara:
             yar_path = stage_dir / "karamazov-feeds.yar"
             yarc_path = stage_dir / "karamazov-compiled.yarc"
+            if self.cmd_runner is default_cmd_runner and isolate.isolation_user() is not None:
+                try:
+                    yarc_path.write_bytes(self._compile_yara(yar_path.read_bytes()))
+                except isolate.IsolatedError as exc:
+                    raise FeedValidationError(f"yarac compilation failed: {exc}") from exc
+                return
             proc = self.cmd_runner([self.yarac_bin, str(yar_path), str(yarc_path)])
             if getattr(proc, "returncode", 1) != 0 or not yarc_path.is_file():
                 stderr = getattr(proc, "stderr", "")
@@ -1587,7 +1653,6 @@ class FeedUpdater:
 
             for feed in selected:
                 fid = str(feed["id"])
-                secret = ""
                 target = str(feed.get("target", ""))
                 fmt = str(feed.get("format", ""))
 
@@ -1611,10 +1676,7 @@ class FeedUpdater:
                         int(feed.get("max_bytes", DEFAULT_MAX_FEED_BYTES)),
                         MAX_ALLOWED_FEED_BYTES,
                     )
-                    headers = _build_api_auth_headers(feed)
-
-                    url, secret = _resolve_feed_url(feed)
-                    payload = self._download(url, max_bytes, headers=headers)
+                    payload = self._fetch_feed(feed, max_bytes)
                     payload_sha = self._verify_integrity(feed, payload, stage_dir)
 
                     if target in CACHED_TARGETS:
@@ -1625,11 +1687,16 @@ class FeedUpdater:
                             entries, stripped = parse_and_filter_ip_blocklist(text, protected_nets, fmt=fmt)
                             result.stripped_protected_cidrs += stripped
                         elif target == "domain_list":
-                            raw_domains = parse_phishtank_csv(text) if fmt == "csv" else parse_domain_list(text)
+                            if fmt == "csv":
+                                found = self._apart(lambda: "\n".join(parse_phishtank_csv(text)).encode("utf-8"))
+                                raw_domains = [d for d in found.decode("utf-8", "replace").split() if _DOMAIN_RE.match(d)]
+                            else:
+                                raw_domains = parse_domain_list(text)
                             entries, dropped = feed_guard.filter_domains(raw_domains, guard_domains)
                             result.guarded_domains += len(dropped)
                         else:
-                            entries = parse_sha256_hashes(text, fmt=fmt)
+                            found = self._apart(lambda: "\n".join(parse_sha256_hashes(text, fmt=fmt)).encode("ascii"))
+                            entries = [h for h in found.decode("ascii", "replace").split() if _SHA256_HEX_RE.match(h)]
                         previous = cache.load(fid)
                         problem = feed_guard.shrink_problem(
                             len(entries), int(previous.get("count", 0)) if previous else 0,
@@ -1641,22 +1708,26 @@ class FeedUpdater:
                         pending_cache[fid] = (entries, target)
                     elif target == "suricata_rules":
                         if fmt in ("suricata_tar_gz", "suricata_rules_targz") or str(feed["url"]).endswith(".tar.gz"):
-                            text = _extract_from_tar_gz(payload, (".rules",))
+                            text = self._apart(lambda: _extract_from_tar_gz(payload, (".rules",)).encode("utf-8")).decode("utf-8", "replace")
                         else:
                             text = payload.decode("utf-8", errors="replace")
-                        suricata_rules.extend(drop_pass_rules(validate_suricata_rule_syntax(text), fid))
+                        entries = drop_pass_rules(validate_suricata_rule_syntax(text), fid)
+                        suricata_rules.extend(entries)
+                        pending_cache[fid] = (entries, target)
                     elif target == "yara_compiled":
                         if fmt == "yara_bundle" or str(feed["url"]).endswith(".zip"):
-                            text = _extract_from_zip(payload, (".yar", ".yara"))
+                            text = self._apart(lambda: _extract_from_zip(payload, (".yar", ".yara")).encode("utf-8")).decode("utf-8", "replace")
                         else:
                             text = payload.decode("utf-8", errors="replace")
-                        yara_blocks.append(validate_yara_source_syntax(text))
+                        entries = [validate_yara_source_syntax(text)]
+                        yara_blocks.extend(entries)
+                        pending_cache[fid] = (entries, target)
                     elif target == "ioc_feed":
                         text = payload.decode("utf-8", errors="replace")
                         if fmt == "otx_json":
-                            raw_ips, doms, hlist = parse_otx_json(text)
+                            raw_ips, doms, hlist = _unpack_iocs(self._apart(lambda: _pack_iocs(parse_otx_json(text))))
                         elif fmt == "misp_json":
-                            raw_ips, doms, hlist = parse_misp_json(text)
+                            raw_ips, doms, hlist = _unpack_iocs(self._apart(lambda: _pack_iocs(parse_misp_json(text))))
                         else:
                             raise FeedValidationError(f"Unsupported ioc_feed format {fmt!r} for {fid}")
                         if raw_ips:
@@ -1667,10 +1738,14 @@ class FeedUpdater:
                         result.guarded_domains += len(dropped)
                         domains.extend(doms)
                         sha256_hashes.extend(hlist)
+                        pending_cache[fid] = ([f"ip {e}" for e in (cidrs if raw_ips else ())] + [f"domain {e}" for e in doms]
+                                              + [f"sha256 {e}" for e in hlist], target)
                     elif target == "clamav_db":
-                        for clam_name, clam_bytes in validate_clamav_payload(payload, fmt):
+                        parts = validate_clamav_payload(payload, fmt)
+                        for clam_name, clam_bytes in parts:
                             # Several feeds may produce the same database type: append, do not overwrite.
                             clamav_artifacts[clam_name] = clamav_artifacts.get(clam_name, b"") + clam_bytes
+                        pending_cache[fid] = ([f"{n} {base64.b64encode(b).decode()}" for n, b in parts], target)
 
                     feed_records[fid] = {
                         "status": "updated",
@@ -1679,24 +1754,35 @@ class FeedUpdater:
                         "target": target,
                         "fetched_at": int(time.time()),
                     }
-                    if fid in pending_cache:
+                    if fid in pending_cache and target in COUNTED_TARGETS:
                         feed_records[fid]["entries"] = len(pending_cache[fid][0])
                 except Exception as exc:  # noqa: BLE001 - whatever one feed sends, the others go on
                     # One unreachable or invalid feed must not block the others (database.clamav.net,
                     # for example, answers 403 to anything that is not freshclam). Its artifacts stay out
                     # of this swap; previous/ still holds the last good copy for rollback.
-                    msg = str(exc).replace(secret, "[REDACTED]") if secret else str(exc)
+                    msg = str(exc)
                     LOGGER.warning("Feed %s skipped: %s", fid, msg)
                     result.failed_feeds.append(fid)
                     result.errors.append(f"{fid}: {msg}")
-                    kept = cache.fresh(feed) if target in CACHED_TARGETS else None
+                    kept = cache.fresh(feed)
+                    if kept is not None and kept.get("kind") != target:
+                        kept = None
                     if kept is not None:
                         # The merged lists are rebuilt every run; without this the feed's entries
                         # would vanish until it recovers.
-                        CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(kept["entries"])
+                        # The user may have protected more networks since the copy was made.
+                        ips, doms, hashes, rules, yara, clam = _split_kept(target, kept["entries"])
+                        ip_entries.extend(ip for ip in ips if not _overlaps_protected(ipaddress.ip_network(ip), protected_nets))
+                        domains.extend(feed_guard.filter_domains(doms, guard_domains)[0])
+                        sha256_hashes.extend(hashes)
+                        suricata_rules.extend(rules)
+                        yara_blocks.extend(yara)
+                        for clam_name, clam_bytes in clam:
+                            clamav_artifacts[clam_name] = clamav_artifacts.get(clam_name, b"") + clam_bytes
                         feed_records[fid] = {"status": "stale_cached", "target": target, "error": msg[:200],
-                                             "entries": len(kept["entries"]), "age_sec": kept["age_sec"],
-                                             "fetched_at": int(kept.get("fetched_at", 0) or 0)}
+                                             "age_sec": kept["age_sec"], "fetched_at": int(kept.get("fetched_at", 0) or 0)}
+                        if target in COUNTED_TARGETS:
+                            feed_records[fid]["entries"] = len(kept["entries"])
                     else:
                         feed_records[fid] = {"status": "failed", "target": target, "error": msg[:200]}
                     continue
@@ -1781,6 +1867,11 @@ class FeedUpdater:
                 staged_clam = stage_dir / clam_name
                 staged_clam.write_bytes(clam_bytes)
                 swap_pairs.append((staged_clam, self.clamav_dir / clam_name))
+            # Signature files that no feed fills any more. After a failed feed nobody knows, so they stay.
+            clam_states = {r.get("status") for r in feed_records.values() if r.get("target") == "clamav_db"}
+            leftovers = [self.clamav_dir / n for n in CLAMAV_FILES if n not in clamav_artifacts] if (
+                feed_ids is None and (targets is None or "clamav_db" in targets) and "failed" not in clam_states) else []
+            leftovers = [path for path in leftovers if path.is_file()]
 
             # Preflight validation before any active file is touched
             # One list that fails its check stays as it is and does not hold back the others.
@@ -1822,11 +1913,13 @@ class FeedUpdater:
             swap_pairs.append((staged_meta, self.feeds_dir / "feeds_metadata.json"))
 
             # Snapshot existing active files to previous/ before atomic swap
-            backups = self._backup_active_to_previous([dst for _, dst in swap_pairs])
+            backups = self._backup_active_to_previous([dst for _, dst in swap_pairs] + leftovers)
 
             try:
                 for src, dst in swap_pairs:
                     _atomic_write_bytes(dst, src.read_bytes(), mode=0o644)
+                for path in leftovers:
+                    path.unlink(missing_ok=True)
             except OSError as exc:
                 result.errors.append(f"Atomic swap failed, rolling back: {exc}")
                 self._restore_backups(backups)
@@ -1837,22 +1930,37 @@ class FeedUpdater:
                 proc = self.cmd_runner(self.reload_cmd)
                 if getattr(proc, "returncode", 1) != 0:
                     stderr = getattr(proc, "stderr", "")
-                    result.errors.append(f"Suricata reload failed, rolling back: {stderr}")
-                    self._restore_backups(backups)
+                    # Only Suricata's own list goes back; the others have nothing to do with it.
+                    result.errors.append(f"Suricata reload failed, its rules were put back: {stderr}")
+                    rules_path = self.suricata_rules_dir / "karamazov-feeds.rules"
+                    old = [pair for pair in backups if pair[1] == rules_path]
+                    self._restore_backups(old)
+                    if not old:
+                        rules_path.unlink(missing_ok=True)
+                    has_suri = False
                     result.rolled_back = True
-                    return result
-                result.reloaded_suricata = True
+                    for record in feed_records.values():
+                        if record.get("target") == "suricata_rules":
+                            record.update(status="failed", error=f"Suricata reload failed: {stderr}"[:200])
+                    _atomic_write_bytes(self.feeds_dir / "feeds_metadata.json",
+                                        (json.dumps(metadata, indent=2) + "\n").encode("utf-8"), mode=0o644)
+                else:
+                    result.reloaded_suricata = True
 
             if has_pf:
                 # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
                 metadata["feed_table_reload"] = self.enforcer_notifier()
+            rejected = {t for t, wanted_check, good in (("suricata_rules", bool(suricata_rules), has_suri),
+                                                        ("yara_compiled", bool(yara_blocks), has_yara)) if wanted_check and not good}
             for cached_id, (entries, kind) in pending_cache.items():
+                if kind in rejected:
+                    continue
                 try:
                     cache.store(cached_id, entries, kind)
                 except OSError as exc:
                     LOGGER.warning("Could not keep a last good copy of %s: %s", cached_id, exc)
-            result.ok = True
-            result.updated_feeds = active_updated
+            result.ok = not result.rolled_back or any(r.get("status") == "updated" for r in feed_records.values())
+            result.updated_feeds = sum(r.get("status") == "updated" for r in feed_records.values())
             result.metadata = metadata
             return result
 

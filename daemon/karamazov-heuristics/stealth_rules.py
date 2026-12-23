@@ -18,7 +18,8 @@ from typing import Any, Callable
 
 from attack_memory import median, with_devices
 from flow_rules import (
-    AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, SmallCapped, _block)
+    AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, SmallCapped, _block,
+    plain_ping)
 
 LOGGER = logging.getLogger("karamazov-heuristics.stealth_rules")
 
@@ -39,6 +40,7 @@ LOCAL_PORTS = SENSITIVE_PORTS | {23, 80, 8080, 5900}  # where one device takes o
 BURST_MIN, BURST_TIMES = {"out": 3, "in": 4, "failed": 4}, 3
 SETTLED = 1              # so few new addresses a day that a single one is worth watching
 CALLBACK_SEC = HOUR
+WAKE_SEC = 10.0
 KNOCK_SEC = 60.0          # a sleeping back door calls at once when its packet arrives
 UPLOAD_SLOT, UPLOAD_SLOTS = 1800.0, 24
 SLOW_UPLOAD, SLOW_UPLOAD_CONNECTIONS, SLOW_UPLOAD_HOURS = 2_000_000, 8, 4
@@ -131,6 +133,9 @@ class StealthRules:
         self.regulars: Capped = Capped(1024)  # service in use -> {device that calls it at even intervals: since when}
         self.regulars_from = self.rules.t     # habits as old as this table are not new
         self.callers: Capped = Capped(1024)   # outside address -> (time, port) of its last answered connection to us
+        self.outages = self.rules.outages
+        self.pings: Capped = Capped(1024)     # (outside address, local address) -> first ping, sent when nobody knew the address
+        self.asked: Capped = Capped(256)      # local address -> last name lookup it did not answer; inf if it answers any
         self.knocks: Capped = Capped(1024)    # (outside address, local address) -> when its last unanswered connection began
         self.spreads: Capped = Capped(256)    # (device, day) -> the most it sent to new addresses in half a day
         self.zones: Capped = Capped(min(4096, 32 * cap))     # domain -> [first seen, the first few devices that asked]
@@ -143,7 +148,8 @@ class StealthRules:
             return []
         if f["ts"] < self.last - MAX_CLOCK_STEP:  # clock set back: the old time stamps would lie in the future
             self.callers.clear()
-            self.knocks.clear()
+            for table in (self.knocks, self.pings, self.asked):
+                table.clear()
             for watched in self.devices.values():
                 for table in (watched.contacts, watched.pools, watched.uploads, watched.zones):
                     table.clear()
@@ -152,8 +158,11 @@ class StealthRules:
         inside = rules.is_inside(src)
         if f["dns_query"]:
             return self._names(f) if inside and f.get("dns_type") not in ("answer", "response") else []
+        if port == 53 and f["event_type"] == "flow" and inside and rules.is_inside(dst):
+            self._asked(rules._id(dst), f)
+            return []
         if f["event_type"] != "flow" or not dst or port == 123 or dst == "255.255.255.255" or (
-                port == 53 and (f["proto"] != "TCP" or not inside)):
+                port == 53 and (not inside or f["proto"] != "TCP" and self.asked.get(rules._id(src), 0.0) in (0.0, math.inf))):
             return []
         replies = f.get("pkts_in")
         failed = replies == 0 or (replies == 1 and f["proto"] == "TCP" and f["bytes_in"] < 100)
@@ -166,14 +175,21 @@ class StealthRules:
             return []
         device = rules._id(src)
         known = rules.devices.get(device)
-        if known is None or not known.known:  # nothing has ever answered it: the address may be made up
+        if known is None or not known.answers:  # nothing has ever answered it: the address may be made up
             return []
         if port == 53:  # of name servers, only one that is new to this device and has just knocked
             lookups = known.flows.get((rules._id(dst), 53)) or ()
             new = not failed and len(lookups) <= 8 and all(f["ts"] - x < DAY for x in lookups)
-            return [self._knocked_found(f)] if new and self._knocked(f, rules._id(dst), device) else []
+            if new and f["proto"] == "TCP" and self._knocked(f, rules._id(dst), device):
+                return [self._knocked_found(f)]
+            return self._woken(f, device) if new else []
+        if self.outages != rules.outages:
+            self.outages = rules.outages
+            for other in self.devices.values():
+                other.today["failed"].clear()
+                other.dead.clear()
         watched = self._watched(device)
-        return self._flow(f, device, known, watched, failed)
+        return rules.explain(f, self._flow(f, device, known, watched, failed))
 
     def _watched(self, device: str) -> _Watched:
         today = int(self.rules.t // DAY)
@@ -205,7 +221,7 @@ class StealthRules:
         say = lambda *a, **kw: out.append(self._found(f, *a, **kw))  # noqa: E731
 
         watched.active += 1
-        met = known.known.get((where, port))
+        met = known.met(inside, (where, port))
         fresh = met is None if failed else met == t
         kind = "in" if inside else "failed" if failed else "out"
         if fresh and not (inside and (f["proto"] != "TCP" or port not in LOCAL_PORTS)) and len(watched.today[kind]) < 256:
@@ -240,6 +256,18 @@ class StealthRules:
                     "today and never did so before, as devices that spread spam do", {"mail_servers": len(watched.mail)}, about="25")
 
         first = rules.network.get(where)
+        if fresh and not rules.learning and first is not None:
+            if f["proto"] in ("ICMP", "IPV6-ICMP"):
+                if first == t and plain_ping(f):
+                    self.pings.put((where, device), ts)
+            elif f["proto"] == "TCP" and not rules._vouched(rules.port_users.get(port)) and (
+                    0 <= ts - f["age"] - self.pings.get((where, device), math.inf) < KNOCK_SEC):
+                say("c2_beacon", "T1095", 72, "ping_first", "This device pinged an address nobody here had used, and within a minute "
+                    f"opened a connection to it on port {port}, which few others here use", {})
+            if first == t:
+                out += self._woken(f, device)
+        if plain_ping(f):
+            return out
         contact = watched.contacts.get(where)
         if contact is None:
             settled = self._usual(watched, "out")
@@ -286,6 +314,22 @@ class StealthRules:
     def _mails(self, known: Any) -> bool:
         """Whether this device has sent mail directly for days."""
         return any(p == 25 and self.rules.t - since >= DAY for (_, p), since in known.known.items())
+
+    def _asked(self, device: str, f: dict[str, Any]) -> None:
+        """Name lookups to a local device that is no name server. Someone who asks it all the time has a wrong setting."""
+        last, begun = self.asked.get(device, 0.0), f["ts"] - f["age"]
+        if f.get("pkts_in"):
+            last = math.inf
+        elif f.get("pkts_in") == 0 and last != math.inf:
+            last = begun if begun - abs(last) > 600 else -begun  # negative: one of several
+        self.asked.put(device, last)
+
+    def _woken(self, f: dict[str, Any], device: str) -> list[dict[str, Any]]:
+        asked = self.asked.get(device, 0.0)
+        if self.rules.learning or asked <= 0 or not 0 <= f["ts"] - f["age"] - asked < WAKE_SEC:
+            return []
+        return [self._found(f, "c2_beacon", "T1205", 74, "lookup_wake", "This device is no name server. It got a name lookup, did not answer, "
+                            f"and within seconds contacted a new outside address on port {f['dst_port']}, as a sleeping back door does", {})]
 
     def _knocked(self, f: dict[str, Any], where: str, device: str) -> bool:
         knock = self.knocks.get((where, device))
@@ -483,7 +527,7 @@ class StealthRules:
         if device not in seen[1] and len(seen[1]) < MANY_USE:
             seen[1].append(device)
         if rules.learning or seen[0] < LEARN_SEC or rules.t - seen[0] > WATCH or len(seen[1]) >= MANY_USE or (
-                max(map(len, parts[:-cut])) < LONG_LABEL) or not (known := rules.devices.get(device)) or not known.known:
+                max(map(len, parts[:-cut])) < LONG_LABEL) or not (known := rules.devices.get(device)) or not known.answers:
             return []
         watched = self._watched(device)
         names = watched.zones.get(key) or {}

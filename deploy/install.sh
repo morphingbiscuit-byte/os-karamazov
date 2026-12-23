@@ -123,6 +123,7 @@ cp -R "${ROOT}/usr/local/" /usr/local/
 if [ -d "${ROOT}/var/db/karamazov" ]; then
   install -d -m 0750 /var/db/karamazov
   . /usr/local/libexec/karamazov/service-user.sh
+  karamazov_make_user || die "the service accounts could not be created."
   karamazov_root_folders || die "the folders in /var/db/karamazov could not be prepared."
   # The models folder belongs to the service user, so root does not write in it.
   mv "${ROOT}/var/db/karamazov/models" "${WORKDIR}/models"

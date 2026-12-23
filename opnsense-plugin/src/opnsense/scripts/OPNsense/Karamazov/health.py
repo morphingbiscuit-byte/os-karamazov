@@ -48,6 +48,7 @@ DPI_HEARTBEAT_STALE_SEC = 60
 # Share of packets the kernel dropped before dpid read them that is worth telling the user about.
 DPI_DROP_WARN_SHARE = 0.01
 LOCAL_CLAMAV_MB = 1400
+MAX_SERVICE_JSON = 32 << 20
 SURICATA_MB = 1800
 
 
@@ -82,6 +83,23 @@ def _load_json(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _load_service_json(path: Path) -> dict[str, Any]:
+    """A file that the service user wrote. This check runs as root, so it opens nothing but a plain file."""
+    _ctl()  # puts the ml directory on the path
+    from adaptive_model import open_plain  # noqa: PLC0415
+
+    try:
+        with open_plain(path) as fh:
+            data = json.loads(fh.read(MAX_SERVICE_JSON))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _count(value: Any) -> int:
+    return value if type(value) is int and value > 0 else 0
 
 
 def _age(path: Path, now: float) -> float | None:
@@ -326,7 +344,7 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
             except OSError:
                 pass
             stats_age = _age(p["dpi_stats"], ts)
-            stats = _load_json(p["dpi_stats"])
+            stats = _load_service_json(p["dpi_stats"])
             if not iface:
                 rep.add("dpi", "Application detection", "warn", "No interface is chosen, so it stays idle.",
                         "Inspection: pick the DPI interface.")
@@ -339,8 +357,8 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
                         f"karamazov-dpid is running on {iface} but without packet capture.",
                         "Install the full release package, which is built with nDPI.")
             else:
-                packets = int(stats.get("packets_total", 0) or 0)
-                dropped = int(stats.get("kernel_dropped", 0) or 0)
+                packets = _count(stats.get("packets_total"))
+                dropped = _count(stats.get("kernel_dropped"))
                 share = dropped / float(packets + dropped) if packets + dropped else 0.0
                 if share > DPI_DROP_WARN_SHARE:
                     rep.add("dpi", "Application detection", "warn",
@@ -377,7 +395,10 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
     # 10. Anomaly model: which one is live, is it calibrated for this network, is it learning.
     model_file = p["model_dir"] / "active.karamazovml"
     try:
-        with model_file.open("rb") as fh:
+        _ctl()
+        from adaptive_model import open_plain  # noqa: PLC0415
+
+        with open_plain(model_file) as fh:
             header = fh.read(80)
         sha = header[48:80].hex() if len(header) == 80 and header[:4] == b"AGML" else ""
     except OSError:
@@ -387,10 +408,10 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         rep.add("ml", "Anomaly model", "warn", "No valid model is installed, so unusual traffic and files are not scored.",
                 "Settings: Machine learning, Roll back to factory default.")
     else:
-        calibrated = sha in _load_json(p["model_dir"] / "calibration.json")
-        state = _load_json(p["model_dir"] / "self-learn.json")
+        calibrated = sha in _load_service_json(p["model_dir"] / "calibration.json")
+        state = _load_service_json(p["model_dir"] / "self-learn.json")
         last = state.get("last_result", {}) if isinstance(state.get("last_result"), dict) else {}
-        reservoir = _load_json(p["model_dir"] / "flow-reservoir.json")
+        reservoir = _load_service_json(p["model_dir"] / "flow-reservoir.json")
         samples = len(reservoir.get("vectors", [])) if isinstance(reservoir.get("vectors"), list) else 0
         if calibrated:
             detail = "Learned from this network's traffic; unusual flows are judged against it."
@@ -407,7 +428,9 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
 
     # The per-device model saves its state every six hours; that file is all this page can see of it.
     if general.get("mlAdaptive") is True and enabled and modules.get("heuristics", True):
-        st = _adaptive_status(p["model_dir"])
+        # Numbers only, apart from the two words: the rest goes into sentences and sums below.
+        st = {k: v for k, v in _adaptive_status(p["model_dir"]).items()
+              if k in ("phase", "note") or (type(v) in (int, float) and v == v)}
         phase, age = st["phase"], ts - st.get("saved_at", ts)
         errors, crowded = st.get("errors", 0), st.get("ignored_hosts", 0)
         if phase == "unreadable" or st.get("note") == "state_reset":

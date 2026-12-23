@@ -354,7 +354,9 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - OpenWrt 23.05.6 (x86-64 image in QEMU, packages built with the official SDK): the upgrade from 2.0.0 keeps the settings, also without
   `python3-decimal`. Learning, detection, a block after a second kind of evidence, refusal of own addresses, the false alarm and real
   attack buttons, stop and start were tried.
-- Not verified: a physical router, an OPNsense appliance, `deploy/install.sh` on FreeBSD, a real company network.
+- `tests/freebsd_install.sh` installs the package on FreeBSD 15.0 and 15.1, installs it again over the files of a version that ran as
+  root, and removes it. OPNsense's own programs are stand-ins there.
+- Not verified: a physical router, an OPNsense appliance, a real company network.
 
 ## Next steps
 

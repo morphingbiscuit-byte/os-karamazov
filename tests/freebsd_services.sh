@@ -151,6 +151,39 @@ cat "${work}/job"
 deny "no file of root's is in the models folder" sh -c "find ${db}/models -user root -links 1 | grep ."
 deny "no file of the database is root's" sh -c "find ${db} -maxdepth 1 -name 'karamazov.db*' -user root | grep ."
 
+echo "== feeds are read without root"
+check "the tests of the separate process pass" sh -c "cd ${root} && /usr/local/bin/python3 -B -m unittest -q tests.test_isolate"
+if /usr/local/bin/python3 -B - "${ui}" >"${work}/job" 2>&1 <<'PY'
+import os, pwd, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import isolate, update_feeds
+def work(_ready):
+    for path in ("/etc/master.passwd", "/usr/local/etc/karamazov/keys/abusech", "/var/db/karamazov/karamazov.db"):
+        try:
+            open(path, "rb").close()
+            return b"could read " + path.encode()
+        except PermissionError:
+            pass
+    return pwd.getpwuid(os.getuid()).pw_name.encode() + b" " + str(os.getgroups()).encode()
+out = isolate.run_isolated(work, max_bytes=1000, timeout_sec=20)
+print(out)
+assert out.startswith(b"_karamazov_feed [") and b"," not in out, out
+try:
+    compiled = update_feeds.FeedUpdater()._compile_yara(b'rule a { strings: $a = "root" condition: $a }')
+except isolate.IsolatedError as exc:
+    if "No such file" not in str(exc):
+        raise
+    print("skip: yarac is not installed")
+else:
+    open("/tmp/karamazov-test.yarc", "wb").write(compiled)
+    run = subprocess.run(["yara", "-C", "/tmp/karamazov-test.yarc", "/etc/passwd"], capture_output=True, text=True)
+    os.unlink("/tmp/karamazov-test.yarc")
+    print("yara:", run.stdout, run.stderr)
+    assert run.stdout.startswith("a ")
+PY
+then ok "a feed process is _karamazov_feed and reads nothing private"; else bad "a feed process is _karamazov_feed and reads nothing private"; fi
+cat "${work}/job"
+
 echo "== web filter"
 check "the ICAP server answers" sh -c "printf 'OPTIONS icap://127.0.0.1/respmod ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | nc -w 3 127.0.0.1 1344 | grep -q 'ICAP/1.0 200'"
 
