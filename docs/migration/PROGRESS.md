@@ -416,8 +416,8 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - Simulated company with 60 devices, 75 days (seeds 401, 402): 148 and 187 false notices (2.3.0: 167 and 179). The five attacks were
   reported and no ordinary traffic qualified for a block.
 - The Rust packet and name reader's tests pass under emulation for MIPS and PowerPC (big-endian), MIPSel, ARMv7 and ARM64.
-- Known gap: a connection that uses the same two ports as another one within two minutes and sends its first message in pieces is
-  reported as `unreadable.invalid` and not with its name.
+- Known gap: a connection that begins again on the same two ports and sends its first message in pieces is read only if its sequence
+  number has risen by 1 MiB or more. Otherwise it is reported as `unreadable.invalid`.
 - Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance.
 
 ## Next steps
