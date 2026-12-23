@@ -34,6 +34,8 @@ No setting has to be changed for the upgrade.
   harmless stand-ins for bad files is blocked, which says little about real malware. The price: a program that is only packed, and a
   web shell in a larger file that first copies its input to a variable, are at most called suspicious and are left to ClamAV and
   the downloaded rules.
+- Fixed on OPNsense: with a Python that lacks the fix for CVE-2025-8194, a damaged tar file could keep the file scanner busy without
+  end. It now reads at most 4,096 entries of an archive.
 - Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
 - Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
   archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
