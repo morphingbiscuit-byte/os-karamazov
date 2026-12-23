@@ -624,7 +624,7 @@ int main(int argc, char **argv) {
                 flow = flow_table_get_or_insert(ft, &pkt.key, now_ms, &is_new);
                 if (flow != NULL) {
                     flow->packets++;
-                    flow->bytes += hdr->len;
+                    policy_watch_peer(ft, flow, &pkt, frame);
                 }
                 if (flow != NULL && (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame))) {
                     dpi_result_t res;
@@ -644,11 +644,11 @@ int main(int argc, char **argv) {
                         if (policy_should_reset(&pkt, act) && end_connection(&raw, eng, flow, &pkt, frame, &res, &stats)) {
                             dpi_engine_note_reset(eng, flow, &pkt, frame);
                         }
-                        if (act == KARAMAZOV_ACT_BAN && report &&
-                            policy_ban_address(&pkt) != NULL) {
+                        const uint8_t *banned = act == KARAMAZOV_ACT_BAN && report ? policy_ban_address(ft, flow, &pkt, frame) : NULL;
+                        if (banned != NULL) {
                             char ip_buf[INET6_ADDRSTRLEN];
                             char json_buf[256];
-                            format_ip_addr(pkt.ip_version, policy_ban_address(&pkt),
+                            format_ip_addr(pkt.ip_version, banned,
                                            ip_buf, sizeof(ip_buf));
                             if (enforcer_format_ban_json(
                                     ip_buf, 900u,

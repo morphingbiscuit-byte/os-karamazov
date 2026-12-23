@@ -476,7 +476,6 @@ static void run_flow_table_benchmark(void) {
             break;
         }
         e->packets++;
-        e->bytes += 64ULL;
     }
     clock_t t1 = clock();
 
@@ -909,6 +908,28 @@ static void test_names_over_several_segments(void) {
         CHECK(strcmp(name_seen(eng, ft, port, next + (uint32_t)(first % end), 0x18u, hello + first % end, first < end ? end - first : end, &res), "blocked.example") == 0);
         reset_after = 0;
     }
+    /* The client goes on for a while after that reset, because it came too late. The next connection is read all the same. */
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint32_t next = 100u + i * (1u << 24), end = (uint32_t)sizeof(hello) - 1u;
+        (void)name_seen(eng, ft, 53u, next - 1u, 2u, "", 0u, &res);
+        (void)name_seen(eng, ft, 53u, next, 0x18u, hello, 60u, &res);
+        reset_after = 1;
+        CHECK(strcmp(name_seen(eng, ft, 53u, next + 60u, 0x18u, hello + 60u, end - 60u, &res), "blocked.example") == 0);
+        reset_after = 0;
+        (void)name_seen(eng, ft, 53u, next + end, 0x18u, "\x14\x03\x03\x00\x01\x01", 6u, &res);
+    }
+    /* One made-up packet that the server ignores, because it is far from what it waits for, before the first part or between the two. */
+    for (uint32_t i = 0u; i < 24u; i++) {
+        static const uint8_t flags[] = { 2u, 4u, 0x11u, 0x18u };
+        static const uint32_t places[] = { 1u << 21, 1u << 31, 0u - (1u << 21) };
+        uint32_t end = (uint32_t)sizeof(hello) - 1u;
+        port++;
+        (void)name_seen(eng, ft, port, 99u, 2u, "", 0u, &res);
+        if (i < 12u) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, 60u, &res); }
+        (void)name_seen(eng, ft, port, 100u + places[i % 12u / 4u], flags[i % 4u], "\x00\x01", flags[i % 4u] == 0x18u ? 2u : 0u, &res);
+        if (i >= 12u) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, 60u, &res); }
+        CHECK(strcmp(name_seen(eng, ft, port, 160u, 0x18u, hello + 60u, end - 60u, &res), "blocked.example") == 0);
+    }
     /* What follows the name need not be a port. */
     static const char *const hosts[][2] = { { "blocked.example:80:80", "blocked.example" }, { "blocked.example:x", "blocked.example" },
         { "blocked.example.:80", "blocked.example" }, { "name:80:80", "name" }, { "2001:db8::1", "2001:db8::1" }, { "[2001:db8::1]:80", "[2001:db8::1]:80" } };
@@ -1192,31 +1213,105 @@ static void set_addresses(parsed_packet_t *pkt, int family, const char *src, uin
     pkt->dst_port = dport;
     CHECK(inet_pton(family, src, pkt->src_ip) == 1);
     CHECK(inet_pton(family, dst, pkt->dst_ip) == 1);
+    memcpy(pkt->key.src_ip, pkt->src_ip, 16u);
+    memcpy(pkt->key.dst_ip, pkt->dst_ip, 16u);
+    pkt->key.src_port = sport;
+    pkt->key.dst_port = dport;
+    pkt->key.ip_version = pkt->ip_version;
+    pkt->key.proto = 6u;
+}
+
+static const uint8_t *tcp_packet(flow_table_t *ft, parsed_packet_t *pkt, uint8_t flags, uint32_t seq, uint32_t ack) {
+    static uint8_t frame[64];
+    flow_entry_t *flow;
+
+    memset(frame, 0, sizeof(frame));
+    pkt->l4_offset = 34u;
+    pkt->tcp_flags = flags;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        frame[38u + i] = (uint8_t)(seq >> (24u - 8u * i));
+        frame[42u + i] = (uint8_t)(ack >> (24u - 8u * i));
+    }
+    flow = flow_table_get_or_insert(ft, &pkt->key, 1u, NULL);
+    policy_watch_peer(ft, flow, pkt, frame);
+    return policy_ban_address(ft, flow, pkt, frame);
+}
+
+/* Whom a ban rule means in a whole connection from a to b: 1 for a, 2 for b, 0 for nobody. */
+static int bans(int family, const char *a, uint16_t aport, const char *b, uint16_t bport) {
+    parsed_packet_t there, back;
+    flow_table_t *ft = flow_table_create(64u);
+    const uint8_t *one, *two;
+
+    CHECK(ft != NULL);
+    if (ft == NULL) { return 0; }
+    set_addresses(&there, family, a, aport, b, bport);
+    set_addresses(&back, family, b, bport, a, aport);
+    CHECK(tcp_packet(ft, &there, 0x02u, 0xFFFFFFFFu, 0u) == NULL);
+    (void)tcp_packet(ft, &back, 0x12u, 5000u, 0u); /* its acknowledgement: the other side's number + 1 */
+    one = tcp_packet(ft, &there, 0x18u, 0u, 5001u);
+    two = tcp_packet(ft, &back, 0x18u, 5001u, 100u);
+    flow_table_destroy(ft);
+    CHECK((one == NULL) == (two == NULL));
+    if (one == NULL) {
+        return 0;
+    }
+    CHECK((one == there.dst_ip) == (two == back.src_ip));
+    return one == there.src_ip ? 1 : 2;
+}
+
+static void test_ban_address(void) {
+    parsed_packet_t in, out;
+    flow_table_t *ft = flow_table_create(64u);
+
+    /* The outside address, whichever side began. */
+    CHECK(bans(AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u) == 2);
+    CHECK(bans(AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 443u) == 1);
+    /* Devices with public IPv6 addresses: the server's side, never the device. */
+    CHECK(bans(AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 443u) == 2);
+    CHECK(bans(AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 51413u) == 0);
+    /* Local traffic and shared provider addresses are nobody to ban. */
+    CHECK(bans(AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u) == 0);
+    CHECK(bans(AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u) == 0);
+    CHECK(bans(AF_INET6, "fd00::5", 50000u, "fe80::1", 443u) == 0);
+
+    /* Packets with a made-up source: whoever sent them never saw our side's number. */
+    set_addresses(&in, AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 80u);
+    set_addresses(&out, AF_INET, "192.168.1.5", 80u, "203.0.113.9", 50000u);
+    CHECK(ft != NULL);
+    if (ft == NULL) { return; }
+    CHECK(tcp_packet(ft, &in, 0x18u, 1u, 1u) == NULL); /* one packet with a name, no connection */
+    CHECK(tcp_packet(ft, &out, 0x04u, 1u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x02u, 7u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9000u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9002u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x08u, 8u, 9001u) == NULL); /* no ACK flag: the number means nothing */
+    CHECK(tcp_packet(ft, &in, 0x14u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == NULL); /* sent again */
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == in.src_ip);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == out.dst_ip); /* and a late copy changes nothing */
+    CHECK(tcp_packet(ft, &in, 0x18u, 9u, 9001u + (1u << 19)) == in.src_ip);
+    /* One in an open connection: no ban from there on, and a new connection counts again. */
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 0x77777777u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x18u, 9001u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x02u, 7u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 12000u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 12001u) == in.src_ip);
+
+    /* UDP: the name comes in the first packet (QUIC, DNS). */
+    in.l4_proto = out.l4_proto = 17u;
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 12001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x18u, 8u, 12001u) == NULL);
+    flow_table_destroy(ft);
 }
 
 static void test_flow_actions(void) {
-    parsed_packet_t pkt;
+    parsed_packet_t pkt = { .l4_proto = 6u };
     flow_entry_t flow;
-
-    /* Ban the outside address, whichever way the packet goes. */
-    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u);
-    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
-    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
-    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
-    /* Devices with public IPv6 addresses: the server's side, never the device. */
-    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 443u);
-    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
-    set_addresses(&pkt, AF_INET6, "2001:db8:2::9", 443u, "2001:db8:1::5", 50000u);
-    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
-    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 51413u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    /* Local traffic and shared provider addresses are nobody to ban. */
-    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET6, "fd00::5", 50000u, "fe80::1", 443u);
-    CHECK(policy_ban_address(&pkt) == NULL);
 
     /* One report per flow and action, then one a minute. */
     memset(&flow, 0, sizeof(flow));
@@ -1349,7 +1444,11 @@ static void test_random_frames_through_the_chain(void) {
             parsed++;
             CHECK(flow != NULL);
             (void)dpi_engine_inspect(eng, flow, &pkt, frame, (uint64_t)round, &res);
-            (void)policy_ban_address(&pkt);
+            {
+                flow_entry_t any = { .peer_state = (uint8_t)(round % 5) };
+                policy_watch_peer(ft, &any, &pkt, frame);
+                (void)policy_ban_address(ft, &any, &pkt, frame);
+            }
         }
         free(frame);
     }
@@ -1536,6 +1635,7 @@ int main(void) {
     test_policy_load_and_match();
     test_rst_build_and_enforcer_json();
     test_ipc_link_repairs_itself();
+    test_ban_address();
     test_flow_actions();
     test_packet_parse_fragments();
     test_random_frames_through_the_chain();

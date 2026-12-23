@@ -284,12 +284,23 @@ static policy_action_t receive(const frame_t *f, int *local_ban) {
     if (parse_l2_l3_l4(exact, f->n, &k) == 0) {
         flow = flow_table_get_or_insert(table, &k.key, now_ms, &fresh);
         flow->packets++;
+        policy_watch_peer(table, flow, &k, exact);
         if ((policy_needs_inspection(flow) || dpi_engine_begins_again(engine, flow, &k, exact)) && dpi_engine_inspect(engine, flow, &k, exact, now_ms, &res) == 0) {
             act = policy_match(&rules, &res, &rule);
             flow->action = (uint8_t)act;
             (void)policy_should_report(flow, act, now_ms);
             if (local_ban != NULL) {
-                const uint8_t *who = policy_ban_address(&k);
+                flow_entry_t *ours = flow; /* the worst case: the outside address counts as confirmed */
+                parsed_packet_t back = k;
+                memcpy(back.key.src_ip, k.key.dst_ip, 16u); memcpy(back.key.dst_ip, k.key.src_ip, 16u);
+                back.key.src_port = k.key.dst_port; back.key.dst_port = k.key.src_port;
+                for (int i = 0; k.l4_proto == 6u && i < 2; i++) {
+                    const uint8_t *a = exact + k.l4_offset + 8u;
+                    ours->peer_state = PEER_CONFIRMED;
+                    ours->peer_ack = ((uint32_t)a[0] << 24) | ((uint32_t)a[1] << 16) | ((uint32_t)a[2] << 8) | a[3];
+                    ours = flow_table_get_or_insert(table, &back.key, now_ms, &fresh);
+                }
+                const uint8_t *who = policy_ban_address(table, flow, &k, exact);
                 *local_ban = who != NULL && k.ip_version == 4u && (who[0] == 10u || who[0] == 127u || who[0] >= 224u || who[0] == 0u);
             }
         }

@@ -45,7 +45,8 @@ typedef struct flow_entry {
     struct flow_entry *peer; /* the other direction of the same connection, if it is in the table */
     uint64_t last_seen_ms;
     uint64_t packets;
-    uint64_t bytes;
+    uint32_t peer_ack;  /* policy_watch_peer(). From our side: what the outside address must acknowledge */
+    uint8_t peer_state; /* PEER_ in policy.h */
     void *ndpi_flow; /* one for both directions: NULL here if the peer has it */
     uint64_t reported_ms;   /* when this flow was last reported */
     uint32_t hash_slot;
@@ -111,6 +112,9 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
                                        const flow_key_t *key,
                                        uint64_t now_ms,
                                        int *is_new);
+
+/* Look up an existing flow and leave it as it is. NULL if there is none. */
+flow_entry_t *flow_table_find(const flow_table_t *ft, const flow_key_t *key);
 
 /* Remove the least-recently-used entry and count it as an eviction. Returns 0 if the table is empty. */
 int flow_table_evict_oldest(flow_table_t *ft);

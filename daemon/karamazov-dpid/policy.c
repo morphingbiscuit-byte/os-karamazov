@@ -351,17 +351,12 @@ static int is_local_address(uint8_t ip_version, const uint8_t ip[16]) {
     return (ip[0] & 0xE0u) != 0x20u; /* everything outside 2000::/3 */
 }
 
-const uint8_t *policy_ban_address(const parsed_packet_t *pkt) {
-    int src_local;
-    int dst_local;
+static const uint8_t *outside_address(const parsed_packet_t *pkt) {
+    int src_local = is_local_address(pkt->ip_version, pkt->src_ip);
+    int dst_local = is_local_address(pkt->ip_version, pkt->dst_ip);
     int src_service;
     int dst_service;
 
-    if (pkt == NULL) {
-        return NULL;
-    }
-    src_local = is_local_address(pkt->ip_version, pkt->src_ip);
-    dst_local = is_local_address(pkt->ip_version, pkt->dst_ip);
     if (src_local != dst_local) {
         return src_local ? pkt->dst_ip : pkt->src_ip;
     }
@@ -371,6 +366,77 @@ const uint8_t *policy_ban_address(const parsed_packet_t *pkt) {
         return NULL;
     }
     return src_service ? pkt->src_ip : pkt->dst_ip;
+}
+
+static uint32_t tcp_number(const parsed_packet_t *pkt, const uint8_t *frame, uint32_t at) {
+    const uint8_t *p = frame + pkt->l4_offset + at;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static flow_entry_t *other_direction(const flow_table_t *ft, const parsed_packet_t *pkt) {
+    flow_key_t key = pkt->key;
+
+    memcpy(key.src_ip, pkt->key.dst_ip, sizeof(key.src_ip));
+    memcpy(key.dst_ip, pkt->key.src_ip, sizeof(key.dst_ip));
+    key.src_port = pkt->key.dst_port;
+    key.dst_port = pkt->key.src_port;
+    return flow_table_find(ft, &key);
+}
+
+void policy_watch_peer(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t syn = 0x02u, rst = 0x04u, ack = 0x10u;
+    const uint32_t tries = 16u;
+    const uint8_t *outside;
+    flow_entry_t *ours;
+
+    if (flow == NULL || pkt->l4_proto != 6u || ((pkt->tcp_flags & syn) == 0u && flow->peer_state != PEER_ANSWERS)) {
+        return;
+    }
+    outside = outside_address(pkt);
+    if (outside == pkt->dst_ip) {
+        uint32_t expected = tcp_number(pkt, frame, 4u) + 1u;
+        if (flow->peer_state == PEER_UNKNOWN || expected != flow->peer_ack) { /* not one that is sent again */
+            flow->peer_ack = expected;
+            flow->peer_state = PEER_ASKED;
+        }
+        return;
+    }
+    if (outside == NULL) {
+        return;
+    }
+    if ((pkt->tcp_flags & syn) != 0u) {
+        flow->peer_state = PEER_ANSWERS;
+        flow->peer_ack = 0u; /* here: how many packets were looked at */
+    }
+    ours = (pkt->tcp_flags & (ack | rst)) == ack ? other_direction(ft, pkt) : NULL;
+    if (ours != NULL && ours->peer_state == PEER_ASKED && tcp_number(pkt, frame, 8u) == ours->peer_ack) {
+        ours->peer_state = PEER_CONFIRMED;
+        flow->peer_state = PEER_UNKNOWN;
+    } else if (++flow->peer_ack >= tries) {
+        flow->peer_state = PEER_UNKNOWN;
+    }
+}
+
+const uint8_t *policy_ban_address(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t *outside;
+    flow_entry_t *ours = flow;
+
+    if (flow == NULL || pkt == NULL || pkt->l4_proto != 6u) {
+        return NULL;
+    }
+    outside = outside_address(pkt);
+    if (outside == pkt->src_ip) {
+        ours = other_direction(ft, pkt);
+    }
+    if (outside == NULL || ours == NULL || ours->peer_state != PEER_CONFIRMED) {
+        return NULL;
+    }
+    /* Made up for a connection that is open: its sender does not know our side's number either. */
+    if (outside == pkt->src_ip && tcp_number(pkt, frame, 8u) - ours->peer_ack >= (1u << 20)) {
+        ours->peer_state = PEER_DOUBTED;
+        return NULL;
+    }
+    return outside;
 }
 
 const char *policy_action_name(policy_action_t act) {

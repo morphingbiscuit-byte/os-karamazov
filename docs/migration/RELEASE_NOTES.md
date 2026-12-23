@@ -18,8 +18,8 @@ No setting has to be changed for the upgrade. A single interface chosen for pack
 
 **Packet inspection**
 
-- Website names in QUIC (HTTP/3) are read, also when the first message comes in many pieces. Rules that end or ban a connection now work for
-  QUIC while the connection begins, and on Linux for IPv6. FreeBSD ends no IPv6 connections.
+- Website names in QUIC (HTTP/3) are read, also when the first message comes in many pieces. Rules that end a connection now work for QUIC while
+  the connection begins, and on Linux for IPv6. FreeBSD ends no IPv6 connections. An address is banned only for a TCP connection.
 - In nDPI's public test recordings (131,310 packets, nDPI's own lists taken as the truth) the application is recognised for 75.1 percent with
   nDPI 4.8 (OpenWrt; before 72.4) and 97.8 percent with nDPI 6.0 (FreeBSD; before 93.5).
 - Most packets need 5 to 53 percent fewer instructions. Long QUIC connections need 13 percent more with nDPI 6.0, DNS 2 percent more, and the
@@ -46,6 +46,9 @@ No setting has to be changed for the upgrade.
 - **A name that cannot be told is shown as `unreadable.invalid`**: bytes that came twice with different content, a gap that stays open,
   wrong lengths, or a first message of more than 4 KiB. A policy rule can match this name. In simulated web traffic with 1 percent
   packet loss, about 1 of 1,400 connections got it, so try a rule for this name with Alert first. No rule for it is set on its own.
+- **A ban rule needs a connection that both sides have confirmed.** An application rule with the action Ban now bans an address only when it
+  has acknowledged a number that our side sent. A packet with a made-up source address can no longer cause a ban. The connection is ended
+  as before. For UDP, where the name comes in the first packet, and for a connection whose beginning was not seen, no address is banned.
 - **The rules need less processor time and memory.** In simulated networks an event takes 6 to 18 percent fewer instructions than in
   2.1.0 (2.3.0 took 3 to 4 percent more), and the behaviour engine needs 86 MB instead of 97 MB with 211 devices. Findings and saved
   state are the same as those of 2.3.0 on 3.6 million simulated events.

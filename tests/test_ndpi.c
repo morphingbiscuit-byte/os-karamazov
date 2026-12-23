@@ -282,19 +282,19 @@ static int same_ports_after_reset(void) {
     flow_table_set_free_cb(ft, dpi_engine_free_flow);
     for (int turn = 0; turn < 4; turn++) {
         const char *name = turn % 2 ? "other.example" : "video.example";
-        size_t n = client_hello(hello, name), at[4] = { 0u, 0u, 60u, n };
-        for (int i = 0; i < 3; i++) { /* SYN and two parts */
-            size_t len = frame(f, 6, 443, 0, i == 0 ? 2u : 0x18u, hello + at[i], i == 0 ? 0u : at[i + 1] - at[i]);
+        size_t n = client_hello(hello, name), at[5] = { 0u, 0u, 60u, 60u, n };
+        for (int i = 0; i < 4; i++) { /* SYN and two parts, and between them a SYN that the server ignores */
+            size_t len = frame(f, 6, 443, 0, i % 2 == 0 ? 2u : 0x18u, hello + at[i], i % 2 == 0 ? 0u : at[i + 1] - at[i]);
             parsed_packet_t pkt;
             flow_entry_t *flow;
-            put16(f + 38, (unsigned)turn << 8);
+            put16(f + 38, ((unsigned)turn << 8) + (i == 2 ? 32u : 0u));
             put16(f + 40, i == 0 ? 0u : 1u + (unsigned)at[i]);
             if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
             flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
             flow->packets++;
             if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0) { return 1; }
-            bad += strcmp(res.sni, i == 2 ? name : "") != 0;
-            if (i == 2) { dpi_engine_note_reset(eng, flow, &pkt, f); }
+            bad += strcmp(res.sni, i == 3 ? name : "") != 0;
+            if (i == 3) { dpi_engine_note_reset(eng, flow, &pkt, f); }
         }
     }
     printf("%s same ports after a reset: %d wrong names\n", bad == 0 ? "ok  " : "FAIL", bad);

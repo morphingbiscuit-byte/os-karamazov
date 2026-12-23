@@ -110,6 +110,7 @@ const TWO_STARTS: u8 = 0xC0;
 
 const WAITS: u8 = 16;
 const NEXT_START: u32 = 1 << 20;
+const NEAR: core::ops::Range<i32> = -(NAME_BYTES as i32)..NAME_BYTES as i32;
 const FIN_OR_RST: u8 = 0x05;
 const SYN: u8 = 0x02;
 const URG: u8 = 0x20;
@@ -489,6 +490,15 @@ impl NameFlow {
         self.slot >= ONE_READ && !kept && usize::from(steps) <= NAME_BYTES >> 8
     }
 
+    /// A segment that changes nothing, because it is far from where the connection is.
+    fn apart(&self, seq: u32, p: &[u8], flags: u8, reading: bool) -> Reading {
+        match apart(p, flags) {
+            Reading::Nothing if !p.is_empty() && self.may_contradict(false, seq) => Reading::Unreadable,
+            Reading::Nothing if reading => Reading::Going,
+            found => found,
+        }
+    }
+
     /// A segment from behind that is no message: whether it may belong to one that was read, with other bytes.
     fn may_contradict(&self, kept: bool, seq: u32) -> bool {
         self.slot >= MORE_READ || self.was_pushed_out(kept, seq)
@@ -546,8 +556,23 @@ impl NameReader {
         let Some(p) = tcp.get(head..) else {
             return Reading::Nothing;
         };
-        let mut result = self.segment(f, u32::from_be_bytes([s0, s1, s2, s3]), flags, p);
+        let seq = u32::from_be_bytes([s0, s1, s2, s3]);
+        let mut result = self.segment(f, seq, flags, p);
         if flags & FIN_OR_RST != 0 && f.state >= FIRST && f.state != CUT {
+            if f.state == FIRST && !NEAR.contains(&(seq.wrapping_sub(f.start) as i32)) {
+                return result;
+            }
+            if let Some(s) = self.owned(f).filter(|_| f.state >= READING) {
+                // Servers end a connection only at the byte that they wait for (RFC 5961). Elsewhere it may go on.
+                let at = seq
+                    .wrapping_add(u32::from(flags & SYN != 0))
+                    .wrapping_add(p.len() as u32)
+                    .wrapping_sub(f.start);
+                if at != u32::from(s.len) {
+                    let lost = at < NEXT_START && (f.state == SURE || s.gap != 0);
+                    return if lost { Reading::Unreadable } else { result };
+                }
+            }
             // The ports may be used again.
             if f.state == READING && self.owned(f).is_some_and(|s| s.gap == 0) {
                 f.state = CUT;
@@ -571,19 +596,53 @@ impl NameReader {
         let cut = f.state == CUT;
         if flags & SYN != 0 {
             seq = seq.wrapping_add(1);
-            if matches!(f.state, NEW | ENDED) || f.start != seq {
-                // Another connection, or a packet that only we are meant to believe.
-                // So what was read is not forgotten.
-                let next = f.state == NEW || f.used_again(seq);
-                f.go_to(if next { FIRST } else { ODD }, seq, 0);
-                if reading || cut {
-                    self.free(f);
-                    return Reading::Unreadable;
+        }
+        // Far from the message that is being read, or from where one is expected, a server ignores a segment
+        // (RFC 5961, RFC 9293). It says nothing about the message, but may belong to another connection.
+        let far = !NEAR.contains(&(seq.wrapping_sub(f.start) as i32));
+        if far
+            && (flags & SYN != 0 || p.is_empty())
+            && (f.state == FIRST || self.owned(f).is_some_and(|_| reading))
+        {
+            return f.apart(seq, p, flags, reading);
+        }
+        if far && !p.is_empty() && seq.wrapping_sub(f.start) < 1 << 31 {
+            if let Some(s) = self.owned(f).filter(|_| reading) {
+                s.waits = s.waits.saturating_add(1);
+                if s.waits < WAITS {
+                    if seq.wrapping_sub(f.start) < NEXT_START {
+                        s.gap = s.gap.max(1); // the server may have more of the message than was seen here
+                    }
+                    return f.apart(seq, p, flags, true);
                 }
             }
         }
+        let behind = f.start.wrapping_sub(seq);
+        if far && !p.is_empty() && !(behind <= 1 << 31 && p.len() > behind as usize) {
+            if f.state == FIRST && f.len < u16::from(WAITS) {
+                f.len += 1; // there is no message yet, so this counts how many were passed over
+                return f.apart(seq, p, flags, false);
+            }
+            if flags & URG != 0 && behind <= 1 << 31 && reading && self.owned(f).is_some() {
+                return f.apart(seq, p, flags, true);
+            }
+        }
+        if flags & SYN != 0 && (matches!(f.state, NEW | ENDED) || f.start != seq) {
+            // Another connection, or a packet that only we are meant to believe.
+            // So what was read is not forgotten.
+            let next = f.state == NEW || f.used_again(seq);
+            f.go_to(if next { FIRST } else { ODD }, seq, 0);
+            if reading || cut {
+                self.free(f);
+                return Reading::Unreadable;
+            }
+        }
         let nothing = || p.is_empty() || matches!(scan(p), Scan::No);
-        if flags & (URG | SYN) == URG && !(f.state == PLAIN && nothing()) {
+        // What still comes for a connection that has ended, until the ports are used again.
+        let rest = f.state == ENDED
+            && flags & SYN == 0
+            && seq.wrapping_sub(f.start).wrapping_add(NAME_BYTES as u32) < NEXT_START;
+        if flags & (URG | SYN) == URG && !rest && !(f.state == PLAIN && nothing()) {
             self.free(f);
             return f.give_up(seq, p.len()); // the server may take a byte out of what follows
         }
@@ -598,8 +657,9 @@ impl NameReader {
             f.go_to(FIRST, seq, 0);
         }
         let mut off = seq.wrapping_sub(f.start) as i32;
-        let near = -(NAME_BYTES as i32)..NAME_BYTES as i32;
-        if (f.state == ENDED && off >= i32::from(f.len)) || (f.state == FIRST && !near.contains(&off)) {
+        if (f.state == ENDED && !rest && off >= i32::from(f.len))
+            || (f.state == FIRST && !NEAR.contains(&off))
+        {
             f.state = ODD;
         }
         let kept = self.owned(f).is_some();
@@ -660,6 +720,14 @@ impl NameReader {
             off = 0;
         }
         let at = off as usize; // not below zero from here on
+        if rest {
+            return match apart(p, flags) {
+                Reading::Nothing if f.slot >= MORE_READ || (f.slot >= ONE_READ && !kept) => {
+                    Reading::Unreadable
+                }
+                found => found,
+            };
+        }
         let mut mixed = false; // bytes that came out of order would be forgotten with a new message
         if reading {
             let Some(s) = self.owned(f) else {
@@ -684,7 +752,7 @@ impl NameReader {
         if found.unfinished() && (mixed || (at == 0 && !first && !forward && f.may_contradict(kept, seq))) {
             found = Scan::Bad;
         }
-        if pushed_out && f.state == ODD && matches!(found, Scan::No) {
+        if pushed_out && (f.state == ODD || f.slot >= TWO_STARTS) && matches!(found, Scan::No) {
             return f.give_up(seq, p.len());
         }
         if at > 0 && !forward && matches!(found, Scan::No | Scan::More) {
@@ -715,6 +783,9 @@ impl NameReader {
             }
             Scan::No => {
                 f.go_to(PLAIN, seq, p.len());
+                if let Some((start, len)) = self.owned(f).filter(|_| mixed).map(|s| (s.start, s.len)) {
+                    f.go_to(PLAIN, start, usize::from(len)); // all of it has been read
+                }
                 Reading::Nothing
             }
             Scan::Nameless => {
@@ -726,6 +797,15 @@ impl NameReader {
                 Reading::Found(name)
             }
         }
+    }
+}
+
+/// What a segment says by itself.
+fn apart(p: &[u8], flags: u8) -> Reading {
+    match if p.is_empty() { Scan::No } else { scan(p) } {
+        Scan::Name(name) if flags & URG == 0 => Reading::Found(name),
+        Scan::Name(_) | Scan::More | Scan::Sure | Scan::Bad => Reading::Unreadable,
+        _ => Reading::Nothing,
     }
 }
 
@@ -1066,6 +1146,78 @@ mod tests {
         line.at(0, b"\xff\xfd\x03 login\r\n");
         line.send(u32::MAX - 9, 0x18 | URG, b"\xff\xf2");
         assert_eq!(line.result(), (std::vec![], 0));
+    }
+
+    /// A server ignores what is far from the byte that it waits for, so it must not hide the rest of the message.
+    #[test]
+    fn a_segment_from_elsewhere_does_not_end_the_reading() {
+        for real in [record(&hello(NAME)), request(NAME)] {
+            for place in [
+                1u32 << 21,
+                1 << 30,
+                1 << 31,
+                (1 << 31) + 9,
+                0u32.wrapping_sub(1 << 21),
+                70_000,
+            ] {
+                for flags in [SYN, 4, 0x11, 0x14, 0x18, 0x18 | URG] {
+                    for cut in 1..real.len() {
+                        for before in [false, true] {
+                            let junk = [0u8; 9];
+                            let p = if flags & 0x08 != 0 { &junk[..] } else { &[] };
+                            let mut line = Line::new();
+                            if !before {
+                                line.at(0, &real[..cut]);
+                            }
+                            line.send((u32::MAX - 19).wrapping_add(place), flags, p);
+                            if before {
+                                line.at(0, &real[..cut]);
+                            }
+                            line.at(cut, &real[cut..]);
+                            assert_eq!(line.names, [NAME], "{place} {flags} {cut} {before}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The client did not take the reset that ended its connection, and goes on for a while.
+    #[test]
+    fn what_comes_after_the_end_does_not_spoil_the_next_connection() {
+        for real in [record(&hello(NAME)), request(NAME)] {
+            for late in [&[0x17u8, 3, 3, 0, 9][..], b"x", &real[..30], &real[50..], &real] {
+                for place in [0, 30, real.len(), 3000, 300_000] {
+                    let mut line = Line::parts(&real, &[(0, 40), (40, real.len())]);
+                    let end = (u32::MAX - 19).wrapping_add(real.len() as u32);
+                    line.send(end, 4, &[]);
+                    line.at(place, late);
+                    let names = line.names.len();
+                    let start = end.wrapping_add(1 << 21);
+                    line.send(start.wrapping_sub(1), SYN, &[]);
+                    line.send(start, 0x18, &real[..40]);
+                    line.send(start.wrapping_add(40), 0x18, &real[40..]);
+                    assert_eq!(line.names.len(), names + 1, "{place} {}", late.len());
+                }
+            }
+        }
+    }
+
+    /// The server went away unseen, and the ports are used again while the reader still waits.
+    #[test]
+    fn another_connection_during_the_reading_is_not_missed() {
+        for real in [record(&hello(NAME)), request(NAME)] {
+            for place in [5000u32, 1 << 21, 1 << 31, 0u32.wrapping_sub(5000)] {
+                for cut in 1..=real.len() {
+                    let mut line = Line::parts(&record(&hello(b"harmless.example")), &[(0, 30)]);
+                    let start = (u32::MAX - 19).wrapping_add(place);
+                    line.send(start.wrapping_sub(1), SYN, &[]);
+                    line.send(start, 0x18, &real[..cut]);
+                    line.send(start.wrapping_add(cut as u32), 0x18, &real[cut..]);
+                    assert!(line.unreadable > 0 || line.names == [NAME], "{place} {cut}");
+                }
+            }
+        }
     }
 
     /// The place of a made-up message goes to other connections before the real one is complete.

@@ -70,6 +70,7 @@ int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
  *
  * Bytes are placed by their TCP sequence number. A byte that comes again with another value makes the name unreadable,
  * because it is not known which one the server takes. So do a gap that is not filled and a message that does not fit.
+ * A segment far from the expected byte is looked at by itself and changes nothing: servers ignore it.
  */
 #define NAME_SLOTS 64u
 #define NAME_BYTES 4096u
