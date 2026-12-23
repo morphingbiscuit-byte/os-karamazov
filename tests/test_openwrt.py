@@ -683,10 +683,11 @@ class TestCollectorGivesUpRoot(unittest.TestCase):
     def test_every_confined_service_has_its_list_of_rights(self) -> None:
         text = (PKG / "files" / "etc/init.d/karamazov").read_text()
         names = re.findall(r"^\s+confine (\S+)$", text, re.M)
-        self.assertEqual(sorted(names), ["karamazov-collect", "karamazov-enforcer", "karamazov-engine"])
+        self.assertEqual(sorted(names), ["karamazov-collect", "karamazov-enforcer", "karamazov-engine", "karamazov-ips"])
         for name in names:
             rights = json.loads((PKG / "files" / f"etc/capabilities/{name}.json").read_text())
-            self.assertEqual(rights["ambient"], [])
+            # Only karamazov-ips never runs as root, so it has to be given its one right in this way.
+            self.assertEqual(rights["ambient"], ["CAP_NET_ADMIN"] if name == "karamazov-ips" else [])
             self.assertLessEqual(set(rights["bounding"]), {"CAP_NET_ADMIN", "CAP_CHOWN", "CAP_SETUID", "CAP_SETGID"})
 
 

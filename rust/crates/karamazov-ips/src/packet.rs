@@ -1,0 +1,181 @@
+//! Reads an IP packet as the kernel's netfilter hands it over: already put together from fragments, without a link header.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Endpoint {
+    /// IPv4 addresses are stored as `::ffff:a.b.c.d`.
+    pub ip: [u8; 16],
+    pub port: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Packet<'a> {
+    pub proto: Proto,
+    pub src: Endpoint,
+    pub dst: Endpoint,
+    pub seq: u32,
+    pub ack: u32,
+    pub flags: u8,
+    /// Length of the IP header with its extensions, where the TCP or UDP header begins.
+    pub l4: usize,
+    pub payload: &'a [u8],
+}
+
+pub const FIN: u8 = 1;
+pub const SYN: u8 = 2;
+pub const RST: u8 = 4;
+pub const ACK: u8 = 16;
+
+fn be16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+pub fn v4(b: [u8; 4]) -> [u8; 16] {
+    let mut ip = [0; 16];
+    ip[10] = 0xff;
+    ip[11] = 0xff;
+    ip[12..].copy_from_slice(&b);
+    ip
+}
+
+pub fn is_v4(ip: &[u8; 16]) -> bool {
+    ip[..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+}
+
+/// `None` for anything but a complete TCP or UDP packet.
+pub fn parse(data: &[u8]) -> Option<Packet<'_>> {
+    let first = *data.first()?;
+    let (ip, proto, l4, src, dst) = match first >> 4 {
+        4 => {
+            let header = usize::from(first & 15) * 4;
+            let ip = data.get(..usize::from(be16(data, 2)?))?;
+            if header < 20 || be16(ip, 6)? & 0x1fff != 0 {
+                return None;
+            }
+            let src = v4(ip.get(12..16)?.try_into().ok()?);
+            let dst = v4(ip.get(16..20)?.try_into().ok()?);
+            (ip, *ip.get(9)?, header, src, dst)
+        }
+        6 => {
+            let ip = data.get(..40 + usize::from(be16(data, 4)?))?;
+            let (mut next, mut at) = (*ip.get(6)?, 40);
+            for _ in 0..8 {
+                // Hop-by-hop options, routing, destination options; a fragment header only on a whole packet.
+                let len = match next {
+                    0 | 43 | 60 => (usize::from(*ip.get(at + 1)?) + 1) * 8,
+                    44 if be16(ip, at + 2)? & 0xfff8 == 0 => 8,
+                    _ => break,
+                };
+                next = *ip.get(at)?;
+                at += len;
+            }
+            (
+                ip,
+                next,
+                at,
+                ip.get(8..24)?.try_into().ok()?,
+                ip.get(24..40)?.try_into().ok()?,
+            )
+        }
+        _ => return None,
+    };
+    let seg = ip.get(l4..)?;
+    let (sport, dport) = (be16(seg, 0)?, be16(seg, 2)?);
+    let ends = |port_src, port_dst| {
+        (
+            Endpoint {
+                ip: src,
+                port: port_src,
+            },
+            Endpoint {
+                ip: dst,
+                port: port_dst,
+            },
+        )
+    };
+    let (src, dst) = ends(sport, dport);
+    match proto {
+        6 => {
+            let header = usize::from(*seg.get(12)? >> 4) * 4;
+            if header < 20 {
+                return None;
+            }
+            Some(Packet {
+                proto: Proto::Tcp,
+                src,
+                dst,
+                seq: be32(seg, 4)?,
+                ack: be32(seg, 8)?,
+                flags: *seg.get(13)?,
+                l4,
+                payload: seg.get(header..)?,
+            })
+        }
+        17 => Some(Packet {
+            proto: Proto::Udp,
+            src,
+            dst,
+            seq: 0,
+            ack: 0,
+            flags: 0,
+            l4,
+            payload: seg.get(8..usize::from(be16(seg, 4)?))?,
+        }),
+        _ => None,
+    }
+}
+
+fn sum(bytes: &[u8], start: u32) -> u32 {
+    let mut total = start;
+    for two in bytes.chunks(2) {
+        total += u32::from(two[0]) << 8 | u32::from(two.get(1).copied().unwrap_or(0));
+    }
+    total
+}
+
+fn fold(mut total: u32) -> u16 {
+    while total > 0xffff {
+        total = (total & 0xffff) + (total >> 16);
+    }
+    !(total as u16)
+}
+
+/// The same packet as a TCP reset without data: whoever receives it closes the connection at once.
+pub fn into_reset(data: &[u8], seq: u32) -> Option<Vec<u8>> {
+    let p = parse(data)?;
+    if p.proto != Proto::Tcp {
+        return None;
+    }
+    let mut out = data.get(..p.l4 + 20)?.to_vec();
+    let len = out.len();
+    if out[0] >> 4 == 4 {
+        out[2..4].copy_from_slice(&u16::try_from(len).ok()?.to_be_bytes());
+        out[10..12].fill(0);
+        let check = fold(sum(&out[..p.l4], 0));
+        out[10..12].copy_from_slice(&check.to_be_bytes());
+    } else {
+        out[4..6].copy_from_slice(&u16::try_from(len - 40).ok()?.to_be_bytes());
+    }
+    let addresses = if out[0] >> 4 == 4 {
+        sum(&out[12..20], 0)
+    } else {
+        sum(&out[8..40], 0)
+    };
+    let seg = &mut out[p.l4..];
+    seg[4..8].copy_from_slice(&seq.to_be_bytes());
+    seg[12] = 5 << 4;
+    seg[13] = RST | (p.flags & ACK);
+    seg[14..20].fill(0);
+    let check = fold(sum(seg, addresses + 6 + 20));
+    seg[16..18].copy_from_slice(&check.to_be_bytes());
+    Some(out)
+}

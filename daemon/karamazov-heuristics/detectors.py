@@ -796,10 +796,11 @@ class HeuristicDetectors:
             if _parse_int(v.get("severity")) != 1:
                 return None
             sid = _parse_int(v.get("signature_id"))
+            stopped = " and the traffic was stopped" if v.get("action") == "blocked" else ""
             return self._mk_finding(
-                f, "ids_alert", "T1071", 75, f"Intrusion rule matched: {str(v.get('signature') or sid)[:160]}",
+                f, "ids_alert", "T1071", 75, f"Intrusion rule matched{stopped}: {str(v.get('signature') or sid)[:160]}",
                 {"behaviour": "signature", "signature_id": sid, "category": str(v.get("category") or "")[:64],
-                 "about": f"{sid}|{f['dst_ip']}"})
+                 "about": f"{sid}|{f['dst_ip']}", **({} if v.get("proven", True) is True else {"unconfirmed": True})})
         if kind == "av":
             # Told from the device's side: Suricata names the sender of a file first.
             inside = f["src_ip"] if self.is_inside(f["src_ip"]) else f["dst_ip"]
