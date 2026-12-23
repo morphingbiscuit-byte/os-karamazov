@@ -69,9 +69,10 @@ void dpi_engine_forget_flow(flow_entry_t *flow);
 
 /*
  * For a flow whose packets are no longer inspected: whether this one may be, or belong to, a TLS ClientHello, or lies
- * not after what was read last. The packets until then may have been made up, for us and not for the server.
+ * not after what was read last. The packets until then may have been made up, for us and not for the server. The end of a
+ * connection and the start of the next one on the same ports are noted here too, without nDPI.
  */
-int dpi_engine_begins_again(const flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
 
 /*
  * Inspect a parsed packet within an active flow entry and populate *out.

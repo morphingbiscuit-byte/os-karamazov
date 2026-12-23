@@ -259,7 +259,7 @@ static int request_after_made_up_tls(const uint8_t *hello, size_t n) {
             flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
             flow->packets++;
             seen = 0;
-            if (policy_needs_inspection(flow) || dpi_engine_begins_again(flow, &pkt, f)) {
+            if (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, f)) {
                 if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0) { return 1; }
                 seen = strcmp(res.sni, "web.example") == 0;
             }

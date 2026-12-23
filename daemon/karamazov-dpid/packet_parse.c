@@ -320,6 +320,7 @@ int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) 
 /* ENDED: after a FIN or RST. CUT: the same, after what may have been the first letters of a message. ODD: a second
  * beginning, which may be made up. */
 enum { FLOW_NEW, FLOW_ENDED, FLOW_FIRST, FLOW_ODD, FLOW_PLAIN, FLOW_NAMED, FLOW_CUT, FLOW_READING = NAME_STATE_READING, FLOW_SURE };
+_Static_assert(FLOW_FIRST == 2 && FLOW_ODD == 3 && FLOW_CUT == NAME_STATE_CUT, "NAME_STATE_ in packet_parse.h");
 /* In name_flow_t.slot, the higher the stricter: a message of several segments has been read, and another one after it,
  * and there was a second beginning, after which only a whole message in one segment says something. */
 #define ONE_READ 0x40u
@@ -329,6 +330,7 @@ enum { FLOW_NEW, FLOW_ENDED, FLOW_FIRST, FLOW_ODD, FLOW_PLAIN, FLOW_NAMED, FLOW_
 enum { SCAN_NO, SCAN_MORE, SCAN_SURE, SCAN_NAMELESS, SCAN_NAME, SCAN_BAD };
 
 #define NAME_WAITS 16u
+#define NEXT_START (1u << 20)
 #define METHOD_MAX 32u
 #define FIN_OR_RST 0x05u
 #define SYN 0x02u
@@ -624,14 +626,18 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     const uint8_t *p = tcp + head;
     uint32_t n = len - head;
     name_slot_t *s = slot_of(reader, f);
-    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, pushed_out, found;
+    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, pushed_out, mixed = 0, found;
     int32_t off;
 
     if ((tcp[13] & SYN) != 0u) {
         seq++;
         if (f->state == FLOW_NEW || f->state == FLOW_ENDED || f->start != seq) {
-            /* Another connection, or a packet that only we are meant to believe. So what was read is not forgotten. */
-            go_to(f, f->state == FLOW_NEW ? FLOW_FIRST : FLOW_ODD, seq, 0u);
+            /* Another connection, or a packet that only we are meant to believe. So what was read is not forgotten. After
+             * the end, systems count the number of the next one up from the last (RFC 6528, RFC 9293), and what still comes
+             * for the last one is then told apart by its distance. */
+            uint32_t up = seq - f->start;
+            int next = f->state == FLOW_NEW || (f->state == FLOW_ENDED && up >= NEXT_START && up < (1u << 31));
+            go_to(f, next ? FLOW_FIRST : FLOW_ODD, seq, 0u);
             if (reading || cut) {
                 if (s != NULL) { s->used = 0u; }
                 return NAME_UNREADABLE;
@@ -650,6 +656,11 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     }
     pushed_out = was_pushed_out(f, s, seq);
     if (f->state == FLOW_ODD) {
+        if (f->slot >= ONE_READ && f->slot < TWO_STARTS && s == NULL) { /* what was read before can no longer be compared */
+            if (scan(p, n, name) == SCAN_NAME) { return NAME_FOUND; }
+            f->slot |= TWO_STARTS;
+            return give_up(f, NULL, seq, n);
+        }
         f->slot |= TWO_STARTS;
         f->start = seq;
         off = 0;
@@ -688,6 +699,7 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         uint32_t before = s != NULL ? s->len : 0u;
         found = s != NULL ? next_part(f, s, seq, p, n, name) : give_up(f, NULL, seq, n);
         if (found != NAME_NOTHING || f->state != FLOW_PLAIN || (uint32_t)off != before) { return found; }
+        mixed = (s = slot_of(reader, f)) != NULL && s->gap != 0u; /* bytes that came out of order would be forgotten with a new message */
         f->len = (uint16_t)before; /* what came before this segment was no message, but this may begin one */
     }
 
@@ -695,18 +707,24 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     forward = !first && (uint32_t)off >= f->len;
     found = first && off > 0 ? SCAN_NO : scan(p, n, name); /* a message after a gap at the very beginning may be made up */
     if ((f->state == FLOW_PLAIN || f->state == FLOW_ENDED) && !forward && (found == SCAN_MORE || found == SCAN_SURE)) { found = SCAN_BAD; } /* was something else before */
+    if ((found == SCAN_MORE || found == SCAN_SURE) &&
+        (mixed || (off == 0 && !first && !forward && may_contradict(f, s, seq) == NAME_UNREADABLE))) { found = SCAN_BAD; }
     if (pushed_out && f->state == FLOW_ODD && found == SCAN_NO) { return give_up(f, NULL, seq, n); }
     if (off > 0 && !forward && (found == SCAN_NO || found == SCAN_MORE)) { /* not from the beginning */
         if (pushed_out || f->state == FLOW_PLAIN || f->state == FLOW_ENDED || off >= (int32_t)NAME_BYTES) { return may_contradict(f, s, seq); }
         f->state = FLOW_READING;
         return open_slot(reader, f, (uint32_t)off, p, n);
     }
+    if (found == SCAN_NO && !first && !forward && may_contradict(f, s, seq) == NAME_UNREADABLE) { return NAME_UNREADABLE; }
     if (found == SCAN_BAD || ((n >= NAME_BYTES || f->slot >= TWO_STARTS) && (found == SCAN_MORE || found == SCAN_SURE))) {
         return give_up(f, NULL, seq, n);
     }
     if (found == SCAN_MORE || found == SCAN_SURE) {
         go_to(f, found == SCAN_SURE ? FLOW_SURE : FLOW_READING, seq, n);
-        return open_slot(reader, f, 0u, p, n);
+        found = open_slot(reader, f, 0u, p, n);
+        s = slot_of(reader, f);
+        if (!first && !forward && s != NULL && s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+        return found;
     }
     go_to(f, found == SCAN_NO ? FLOW_PLAIN : FLOW_NAMED, seq, n);
     return found == SCAN_NAME ? NAME_FOUND : NAME_NOTHING;

@@ -289,17 +289,24 @@ static int begins_with_tls(const dpi_engine_t *eng, const flow_entry_t *flow, co
     return (several ? s->data[0] : payload[0]) == 0x16u;
 }
 
-int dpi_engine_begins_again(const flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
     const uint8_t *seq = frame + pkt->l4_offset + 4u, *p = frame + pkt->payload_offset;
     uint32_t behind, letters = 0u;
 
-    if (pkt->l4_proto != 6u || pkt->payload_len == 0u) { return 0; }
+    if (pkt->l4_proto != 6u) { return 0; }
+    if (flow->name.state < NAME_STATE_CUT && pkt->payload_len == 0u) {
+        char name[256];
+        if ((pkt->tcp_flags & 0x07u) != 0u) { /* FIN, SYN, RST: the ports may be used again */
+            (void)read_name(&eng->names, &flow->name, frame + pkt->l4_offset, (uint32_t)(pkt->payload_offset - pkt->l4_offset), name);
+        }
+        return 0;
+    }
     behind = flow->name.start - (((uint32_t)seq[0] << 24) | ((uint32_t)seq[1] << 16) | ((uint32_t)seq[2] << 8) | seq[3]);
     /* A request may also begin after a TLS message that the server never got. One in a hundred encrypted packets begins
      * with three such bytes by chance. */
     while (letters < 3u && letters < pkt->payload_len &&
            ((p[letters] | 0x20u) - 'a' < 26u || p[letters] == '\r' || p[letters] == '\n')) { letters++; }
-    return flow->name.state >= NAME_STATE_READING || p[0] == 0x16u || behind < (1u << 20) ||
+    return flow->name.state >= NAME_STATE_READING || NAME_STATE_BEGINS(flow->name.state) || p[0] == 0x16u || behind < (1u << 20) ||
            letters == 3u || letters == pkt->payload_len;
 }
 

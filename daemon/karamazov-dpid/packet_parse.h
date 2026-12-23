@@ -77,6 +77,8 @@ _Static_assert(sizeof(name_flow_t) == 12 && sizeof(name_slot_t) == 4624 && sizeo
 
 enum { NAME_NOTHING = 0, NAME_FOUND = 1, NAME_UNREADABLE = 2, NAME_READING = 3 };
 #define NAME_STATE_READING 7u /* name_flow_t.state from here on: the message is not complete */
+#define NAME_STATE_BEGINS(state) ((state) == 2u || (state) == 3u) /* a SYN came, and nothing after it yet */
+#define NAME_STATE_CUT 6u /* a FIN or RST came after what may have been the first letters of a message */
 
 /* tcp: a TCP segment from its header on, without what follows the IP packet. name: filled only for NAME_FOUND. */
 int read_name(name_reader_t *reader, name_flow_t *flow, const uint8_t *tcp, uint32_t len, char name[256]);
