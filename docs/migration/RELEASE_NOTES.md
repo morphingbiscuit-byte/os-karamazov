@@ -11,7 +11,9 @@ No setting has to be changed for the upgrade.
   with a neighbouring address of one already told gives no second notice. Repeated logins inside your network are always told.
   Everything stays in the list of findings. On the public recording of a university network (CTU-13, 67 hours) the three days gave
   80, 103 and 70 notices instead of 71, 219 and 96, and the infected computer was reported at the same hour (31). The rules were
-  adjusted with this recording, so other networks may gain less.
+  adjusted with this recording, so other networks may gain less. In 13 simulated months of a company with 60 devices, all
+  31 attacks were reported as before, with 974 and 1,115 false notices instead of 1,160 and 1,395 (seeds 301 and 302). Part of that
+  gain comes from the way the simulator gives services neighbouring IPv6 addresses.
 - **Quiet botnets are recognised more often:** slow password guessing, slow port scans, calls for a control server that is gone,
   direct mail to many servers, new regular calls or very large uploads to a service that is already in use, and a connection back
   after an unanswered packet from outside. These rules only report. In simulation 90.5% of 600 quiet attacks were reported (73.2%

@@ -335,6 +335,20 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - The full and lite OPNsense packages build on FreeBSD 15, and `tests/freebsd_rst.sh` passes there.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
 
+## Quiet botnets and fewer repeated notices (2.1.0)
+
+- 751 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- Simulated: 65 of 65 attacks at home (seeds 11 to 13, 61, 62), 48 of 52 slower and quieter ones (seeds 61 to 64), 32 of 32 in a company
+  of 200 devices (seeds 205, 206) and 31 of 31 in 13 months with 60 devices (seeds 301, 302), as with 2.0.0. The last run gave 974 and
+  1,115 false notices instead of 1,160 and 1,395. No ordinary traffic qualified for a block.
+- The simulator places whole services in one IPv6 /64, which favours the rule about neighbouring addresses. On the recording CTU-13,
+  capture 44, that rule changed nothing (44 notices about regular contact with and without it). The gain there, 80, 103 and 70 notices
+  instead of 71, 219 and 96, comes from joining the same behaviour of many devices. The first day got 9 notices more.
+- Generated scenarios showed that the first form of that joining could hide a device behind three noisy ones for good. It was changed:
+  it starts again after a day, repeated logins inside the network are always told, and the 8th, 16th, 32nd and 64th device is told.
+- `tests/freebsd_services.sh` starts the behaviour engine, the file scanner and the ICAP server as `_karamazov` on FreeBSD 15.0 and 15.1.
+- Not verified: a physical router, an OPNsense appliance, a real company network.
+
 ## Next steps
 
 1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.
