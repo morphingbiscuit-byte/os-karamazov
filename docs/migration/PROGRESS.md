@@ -413,6 +413,8 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   resetting the website.
 - Faster rules: findings and state files are byte for byte those of 2.3.0 on nine simulated recordings with 3.6 million events, with a
   save and a reload in the middle. `docs/BENCHMARKS.md` has the figures.
+- Simulated company with 60 devices, 75 days (seeds 401, 402): 148 and 187 false notices (2.3.0: 167 and 179). The five attacks were
+  reported and no ordinary traffic qualified for a block.
 - Known gap: a connection that uses the same two ports as another one within two minutes and sends its first message in pieces is
   reported as `unreadable.invalid` and not with its name.
 - Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance.
