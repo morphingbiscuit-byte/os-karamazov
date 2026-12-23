@@ -31,16 +31,35 @@ typedef struct parsed_packet {
 _Static_assert(sizeof(flow_key_t) == 40 && sizeof(parsed_packet_t) == 94 && offsetof(parsed_packet_t, src_ip) == 21 &&
                offsetof(parsed_packet_t, key) == 54, "layout shared with Rust");
 
+/* What comes before the IP packet, as in libpcap's DLT_ numbers. */
+#define KARAMAZOV_LINK_NULL 0 /* FreeBSD: WireGuard, OpenVPN, PPPoE */
+#define KARAMAZOV_LINK_ETHERNET 1
+#define KARAMAZOV_LINK_PPP 9
+#define KARAMAZOV_LINK_RAW 12 /* Linux: WireGuard, OpenVPN */
+#define KARAMAZOV_LINK_RAW_OPENBSD 14
+#define KARAMAZOV_LINK_PPP_ETHER 51
+#define KARAMAZOV_LINK_RAW_FILE 101
+#define KARAMAZOV_LINK_LOOP 108
+#define KARAMAZOV_LINK_LINUX_SLL 113 /* Linux: PPPoE, "any" */
+#define KARAMAZOV_LINK_LINUX_SLL2 276
+
+/* Whether frames of this kind of interface can be read. */
+int parse_knows_link(int link);
+
+/* As parse_l2_l3_l4(), for a frame of that kind of interface. */
+int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
+
 /*
  * Strictly bounds-checked L2/VLAN/L3/L4 parser.
  *
  * Parses Ethernet II + up to 2 stacked 802.1Q / 802.1ad (0x8100 / 0x88A8)
- * VLAN tags, IPv4 (0x0800) or IPv6 (0x86DD) with up to 8 extension headers
+ * VLAN tags and PPPoE, IPv4 (0x0800) or IPv6 (0x86DD) with up to 8 extension headers
  * (ext_depth <= 8), and TCP (6) / UDP (17) / ICMP (1) / ICMPv6 (58).
  *
  * Returns 0 on success and populates *out (including out->key).
  * Returns -1 on NULL input, invalid bounds, unsupported EtherType,
  * malformed header lengths, ext_depth > 8, or a fragment other than the first.
+ * The first fragment of a UDP packet has only the payload that is in it.
  */
 int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
 
@@ -86,5 +105,26 @@ enum { NAME_NOTHING = 0, NAME_FOUND = 1, NAME_UNREADABLE = 2, NAME_READING = 3 }
 
 /* tcp: a TCP segment from its header on, without what follows the IP packet. name: filled only for NAME_FOUND. */
 int read_name(name_reader_t *reader, name_flow_t *flow, const uint8_t *tcp, uint32_t len, char name[256]);
+
+/*
+ * The same for QUIC versions 1 and 2, whose first packets are protected with keys that everybody can derive. Only the Rust
+ * parser has it (KARAMAZOV_QUIC): decryption of what strangers send stays in memory-safe code. Without it, names in QUIC
+ * are those that nDPI finds.
+ */
+typedef struct quic_reader {
+    uint32_t space[1u + 32u * 1178u]; /* empty when all are zero */
+} quic_reader_t;
+
+#define QUIC_CLOSE_BYTES 120u
+
+/* datagram: what follows the UDP header. flow: of one direction, not used by read_name() at the same time. */
+int read_quic(quic_reader_t *reader, name_flow_t *flow, const uint8_t *datagram, uint32_t len, char name[256]);
+
+/* Whether a datagram may begin a connection. */
+int quic_may_begin(const uint8_t *datagram, uint32_t len);
+
+/* The packet with which one side of the connection that read_quic() looked at last tells the other that it ends.
+ * Returns 0, or -1 if the reader no longer has the connection. */
+int quic_close(const quic_reader_t *reader, const name_flow_t *flow, int to_server, uint8_t out[QUIC_CLOSE_BYTES]);
 
 #endif /* KARAMAZOV_DPID_PACKET_PARSE_H */

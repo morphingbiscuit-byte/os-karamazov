@@ -303,6 +303,37 @@ static int same_ports_after_reset(void) {
     return bad;
 }
 
+/* A resolver that keeps its port: the name of every question, and the answers with it. */
+static int questions_from_one_port(void) {
+    dpi_engine_t *eng = dpi_engine_create();
+    flow_table_t *ft = flow_table_create(1024);
+    dpi_result_t res;
+    uint8_t f[2048];
+    int is_new, bad = 0;
+    if (eng == NULL || ft == NULL) { return 1; }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+    for (int i = 0; i < 200; i++) { /* more than the first packets of a connection */
+        uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\4d000\7example\0\0\1\0\1";
+        char want[] = "d000.example";
+        parsed_packet_t pkt;
+        flow_entry_t *flow;
+        size_t len;
+        want[1] = (char)('0' + i / 20);
+        want[3] = (char)('0' + i / 2 % 10);
+        memcpy(dns + 13, want, 4u);
+        dns[2] = i % 2 ? 0x81u : 1u;
+        len = frame(f, 17, 53, i % 2, 0u, dns, sizeof(dns) - 1u);
+        if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
+        flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
+        flow->packets++;
+        bad += !policy_needs_inspection(flow) || dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0 || strcmp(res.sni, want) != 0;
+    }
+    printf("%s questions from one port: %d wrong names\n", bad == 0 ? "ok  " : "FAIL", bad);
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+    return bad;
+}
+
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
@@ -319,5 +350,6 @@ int main(void) {
     bad += split_hello(hello, n);
     bad += request_after_made_up_tls(hello, n);
     bad += same_ports_after_reset();
+    bad += questions_from_one_port();
     return bad == 0 ? 0 : 1;
 }
