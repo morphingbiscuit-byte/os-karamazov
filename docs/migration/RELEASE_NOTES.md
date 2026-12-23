@@ -11,6 +11,10 @@ No setting has to be changed for the upgrade.
 - Saved bans or left-over files of any kind no longer keep the firewall service from starting.
 - **Data hidden in answers to pings is recognised**, because a real answer is never larger than the ping. Answers of equal size are not
   recognised. The rule only reports.
+- **Changed name servers are noticed.** When three devices begin within a day to ask an outside name server that nobody used before, one
+  notice says so, because somebody may have changed the router's settings. Changing to a large public resolver gives no such notice.
+  A change made in the router itself, while the devices go on asking the router, is not visible.
+- The notice about even calls to a service in use now says that new mail, weather and update programs do the same.
 
 ## New in 2.2.0
 
