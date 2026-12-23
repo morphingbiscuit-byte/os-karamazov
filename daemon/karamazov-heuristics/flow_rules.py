@@ -24,7 +24,7 @@ import time
 from typing import Any, Callable, Iterable, Sequence
 
 from attack_memory import FACTOR, AttackMemory, median, shape, with_devices
-from login_rules import ADMIN_PORTS, LoginRules
+from login_rules import LoginRules
 
 LOGGER = logging.getLogger("karamazov-heuristics.flow_rules")
 
@@ -657,9 +657,7 @@ class FlowRules:
                 like = self._recall("host_sweep", f, [], str(port)) if near and n < self.failed_hosts else None
                 if near and (n >= self.failed_hosts or like):
                     say("lateral_recon", "T1046", 82, "host_sweep", summary=f"This device tried port {port} on {n} "
-                        "addresses, nearly all without an answer", evidence={"unique_hosts": n, "shape": [], **(like or {}), **(
-                            {"outside": True} if not inside and port in ADMIN_PORTS and n >= self.failed_hosts
-                             and not self.logins.scattered(me, t) else {})}, about=str(port))
+                        "addresses, nearly all without an answer", evidence={"unique_hosts": n, "shape": [], **(like or {})}, about=str(port))
 
         recent = dev.flows.get(key) or array("d")
         dev.flows.put(key, recent)
@@ -684,12 +682,11 @@ class FlowRules:
                     say("lateral_recon", "T1021", 80, "lateral_movement", summary=f"This device reached for remote "
                         f"administration on {n} local addresses it had not used before", evidence={"new_targets": n}, about=str(port))
             return out
-        calls = self._calls(me, key, f) if replies == 0 and f["proto"] == "TCP" else 0
+        calls = self._calls(me, key, f) if replies == 0 and f["proto"] == "TCP" and f.get("kernel") else 0
         if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
             out.append(self._flood(f))
-            # Not UDP, where pictures and measurements are sent without any answer. Nor what answers somebody who called
-            # first, perhaps with a made-up address.
-            if f["proto"] == "TCP" and port and not f.get("flags_out", 0) & 16 and where not in self.network and key not in dev.known:  # so a block takes nothing away from anybody
+            # Not UDP, where pictures and measurements are sent without any answer.
+            if f["proto"] == "TCP" and port and where not in self.network and key not in dev.known:  # so a block takes nothing away from anybody
                 out[-1]["evidence"].update(never_answered=True, calls=calls)
         elif replies == 0 and up >= FLOOD_BYTES and up >= FLOOD_RATE * (f.get("age") or 1) and not self._is_group(dst):
             old = (me, key, "flood")
@@ -707,10 +704,6 @@ class FlowRules:
                 add(self._found("exfil_asymmetry", "T1048", 74, "upload", f, f"This device sent {pinged / 1e6:.1f} MB in pings to a "
                                 "new address within an hour, far more than a check of the line needs",
                                 {"bytes_out": pinged, "pings": count}, about=dst))
-        hunted = 0 if failed is None else self.logins.outwards(me, where, f, failed, t)
-        if hunted:
-            say("lateral_recon", "T1595", 82, "host_sweep", summary=f"This device tried remote administration on {hunted} outside "
-                "addresses within a day and got into almost none", evidence={"unique_hosts": hunted, "outside": True}, about="outside administration")
         if port == 25 and not common:
             n = self._mail_servers(dev, where, ts)
             if n:

@@ -10,7 +10,7 @@ import time
 from typing import Any, Callable, Iterable
 
 from flow_rules import Capped
-from login_rules import TRIES, hunts
+from login_rules import OUTSIDE_LOGINS, TRIES
 from marks import MODEL, Marks, _network, finding_key, size_field, size_of
 
 QUIET_SEC = 86400.0        # an incident closes after a day without anything new
@@ -45,9 +45,7 @@ SOURCES = {
 CONFIRMING = frozenset({"threat list", "antivirus", "signature"})
 # Some behaviour needs no second opinion, because no ordinary program shows it and a wrong block would cost little.
 # None of it depends on what kind of device it is or on what the model learned. See _proven.
-OUTSIDE_LOGINS = frozenset({"outside_logins", "guessed_login"})
 MADE_UP = "the address may be made up"
-CONTROL = frozenset({"beacon", "lasting_contact", "moving_beacon", "knock_back", "connect_back", "ping_first", "lookup_wake"})
 FAST_FLOOD = 1000  # unanswered connections in a minute, more than a web page can make a browser open
 BLOCK_SCORE = 75   # a short block
 SERVICE_PORTS = frozenset({53, 123, 853})
@@ -140,7 +138,6 @@ class Incidents:
         self.seen: Capped = Capped(8192)
         self.places: Capped = Capped(2048)      # kind of contact, neighbourhood, port -> {device: (last time, size)}, size -1: not told
         self.pointing: Capped = Capped(4096)    # address -> {kind of evidence: last time}
-        self.hunting: Capped = Capped(1024)     # device -> last time it tried remote administration on many outside addresses
         self.marks = Marks()
         self.marked_rows: dict[tuple[str, ...], int] = {}  # marked findings that are still stored
         self.attacks: frozenset[tuple[str, ...]] = frozenset()  # confirmed by the administrator
@@ -159,8 +156,6 @@ class Incidents:
             silence = None  # what others taught about this destination is wrong
         if f.evidence.get("unconfirmed") is not True and (silence is None or source not in CONFIRMING):  # quiet, but still evidence for something else
             self._note(target, source, f)
-        if silence is None and not outside:
-            self._harm(f)
         if silence is not None:
             old = self.quiet.get(key)
             if old is None:
@@ -282,8 +277,6 @@ class Incidents:
             # Findings of 1.4 and older were judged by other rules.
             if incident and f.evidence.get("unconfirmed") is not True and not (source in CONFIRMING and self.marks.covering(f)):
                 self._note(target, source, f)
-                if not outside and not self.marks.covering(f):
-                    self._harm(f)
             self.seen.put(_told_key(f), _Seen(f.ts, row, count, 0.0, blocks and "block_reason" not in f.evidence,  # the mode may have changed
                                                 told[0] if told else f.ts, size_of(f)))
             if incident:
@@ -340,27 +333,16 @@ class Incidents:
         agree.discard("name")  # the lists judge the same server name, so this would count it twice
         return "" if len(agree) > 1 and agree & CONFIRMING else "needs a second kind of evidence"
 
-    def _harm(self, f: Any) -> None:
-        """Remember a device that attacks strangers: it tries remote administration all over the internet."""
-        ev = f.evidence
-        if ev.get("learning") is True or ev.get("widespread") is True or not f.src_ip or not f.dst_ip or self.is_own(f.dst_ip):
-            return
-        if hunts(f):
-            self.hunting.put(f.src_ip, max(f.ts, self.hunting.get(f.src_ip, f.ts)))
-
     def _proven(self, f: Any, target: str) -> str:
         """Why this behaviour is enough for a block by itself, "" when it is not."""
         ev = f.evidence
         behaviour = ev.get("behaviour")
+        if ev.get("by_kernel") is not True:
+            return ""
         if behaviour in OUTSIDE_LOGINS and target == f.src_ip and ev.get("by_this_address", ev.get("connections", TRIES)) >= TRIES:
             return "guesses passwords here"
-        if target == f.src_ip and hunts(f):
-            return "tries remote administration all over the internet"  # only when blocking own devices is switched on
         if target != f.dst_ip:
             return ""
         if behaviour == "flood" and ev.get("never_answered") is True and ev.get("calls", 0) >= FAST_FLOOD:
             return "target of a flood from here, never answered"
-        # Not after a flood: one unanswered burst is too weak a sign against everything else a device does.
-        if behaviour in CONTROL and ev.get("since_start") is not True and abs(f.ts - self.hunting.get(f.src_ip, -QUIET_SEC)) < QUIET_SEC:
-            return "contact of a device that attacks others"
         return ""

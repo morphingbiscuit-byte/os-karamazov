@@ -17,6 +17,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from flow_rules import FlowRules, plain_ping
+from login_rules import OUTSIDE_LOGINS
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
@@ -527,12 +528,8 @@ _NO_DETAILS: dict[str, Any] = {
 }
 
 
-def _flags(value: Any) -> int:
-    """The TCP flags one side sent, which Suricata writes in hexadecimal. 0 when they are not known."""
-    try:
-        return int(value, 16) if isinstance(value, str) and len(value) <= 4 else 0
-    except ValueError:
-        return 0
+# The behaviours that Incidents may let block without a second kind of evidence, if the kernel recorded the connections.
+MAY_BLOCK = OUTSIDE_LOGINS | {"flood"}
 
 
 class HeuristicDetectors:
@@ -672,8 +669,9 @@ class HeuristicDetectors:
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
         f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
-        tcp = get("tcp")
-        f["flags_out"], f["flags_in"] = (_flags(tcp.get("tcp_flags_ts")), _flags(tcp.get("tcp_flags_tc"))) if isinstance(tcp, dict) else (0, 0)
+        # Only the kernel's own table shows that a connection really passed here. Suricata reports what it
+        # reads on the line, which is good enough for a notice and not for a block without any other evidence.
+        f["kernel"] = get("source") == "conntrack"
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
         f["timed"] = bool(flow_obj.get("start"))  # otherwise begun is a guess
@@ -763,7 +761,8 @@ class HeuristicDetectors:
         return [
             self._mk_finding(
                 {**f, **r["of"]} if "of" in r else f,  # it is about a connection whose record came before this one
-                r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
+                r["detector"], r["mitre_id"], r["score"], r["summary"],
+                {**r["evidence"], "about": r["about"], **({"by_kernel": True} if f["kernel"] and r["evidence"].get("behaviour") in MAY_BLOCK else {})})
             for r in (*self.flow_rules.observe(f), *self.stealth_rules.observe(f))
             if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
         ]

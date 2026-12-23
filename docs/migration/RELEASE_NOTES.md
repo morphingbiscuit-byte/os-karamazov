@@ -6,13 +6,12 @@
 
 No setting has to be changed for the upgrade.
 
-- **Password guessing from the internet is noticed and, in Enforce mode, blocked.** This covers SSH, FTP, Telnet, SMB, RDP and VNC that
-  can be reached from outside. With the records of the kernel alone, without Suricata, FTP, Telnet and VNC are mostly only
-  reported, because those records do not prove that the address is real. The address is shut out for 15 minutes, longer each time it returns. A session that moves data within a
-  day after guessing gives a notice of its own, because the password may have been found.
-- **Two more kinds of behaviour can block in Enforce mode**: an outside address that a device here floods and that never answered, and
-  the regular contact of a device that tries remote administration all over the internet. Nothing changes in Monitor mode, where the list
-  shows what would have been blocked. `docs/SECURITY-MODEL.md` names the harmless cases that these rules can get wrong.
+- **Password guessing from the internet is noticed.** This covers SSH, FTP, Telnet, SMB, RDP and VNC that can be reached from outside. A
+  session that moves data within a day after guessing gives a notice of its own, because the password may have been found.
+- **On OpenWrt, two kinds of behaviour can block in Enforce mode** without a second kind of evidence, for 15 minutes at first: password
+  guessing from outside at SSH and RDP (at FTP, Telnet and VNC it is mostly only reported), and an outside address that a device here
+  floods over TCP and that never answered. On OPNsense both are reported and not blocked. Nothing changes in Monitor mode, where the
+  list shows what would have been blocked. `docs/SECURITY-MODEL.md` names the harmless cases that these rules can get wrong.
 - On OpenWrt, connections to a forwarded port are now listed for the device behind it and no longer for the router's outside address.
 - **The firewall service on OPNsense runs without root**, as `_karamazov_enf`. A small helper with root does only five things for it
   and checks each request again: addresses that you protected are refused there too, and the number of blocked addresses is limited.

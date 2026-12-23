@@ -15,9 +15,8 @@ import ipaddress
 import math
 from typing import Any
 
-# Remote administration and the maintenance ports of routers and cameras. Nobody has business there on many outside addresses.
-ADMIN_PORTS = frozenset({21, 22, 23, 135, 139, 445, 2323, 3389, 5555, 5900, 5985, 7547, 8291, 37215})
-OUTWARD, DAY = 8, 86400.0  # such addresses that did not let a device in within a day
+OUTSIDE_LOGINS = frozenset({"outside_logins", "guessed_login"})
+DAY = 86400.0
 SMALL = {"ssh": 9_000, "ftp": 5_000, "telnet": 5_000, "smb": 10_000, "rdp": 200_000, "vnc": 10_000}  # bytes, both ways together
 PORTS = {21: "ftp", 22: "ssh", 23: "telnet", 445: "smb", 3389: "rdp", 5900: "vnc"}
 APPS = {"ssh": "ssh", "ftp": "ftp", "telnet": "telnet", "smb": "smb", "rdp": "rdp", "vnc": "vnc", "rfb": "vnc"}  # on any port
@@ -29,15 +28,7 @@ SPREAD_WINDOW, SPREAD, SPREAD_TRIES = 3600.0, 5, 10  # local addresses, visits t
 DOUBT = 10               # after this many short visits, a session with data no longer excuses them
 SESSION_AFTER = DAY  # a real session this soon after guessing is a warning
 KNOWN_FOR = 30 * DAY
-EMPTY = 140  # no packet without content is larger: 60 bytes of IPv4 and 60 of TCP header, 18 of Ethernet with a VLAN
-PSH = 8
-MANY_PORTS = 8  # a device that fails on so many different ports in a day looks for peers, not for victims
-
-
-def hunts(f: Any) -> bool:
-    """Whether this finding says that a device here looks for victims on the internet."""
-    ev = f.evidence
-    return ev.get("behaviour") == "host_sweep" and ev.get("outside") is True and ev.get("widespread") is not True
+EMPTY = 140  # no packet without content is larger: 60 bytes of IPv4 and 60 of TCP header, and some to spare
 
 
 @lru_cache(maxsize=1024)
@@ -54,8 +45,8 @@ def talked(f: dict[str, Any]) -> bool:
     """Whether the side that was called sent content, not only empty packets. It does so when the caller acknowledged its
     first number, which somebody who made up the address never sees. The count of packets proves nothing: a server repeats
     its first answer several times and also answers wrong acknowledgements, and a caller can make those answers larger with
-    IP options."""
-    return bool(f.get("flags_in", 0) & PSH) or f["bytes_in"] > EMPTY * (f.get("pkts_in") or math.inf)
+    IP options. Only records of the kernel's connection table count."""
+    return f.get("kernel") is True and f["bytes_in"] > EMPTY * (f.get("pkts_in") or math.inf)
 
 
 class LoginRules:
@@ -68,8 +59,6 @@ class LoginRules:
         self.workers = table(512)    # outside address, or that and a service -> last session with data
         self.guessed = table(1024)   # outside address -> (when it was found guessing, which full address certainly did, if any)
         self.from_start = table(512)  # did so on the learning day already
-        self.ports = table(512)       # device here -> {other port on which outside addresses did not answer it: time}
-        self.outward = table(512)     # device here -> {outside address it tried on an administration port: (time, got in)}
 
     def observe(self, f: dict[str, Any], learning: bool) -> tuple[str, dict[str, Any]] | None:
         """Behaviour and evidence, or None."""
@@ -115,36 +104,6 @@ class LoginRules:
                                   **({} if own == len(lately) else {"by_this_address": own}),
                                   **({} if real else {"unconfirmed": True}),
                                   **({"since_start": True} if src in self.from_start and not learning else {})}
-
-    def outwards(self, device: str, where: str, f: dict[str, Any], failed: bool, t: float) -> int:
-        """How many outside addresses gave this device nothing on an administration port today: no answer, or no more than a
-        refused login. 0 unless it is a hunt for victims. Someone who looks after servers elsewhere mostly gets in."""
-        port = f["dst_port"]
-        if port not in ADMIN_PORTS:
-            if failed and port:
-                ports = self.ports.get(device) or {}
-                self.ports.put(device, ports)
-                ports.pop(port, None)
-                ports[port] = t
-                if len(ports) > MANY_PORTS:
-                    del ports[next(iter(ports))]
-            return 0
-        kind, size = PORTS.get(port, "ssh"), f["bytes_out"] + f["bytes_in"]
-        if not failed and size < LOOK[kind]:
-            return 0
-        inside = not failed and size > SMALL[kind]
-        tried = self.outward.get(device) or {}
-        self.outward.put(device, tried)
-        inside = tried.pop(where, (0.0, False))[1] or inside
-        tried[where] = (t, inside)
-        while len(tried) > 64 or next(iter(tried.values()))[0] < t - DAY:
-            del tried[next(iter(tried))]
-        refused = sum(not ok for _, ok in tried.values())
-        return refused if not inside and refused >= max(OUTWARD, 4 * (len(tried) - refused)) and not self.scattered(device, t) else 0
-
-    def scattered(self, device: str, t: float) -> bool:
-        """File sharing and calls try whatever address and port others name to them, so they can be sent to anybody."""
-        return sum(t - at < DAY for at in self.ports.get(device, {}).values()) >= MANY_PORTS
 
     def _short(self, src: str, ts: float = 0.0) -> int:
         return sum(len(self._recent(table, src, ts)) for table in (self.visits, self.doubtful))

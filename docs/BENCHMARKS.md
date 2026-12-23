@@ -114,50 +114,50 @@ address, uploads below 500 MB to a service in use, and a back door that is woken
 
 ## Blocking on behaviour alone
 
-Measured on 2026-12-23 for 2.3.0. "Before" is the state of 2.3 without the three rules in section 4 of `ARCHITECTURE.md`. Everything
+Measured on 2026-12-23 for 2.3.0. "Before" is the state of 2.3 without the two rules in section 4 of `ARCHITECTURE.md`. Everything
 except capture 44 is simulated.
 
 A block weighs more than a notice, so a behaviour was only considered if no harmless look-alike showed it in 600 development cases
 (networks 561 to 563) and if the reason does not depend on the kind of device. The table is for networks 571 to 573, on which no limit
 was chosen, with records in the order in which Suricata writes them. The families of scenarios are the same as in development, so it
-shows how the rules do on new networks and not on unknown attacks. The run was repeated after a review had made the rules stricter; a
-first version would have blocked 31.
+shows how the rules do on new networks and not on unknown attacks. The run was repeated after
+reviews had made the rules stricter; earlier versions would have blocked 31 and 19. The figures for blocks hold for OpenWrt. With the
+records of Suricata, as on OPNsense, these rules only report.
 
 | Cases | Before | After |
 | --- | --- | --- |
 | Attacks noticed | 1,191 of 1,440 | 1,191 of 1,440 |
-| Attacks that Enforce would block | 0 | 19: 12 of a bot that hunts for SSH servers, 7 floods |
+| Attacks that Enforce would block | 0 | 7, all floods |
 | Harmless look-alikes noticed | 364 of 744 | 364 of 744 |
 | Harmless look-alikes that Enforce would block | 0 | 0 |
 
-By device, attacks blocked: camera 6 of 221, network storage 3 of 96, printer 3 of 36, thermostat 2 of 25, television 5 of 163, and none
-of 520 on laptops, 182 on phones and 197 on servers. The rules do not read the kind of device. The scenarios run floods and hunting on
-the first group only, so the figures say nothing about how the rules do on computers. Look-alikes noticed, the same before and after:
+By device, attacks blocked: camera 2 of 221, network storage 3 of 96, printer 1 of 36, television 1 of 163, and none of 25 on
+thermostats, 520 on laptops, 182 on phones and 197 on servers. The rules do not read the kind of device. The scenarios run floods only on
+cameras, storage and similar devices, so the figures say nothing about how the rules do on computers. Look-alikes noticed, the same before and after:
 camera 20 of 53, laptop 164 of 347, network storage 14 of 47, phone 69 of 131, server 83 of 119, television 7 of 29, thermostat 6 of 11.
 Servers get more false notices than other devices.
 
 | Other checks | Before | After |
 | --- | --- | --- |
-| Capture 44 of CTU-13, 66.8 hours: outside addresses that Enforce would block | 0 | 22, all for password guessing |
+| Capture 44 of CTU-13, 66.8 hours: outside addresses that Enforce would block | 0 | 8 for password guessing, if the records came from the kernel |
 | Company of 60 devices, 75 days, seed 31: false notices | 183 | 184 |
 | The same: ordinary traffic that Enforce would block | 0 | 0 |
 | The same: time per event, two and three runs | 73 to 74 µs | 73 to 81 µs |
 
-The recording has no labels for password guessing. The connections of several of the 22 addresses were read by hand and are many, short
-and alike. The recording was also used to choose limits, so it is no independent proof.
+The recording has no labels for password guessing. It shows 22 addresses that are reported for it, 8 of them
+with answers large enough for a block; the connections of several were read by hand and are many, short and alike. The recording was also used to choose limits, so it is no independent proof.
 
-`tests/inbound_sim.py 9 200`, records as Suricata writes them: all 1,200 cases of guessing are reported and 1,099 would be blocked; the
-other 101 go slowly over several devices. None of 1,800 cases of honest use is reported. With the records of the kernel, which have no
-TCP flags, 499 of the 1,200 would be blocked, those at SSH and RDP. The sizes of the honest cases are assumed. Two known limits:
-guessing with long pauses is never found (0 of 200), and a script that opens many short SSH connections from an address without an
-earlier session with data is taken for guessing and would be blocked (200 of 200).
+`tests/inbound_sim.py 9 200`: all 1,200 cases of guessing are reported, and with the records of the kernel 499 would be blocked, those
+at SSH and RDP that are fast enough. None of 1,800 cases of honest use is reported. The sizes of the honest cases are assumed. Two known
+limits: guessing with long pauses is never found (0 of 200), and a script that opens many short SSH connections from an address without
+an earlier session with data is taken for guessing and would be blocked (200 of 200).
 
 Forged addresses, checked in a closed test network with OpenSSH 9.6, vsftpd 3.0.5, the connection tracking of Linux and Suricata 7.0.3:
 
-| Bytes and packets of the service's answers | Kernel | Suricata | Taken as proof |
+| Bytes and packets of the service's answers | Kernel | Suricata | More than 140 bytes per answer |
 | --- | --- | --- | --- |
-| SSH, wrong password | 3,687 in 12 | 3,921 in 13, PSH | yes, both |
-| FTP, wrong password | 448 in 7 | 546 in 7, PSH | Suricata only |
+| SSH, wrong password | 3,687 in 12 | 3,921 in 13 | yes |
+| FTP, wrong password | 448 in 7 | 546 in 7 | no, so only reported |
 | Forged address, first answer repeated | not recorded in full | 444 in 6 | no |
 | The same with IP options in the call | not recorded in full | 684 in 6 | no |
 | Forged address with wrong acknowledgements | not recorded in full | 714 in 11 | no |
@@ -172,11 +172,14 @@ Examined and not made:
 - Blocking the target of a flood over UDP: pictures and measurements that are sent without any answer look the same.
 - Blocking on the number of answers or on the state of the connection alone: a server also answers a forged address, and the kernel
   accepts an acknowledgement that is within about 66,000 of the right number.
+- Blocking with the records of Suricata: they do not prove well enough who sent the packets.
+- Blocking the regular contact of a device that tries remote administration on many outside addresses: it would have stopped 12 more of
+  the 1,440 attacks, but somebody who looks after several servers outside does the same, and then a harmless service is blocked.
 - Blocking an address that visits five servers here: somebody who looks after them does the same.
 - Blocking the contact of a device that searches the inside network: it would stop more attacks, but remote monitoring and inventory
   programs look the same.
 
-Of the 1,440 attacks, 249 are not noticed and 1,172 are reported and not blocked, unless a threat list, an antivirus match or a severe
+Of the 1,440 attacks, 249 are not noticed and 1,184 are reported and not blocked, unless a threat list, an antivirus match or a severe
 Suricata alert confirms them.
 
 ## Ordinary files

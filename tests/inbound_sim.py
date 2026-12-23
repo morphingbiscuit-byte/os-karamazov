@@ -115,13 +115,13 @@ HONEST = ("remote_worker", "many_pulls", "watched_service", "index_of_devices", 
 KNOWN_LIMITS = ("guess_slowly", "script_from_new_place")
 
 
-def told(kind: str, seed: str, flags: int = 0) -> str:
-    """The first behaviour that can block, or the last one reported, "" when there is none, with a "?" when it cannot block. flags: what the service here
-    sent, as Suricata records it; 0 for the records of the kernel, which has no flags."""
+def told(kind: str, seed: str, kernel: bool) -> str:
+    """The first behaviour that can block, or the last one reported with a "?", or "". kernel: the records come from the
+    connection table of the kernel and not from Suricata."""
     rules, only_told = LoginRules(Capped), ""
     for t, ip, port, up, down, n in getattr(Inbound(f"{kind}{seed}"), kind)():
         found = rules.observe({"src_ip": WHO, "dst_ip": ip, "dst_port": port, "proto": "TCP", "app_proto": "", "ts": 1e6 + t,
-                               "bytes_out": int(up), "bytes_in": int(down), "pkts_in": n, "flags_in": flags}, False)
+                               "bytes_out": int(up), "bytes_in": int(down), "pkts_in": n, "kernel": kernel}, False)
         if found:
             if "unconfirmed" not in found[1] and found[1].get("connections", TRIES) >= TRIES:
                 return found[0]
@@ -131,8 +131,8 @@ def told(kind: str, seed: str, flags: int = 0) -> str:
 
 if __name__ == "__main__":
     seed, cases = sys.argv[1], int(sys.argv[2])
-    for source, flags in (("Suricata", 0x1b), ("kernel", 0)):
+    for source, kernel in (("Suricata", False), ("kernel", True)):
         for title, kinds in (("password guessing", ATTACKS), ("honest use", HONEST), ("known limits", KNOWN_LIMITS)):
-            got = {k: collections.Counter(told(k, f"-{seed}-{i}", flags) for i in range(cases)) for k in kinds}
+            got = {k: collections.Counter(told(k, f"-{seed}-{i}", kernel) for i in range(cases)) for k in kinds}
             seen, block = (sum(c[x] for c in got.values() for x in c if x and not (sure and x.endswith("?"))) for sure in (False, True))
             print(f"{source}, {title}: {seen} of {cases * len(kinds)} reported, {block} blockable", {k: dict(c) for k, c in got.items()})

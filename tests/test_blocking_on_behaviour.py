@@ -27,7 +27,7 @@ NEEDS = "needs a second kind of evidence"
 
 def flow(ts, src=PC, dst=USUAL, port=443, up=500, down=5000, pkts_in=6, proto="TCP", age=2):
     return {"src_ip": src, "dst_ip": dst, "dst_port": port, "ts": ts, "event_type": "flow", "proto": proto, "app_proto": "",
-            "bytes_out": up, "bytes_in": down, "pkts_in": pkts_in, "age": age, "dns_query": ""}
+            "bytes_out": up, "bytes_in": down, "pkts_in": pkts_in, "age": age, "dns_query": "", "kernel": True}
 
 
 class Net:
@@ -51,7 +51,7 @@ class Net:
         out = []
         for x in self.rules.observe(f):
             g = Finding(x["detector"], x["mitre_id"], x["score"], f["src_ip"], f["dst_ip"], f["dst_port"], f["proto"], "LAN", "", "",
-                        x["summary"], f["ts"], {**x["evidence"], "about": x["about"]})
+                        x["summary"], f["ts"], {**x["evidence"], "about": x["about"], **({"by_kernel": True} if f["kernel"] else {})})
             v = self.inc.judge(g, self.responder.ban_target(g), not self.rules.is_inside(g.src_ip))
             self.responder.handle_finding(g, hold=v.hold)
             out.append((g.evidence["behaviour"], v.hold))
@@ -88,21 +88,21 @@ class TestGuessingFromOutside(unittest.TestCase):
         self.assertEqual(net.banned(), set())
 
     # A server that was called with a made-up address, as recorded with OpenSSH 9.6 on Linux 6.18 (bytes out, bytes in,
-    # answers, flags of the answers): its first answer repeated; made larger by IP options; answers to wrong acknowledgements.
-    FORGED = ((1640, 360, 6, 0), (860, 360, 6, 0x12), (900, 600, 6, 0), (914, 684, 6, 0x12), (2644, 714, 11, 0x16), (2560, 7000, 60, 0x16))
+    # answers): its first answer repeated; made larger by IP options; answers to wrong acknowledgements.
+    FORGED = ((1640, 360, 6), (860, 360, 6), (900, 600, 6), (2644, 714, 11), (2560, 7000, 60))
 
     def test_a_made_up_address_with_many_answers_is_only_reported(self):
-        for up, down, answers, flags in self.FORGED:
+        for up, down, answers in self.FORGED:
             for hosts in ([NAS], [f"10.9.1.{i}" for i in range(8)]):  # many tries, and five local addresses
                 with self.subTest(up=up, down=down, hosts=len(hosts)):
                     net, holds = Net(), set()
                     for i in range(48):
                         net.t += 5 if len(hosts) == 1 else 60
                         for port in (21, 22, 23, 3389, 5900):
-                            out = net.see(flow(net.t, OTHER, hosts[i % len(hosts)], port, up, down, answers) | {"flags_in": flags})
+                            out = net.see(flow(net.t, OTHER, hosts[i % len(hosts)], port, up, down, answers))
                             holds |= {h for b, h in out if b == "outside_logins"}
                     self.assertEqual(holds, {"the address may be made up"})
-                    out = net.see(flow(net.t + 5, OTHER, NAS, 22, 5e6, 9000, 90) | {"flags_in": flags})  # as if it got in
+                    out = net.see(flow(net.t + 5, OTHER, NAS, 22, 5e6, 9000, 90))  # as if it got in
                     self.assertLessEqual(set(out), {("guessed_login", "the address may be made up")})
                     self.assertEqual(net.banned(), set())
                     self.assertFalse(net.inc.pointing.get(OTHER))  # nor does it count towards a block with a second sign
@@ -110,7 +110,7 @@ class TestGuessingFromOutside(unittest.TestCase):
     def test_a_real_guesser_is_blocked_after_made_up_records(self):
         net = Net()
         self.assertEqual({h for _, h in net.guess(size=2000, answers=20)}, {"the address may be made up"})
-        self.assertIn(("outside_logins", ""), net.guess(size=2000, answers=20, flags_in=0x1b))
+        self.assertIn(("outside_logins", ""), net.guess(size=3500, answers=7))
         self.assertEqual(net.banned(), {BAD})
 
     # (bytes out, bytes in, answers) as recorded by Suricata with OpenSSH 9.6 and Paramiko
@@ -121,7 +121,7 @@ class TestGuessingFromOutside(unittest.TestCase):
         for i in range(n):
             net.t += every
             who = src(i) if callable(src) else src
-            out += net.see({**flow(net.t, who, hosts[i % len(hosts)], 22, *record), "flags_in": 0x1b})
+            out += net.see(flow(net.t, who, hosts[i % len(hosts)], 22, *record))
         return out
 
     def test_a_look_at_each_server_is_not_blocked(self):
@@ -156,12 +156,20 @@ class TestGuessingFromOutside(unittest.TestCase):
         net = Net()
         self.assertEqual(self.ssh(net, self.REFUSED, 40, 5, lambda i: f"2001:db8:1:{i + 1:x}::1"), [])
 
-    def test_flags_come_from_the_record(self):
+    def test_only_the_kernel_can_prove_a_connection(self):
+        """Records of Suricata lead to notices only."""
         read = HeuristicDetectors()._extract_fields
-        ev = {"event_type": "flow", "tcp": {"tcp_flags": "1b", "tcp_flags_ts": "02", "tcp_flags_tc": "1a"}}
-        self.assertEqual([read(ev)[k] for k in ("flags_out", "flags_in")], [2, 0x1a])
-        for tcp in (None, {}, {"tcp_flags_tc": 24}, {"tcp_flags_tc": "zz"}, {"tcp_flags_tc": "1" * 5000}, []):
-            self.assertEqual(read({"event_type": "flow", "tcp": tcp})["flags_in"], 0)
+        self.assertTrue(read(parse_conntrack_line("[DESTROY] tcp 6 src=8.8.4.4 dst=10.9.0.9 sport=4000 dport=22 packets=9 bytes=1500 "
+                                                  "src=10.9.0.9 dst=8.8.4.4 sport=22 dport=4000 packets=9 bytes=2000"))["kernel"])
+        for source in (None, "", {"ip": "8.8.4.4"}, "suricata"):
+            self.assertFalse(read({"event_type": "flow", "source": source})["kernel"])
+        net = Net()
+        self.assertEqual({h for _, h in net.guess(kernel=False)}, {"the address may be made up"})
+        for _ in range(1500):
+            net.t += .02
+            net.see({**flow(net.t, TV, OTHER, 81, 60, 0, 0, age=0), "begun": net.t, "timed": True, "kernel": False})
+        net.see({**flow(net.t, TV, OTHER, 81, 60, 0, 0, age=0), "begun": net.t, "timed": True})
+        self.assertEqual(net.banned(), set())
 
     def test_not_on_the_learning_day_nor_what_began_there(self):
         net = Net(days=.2)
@@ -202,15 +210,15 @@ class TestGuessingFromOutside(unittest.TestCase):
 
     def test_kinds(self):
         for kind in inbound_sim.ATTACKS:
-            suricata, kernel = ({inbound_sim.told(kind, f"t{i}", flags) for i in range(20)} for flags in (0x1b, 0))
+            suricata, kernel = ({inbound_sim.told(kind, f"t{i}", flags) for i in range(20)} for flags in (False, True))
+            self.assertEqual(suricata, {"outside_logins?"}, kind)
             if kind == "guess_many_hosts":  # some are too slow for a block
-                self.assertEqual(suricata, {"outside_logins", "outside_logins?"})
+                self.assertEqual(kernel, {"outside_logins", "outside_logins?"})
                 continue
-            self.assertEqual(suricata, {"outside_logins"}, kind)
             sure = kind in ("guess_ssh", "guess_rdp")  # the others answer in packets too small to prove it
             self.assertEqual(kernel, {"outside_logins" + "?" * (not sure)}, kind)
         for kind in inbound_sim.HONEST:
-            self.assertEqual({inbound_sim.told(kind, f"t{i}", flags) for i in range(20) for flags in (0, 0x1b)}, {""}, kind)
+            self.assertEqual({inbound_sim.told(kind, f"t{i}", flags) for i in range(20) for flags in (False, True)}, {""}, kind)
 
     def test_tables_have_a_limit(self):
         rules = LoginRules(Capped)
@@ -239,36 +247,12 @@ class TestAttacksOnStrangers(unittest.TestCase):
         self.assertEqual({h for _, h in self.beacon(net)}, {NEEDS})
         self.assertEqual(net.banned(), set())
 
-    def test_the_contact_of_a_device_that_hunts_is_blocked(self):
-        net = Net()
-        self.assertIn(("host_sweep", NEEDS), self.hunt(net))
-        self.assertEqual(net.banned(), set())  # not its victims
-        self.assertIn(("beacon", ""), self.beacon(net))
-        self.assertEqual(net.banned(), {BAD})
-
-    def test_only_that_device_and_only_for_a_day(self):
-        net = Net()
+    def test_neither_the_contacts_nor_the_device_after_many_failed_tries(self):
+        """A device that tries many outside servers in vain may hunt for victims or look after servers of its own."""
+        net = Net(own=True)
         self.hunt(net)
-        self.assertEqual({h for _, h in self.beacon(net, NAS, dst=OTHER)}, {NEEDS})
-        net.t += 2 * 86400
+        self.hunt(net, port=22, up=3603, down=3997, pkts_in=17)
         self.assertEqual({h for _, h in self.beacon(net)}, {NEEDS})
-
-    def test_refused_logins_count_and_real_sessions_do_not(self):
-        self.assertTrue(self.hunt(Net(), port=22, up=1500, down=2000, pkts_in=9))
-        self.assertEqual([x for x in self.hunt(Net(), port=22, up=9000, down=90000, pkts_in=90) if x[0] == "host_sweep"], [])
-        self.assertEqual([x for x in self.hunt(Net(), port=22, up=200, down=200, pkts_in=4) if x[0] == "host_sweep"], [])
-
-    def test_the_device_itself_only_when_switched_on(self):
-        net = Net(own=True)
-        self.hunt(net)
-        self.assertEqual(net.banned(), {TV})
-
-    def test_other_ports_are_no_hunt(self):
-        net = Net(own=True)
-        for i in range(12):  # a game that looks for servers
-            net.t += 60
-            net.see(flow(net.t, PC, f"192.0.2.{i + 1}", 27015, 60, 0, 0))
-        self.beacon(net, PC)
         self.assertEqual(net.banned(), set())
 
     def test_flood(self):
@@ -279,24 +263,6 @@ class TestAttacksOnStrangers(unittest.TestCase):
             net.see({**flow(net.t + 30, TV, BAD, 80, 60, 0, 0, age=0), "begun": net.t, "timed": True})
         self.assertEqual(net.banned(), {BAD})
         self.assertEqual({h for _, h in self.beacon(net, dst=OTHER)}, {NEEDS})  # says nothing about its other contacts
-
-    def test_answers_to_a_made_up_address_are_no_flood(self):
-        """If the record of the call is lost, the repeated first answers look like connections from here."""
-        net = Net()
-        for _ in range(1500):
-            net.t += .02
-            net.see({**flow(net.t + 30, NAS, BAD, 80, 60, 0, 0, age=0), "begun": net.t, "timed": True, "flags_out": 0x12})
-        self.assertEqual(net.banned(), set())
-
-    def test_file_sharing_is_no_hunt(self):
-        """Others name the addresses and ports it tries, so they could lead it to anybody."""
-        net = Net(own=True)
-        for i in range(12):
-            net.t += 60
-            net.see(flow(net.t, PC, f"198.51.100.{i + 20}", 20000 + 977 * i, 60, 0, 0))
-        self.hunt(net, PC, 22)
-        self.assertEqual({h for _, h in self.beacon(net, PC)}, {NEEDS})
-        self.assertEqual(net.banned(), set())
 
     def test_waiting_for_a_server_is_no_flood(self):
         net = Net()
@@ -328,18 +294,6 @@ class TestAttacksOnStrangers(unittest.TestCase):
         self.assertEqual(net.see(flow(net.t + 1, TV, BAD, **big)), [("flood", NEEDS)])
         self.assertEqual(net.see(flow(net.t + 2, TV, OTHER, **big)), [("flood", NEEDS)])
         self.assertEqual(net.banned(), set())
-
-    def test_a_false_alarm_takes_the_sign_away(self):
-        net = Net()
-        self.hunt(net)
-        self.assertTrue(net.inc.hunting)
-        self.assertIn(("beacon", ""), self.beacon(net))
-        net.inc.hunting.clear()
-        self.assertEqual({h for _, h in self.beacon(net)}, {NEEDS})
-        clean = Net()
-        clean.inc.marks.covering = lambda f: type("Mark", (), {"kind": "mark", "since": 0, "id": "m"})()
-        self.hunt(clean)
-        self.assertFalse(clean.inc.hunting)
 
 
 if __name__ == "__main__":
