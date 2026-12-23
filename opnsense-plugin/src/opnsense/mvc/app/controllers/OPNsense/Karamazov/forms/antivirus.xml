@@ -19,7 +19,7 @@
         <id>karamazov.antivirus.cdrLiteEnabled</id>
         <label>Strip active content (web proxy)</label>
         <type>checkbox</type>
-        <help>For downloads through the web proxy (zones with proxy scanning on), blocks Office files with macros and other risky active content.</help>
+        <help>For downloads through the web proxy (zones with proxy scanning on), blocks what can run: every program for Windows or Linux, archives that hold one, Office files with macros, and PDF files that start a program or run a script. Turn it off if people here download programs through the proxy.</help>
     </field>
     <field>
         <id>karamazov.antivirus.vtEnabled</id>

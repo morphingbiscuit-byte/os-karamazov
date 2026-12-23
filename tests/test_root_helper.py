@@ -214,7 +214,7 @@ class TestWithoutRoot(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
-        os.chmod(self.dir, 0o711)
+        shutil.chown(self.dir, "nobody")
         (self.dir / "bin").mkdir()
         fake = self.dir / "bin" / "pfctl"
         fake.write_text(f'#!/bin/sh\necho "$(id -u) $*" >>{self.dir}/log\ncase "$*" in\n*replace*) cat "$8" >>{self.dir}/lists ;;\n'

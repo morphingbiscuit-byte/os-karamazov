@@ -6,15 +6,22 @@ from __future__ import annotations
 import bz2
 from collections import Counter
 from dataclasses import dataclass, field
+import hashlib
 import io
+import itertools
 import lzma
 import math
 import re
 import struct
 import tarfile
-from typing import Iterator, NamedTuple
+from typing import Any, Iterator, NamedTuple
 import zipfile
 import zlib
+
+try:
+    import file_contents as contents
+except ImportError:  # pragma: no cover
+    from . import file_contents as contents
 
 MAX_HEURISTIC_BYTES = 25 * 1024 * 1024
 MAX_PE_SECTIONS = 96
@@ -31,10 +38,12 @@ MAX_NESTED_ZIP_PROBE_BYTES = 2 * 1024 * 1024
 MAX_NESTED_ZIP_PROBES = 64
 MAX_NESTED_ZIP_CUMULATIVE_BYTES = 16 * 1024 * 1024
 # How much of an archive is unpacked in memory to look at the files in it.
-MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_MEMBERS_BYTES = 32, 2 * 1024 * 1024, 4 * 1024 * 1024
+MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_MEMBERS_BYTES = 128, 2 * 1024 * 1024, 8 * 1024 * 1024
 MAX_STREAM_PARTS = 64
 MAX_TAR_HEADERS = 4096
 XZ_MEMORY = 32 * 1024 * 1024
+MAX_HASHED_BYTES = 100 * 1024 * 1024
+ENTROPY_SAMPLES, ENTROPY_SAMPLE_BYTES, MAX_ENTROPY_CHUNKS = 64, 512, 256
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00"
@@ -87,52 +96,57 @@ _MACRO_MARKERS = (
 )
 
 _AUTO_START = (b"AutoOpen", b"Document_Open", b"Workbook_Open", b"Auto_Open", b"AutoExec")
-_ARCHIVE_TYPES = frozenset({"zip", "gzip", "bzip2", "xz", "tar"})
 
 # The two short names also turn up by chance in packed data, so what has to follow them counts as well.
 _PDF_ACTION_RE = re.compile(
     rb"/(?:JavaScript|Launch|OpenAction|EmbeddedFile|RichMedia)(?![A-Za-z0-9_])|/(?:JS|AA)(?=\s{0,8}(?:\(|<|\d{1,8}\s))"
 )
+_PDF_LAUNCH_RE = re.compile(rb"/(?:Launch|RichMedia)(?![A-Za-z0-9_])")
+_PDF_SCRIPT_RE = re.compile(rb"/JavaScript(?![A-Za-z0-9_])|/JS(?=\s{0,8}(?:\(|<|\d{1,8}\s))")
 _PDF_ACTION_NAMES = frozenset({b"/JavaScript", b"/JS", b"/Launch", b"/OpenAction", b"/AA", b"/EmbeddedFile", b"/RichMedia"})
 
-_PS_INVOKE_RE = re.compile(rb"(?i)\bInvoke-Expression\b")
+# The patterns of scripts read a lower-case copy of the file. With (?i) Python cannot look for the fixed first letters of
+# a pattern, and takes five to thirty times as long.
+_PS_INVOKE_RE = re.compile(rb"\binvoke-expression\b")
 _SCRIPT_OBFUSCATION_PATTERNS = (
-    re.compile(rb"(?i)-e(?:ncodedcommand|nc)?\s+[A-Za-z0-9+/=]{16,}"),
+    re.compile(rb"-e(?:ncodedcommand|nc)?\s+[a-z0-9+/=]{16,}"),
     _PS_INVOKE_RE,
-    re.compile(rb"(?i)\bDownloadString[\"']?\s*\("),
-    re.compile(rb"(?i)\bFromBase64String\s*\("),
-    re.compile(rb"(?i)-w(?:in(?:dowstyle)?)?\s+Hidden\b"),
-    re.compile(rb"(?i)\beval\s*\(\s*base64_decode\s*\("),
-    re.compile(rb"(?i)/dev/tcp/[0-9a-zA-Z.-]+/\d+"),
-    re.compile(rb"(?i)\b(?:WScript\.Shell|ActiveXObject)\b"),
-    re.compile(rb"(?i)\beval\s*\(\s*atob\s*\("),
+    re.compile(rb"\bdownloadstring[\"']?\s*\("),
+    re.compile(rb"\bfrombase64string\s*\("),
+    re.compile(rb"-w(?:in(?:dowstyle)?)?\s+hidden\b"),
+    re.compile(rb"\beval\s*\(\s*base64_decode\s*\("),
+    re.compile(rb"/dev/tcp/[0-9a-z.-]+/\d+"),
+    re.compile(rb"\b(?:wscript\.shell|activexobject)\b"),
+    re.compile(rb"\beval\s*\(\s*atob\s*\("),
 )
 
 # Three letters turn up by chance in packed data (about once in 4 MB), so there they must stand next to readable text.
-_IEX_RE = re.compile(rb"(?i)\bIEX\b")
-_IEX_IN_TEXT_RE = re.compile(rb"(?i)(?<=[\t\r\n\x20-\x7e]{8})\bIEX\b|\bIEX\b(?=[\t\r\n\x20-\x7e]{8})")
+# "icm iex ihy" is from the list of commands that every page with coloured source code carries.
+_IEX_RE = re.compile(rb"(?<!\bicm )\biex\b")
+_IEX_IN_TEXT_RE = re.compile(rb"(?<=[\t\r\n\x20-\x7e]{8})\biex\b|\biex\b(?=[\t\r\n\x20-\x7e]{8})")
+_IEX_LETTERS_RE = re.compile(rb"iex")
 _TEXT_TYPES = frozenset({"php", "script", "text", "hta"})
 
-_PS_ENCODED_CMD_RE = re.compile(rb"(?i)-e(?:ncodedcommand|nc)\s+[A-Za-z0-9+/=]{16,}")
+_PS_ENCODED_CMD_RE = re.compile(rb"-e(?:ncodedcommand|nc)\s+[a-z0-9+/=]{16,}")
 # PowerShell accepts every shortened form of -EncodedCommand, down to -e.
 _ENC_FORMS = "|".join(["encodedcommand"[:n] for n in range(14, 0, -1)] + ["ec"]).encode()
 _PS_SHORT_ENC_RE = re.compile(
-    rb"(?i)\bpowershell(?:\.exe)?\b[^\r\n]{0,120}?\s[-/](?:" + _ENC_FORMS + rb")\s+[\"']?[A-Za-z0-9+/=]{16,}")
-_PS_DOWNLOAD_STR_RE = re.compile(rb"(?i)\bDownloadString[\"']?\s*\(")
-_PS_IEX_RE = re.compile(rb"(?i)\b(?:IEX|Invoke-Expression)\b")
-_VBS_WSH_RE = re.compile(rb"(?i)\bWScript\.Shell\b")
-_VBS_EXEC_CTX_RE = re.compile(rb"(?i)(?:\.(?:Run|Exec)\b|powershell|cmd\.exe|mshta|XMLHTTP|ADODB\.Stream|-enc\b)")
+    rb"\bpowershell(?:\.exe)?\b[^\r\n]{0,120}?\s[-/](?:" + _ENC_FORMS + rb")\s+[\"']?[a-z0-9+/=]{16,}")
+_PS_DOWNLOAD_STR_RE = re.compile(rb"\bdownloadstring[\"']?\s*\(")
+_PS_IEX_RE = re.compile(rb"\b(?:iex|invoke-expression)\b")
+_VBS_WSH_RE = re.compile(rb"\bwscript\.shell\b")
+_VBS_EXEC_CTX_RE = re.compile(rb"(?:\.(?:run|exec)\b|powershell|cmd\.exe|mshta|xmlhttp|adodb\.stream|-enc\b)")
 
 _WEBSHELL_PATTERNS = (
-    re.compile(rb"(?i)<\?(?:php|=)?(?:[^<\x00]|<(?![?%])){0,512}\b(?:system|shell_exec|passthru|proc_open|exec|eval|assert)\s*\(\s*\$(?:_GET|_POST|_REQUEST|_COOKIE|GLOBALS)"),
-    re.compile(rb"(?i)<\?(?:php|=)?(?:[^<\x00]|<(?![?%])){0,512}(?:eval|assert)\s*\(\s*(?:base64_decode|gzinflate|str_rot13)\s*\("),
-    re.compile(rb"(?i)<%(?:[^<\x00]|<(?![?%])){0,512}\b(?:eval|execute)(?:\s*\(|\s+)request\s*\("),
-    re.compile(rb"(?i)(?:Runtime\.getRuntime\(\)\.exec|new\s+ProcessBuilder)\s*\([^\x00;]{0,256}request\.getParameter\s*\("),
+    re.compile(rb"<\?(?:php|=)?(?:[^<\x00]|<(?![?%])){0,512}\b(?:system|shell_exec|passthru|proc_open|exec|eval|assert)\s*\(\s*\$(?:_get|_post|_request|_cookie|globals)"),
+    re.compile(rb"<\?(?:php|=)?(?:[^<\x00]|<(?![?%])){0,512}(?:eval|assert)\s*\(\s*(?:base64_decode|gzinflate|str_rot13)\s*\("),
+    re.compile(rb"<%(?:[^<\x00]|<(?![?%])){0,512}\b(?:eval|execute)(?:\s*\(|\s+)request\s*\("),
+    re.compile(rb"(?:runtime\.getruntime\(\)\.exec|new\s+processbuilder)\s*\([^\x00;]{0,256}request\.getparameter\s*\("),
 )
 
 # A function whose name is in a variable, called with what the visitor sent, in a file that also names a command function.
-_PHP_VARIABLE_CALL_RE = re.compile(rb"(?i)(?<![>:\w$])\$\w{1,64}\s*\(\s*@?\$_(?:GET|POST|REQUEST|COOKIE)\b")
-_PHP_COMMAND_NAME_RE = re.compile(rb"(?i)[\"'](?:system|shell_exec|passthru|proc_open|popen|exec|assert)[\"']")
+_PHP_VARIABLE_CALL_RE = re.compile(rb"(?<![>:\w$])\$\w{1,64}\s*\(\s*@?\$_(?:get|post|request|cookie)\b")
+_PHP_COMMAND_NAME_RE = re.compile(rb"[\"'](?:system|shell_exec|passthru|proc_open|popen|exec|assert)[\"']")
 _PHP_JOINED_RE = re.compile(rb"[\"']\s{0,8}\.\s{0,8}[\"']")
 _COMMENT_RE = re.compile(rb"/\*[^*]{0,256}\*/")
 _PDF_HEX_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
@@ -175,11 +189,50 @@ _EXECUTABLE_MASQUERADE_EXTENSIONS = frozenset({
     ".csv",
 })
 
-_LOOK_FIRST = (".exe", ".dll", ".scr", ".com", ".lnk", ".hta", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".bat", ".cmd", ".msi",
-               ".php", ".bin", ".zip", ".iso")
+# What a double click starts, then what else can do harm, then the parts of a document that say what it does.
+_LOOK_FIRST = (
+    (".lnk", ".js", ".jse", ".vbs", ".vbe", ".wsf", ".hta", ".bat", ".cmd", ".exe", ".scr", ".com", ".pif", ".cpl", ".msi",
+     ".iso", ".img", ".one", ".ps1", "vbaproject.bin"),
+    (".dll", ".zip", ".php", ".bin", ".rels", ".docm", ".xlsm", ".doc", ".xls", ".rtf", ".html", ".htm", ".pdf", ".sh"),
+)
 # invoice.pdf.exe: the first ending is there to be read, the second one to be run.
 _TWO_ENDINGS_RE = re.compile(r"(?i)\.(?:pdf|docx?|xlsx?|pptx?|jpe?g|png|gif)[\s_]{0,64}\.(?:exe|scr|com|pif|bat|cmd|lnk|js|vbs|hta)$")
 _MACRO_LAUNCH_RE = re.compile(rb"(?i)WScript\.Shell|powershell|cmd\.exe|mshta|URLDownloadToFile|ADODB\.Stream|XMLHTTP")
+
+# Macros. A name that starts them, a command that runs a program, and one that fetches or writes it.
+_MACRO_AUTO_RE = re.compile(rb"\b(?:auto_?(?:open|exec|close|new|exit)|document_?(?:open|close|new)|workbook_?(?:open|activate|beforeclose))\b")
+_MACRO_AUTO_SOURCE_RE = re.compile(rb"\b(?:sub|function)\s{1,8}" + _MACRO_AUTO_RE.pattern[2:])
+_MACRO_RUN_RE = re.compile(rb"wscript\.shell|shell\.application|win32_process|\bshell\s{0,4}[(\"]|\bshell\s{1,4}\w|shellexecute|powershell"
+                           rb"|\bcmd(?:\.exe)?\"?\s{1,4}/[ck]|mshta|rundll32|regsvr32|certutil|bitsadmin")
+_MACRO_FETCH_RE = re.compile(rb"\bcurl(?:\.exe)?\s|\bwget\s|xmlhttp|winhttprequest|urldownloadtofile|adodb\.stream|powershell|certutil|bitsadmin|mshta|start-bitstransfer")
+_MACRO_INJECT_RE = re.compile(rb"virtualalloc(?:ex)?\b|ntallocatevirtualmemory|heapcreate\b")
+_MACRO_INJECT_RUN_RE = re.compile(rb"createthread|createremotethread|queueuserapc|enumsystemlocales|enumwindows|callwindowproc|settimer|createtimerqueue")
+_MACRO_UNNAMED_RE = re.compile(rb"\b(?:create|get)object\s{0,4}\(\s{0,4}[a-z_]")  # the name of the object is in a variable
+_MACRO_HIDE_RE = re.compile(rb"(?:\bchrw?\$?\s{0,2}\([^()\r\n]{1,24}\)\s{0,4}[&+]\s{0,4}){4}|\bstrreverse\s{0,2}\(|(?:\"[^\"\r\n]{1,8}\"\s{0,4}[&+]\s{0,4}){8}")
+_OLD_MACRO_RUN_RE = re.compile(rb"<(?:\w+:)?f\b[^>]{0,200}>[^<]{0,2000}\b(?:exec|call|register)\s{0,4}\(")
+_RELATION_RE = re.compile(rb"<relationship\b[^>]{0,2000}>")
+_BAD_TARGET_RE = re.compile(rb"\btarget\s{0,4}=\s{0,4}[\"'](?:mhtml:|ms-msdt:|search-ms:|ms-appinstaller:|script:|x-usc:)")
+_BARE_ADDRESS_RE = re.compile(rb"\btarget\s{0,4}=\s{0,4}[\"'](?:https?://|file:/{2,5}|\\\\)\d{1,3}(?:\.\d{1,3}){3}\b")
+_FIELD_TEXT_RE = re.compile(rb"<w:instrtext\b[^>]{0,200}>([^<]{0,2000})")
+_DDE_RE = re.compile(rb"dde(?:auto)?\s.{0,200}?(?:cmd|powershell|mshta|rundll32|regsvr32|certutil)", re.DOTALL)
+
+# A shortcut that passes a program something to do, not one that only opens it.
+_SHORTCUT_TOOL_RE = re.compile(rb"powershell|pwsh|cmd\.exe|mshta|[wc]script|rundll32|regsvr32|certutil|bitsadmin|forfiles|conhost|msiexec|\bcurl")
+_SHORTCUT_TASK_RE = re.compile(rb"https?://|\\\\\d{1,3}\.|\\\\[\w.-]{1,64}@|frombase64|\biex\b|downloadstring|invoke-|[-/](?:enc|e|ec|w|windowstyle)\s{1,4}\w|\.(?:dll|js|vbs|hta|ps1|bat|cmd)\b|%temp%|%appdata%")
+
+# A web page that writes a file by itself, and a script that unpacks and loads one.
+_PAGE_SAVES_RE = re.compile(rb"createobjecturl|mssaveoropenblob|mssaveblob|\.download\b|\bdownload\s{0,4}=")
+_SCRIPT_LOADS_RE = re.compile(rb"frombase64string|certutil|writeallbytes|adodb\.stream|b64decode|base64\s{1,4}(?:-d|--decode)|\batob\s{0,4}\(")
+
+# The script that a bot leaves on a router or camera: fetch from a bare address, make it runnable, run it.
+_FETCH_BARE_RE = re.compile(rb"\b(?:wget|curl|tftp|ftpget)\b[^\r\n;|&]{0,200}?(?:https?://|ftp://|\s)(\d{1,3}(?:\.\d{1,3}){3})\b[^\r\n;|&]{0,200}")
+_MAKE_RUNNABLE_RE = re.compile(rb"\bchmod\s{1,4}(?:-r\s{1,4})?(?:[0-7]?[1357][0-7]{2}|[ugoa]{0,4}\+[rwx]{0,2}x)\b")
+_RUN_LOCAL_RE = re.compile(rb"(?:^|[;&|\s])(?:\./[\w.${-]|(?:ba|da|a)?sh\s{1,4}[\w./$-])|(?:^|[;&|\n])\s{0,8}/(?:tmp|var/run|var/tmp|dev/shm|mnt)/[\w.$-]")
+_PROCESSOR_RE = re.compile(rb"[./_-](mips(?:el|le|64)?|mpsl|arm(?:v?[4-7]l?|64)?|aarch64|x86(?:_64)?|i[56]86|sh4|m68k|ppc|powerpc|spc|sparc|arc)\b")
+_HIDDEN_PLACE_RE = re.compile(rb"\bcd\s{1,4}/(?:tmp|var/run|var/tmp|dev/shm|mnt|root)\b")
+
+_CARRIED_PROGRAMS = frozenset({"pe", "elf", "lnk", "hta", "iso"})
+_LOCKED_RE = re.compile(r"(?i)\.(?:exe|scr|com|pif|lnk|js|jse|vbs|vbe|wsf|hta|bat|cmd|msi|iso|img|cpl)$")
 
 _ACTIVE_TYPES = frozenset({"pe", "elf", "lnk", "script", "php", "hta", "iso"})
 _DANGEROUS_ARCHIVE_EXTS = (".exe", ".dll", ".scr", ".lnk", ".hta", ".ps1", ".vbs", ".bat")
@@ -199,6 +252,11 @@ class FileHeuristicReport:
 
 def shannon_entropy(data: bytes) -> float:
     """Compute Shannon entropy in bits/byte over [0.0, 8.0]."""
+    if len(data) > ENTROPY_SAMPLES * ENTROPY_SAMPLE_BYTES:
+        # Of a large file, pieces from all over it. The result differs in the third digit; counting everything took a third
+        # of the whole scan.
+        step = (len(data) - ENTROPY_SAMPLE_BYTES) // (ENTROPY_SAMPLES - 1)
+        data = b"".join(data[at : at + ENTROPY_SAMPLE_BYTES] for at in range(0, step * ENTROPY_SAMPLES, step))
     total = len(data)
     if total == 0:
         return 0.0
@@ -218,7 +276,8 @@ def _chunk_max_entropy(data: bytes, chunk_size: int = 4096) -> float:
     if len(data) <= chunk_size:
         return shannon_entropy(data)
     max_ent = 0.0
-    for off in range(0, len(data), chunk_size):
+    step = max(1, len(data) // chunk_size // MAX_ENTROPY_CHUNKS) * chunk_size
+    for off in range(0, len(data), step):
         ent = shannon_entropy(data[off : off + chunk_size])
         if ent > max_ent:
             max_ent = ent
@@ -258,6 +317,8 @@ def _detect_magic_type(data: bytes, filename: str = "") -> str:
     head_lstrip = head.lstrip()
     if head_lstrip.startswith(b"%PDF-") or b"%PDF-" in head:
         return "pdf"
+    if data.startswith(b"{\\rt"):
+        return "rtf"
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if data.startswith(b"\xff\xd8\xff"):
@@ -291,6 +352,8 @@ def _detect_magic_type(data: bytes, filename: str = "") -> str:
 # A word that every match of a slow pattern holds. Looking for the word first takes a hundredth of the time.
 _NEEDS = {
     pattern: words for pattern, words in (
+        (_SCRIPT_OBFUSCATION_PATTERNS[4], (b"hidden",)), (_PS_SHORT_ENC_RE, (b"powershell",)),
+        (_WEBSHELL_PATTERNS[0], (b"<?",)), (_WEBSHELL_PATTERNS[1], (b"<?",)), (_WEBSHELL_PATTERNS[2], (b"<%",)),
         (_PS_INVOKE_RE, (b"invoke-expression",)), (_SCRIPT_OBFUSCATION_PATTERNS[2], (b"downloadstring",)),
         (_SCRIPT_OBFUSCATION_PATTERNS[3], (b"frombase64string",)), (_SCRIPT_OBFUSCATION_PATTERNS[5], (b"base64_decode",)),
         (_SCRIPT_OBFUSCATION_PATTERNS[7], (b"wscript.shell", b"activexobject")), (_SCRIPT_OBFUSCATION_PATTERNS[8], (b"atob",)),
@@ -305,12 +368,19 @@ class _Text:
     """A file as the script patterns read it."""
 
     def __init__(self, data: bytes) -> None:
-        self.data = data
-        self._lower = data.lower()
+        self.lower = data.lower()
+        self._words: dict[bytes, bool] = {}
+
+    def _holds(self, word: bytes) -> bool:
+        if word not in self._words:
+            self._words[word] = word in self.lower
+        return self._words[word]
 
     def has(self, pattern: re.Pattern[bytes]) -> bool:
+        if pattern is _IEX_IN_TEXT_RE:  # in packed data the letters are there often, readable text beside them is not
+            return any(pattern.search(self.lower[max(0, m.start() - 9) : m.end() + 9]) for m in _IEX_LETTERS_RE.finditer(self.lower))
         words = _NEEDS.get(pattern)
-        return (words is None or any(w in self._lower for w in words)) and pattern.search(self.data) is not None
+        return (words is None or any(map(self._holds, words))) and pattern.search(self.lower) is not None
 
 
 def _plain_text(data: bytes, detected_type: str) -> bytes:
@@ -336,9 +406,33 @@ def _pdf_actions(data: bytes) -> int:
     return found
 
 
+def _pdf_runs(data: bytes) -> bool:
+    """Whether a document starts a program or runs a script. Forms check their fields with scripts, and nearly every
+    document says at which page it opens: neither counts."""
+    names = _PDF_HEX_RE.sub(lambda h: bytes((int(h.group(1), 16),)), data)
+    return _PDF_LAUNCH_RE.search(names) is not None or b"/AcroForm" not in names and _PDF_SCRIPT_RE.search(names) is not None
+
+
+@dataclass
+class Reading:
+    """What a document says once its own packing is undone."""
+
+    text: bytes = b""
+    office: contents.OfficeContents | None = None
+    object_kinds: list[str] = field(default_factory=list)  # of an RTF file
+    loads_itself: bool = False
+
+
 class Member(NamedTuple):
     name: str
     data: bytes
+    reading: Reading = Reading()
+
+
+def _look_first(info: zipfile.ZipInfo) -> tuple[int, int]:
+    name = info.filename.lower()
+    rank = next((i for i, endings in enumerate(_LOOK_FIRST) if name.endswith(endings)), len(_LOOK_FIRST))
+    return rank, name.count("/")
 
 
 @dataclass
@@ -350,11 +444,80 @@ class Unpacked:
     bomb: bool = False
     looked_at_all: bool = True
     odd: bool = False
+    locked: list[str] = field(default_factory=list)  # names of files that need a password
+    reading: Reading = field(default_factory=lambda: Reading())  # of the file itself
 
 
-def is_archive(data: bytes | bytearray) -> bool:
-    """Whether unpack() would look for files in it."""
-    return data.startswith((b"PK\x03\x04", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")) or data[257:262] == b"ustar"
+def member_hashes(data: bytes, unpacked: Unpacked) -> Iterator[str]:
+    """SHA-256 of the files in an archive, also of such that are too large to be looked at."""
+    for member in unpacked.members:
+        if len(member.data) < MAX_MEMBER_BYTES:
+            yield hashlib.sha256(member.data).hexdigest()
+    left = MAX_HASHED_BYTES
+    try:
+        if data.startswith(b"PK\x03\x04"):
+            with zipfile.ZipFile(io.BytesIO(data)) as z:
+                for info in sorted(z.infolist(), key=_look_first)[:MAX_MEMBERS]:
+                    if info.flag_bits & 1 or info.file_size < MAX_MEMBER_BYTES or info.compress_type not in (0, 8):
+                        continue
+                    whole = hashlib.sha256()
+                    with z.open(info) as part:
+                        while left > 0 and (piece := part.read(1 << 18)):
+                            left -= len(piece)
+                            whole.update(piece)
+                    if left > 0:
+                        yield whole.hexdigest()
+        elif data.startswith(b"\x1f\x8b"):
+            whole = hashlib.sha256()
+            stream = zlib.decompressobj(31)
+            pending = data
+            while left > 0 and pending and not stream.eof:
+                piece = stream.decompress(pending, 1 << 18)
+                pending = stream.unconsumed_tail
+                left -= len(piece)
+                whole.update(piece)
+            if left > 0:
+                yield whole.hexdigest()
+        elif data[257:262] == b"ustar":
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:
+                for _, info in zip(range(MAX_MEMBERS), t):
+                    if info.isreg() and info.size >= MAX_MEMBER_BYTES:
+                        yield hashlib.sha256(data[info.offset_data:info.offset_data + info.size]).hexdigest()
+    except _DAMAGED:
+        return
+
+
+# What the readers of the standard library raise on damaged input.
+_DAMAGED = (zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError, OSError, EOFError, ValueError, struct.error,
+            NotImplementedError, RuntimeError, MemoryError)
+
+
+def only_text(data: bytes | bytearray) -> bool:
+    """Whether a file is text that carries no file and is no document: nothing in it has to be taken apart."""
+    head = bytes(data[:1024])
+    return (_detect_magic_type(head) in ("text", "script", "php") and data[257:262] != b"ustar" and not head.startswith((b"BZh", b"MZ"))
+            and contents.FILE_START_RE.search(data) is None)
+
+
+def _read_document(data: bytes) -> tuple[Reading, list[Member]]:
+    """The packed parts of a document, and the files it carries."""
+    reading, files = Reading(), []
+    if data.startswith(_OLE2_MAGIC):
+        office = contents.read_office(data)
+        reading.office, reading.text = office, office.source
+        files = [Member(e.name, e.data) for e in office.files]
+    elif data.startswith(b"{\\rt"):
+        rtf = contents.read_rtf(data)
+        reading.loads_itself = rtf.loads_itself
+        for raw in rtf.objects:
+            kind, inside = contents.rtf_files(raw)
+            reading.object_kinds.append(kind)
+            files += [Member(e.name, e.data) for e in inside]
+    elif b"%PDF-" in data[:1024]:
+        reading.text = contents.read_pdf(data)
+    elif _looks_textual(data[:1024]):
+        files = [Member("", raw) for raw in contents.written_out_files(data)]
+    return reading, files
 
 
 def _open_stream(data: bytes, limit: int, box: Unpacked) -> tuple[bytes, bool]:
@@ -387,11 +550,14 @@ def _open_stream(data: bytes, limit: int, box: Unpacked) -> tuple[bytes, bool]:
 
 
 def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
+    """The files in an archive or disc image."""
     if data.startswith(b"PK\x03\x04"):
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = [i for i in z.infolist() if not i.is_dir() and not i.flag_bits & 1]
-            # Programs and scripts first, so that a pile of other files does not use up the limit.
-            infos.sort(key=lambda i: not i.filename.lower().endswith(_LOOK_FIRST))
+            infos = [i for i in z.infolist() if not i.is_dir()]
+            if any(i.flag_bits & 1 for i in infos):
+                box.locked += [i.filename for i in infos if i.flag_bits & 1][:MAX_MEMBERS]
+                infos = [i for i in infos if not i.flag_bits & 1]
+            infos.sort(key=_look_first)  # so that a pile of other files does not use up the limit
             box.looked_at_all &= len(infos) <= MAX_MEMBERS
             for info in infos[:MAX_MEMBERS]:
                 limit = min(MAX_MEMBER_BYTES, box.left)
@@ -421,25 +587,37 @@ def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
             for _, info in zip(range(MAX_TAR_HEADERS), t):
                 if info.isreg():
                     yield Member(info.name, data[info.offset_data:info.offset_data + min(info.size, MAX_MEMBER_BYTES)])
+    elif data[0x8001:0x8006] == b"CD001":
+        for entry in contents.read_disc(data, MAX_MEMBER_BYTES):
+            yield Member(*entry)
 
 
 def unpack(data: bytes) -> Unpacked:
-    """The files in an archive, read in memory within the limits above. Damaged parts are left out."""
+    """The files in a file, read in memory within the limits above. Damaged parts are left out."""
     box = Unpacked()
-    todo = [(data, 1)]
-    while todo:
-        outer, depth = todo.pop(0)
+    todo: list[tuple[bytes, int, list[Member]]] = []
+
+    def take(outer: bytes, depth: int) -> Reading:
         try:
-            for member in _members_of(outer, box):
+            reading, files = _read_document(outer)
+        except (ValueError, struct.error, IndexError, MemoryError):
+            reading, files = Reading(), []
+            box.looked_at_all = False
+        if depth <= MAX_ARCHIVE_DEPTH:
+            todo.append((outer, depth, files))
+        return reading
+
+    box.reading = take(data, 1)
+    while todo:
+        outer, depth, files = todo.pop(0)
+        try:
+            for member in itertools.chain(files, _members_of(outer, box)):
                 if len(box.members) >= MAX_MEMBERS or box.left <= 0:
                     box.looked_at_all = False
                     return box
                 box.left -= len(member.data)
-                box.members.append(member)
-                if depth < MAX_ARCHIVE_DEPTH:
-                    todo.append((member.data, depth + 1))
-        except (zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError, OSError, EOFError, ValueError, struct.error,
-                NotImplementedError, RuntimeError, MemoryError):
+                box.members.append(member._replace(reading=take(member.data, depth + 1)))
+        except _DAMAGED:
             box.looked_at_all = False
     return box
 
@@ -465,10 +643,14 @@ def _check_mime_mismatch(detected_type: str, filename: str, declared_mime: str) 
     if detected_type not in _ACTIVE_TYPES:
         return False
     mime_base = declared_mime.split(";", 1)[0].strip().lower()
-    if mime_base.startswith("image/") or mime_base.startswith("text/") or mime_base == "application/pdf":
+    # Pages and scripts are text, and say so. Pictures of the SVG kind may hold a script.
+    text = detected_type in _TEXT_TYPES
+    if mime_base.startswith("image/") and not (text and mime_base == "image/svg+xml") or mime_base == "application/pdf":
         return True
+    if mime_base.startswith("text/"):  # then the address may end in anything, as in /File:cat.jpg
+        return not text
     ext = _extract_extension(filename)
-    if ext in _CLAIMED_BENIGN_EXTENSIONS:
+    if ext in _CLAIMED_BENIGN_EXTENSIONS and not (text and ext in (".txt", ".csv")):
         return True
     return False
 
@@ -808,26 +990,112 @@ def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
     return False, total_out / size
 
 
-def _judge_members(unpacked: Unpacked) -> tuple[int, list[str]]:
-    """The worst score of the files in an archive, and why."""
+def _judge_macro(source: bytes, names: bytes) -> tuple[int, str]:
+    """source: the text of the macros; names: where the names in them can be found, if the text was taken out."""
+    text = source.lower() if source else names.lower()
+    auto = (_MACRO_AUTO_SOURCE_RE if source else _MACRO_AUTO_RE).search(text) is not None
+    run = _MACRO_RUN_RE.search(text) is not None
+    fetch = _MACRO_FETCH_RE.search(text) is not None
+    inject = _MACRO_INJECT_RE.search(text) is not None and _MACRO_INJECT_RUN_RE.search(text) is not None
+    # Many offices use macros, also such that start with the document and open a program. Bringing the program along,
+    # hiding its name or writing to the memory of a process is a different matter.
+    if auto and (inject or run and fetch or (run or _MACRO_UNNAMED_RE.search(text)) and _MACRO_HIDE_RE.search(text)):
+        return 85, "macro_starts_programs"
+    if inject or auto and (run or fetch) or run and fetch:
+        return 55, "macro_can_start_programs"
+    return (30, "macro_starts_by_itself") if auto else (0, "")
+
+
+def _judge_office(office: contents.OfficeContents) -> tuple[int, list[str]]:
+    score, reason = _judge_macro(office.source, office.compiled) if office.compiled else (0, "")
+    reasons = [reason] if reason else []
+    if office.old_macro_runs and office.old_macro_sheet == "hidden":
+        score, reasons = max(score, 80), [*reasons, "hidden_macro_sheet_runs_programs"]
+    elif office.old_macro_runs:
+        score, reasons = max(score, 55), [*reasons, "macro_sheet_runs_programs"]
+    return score, reasons
+
+
+def _judge_part(member: Member) -> tuple[int, str]:
+    """A part of an Office document in the newer format, which is a zip archive."""
+    name = member.name.lower()
+    if name.endswith(".rels"):
+        for relation in _RELATION_RE.findall(member.data[:MAX_MEMBER_BYTES].lower()):
+            if b"external" in relation and b"/hyperlink" not in relation:
+                if _BAD_TARGET_RE.search(relation):
+                    return 85, "document_calls_a_program"
+                if _BARE_ADDRESS_RE.search(relation) and b"/image" not in relation:
+                    return 80, "document_loads_from_bare_address"
+                if b"/attachedtemplate" in relation and re.search(rb"target\s*=\s*[\"']https?:", relation):
+                    return 50, "document_loads_template"
+    elif "/macrosheets/" in name and _OLD_MACRO_RUN_RE.search(member.data.lower()):
+        return 80, "macro_sheet_runs_programs"
+    elif name in ("word/document.xml", "word/footnotes.xml", "word/header1.xml") and b"instrText" in member.data:
+        # A field may be cut into pieces.
+        if _DDE_RE.search(b"".join(_FIELD_TEXT_RE.findall(member.data[:MAX_MEMBER_BYTES].lower()))):
+            return 80, "document_starts_a_program"
+    return 0, ""
+
+
+def _judge_members(unpacked: Unpacked, outer_type: str, outer_text: bytes) -> tuple[int, list[str]]:
+    """The worst score of the files in a file, and why."""
     worst: tuple[int, list[str]] = (0, [])
-    macros = auto = launch = False
+    macros = auto = launch = shortcut = False
+    office_parts = any(m.name == "[Content_Types].xml" or m.name.startswith(("word/", "xl/", "ppt/")) for m in unpacked.members)
+
+    def note(score: int, *reasons: str) -> None:
+        nonlocal worst
+        if score > worst[0]:
+            worst = (score, list(reasons))
+
     for member in unpacked.members:
         # An archive's own members are in the list already, so nothing is unpacked a second time.
-        report = analyze_bytes(member.data, filename=member.name, unpacked=Unpacked())
-        if report.detected_type in ("zip", "ole2") and not report.zip_bomb:
+        report = analyze_bytes(member.data, filename=member.name, unpacked=Unpacked(reading=member.reading))
+        kind = report.detected_type
+        if member.reading.office is not None:
+            score, reasons = _judge_office(member.reading.office)
+            note(score, *reasons)
+            if member.reading.office.compiled:
+                continue
+        if office_parts:
+            score, reason = _judge_part(member)
+            note(score, reason)
+        if outer_type in ("ole2", "rtf") and kind in _CARRIED_PROGRAMS | {"script"}:
+            note(80 if kind in _CARRIED_PROGRAMS else 50, "document_carries_program")
+        elif outer_type in ("text", "script", "hta", "php") and kind in _CARRIED_PROGRAMS:
+            brings = _PAGE_SAVES_RE.search(outer_text) or _SCRIPT_LOADS_RE.search(outer_text)
+            note(80 if brings else 50, "text_carries_program")
+        shortcut |= kind == "lnk"
+        if kind == "zip" and not report.zip_bomb:
             continue  # what is in it is judged on its own
         if b"_VBA_PROJECT" in member.data or member.name.lower().endswith("vbaproject.bin"):
             macros = True
             auto |= any(m in member.data for m in _AUTO_START)
             launch |= _MACRO_LAUNCH_RE.search(member.data) is not None
             continue
-        if report.score > worst[0]:
-            worst = (report.score, report.reasons)
-    # Many offices use macros. One that starts by itself and starts other programs is a different matter.
-    if macros and auto and launch and worst[0] < 85:
-        worst = (85, ["macro_starts_programs"])
+        note(report.score, *report.reasons)
+    # The macros of a file that is damaged or no compound file, read as they stand there.
+    if macros and auto and launch:
+        note(85, "macro_starts_programs")
+    if outer_type == "iso" and shortcut:
+        note(80, "disc_image_with_shortcut")
+    if any(_TWO_ENDINGS_RE.search(name) for name in unpacked.locked):
+        note(85, "two_file_endings")
+    elif any(_LOCKED_RE.search(name) for name in unpacked.locked):
+        # Whoever sends a program under a password wants no scanner to see it, or has a mail server that takes no programs.
+        note(80 if outer_type in ("text", "script", "hta") and _PAGE_SAVES_RE.search(outer_text) else 50, "locked_archive_with_program")
     return worst
+
+
+def _judge_device_script(text: bytes) -> tuple[int, str]:
+    """text: a lower-case shell script."""
+    places = {m.group(1) for m in _FETCH_BARE_RE.finditer(text)}
+    if not places or not _MAKE_RUNNABLE_RE.search(text) or not _RUN_LOCAL_RE.search(text):
+        return 0, ""
+    processors = len(set(_PROCESSOR_RE.findall(text)))
+    if processors >= 3 or _HIDDEN_PLACE_RE.search(text):
+        return 80, "script_brings_program_from_bare_address"
+    return 50, "script_runs_download_from_bare_address"
 
 
 def analyze_bytes(
@@ -932,31 +1200,40 @@ def analyze_bytes(
         score += 30
 
     # Office programs and build tools hold these words as well. A document is no program, unless a zip archive hangs at its end.
-    macro_hits = 0 if detected_type in ("pe", "elf") and b"PK\x05\x06" not in buf[-65557:] else sum(1 for m in _MACRO_MARKERS if m in buf)
+    no_document = detected_type in ("pe", "elf") and b"PK\x05\x06" not in buf[-65557:] or detected_type in _TEXT_TYPES or (
+        detected_type == "binary" and b"PK\x05\x06" not in buf and _OLE2_MAGIC not in buf)
+    macro_hits = 0 if no_document else sum(1 for m in _MACRO_MARKERS if m in buf)
     text = _plain_text(buf, detected_type)
-    pdf_action_hits = _pdf_actions(buf) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
+    if unpacked is None:
+        unpacked = unpack(buf)
+    reading = unpacked.reading
+    pdf_action_hits = _pdf_actions(reading.text or buf) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
     seen = _Text(text)
     script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if seen.has(pat))
     if not seen.has(_PS_INVOKE_RE) and seen.has(_IEX_RE if detected_type in _TEXT_TYPES else _IEX_IN_TEXT_RE):
         script_hits += 1  # the short and the long name count once, as one command
     webshell_hits = sum(1 for pat in _WEBSHELL_PATTERNS if seen.has(pat)) if b"(" in text else 0
-    if b"<?" in text[:4096] and _PHP_VARIABLE_CALL_RE.search(text) and _PHP_COMMAND_NAME_RE.search(_PHP_JOINED_RE.sub(b"", text[:MAX_MEMBER_BYTES])):
+    if b"<?" in text[:4096] and _PHP_VARIABLE_CALL_RE.search(seen.lower) and _PHP_COMMAND_NAME_RE.search(_PHP_JOINED_RE.sub(b"", seen.lower[:MAX_MEMBER_BYTES])):
         webshell_hits += 1
 
     if macro_hits > 0:
         reasons.append("ole2_ooxml_macro")
-        score += min(85, 55 + (macro_hits - 1) * 10)
+        # Where the macros can be read, what they do counts and not how many names there are.
+        readable = any(r.office is not None and r.office.compiled for r in (reading, *(m.reading for m in unpacked.members)))
+        score += 55 if readable else min(85, 55 + (macro_hits - 1) * 10)
     if pdf_action_hits > 0:
         reasons.append(f"pdf_active_actions:{pdf_action_hits}")
+        if _pdf_runs(reading.text or buf):
+            reasons.append("pdf_runs_something")
         score += 30 + min(25, (pdf_action_hits - 1) * 15)
     if script_hits > 0:
         reasons.append(f"obfuscated_script:{script_hits}")
         score += min(65, 30 + (script_hits - 1) * 15)
     if (
-        _PS_ENCODED_CMD_RE.search(text)
-        or _PS_SHORT_ENC_RE.search(text[:MAX_MEMBER_BYTES])
+        _PS_ENCODED_CMD_RE.search(seen.lower)
+        or (seen.has(_PS_SHORT_ENC_RE))
         or (seen.has(_PS_DOWNLOAD_STR_RE) and seen.has(_PS_IEX_RE))
-        or (seen.has(_VBS_WSH_RE) and _VBS_EXEC_CTX_RE.search(text))
+        or (seen.has(_VBS_WSH_RE) and _VBS_EXEC_CTX_RE.search(seen.lower))
         or script_hits >= 3
     ):
         reasons.append("script_cradle_payload")
@@ -968,15 +1245,28 @@ def analyze_bytes(
     if detected_type == "lnk":
         reasons.append("lnk_shortcut_payload")
         score += 25
-        if any(tok in buf.lower() for tok in (b"powershell", b"cmd.exe", b"mshta", b"wscript")):
+        words = buf.lower().replace(b"\0", b"")  # the arguments are two-byte text
+        if _SHORTCUT_TOOL_RE.search(words):
             reasons.append("lnk_command_execution")
-            score += 35
+            score += 55 if _SHORTCUT_TASK_RE.search(words) else 35
     elif detected_type == "iso" and _ISO_SMUGGLE_RE.search(buf[:131072]):
         reasons.append("iso_executable_smuggling")
         score += 40
     elif detected_type in ("hta", "onenote"):
         reasons.append(f"{detected_type}_smuggling")
         score += 40
+    elif detected_type in ("text", "script") and b"chmod" in seen.lower:
+        fetched, reason = _judge_device_script(seen.lower[:MAX_MEMBER_BYTES])
+        if fetched:
+            reasons.append(reason)
+            score = max(score, fetched)
+    elif detected_type == "rtf" and any(k in ("equation.3", "ole2link", "package", "htmlfile") for k in reading.object_kinds):
+        reasons.append("rtf_object_that_runs")
+        score = max(score, 85 if reading.loads_itself else 50)
+    if reading.office is not None:
+        office_score, office_reasons = _judge_office(reading.office)
+        reasons += office_reasons
+        score = max(score, office_score)
 
     zip_bomb = False
     archive_depth = 0
@@ -1021,9 +1311,7 @@ def analyze_bytes(
             reasons.append("gzip_bomb_detected")
             score = max(score, 95)
 
-    if unpacked is None and detected_type in _ARCHIVE_TYPES:
-        unpacked = unpack(buf)
-    if unpacked is not None:
+    if unpacked.members or unpacked.bomb or unpacked.odd or unpacked.locked:
         if unpacked.bomb and not zip_bomb:
             zip_bomb = True
             reasons.append("archive_bomb_detected")
@@ -1031,7 +1319,7 @@ def analyze_bytes(
         if unpacked.odd:
             reasons.append("archive_built_to_be_unreadable")
             score += 40
-        inner_score, inner_reasons = (0, []) if zip_bomb else _judge_members(unpacked)
+        inner_score, inner_reasons = (0, []) if zip_bomb else _judge_members(unpacked, detected_type, seen.lower)
         if inner_score > score or (inner_score >= 40 and inner_reasons):
             reasons += [f"inside:{r}" for r in inner_reasons]
             score = max(score, inner_score)

@@ -83,9 +83,10 @@ class _Seen:
     unsaid: float = 0.0   # a habit of many devices, listed at this time without a notice
 
 
-def _told_key(f: Any) -> tuple[str, ...]:
+def _told_key(f: Any, key: tuple[str, ...] = ()) -> tuple[str, ...]:
     """The start-up summary is not enough: what goes on since then is told once more. A mark covers both."""
-    return (*finding_key(f), "since the start") if f.evidence.get("since_start") is True else finding_key(f)
+    key = key or finding_key(f)
+    return (*key, "since the start") if f.evidence.get("since_start") is True else key
 
 
 def _inside(ip: str) -> bool:
@@ -152,8 +153,9 @@ class Incidents:
     def judge(self, f: Any, target: str | None = None, outside: bool = False) -> Verdict:
         """target: the address a block would hit. outside: the finding is about an address on the internet."""
         target = f.dst_ip if target is None else target
-        key, told_key = finding_key(f), _told_key(f)
-        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f)
+        key = finding_key(f)
+        told_key = _told_key(f, key)
+        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f, key)
         if silence is not None and silence.kind != "mark" and f.dst_ip in self.attackers:
             silence = None  # what others taught about this destination is wrong
         if f.evidence.get("unconfirmed") is not True and (silence is None or source not in CONFIRMING):  # quiet, but still evidence for something else
@@ -218,7 +220,7 @@ class Incidents:
         place = _place(f, self.is_own)
         if place is None:
             return False
-        near, known, told_before = self._many(f)
+        near, known, told_before = self._many(f, place)
         mine = near.get(f.src_ip)
         if told_before or known:
             if mine is None:
@@ -231,9 +233,9 @@ class Incidents:
             self.places.put(place, near)
         return known
 
-    def _many(self, f: Any) -> tuple[dict[str, tuple[float, float]], bool, bool]:
+    def _many(self, f: Any, place: tuple[str, str, int] | None = None) -> tuple[dict[str, tuple[float, float]], bool, bool]:
         """Devices with the same story, whether one more is no news, and whether this device was told itself."""
-        place = _place(f, self.is_own) or ("", "", 0)
+        place = place or _place(f, self.is_own) or ("", "", 0)
         keep = REPEAT_SEC if place[1] else HABIT_SEC
         near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < keep}
         size, mine, alone = size_of(f), near.get(f.src_ip), place[0] == "transfer"

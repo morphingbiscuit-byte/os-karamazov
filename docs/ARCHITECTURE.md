@@ -49,6 +49,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 - FreeBSD refuses `sendto()` with an address in capability mode. On OPNsense a second process (`rst_helper.c`), which runs as `_karamazov` outside capability mode, therefore keeps the raw socket. It accepts only 40-byte IPv4 TCP packets with exactly the RST and ACK flags from a pipe, can open no files and start no processes, and ends with the daemon. Checked on FreeBSD 15 with `tests/freebsd_rst.sh`, which runs before every release build; not on an OPNsense appliance.
 - Maintains a fixed, pre-allocated 65,536-slot cache-aligned (`_Alignas(64)`) LRU flow table (zero hot-path `malloc`/`free`) and a 256-entry precomputed `log2` LUT for Shannon entropy.
 - Parses L2 Ethernet / 802.1Q / IPv4 / IPv6 (`ext_depth <= 8`) / TCP / UDP headers with strict bounds checking, strips L2 headers before invoking `ndpi_detection_process_packet()`, and uses `ndpi_detection_get_sizeof_ndpi_flow_struct()`.
+- Server names of TLS and HTTP connections over TCP are read by the daemon's own code (`read_name()`), also when the ClientHello or the request header comes in several packets, in several TLS records or out of order. It keeps up to 64 unfinished beginnings of 4 KiB each in one block of 296 KiB, which is taken off the memory limit for flows. Bytes are placed by sequence number. If a byte comes twice with different content, a gap stays open or the lengths are wrong, the name counts as `unreadable.invalid`, and a policy rule can match that name.
 - Policy violations trigger `< 2 ms` dual-direction TCP RST injection and an IPC request to `karamazov-enforcer` for `pfctl -k` state kill and `<karamazov_ban>` insertion. Stopping or restarting `karamazov-dpid` never blackholes forwarded traffic.
 
 ### Path 0: DNS blocking (optional, `dns_blocklist.py`)
@@ -121,15 +122,16 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 
 ## 5. 5-Stage Active AV & Pre-Delivery ICAP (`karamazov-avd` + `karamazov-icapd`)
 
-- Installed at `/usr/local/libexec/karamazov/karamazov-avd/` (`scanner.py`, `file_heuristics.py`, `clamd_client.py`, `quarantine.py`, `icap_server.py`, `scan_load.py`).
+- Installed at `/usr/local/libexec/karamazov/karamazov-avd/` (`scanner.py`, `file_heuristics.py`, `file_contents.py`, `clamd_client.py`, `quarantine.py`, `icap_server.py`, `scan_load.py`).
 - **5-Stage Pipeline (`scanner.py`, 25 MiB cap):**
-  1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs.
+  1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs. The files inside an archive or document are looked up too.
   2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback).
   3. Deep static heuristics (`file_heuristics.py`): PE/ELF section entropy (`> 7.2`), suspicious API imports, OLE2/OOXML macros (`vbaProject.bin`), PDF active actions (`/JavaScript`, `/Launch`, `/OpenAction`, `/EmbeddedFile`), LNK/ISO/VHD/OneNote/HTA smuggling, script obfuscation, magic-vs-MIME mismatch, and zero-extraction ZIP/GZIP bomb guard (ratio `> 100:1` or depth `> 3`), fused with `karamazov-ml` GBDT.
-  4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows).
+     Content that a format hides is read first (`file_contents.py`): the source of Office macros and what it does, old Excel macro sheets, links and fields that start something, files embedded in Office and RTF documents, PDF object streams and scripts, the files on ISO images, the arguments of shortcuts, and files that a web page or script carries as Base64. Embedded files are judged like files in an archive.
+  4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows). The rules also read the files in an archive and what was packed in a document. Rules replaced by a feed update are taken up without a restart; rules that cannot be read do not replace good ones.
   5. ClamAV `clamd` (`zINSTREAM` over `/var/run/clamav/clamd.sock` or optional remote TCP host) configured with `OLE2BlockMacros yes`, `StreamMaxLength 25M`, `HeuristicScanPrecedence yes`, `AlertBrokenExecutables yes`, `AlertBrokenMedia yes`, `AlertEncrypted yes`, and `DetectPUA yes`.
 - **RFC 3507 ICAP (`icap_server.py`):** Listens on `127.0.0.1:1344` for Squid `REQMOD` (exploit-class patterns: JNDI, SQLi, XXE, SSRF metadata, command injection, path traversal) and `RESPMOD` (5-stage AV + CDR-Lite active content blocking). Advertises `Preview: 4096` and `Allow: 204`, handles `0; ieof\r\n\r\n` without spurious `100 Continue`, drains post-`100 Continue` chunks, and computes exact `Encapsulated: res-hdr=0, res-body=<exact_len>` offsets.
-- **Load limits (`scan_load.py`):** Up to 256 connections. One client gets at most a quarter of them, half of the memory for bodies (an eighth of the RAM, at most 512 MiB in all) and all but one of the scans at a time. Bodies over 64 KiB and archives are scanned in processes of their own, so they do not hold up small pages. Of an upload the first 256 KiB are checked and the rest is passed on as it arrives. A download that is too large, too slow or cannot be scanned gets a page that says so: Squid counts ICAP errors and would stop asking the scanner after ten of them. `tests/bench_icap.py` measures all this.
+- **Load limits (`scan_load.py`):** Up to 256 connections. One client gets at most a quarter of them, half of the memory for bodies (an eighth of the RAM, at most 512 MiB in all) and all but one of the scans at a time. Everything but plain text of up to 64 KiB is scanned in a process of its own (see `SECURITY-MODEL.md`, section 7), and small files have their own turn, so large ones do not hold them up. Of an upload the first 256 KiB are checked and the rest is passed on as it arrives. A download that is too large, too slow or cannot be scanned gets a page that says so: Squid counts ICAP errors and would stop asking the scanner after ten of them. `tests/bench_icap.py` measures all this.
 
 ## 6. Memory Budget
 
@@ -137,7 +139,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 |---|---|---|
 | Suricata IPS (4 queues) | ~1.8 GiB | Inline `pf` divert port 8000 |
 | ClamAV `clamd` | ~1.4 GiB | Local Unix socket (or remote TCP offload) |
-| `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table; the oldest connections are forgotten early when nDPI's data for them exceeds a sixteenth of the memory (8 to 64 MiB) |
+| `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table; the oldest connections are forgotten early when nDPI's data for them exceeds a sixteenth of the memory (8 to 64 MiB, including 296 KiB for unfinished server names) |
 | `karamazov-ml` | `~574 KiB` (`< 1 MiB`) | 64-tree iForest (`~511 KiB`) + 64-tree GBDT (`~63 KiB`) |
 | `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons; large downloads through the proxy add to it, see section 5 |
 | `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | IPC server without root and its root helper (OPNsense) + periodic self-test |
