@@ -1535,6 +1535,25 @@ class TestLongLists(unittest.TestCase):
         self.assertEqual(kept_names, ["bad.example", "x.good.example", "notgood.example"])
 
 
+class TestOneUpdateAtATime(unittest.TestCase):
+    def test_a_second_update_ends_at_once(self) -> None:
+        import contextlib
+        import io
+        import update_feeds  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["--staging-root", f"{tmp}/s", "--feeds-dir", f"{tmp}/f", "--rollback"]
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), update_feeds._only_one(Path(tmp) / "s") as alone:
+                self.assertTrue(alone)
+                self.assertEqual(update_feeds.main(args), 1)
+            self.assertIn("Another feed update is running", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                update_feeds.main(args)
+            self.assertEqual(json.loads(out.getvalue()), {"ok": False, "restored": []})
+
+
 class TestSmallPython(unittest.TestCase):
     def test_host_names_work_without_unicodedata(self) -> None:
         """OpenWrt's python3-light has no unicodedata, and with it no idna codec."""

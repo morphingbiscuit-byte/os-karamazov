@@ -6,9 +6,11 @@ from __future__ import annotations
 import argparse
 from bisect import bisect_right
 import codecs
+import contextlib
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import hmac
 import http.client
@@ -28,7 +30,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Any, Callable, Iterable, Union
+from typing import Any, Callable, Iterable, Iterator, Union
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1756,9 +1758,9 @@ class FeedUpdater:
 
             has_pf = bool(ip_entries) or emptied("pf_blocklist", self.feeds_dir / "karamazov-blocklist.txt")
             if has_pf:
-                dedup_cidrs = sorted(set(ip_entries))
+                ip_entries = sorted(set(ip_entries))
                 staged_bl = stage_dir / "karamazov-blocklist.txt"
-                staged_bl.write_text("\n".join(dedup_cidrs) + "\n", encoding="utf-8")
+                staged_bl.write_text("\n".join(ip_entries) + "\n", encoding="utf-8")
 
                 # Preflight pfctl -nf checks the STAGED blocklist path before swapping active files.
                 staged_pf_preflight = stage_dir / "karamazov-pf-blocklist.preflight.conf"
@@ -1882,14 +1884,18 @@ class FeedUpdater:
                     return result
                 result.reloaded_suricata = True
 
-            if has_pf:
-                # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
-                metadata["feed_table_reload"] = self.enforcer_notifier()
             for cached_id, (entries, kind) in pending_cache.items():
                 try:
                     cache.store(cached_id, entries, kind)
                 except OSError as exc:
                     LOGGER.warning("Could not keep a last good copy of %s: %s", cached_id, exc)
+            # The enforcer needs memory of its own for the list: give back what was only needed here.
+            pending_cache.clear()
+            ip_entries.clear()
+            domains.clear()
+            if has_pf:
+                # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
+                metadata["feed_table_reload"] = self.enforcer_notifier()
             result.ok = True
             result.updated_feeds = active_updated
             result.metadata = metadata
@@ -2035,6 +2041,22 @@ def dns_blocklist_config(config_path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+@contextlib.contextmanager
+def _only_one(staging_root: Path) -> Iterator[bool]:
+    """Whether no other update runs. The one after a start, cron and the button can meet."""
+    staging_root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(staging_root / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Karamazov NGFW threat feed updater")
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -2053,7 +2075,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ca-bundle", default=str(DEFAULT_CA_BUNDLE))
     parser.add_argument("--dns-backend", choices=("unbound", "dnsmasq"), default="unbound")
     parser.add_argument("--dns-out", default="", help="dnsmasq: file to write (default: its conf-dir)")
+    parser.add_argument("--leave-table", action="store_true",
+                        help="do not ask the enforcer to load the list: the caller does it")
     args = parser.parse_args(argv)
+    with _only_one(Path(args.staging_root)) as alone:
+        if not alone:
+            print(json.dumps({"ok": False, "errors": ["Another feed update is running"]}))
+            return 1
+        return _update(args)
+
+
+def _update(args: argparse.Namespace) -> int:
     targets = {t.strip() for t in args.targets.split(",") if t.strip()} or None
 
     updater = FeedUpdater(
@@ -2066,6 +2098,7 @@ def main(argv: list[str] | None = None) -> int:
         custom_yara_path=args.custom_yara,
         ca_bundle=args.ca_bundle,
         firewall=args.firewall,
+        enforcer_notifier=(lambda: {"ok": True, "status": "left_to_caller"}) if args.leave_table else None,
     )
 
     def _dns() -> dict[str, Any]:
