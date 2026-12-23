@@ -362,42 +362,6 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   root, and removes it. OPNsense's own programs are stand-ins there.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
 
-## Late records, feeds without root and limits (2.2.0)
-
-- 836 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
-- Simulated company with 60 devices, 75 days (seeds 401, 402): 160 and 179 false notices instead of 187 and 213 with 2.1.0. The five
-  attacks were reported in the same minute, no ordinary traffic qualified for a block, and the engine took 144 to 148 MB as before. An
-  event took 76 and 72 microseconds instead of 70 and 67.
-- Generated scenarios on four new networks, with records in the order in which Suricata writes them: 798 of 976 attacks noticed
-  instead of 725, and 218 of 448 harmless look-alikes instead of 229. None could cause a block. Two harmless cases became worse: a mail
-  program that works overnight (16 of 16 noticed instead of 13) and the same new tool on two devices (4 of 16 instead of 2).
-- Generated input: 12.6 million packets and 2.05 million records without a wrong answer, 1 million files without a crash. One of 299,662
-  harmless generated files was blocked, a PDF with a script entry whose random content resembled a script.
-- FreeBSD 15.0 and 15.1: the services, the feed process without root, large downloads through the ICAP server and the installer pass.
-  The memory counter of the packet inspector was checked with nDPI 6.0 there and with 4.2 on Linux.
-- OpenWrt 23.05.6 (x86-64 image in QEMU with 256 MB, packages built with the official SDK): the upgrade from 2.1.0 keeps the settings;
-  feeds, a block and the refusal of own addresses work. A feed update left at least 39 MB free. 140,000 unfinished TLS connections left
-  the packet inspector (nDPI 4.8) at 47 MB, and it was started again after each of eight kills. The feed and block tests were done
-  before the limit of the packet inspector was added.
-- Not verified: a physical router, an OPNsense appliance, Squid on OPNsense itself (Squid 6.14 on Linux was used), a real company network.
-
-## Firewall service without root and changed name servers (2.3.0)
-
-- 851 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
-- Generated scenarios on four new networks, with records in the order in which Suricata writes them: 1,012 of 1,248 attacks noticed
-  instead of 973 with 2.2.0, and 274 of 640 harmless look-alikes instead of 281. None could cause a block.
-- Simulated company with 60 devices, 75 days (seeds 401, 402): 165 and 182 false notices (2.2.0: 160 and 179). The same five attacks were
-  reported and no ordinary traffic qualified for a block. Two runs of one version with the same seed also differ in single notices.
-- Generated input: 17 million packets, records and files without a wrong answer for packets and records; 0 of 299,945 harmless generated
-  files and none of 4,224 real Linux programs blocked.
-- FreeBSD 15.0 and 15.1: the enforcer runs as `_karamazov_enf` with one helper that has root. Bans, refusals, a new feed list, a restart
-  and the installer pass. The services were started through their own rc.d scripts.
-- OpenWrt 23.05.6 (x86-64 image in QEMU, packages built with the official SDK): the upgrade from 2.2.0 keeps the settings; learning,
-  detection and a block after a second kind of evidence work.
-- Known gap: with nDPI 4.8, a client that chooses source port 53 or 5353 and splits the start of a TLS connection hides the site name
-  from a name rule.
-- Not verified: a physical router, an OPNsense appliance, a real company network.
-
 ## Next steps
 
 1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.

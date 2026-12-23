@@ -394,25 +394,46 @@ class TestStealthRules(unittest.TestCase):
                 ("a server that shortens large answers", {"up": 7000}, False), ("more fragments on the way back", {"up": 9000, "down": 9080}, False),
                 ("empty pings filled up by the network card", {"count": 3600, "up": 3600 * 42, "down": 3600 * 60}, False),
                 ("with a mark for the virtual network", {"count": 30, "up": 30 * 42, "down": 30 * 64}, False),
-                ("two devices answered", {"back": 10, "down": 840}, False), ("between local devices", {"dst": NAS, "down": 900}, False),
+                ("two devices answered", {"back": 10, "down": 840}, False),
+                ("a small answer more, to hide the large ones", {"back": 6, "down": 7000}, True), ("many of them", {"back": 100, "down": 20000}, True), ("between local devices", {"dst": NAS, "down": 900}, False),
                 ("not a ping", {"proto": "UDP", "down": 900}, False)):
             with self.subTest(title):
                 self.assertEqual(ping(**kw), told)
         p = morning()  # no count of the packets sent
         self.assertNotIn("ping_answers", p.see(flow(p.t + 60, BAD, PC, 0, 420, 900, 5, "ICMP")))
+
     def test_several_devices_change_to_an_unknown_name_server(self) -> None:
         def ask(p, dst=BAD, devices=(CAM, PC, NAS), n=12, after=0.0):
             return during(p, 5, *(flow(p.t + after + i * 300, dst, src, 53, up=80, down=200, pkts_in=1, proto="UDP") for src in devices for i in range(n)))
         self.assertIn("new_name_server", ask(morning()))
+        p = morning()
+        p.stealth.name_servers_from = p.rules.t - 60 * HOUR
+        self.assertNotIn("new_name_server", ask(p), "an office that was closed since the update")
         self.assertNotIn("new_name_server", ask(morning(), devices=(CAM, PC)))
         self.assertNotIn("new_name_server", ask(morning(), n=5), "asked in passing")
-        self.assertNotIn("new_name_server", ask(morning(), dst="9.9.9.9"), "changed on purpose")
+        for public in ("9.9.9.9", "2606:4700:4700::1111", "2606:4700:4700:0000:0000:0000:0000:1111"):
+            self.assertNotIn("new_name_server", ask(morning(), dst=public), "changed on purpose")
+        p, guests = morning(), ("10.9.3.1", "10.9.3.2", "10.9.3.3")
+        p.see(*(flow(p.t, USUAL, src) for src in guests))
+        self.assertNotIn("new_name_server", ask(p, devices=guests), "new devices have changed nothing")
+        self.assertFalse(p.stealth.only_looks_up(PC, BAD), "one computer with three addresses")
+        p = morning()
+        p.rules._may_vouch = lambda device: True
+        p.see(flow(p.t, USUAL, "10.9.0.11"))  # a device that looks names up itself, or wants to fill the table
+        during(p, 3, *(flow(p.t + i * 3, f"198.18.{i // 2560}.{i // 10 % 256}", "10.9.0.11", 53, up=80, down=200, pkts_in=1, proto="UDP") for i in range(2600)))
+        self.assertLessEqual(len(p.stealth.name_servers), 16)
+        self.assertIn("new_name_server", ask(p, devices=(CAM, NAS, PC)))
         p = morning()
         ask(p, devices=(CAM,))
         during(p, 26)
         self.assertNotIn("new_name_server", ask(p), "in use here for a day")
-        self.assertTrue(p.stealth.asked_by_many(BAD))
-        self.assertFalse(p.stealth.asked_by_many(USUAL))
+        self.assertTrue(p.stealth.only_looks_up(PC, BAD))
+        self.assertFalse(p.stealth.only_looks_up(PC, USUAL))
+        during(p, 1, *(flow(p.t + i * 4, BAD, PC, 53, up=4000, down=300, pkts_in=1, proto="UDP") for i in range(200)))
+        self.assertFalse(p.stealth.only_looks_up(PC, BAD), "far more than lookups")
+        self.assertTrue(p.stealth.only_looks_up(CAM, BAD))
+        during(p, 9)
+        self.assertTrue(p.stealth.only_looks_up(PC, BAD))
         with tempfile.TemporaryDirectory() as tmp:
             p = morning(folder=Path(tmp))
             ask(p, devices=(CAM, PC))

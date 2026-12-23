@@ -2,61 +2,6 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
-## New in 2.3.0
-
-No setting has to be changed for the upgrade.
-
-- **The firewall service on OPNsense runs without root**, as `_karamazov_enf`. A small helper with root does only five things for it
-  and checks each request again: addresses that you protected are refused there too, and the number of blocked addresses is limited.
-- Saved bans or left-over files of any kind no longer keep the firewall service from starting.
-- **Data hidden in answers to pings is recognised**, because a real answer is never larger than the ping. Answers of equal size are not
-  recognised. The rule only reports.
-- **Changed name servers are noticed.** When three devices begin within a day to ask an outside name server that nobody used before, one
-  notice says so, because somebody may have changed the router's settings. Changing to a large public resolver gives no such notice.
-  A change made in the router itself, while the devices go on asking the router, is not visible.
-- The notice about even calls to a service in use now says that new mail, weather and update programs do the same.
-
-## New in 2.2.0
-
-No setting has to be changed for the upgrade.
-
-- **An internet outage is one notice.** When many devices lose their connections at the same moment, the list says so once instead of
-  naming each device.
-- **Fewer notices about administrators.** The devices that somebody administers inside the network are remembered apart from outside
-  addresses, so a busy day outside no longer pushes them out of memory.
-  In 75 simulated days of a company with 60 devices, two runs gave 160 and 179 false notices instead of 187 and 213 with 2.1.0. The
-  five attacks in them were reported in the same minute as before, and no ordinary traffic qualified for a block.
-- **Two more signs of a quiet back door**: a device that is no name server is asked something over UDP port 53, with or without an
-  answer, and at once contacts a new outside address; and a connection to an address right after the first ping to it. In simulation, on one network used for development, 132 instead of 121 of 152 attack cases and 21 instead of 29 of 64
-  harmless cases were reported. These findings only report, they never block.
-- **The signs of a woken back door now work with real Suricata records.** Suricata writes the record of a connection 15 seconds to ten
-  minutes after it has ended, so these rules, one of them new in 2.1.0, stayed silent. Both orders count now, and a test holds the
-  records of real connections. On OpenWrt, where the kernel of 23.05 reports no start times, these signs do not work reliably.
-- **Malware that calls a service already in use at irregular times** is recognised if its calls are about the same size and go on day and
-  night. A harmless new program that does this on a single device can give a notice; it never leads to blocking by itself.
-- **A flood inside one connection and data sent in pings** are noticed. Both only report.
-- **Threat feeds are downloaded and unpacked without root.** Each download runs in a process of its own, as `_karamazov_feed` on
-  OPNsense and as `karamazov` on OpenWrt. Archives, JSON, CSV and YARA rules are read there as well. Root checks what comes back
-  and installs it.
-- Every feed, not only address and domain lists, keeps its last good copy when a download fails. When Suricata refuses a new rule list,
-  only that list is put back. The other lists stay up to date.
-- Fixed: a kept copy of a feed could contain networks that you protected after it was made.
-- Fixed: a damaged self-learning file could stop the engine or the status command, and on OpenWrt links in its folder were followed.
-  A clock that was ahead once no longer stops learning.
-- Maintenance ports of routers and cameras (2323, 7547, 8291, 37215) count as remote administration inside the network.
-- **The packet inspector has a limit on the memory for connections**: a sixteenth of the memory of the device, between 8 and 64 MiB.
-  When it is reached, the connections that have been silent longest are forgotten. A flood of new connections can no longer take the
-  memory of a small router.
-- On OpenWrt, a service that ends unexpectedly several times is started again every time. It was left off after five times before.
-- Fixed: the packet inspector ignored a stop while it was still loading.
-- **The web proxy scanner on OPNsense divides its work among the clients.** Many slow or very large downloads by one device no longer
-  make Squid stop asking the scanner. A download that cannot be scanned gives a page with the reason, and other clients keep being
-  served. Large files are scanned in processes of their own. An ordinary page of 20 kB took 5 ms instead of 25 ms in our test.
-- Fixed: binary uploads over 256 KB, such as photos, were often refused as command injection, and uploads over 25 MB failed. The first
-  256 KB of an upload are examined, the rest passes.
-- Fixed: a client on a slow line got a large scanned download cut off.
-- The setup check reads the models and statistics only if they are ordinary files, and wrong values in them no longer end it.
-
 ## New in 2.1.0
 
 No setting has to be changed for the upgrade.
