@@ -28,6 +28,7 @@ import math
 import os
 from pathlib import Path
 import random
+import stat
 import tempfile
 import time
 from typing import Any, Callable, Sequence
@@ -61,6 +62,34 @@ MIN_LEARN_SPAN_SEC = 24 * 3600
 LEARN_INTERVAL_SEC = 24 * 3600
 # Feature positions that carry signal in flow vectors; anomalies are planted there.
 INFORMATIVE_FEATURES = (1, 4, 11, 12, 13, 14, 15)
+MAX_JSON_BYTES = 16 * 1024 * 1024  # a full sample takes about a tenth of this
+
+
+def open_plain(path: Path) -> Any:
+    """Open a file that another user may have made: only a regular file, never through a link, never waiting."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:  # 0: replaced since
+        os.close(fd)
+        raise OSError(f"{path} is not a plain file")
+    return os.fdopen(fd, "rb")
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    """What a file of the engine holds, or nothing. Root reads these too, for the status command."""
+    try:
+        with open_plain(path) as fh:
+            raw = fh.read(MAX_JSON_BYTES + 1)
+        data = json.loads(raw) if len(raw) <= MAX_JSON_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _number(value: Any) -> float:
+    """A number from a file, or 0 when it is damaged."""
+    ok = isinstance(value, (int, float)) and 0 <= value < 1e15
+    return float(value) if ok else 0.0
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -88,7 +117,7 @@ def _clean_vector(vec: Sequence[Any]) -> list[float] | None:
     for v in vec:
         try:
             f = float(v)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         if not math.isfinite(f):
             return None
@@ -99,11 +128,8 @@ def _clean_vector(vec: Sequence[Any]) -> list[float] | None:
 # ------------------------------------------------------------------ calibration
 
 def load_calibration(model_dir: Path) -> dict[str, dict[str, float]]:
-    try:
-        data = json.loads((Path(model_dir) / CALIBRATION_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    data = _read_json(Path(model_dir) / CALIBRATION_FILE)
+    return {k: v for k, v in data.items() if isinstance(v, dict)}
 
 
 def save_calibration(model_dir: Path, sha256_hex: str, flow_cutoff: float, samples: int) -> None:
@@ -111,7 +137,7 @@ def save_calibration(model_dir: Path, sha256_hex: str, flow_cutoff: float, sampl
     data[sha256_hex] = {"flow_cutoff": round(float(flow_cutoff), 6), "samples": int(samples),
                         "calibrated_at": int(time.time())}
     # Keep the newest few entries: active, previous, and a little history.
-    newest = sorted(data.items(), key=lambda kv: kv[1].get("calibrated_at", 0), reverse=True)[:8]
+    newest = sorted(data.items(), key=lambda kv: _number(kv[1].get("calibrated_at")), reverse=True)[:8]
     _atomic_write_text(Path(model_dir) / CALIBRATION_FILE, json.dumps(dict(newest), indent=1, sort_keys=True) + "\n")
 
 
@@ -220,12 +246,7 @@ class FlowReservoir:
         self._load()
 
     def _load(self) -> None:
-        try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(data, dict):
-            return
+        data = _read_json(self.path)
         vecs, srcs = data.get("vectors"), data.get("sources")
         if not (isinstance(vecs, list) and isinstance(srcs, list) and len(vecs) == len(srcs)):
             return
@@ -235,11 +256,12 @@ class FlowReservoir:
                 self.vectors.append(clean)
                 self.sources.append(s)
                 self._per_source[s] = self._per_source.get(s, 0) + 1
-        self.seen = max(len(self.vectors), int(data.get("seen", 0) or 0))
-        self.first_ts = float(data.get("first_ts", 0) or 0)
-        self.last_ts = float(data.get("last_ts", 0) or 0)
-        if isinstance(data.get("salt"), str) and len(data["salt"]) == 32:
-            self.salt = data["salt"]
+        self.seen = max(len(self.vectors), int(_number(data.get("seen"))))
+        self.first_ts = _number(data.get("first_ts"))
+        self.last_ts = _number(data.get("last_ts"))
+        salt = data.get("salt")
+        if isinstance(salt, str) and len(salt) == 32 and salt.isascii():
+            self.salt = salt
 
     def _source_key(self, source: str) -> str:
         return hashlib.sha256((self.salt + "|" + str(source)).encode("utf-8")).hexdigest()[:16]
@@ -297,11 +319,7 @@ def plant_anomalies(benign: Sequence[Sequence[float]], rng: random.Random, count
 
 
 def _read_state(model_dir: Path) -> dict[str, Any]:
-    try:
-        data = json.loads((Path(model_dir) / STATE_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return data if isinstance(data, dict) else {}
+    return _read_json(Path(model_dir) / STATE_FILE)
 
 
 def self_learn(
@@ -319,8 +337,8 @@ def self_learn(
     model_dir = Path(model_dir)
     now = time.time() if now is None else float(now)
     state = _read_state(model_dir)
-    last = float(state.get("last_attempt", 0) or 0)
-    if last and now - last < interval_sec:
+    last = _number(state.get("last_attempt"))
+    if last and 0 <= now - last < interval_sec:  # a clock that was ahead does not stop learning
         return {"status": "not_due", "next_in_sec": int(interval_sec - (now - last)),
                 "last": state.get("last_result", {})}
 

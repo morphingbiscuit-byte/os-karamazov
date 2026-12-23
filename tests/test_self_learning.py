@@ -86,6 +86,33 @@ class TestFlowReservoir(unittest.TestCase):
         self.assertTrue(res.add([2.0] + [0.1] * 15, "a"))
         self.assertEqual(res.vectors[0][0], 1.0)  # clamped into [0, 1]
 
+    def test_a_damaged_file_does_not_stop_anything(self) -> None:
+        good = {"vectors": [[0.5] * 16], "sources": ["a"], "seen": 7, "first_ts": 1, "last_ts": 7201, "salt": "ab" * 16}
+        cases = [{**good, k: v} for k in good for v in ("x", [], {}, None, True, -1, 10 ** 400, float("inf"), float("nan"), "\ud800" * 32)]
+        texts = [json.dumps(c) for c in cases] + ["", "[1]", "[" * 200_000, json.dumps({**good, "vectors": [[10 ** 400] * 16]})]
+        for text in texts:
+            with self.subTest(text=text[:200]):
+                self.path.write_text(text)
+                live_model.self_learning_status(self.path.parent)
+                res = live_model.FlowReservoir(self.path)
+                self.assertTrue(res.add([0.1] * 16, "b"))
+                res.save()
+        for name in (live_model.STATE_FILE, live_model.CALIBRATION_FILE):
+            for text in ('{"last_attempt": "x", "a": 1, "b": {"calibrated_at": "x"}}', "[" * 200_000):
+                (self.path.parent / name).write_text(text)
+                live_model.self_learning_status(self.path.parent)
+                live_model.save_calibration(self.path.parent, "0" * 64, 0.5, 1)
+
+    def test_only_plain_files_are_read(self) -> None:
+        # Root reads these for the status command, in a folder that belongs to the engine.
+        other = self.path.parent / "other"
+        other.write_text(json.dumps({"last_result": "text of another file"}))
+        state = self.path.parent / live_model.STATE_FILE
+        state.symlink_to(other)
+        os.mkfifo(self.path)
+        out = live_model.self_learning_status(self.path.parent)
+        self.assertEqual((out["samples"], out["last_result"]), (0, {}))
+
 
 class TestSelfLearn(unittest.TestCase):
     def setUp(self) -> None:
@@ -112,6 +139,11 @@ class TestSelfLearn(unittest.TestCase):
         out = live_model.self_learn(self.dir, now=2e9, seed=1)
         self.assertEqual(out["status"], "collecting")
         self.assertFalse((self.dir / live_model.STATE_FILE).exists(), "collecting is not an attempt")
+
+    def test_a_clock_that_was_ahead_does_not_stop_learning(self) -> None:
+        self._collect(500, 3600)
+        (self.dir / live_model.STATE_FILE).write_text(json.dumps({"last_attempt": 3e9}))
+        self.assertEqual(live_model.self_learn(self.dir, now=2e9, seed=1)["status"], "collecting")
 
     def test_promotes_a_calibrated_model_and_keeps_the_old_one(self) -> None:
         self._collect(5000, 2 * 86400)

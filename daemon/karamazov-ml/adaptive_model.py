@@ -38,7 +38,7 @@ import stat
 import time
 from typing import Any, Callable
 
-from live_model import _atomic_write_text
+from live_model import _atomic_write_text, open_plain
 
 LOGGER = logging.getLogger("karamazov-ml")
 
@@ -785,16 +785,6 @@ class AdaptiveModel:
         for name, n in st["status"].items():
             if name in self.counts and name != "errors":  # errors count for this run only
                 self.counts[name] = int(n)
-
-
-def open_plain(path: Path) -> Any:
-    """Open a file that another user may have made: only a regular file, never through a link, never waiting."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:  # 0: replaced since
-        os.close(fd)
-        raise OSError(f"{path} is not a plain file")
-    return os.fdopen(fd, "rb")
 
 
 def adaptive_status(model_dir: Path) -> dict[str, Any]:
