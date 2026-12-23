@@ -10,14 +10,17 @@ from pathlib import Path
 import re
 import socket
 import sys
+import tarfile
 import threading
 import time
 import unittest
+from unittest import mock
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-avd"))
 
+from file_heuristics import unpack  # noqa: E402
 from icap_server import KaramazovICAPServer, _decode_content, detect_reqmod_exploit  # noqa: E402
 from scanner import _EICAR_BYTES, PipelineScanner  # noqa: E402
 
@@ -142,6 +145,24 @@ class TestReverseShellRule(unittest.TestCase):
             with self.subTest(parts=parts):
                 names = [m.rule for m in rules.match(data=b"\x7fELF" + b"\0" * 60 + b"\0".join(parts) + b"\0")]
                 self.assertEqual("Karamazov_ELF_Backdoor_Reverse_Shell" in names, want)
+
+
+class TestDamagedTar(unittest.TestCase):
+    def test_member_of_negative_size_ends(self) -> None:
+        def header(kind: bytes, size: int) -> bytes:
+            info = tarfile.TarInfo("a.txt")
+            info.type = kind
+            raw = bytearray(info.tobuf(tarfile.GNU_FORMAT))
+            raw[124:136] = (b"\xff" if size < 0 else b"\x80") + (size % (1 << 88)).to_bytes(11, "big")
+            raw[148:156] = b" " * 8
+            raw[148:156] = b"%06o\0 " % sum(raw)
+            return bytes(raw)
+
+        first = header(b"0", 0)
+        for kind in (b"0", b"Z"):
+            # As in a Python without the fix for this.
+            with self.subTest(kind=kind), mock.patch.object(tarfile.TarInfo, "_block", lambda _self, n: (n + 511) // 512 * 512):
+                self.assertLessEqual(len(unpack(first + header(kind, -512) + b"\0" * 1024).members), 32)
 
 
 class TestOwnSuricataRules(unittest.TestCase):

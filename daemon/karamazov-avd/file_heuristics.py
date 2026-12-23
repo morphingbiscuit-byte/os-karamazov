@@ -33,6 +33,7 @@ MAX_NESTED_ZIP_CUMULATIVE_BYTES = 16 * 1024 * 1024
 # How much of an archive is unpacked in memory to look at the files in it.
 MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_MEMBERS_BYTES = 32, 2 * 1024 * 1024, 4 * 1024 * 1024
 MAX_STREAM_PARTS = 64
+MAX_TAR_HEADERS = 4096
 XZ_MEMORY = 32 * 1024 * 1024
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -386,7 +387,8 @@ def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
         yield Member("", out)
     elif data[257:262] == b"ustar":
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:
-            for info in t:
+            # A Python without the fix for CVE-2025-8194 accepts a member of negative size and then reads it for ever.
+            for _, info in zip(range(MAX_TAR_HEADERS), t):
                 if info.isreg():
                     yield Member(info.name, data[info.offset_data:info.offset_data + min(info.size, MAX_MEMBER_BYTES)])
 
