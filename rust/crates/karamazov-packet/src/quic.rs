@@ -10,7 +10,9 @@
 use crate::initial::Keys;
 use crate::names::{hello_name, NameFlow, Reading, Scan, NAME_BYTES};
 
-pub const QUIC_SLOTS: usize = 32;
+pub const QUIC_SLOTS: usize = 128;
+/// Messages whose place was taken, of which only the keys are kept.
+const PUSHED_OUT: usize = 256;
 /// The size of what `close` writes.
 pub const CLOSE_BYTES: usize = 120;
 
@@ -26,6 +28,8 @@ const PACKETS_MAX: usize = 16;
 const PARTS_MAX: u8 = 100;
 /// Messages of the same flow whose keys are tried for a packet with an unknown connection ID.
 const TRIES: usize = 4;
+/// Packet numbers that a client leaves out at most. The first one of real clients is low, too.
+const JUMP: u32 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -65,11 +69,16 @@ struct Slot {
     next: u32,
     /// Bytes without a gap.
     len: u16,
+    /// Where the last message begins: after a HelloRetryRequest there is a second one.
+    from: u16,
     parts: u8,
     done: bool,
     /// A byte came with two values.
     odd: bool,
     second_version: bool,
+    /// A packet number was much higher than the one before. If it was made up, the numbers of the real packets cannot be
+    /// completed as the server does.
+    jumped: bool,
     server_id: Id,
     client_id: Id,
     keys: Keys,
@@ -77,11 +86,39 @@ struct Slot {
     data: [u8; NAME_BYTES],
 }
 
+/// What is left of a message whose place was taken.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Old {
+    /// As in `Slot`. 0: none
+    used: u32,
+    owner: u32,
+    next: u32,
+    second_version: bool,
+    jumped: bool,
+    server_id: Id,
+    keys: Keys,
+}
+
+impl Old {
+    const EMPTY: Self = Self {
+        used: 0,
+        owner: 0,
+        next: 0,
+        second_version: false,
+        jumped: false,
+        server_id: Id::EMPTY,
+        keys: Keys::EMPTY,
+    };
+}
+
 /// `quic_reader_t` in C, which only knows its size and that zeros are the empty one.
 #[repr(C)]
 pub struct QuicReader {
     clock: u32,
+    pushed_out: u32,
     slot: [Slot; QUIC_SLOTS],
+    old: [Old; PUSHED_OUT],
 }
 
 impl Default for QuicReader {
@@ -144,7 +181,7 @@ struct Initial<'a> {
 
 enum Kind<'a> {
     Initial(Initial<'a>),
-    /// Of an Initial packet that ends before its length says.
+    /// Of an Initial packet that ends before its header or its length says.
     CutInitial,
     /// Sent with keys that a client has only after the server has read its ClientHello.
     Later,
@@ -165,15 +202,24 @@ fn next_packet(datagram: &[u8]) -> Option<(Kind<'_>, &[u8])> {
         VERSION_2 => true,
         _ => return None,
     };
-    let (to, from) = (text.id()?, text.id()?);
     let kind = (first >> 4 & 3).wrapping_sub(u8::from(second_version)) & 3;
     if kind == 3 {
         return None; // Retry has nothing after it
     }
-    if kind == 0 {
-        text.string()?; // token
-    }
-    let size = text.size()?;
+    let ids = text.0;
+    let mut header = || {
+        let ids = (text.id()?, text.id()?);
+        if kind == 0 {
+            text.string()?; // token
+        }
+        Some((ids, text.size()?))
+    };
+    let Some(((to, from), size)) = header() else {
+        // A server drops a packet with a longer ID. Otherwise the rest is in the next fragment of the IP packet.
+        let long = |at: usize| ids.get(at).is_some_and(|n| usize::from(*n) > ID_MAX);
+        let wrong = long(0) || ids.first().is_some_and(|n| long(usize::from(*n) + 1));
+        return (kind == 0 && !wrong).then_some((Kind::CutInitial, &[]));
+    };
     let at = datagram.len() - text.0.len();
     if text.take(size).is_none() {
         return (kind == 0).then_some((Kind::CutInitial, &[]));
@@ -192,12 +238,59 @@ fn next_packet(datagram: &[u8]) -> Option<(Kind<'_>, &[u8])> {
     Some((kind, text.0))
 }
 
-/// Whether a datagram may begin a connection.
-pub fn may_begin(datagram: &[u8]) -> bool {
-    matches!(
-        next_packet(datagram),
-        Some((Kind::Initial(_) | Kind::CutInitial | Kind::Early, _))
-    )
+/// Whether a datagram may begin a connection, also behind packets that a server passes over.
+pub fn may_begin(mut datagram: &[u8]) -> bool {
+    for _ in 0..PACKETS_MAX {
+        match next_packet(datagram) {
+            Some((Kind::Later, rest)) => datagram = rest,
+            other => return other.is_some(),
+        }
+    }
+    true
+}
+
+/// Takes the CRYPTO frames (RFC 9000, section 19). `None` for a frame that must not be in an Initial packet.
+/// Otherwise whether there was a CRYPTO frame.
+fn frames(text: &[u8], mut take: impl FnMut(usize, &[u8])) -> Option<bool> {
+    let mut text = Text(text);
+    let mut any = false;
+    while !text.0.is_empty() {
+        match text.number()? {
+            0 => {
+                // PADDING: most of a first packet
+                let zeros = text.0.iter().position(|b| *b != 0).unwrap_or(text.0.len());
+                text.take(zeros)?;
+            }
+            1 => {} // PING
+            kind @ (2 | 3) => {
+                text.number()?;
+                text.number()?;
+                let ranges = text.number()?;
+                text.number()?;
+                for _ in 0..ranges {
+                    text.number()?;
+                    text.number()?;
+                }
+                if kind == 3 {
+                    for _ in 0..3 {
+                        text.number()?;
+                    }
+                }
+            }
+            6 => {
+                let at = text.size()?;
+                take(at, text.string()?);
+                any = true;
+            }
+            0x1c => {
+                text.number()?;
+                text.number()?;
+                text.string()?;
+            }
+            _ => return None,
+        }
+    }
+    Some(any)
 }
 
 impl Slot {
@@ -206,10 +299,12 @@ impl Slot {
         owner: 0,
         next: 0,
         len: 0,
+        from: 0,
         parts: 0,
         done: false,
         odd: false,
         second_version: false,
+        jumped: false,
         server_id: Id::EMPTY,
         client_id: Id::EMPTY,
         keys: Keys::EMPTY,
@@ -238,64 +333,34 @@ impl Slot {
         }
     }
 
-    /// Takes the CRYPTO frames (RFC 9000, section 19). `None` for a frame that must not be in an Initial packet.
-    /// Otherwise whether there was a CRYPTO frame.
-    fn frames(&mut self, text: &[u8]) -> Option<bool> {
-        let mut text = Text(text);
-        let mut any = false;
-        while !text.0.is_empty() {
-            match text.number()? {
-                0 => {
-                    // PADDING: most of a first packet
-                    let zeros = text.0.iter().position(|b| *b != 0).unwrap_or(text.0.len());
-                    text.take(zeros)?;
+    /// Looks at the last message, and at the one after it if that one has been read.
+    fn scan(&mut self) -> Scan {
+        loop {
+            let from = usize::from(self.from);
+            let have = self.data.get(from..usize::from(self.len)).unwrap_or(&[]);
+            let mut more = false;
+            let mut total = 0;
+            let found = match have {
+                [1, a, b, c, ..] => {
+                    total = 4 + (usize::from(*a) << 16 | usize::from(*b) << 8 | usize::from(*c));
+                    more = have.len() > total;
+                    hello_name(have.get(..total).unwrap_or(have), total)
                 }
-                1 => {} // PING
-                kind @ (2 | 3) => {
-                    text.number()?;
-                    text.number()?;
-                    let ranges = text.number()?;
-                    text.number()?;
-                    for _ in 0..ranges {
-                        text.number()?;
-                        text.number()?;
-                    }
-                    if kind == 3 {
-                        for _ in 0..3 {
-                            text.number()?;
-                        }
-                    }
-                }
-                6 => {
-                    let at = text.size()?;
-                    self.put(at, text.string()?);
-                    any = true;
-                }
-                0x1c => {
-                    text.number()?;
-                    text.number()?;
-                    text.string()?;
-                }
-                _ => return None,
+                [] | [1, ..] => Scan::More,
+                _ => Scan::No,
+            };
+            if found.unfinished() && (from + have.len() == NAME_BYTES || self.parts >= PARTS_MAX) {
+                return Scan::Bad;
             }
-        }
-        Some(any)
-    }
-
-    fn scan(&self) -> Scan {
-        let have = self.data.get(..usize::from(self.len)).unwrap_or(&[]);
-        let found = match have {
-            [1, a, b, c, ..] => {
-                let total = 4 + (usize::from(*a) << 16 | usize::from(*b) << 8 | usize::from(*c));
-                hello_name(have.get(..total).unwrap_or(have), total)
+            if !more || matches!(found, Scan::Bad) {
+                return found;
             }
-            [] | [1, ..] => Scan::More,
-            _ => Scan::No,
-        };
-        if found.unfinished() && (have.len() == NAME_BYTES || self.parts >= PARTS_MAX) {
-            return Scan::Bad;
+            if !self.done {
+                return Scan::Bad; // the second one comes after an answer of the server
+            }
+            self.from = (from + total) as u16; // below NAME_BYTES
+            self.done = false;
         }
-        found
     }
 }
 
@@ -303,23 +368,61 @@ impl QuicReader {
     pub const fn new() -> Self {
         Self {
             clock: 0,
+            pushed_out: 0,
             slot: [Slot::EMPTY; QUIC_SLOTS],
+            old: [Old::EMPTY; PUSHED_OUT],
         }
     }
 
-    /// The message that the packet belongs to, and its text.
+    /// For a packet that none of the last messages of the flow could open: the older one that it has a part of, and its
+    /// text. That message is read again, because its bytes can no longer be compared. Otherwise whether the server may
+    /// be able to open it. `before`: the last one that was tried.
+    fn pushed_out<'a>(
+        &self,
+        f: &NameFlow,
+        p: &Initial<'_>,
+        before: u32,
+        text: &'a mut [u8],
+    ) -> Result<(Old, &'a [u8]), bool> {
+        let kept = self.slot.iter().filter(|s| s.used != 0 && s.owner == f.start);
+        let old = self.old.iter().filter(|s| s.used != 0 && s.owner == f.start);
+        let lost = kept.clone().count() + old.clone().count() < usize::from(f.mark);
+        if lost || kept.clone().any(|s| s.used < before) {
+            return Err(true);
+        }
+        let mut before = u32::MAX;
+        for _ in 0..TRIES {
+            let Some(s) = old.clone().filter(|s| s.used < before).max_by_key(|s| s.used) else {
+                return Err(false);
+            };
+            before = s.used;
+            let mut s = *s;
+            if let Some(size) = s.keys.open(p.packet, p.at, &mut s.next, text).map(<[u8]>::len) {
+                let text = text.get(..size).unwrap_or(&[]);
+                let part = text.is_empty() || frames(text, |_, _| {}) != Some(false);
+                return if part { Ok((s, text)) } else { Err(false) };
+            }
+            if s.jumped {
+                return Err(true);
+            }
+        }
+        Err(old.clone().any(|s| s.used < before))
+    }
+
+    /// The message that the packet belongs to, and its text. If it cannot be opened, whether the server may be able to.
     fn message<'a>(
         &mut self,
         f: &mut NameFlow,
         p: &Initial<'_>,
         text: &'a mut [u8],
-    ) -> Option<(usize, &'a [u8])> {
+    ) -> Result<(usize, &'a [u8]), bool> {
         // One whose number is in the packet, then the last ones of this flow: a server gives itself another number.
         let known = self
             .slot
             .iter()
             .position(|s| s.used != 0 && s.second_version == p.second_version && s.server_id.get() == p.to);
         let mut before = u32::MAX;
+        let mut unsure = false;
         for turn in 0..=TRIES {
             let index = if turn == 0 {
                 known
@@ -338,47 +441,88 @@ impl QuicReader {
             let Some((index, slot)) = index.and_then(|i| Some((i, self.slot.get_mut(i)?))) else {
                 continue;
             };
+            let expected = slot.next;
             if let Some(size) = slot
                 .keys
                 .open(p.packet, p.at, &mut slot.next, text)
                 .map(<[u8]>::len)
             {
-                return Some((index, text.get(..size)?));
+                slot.jumped |= slot.next > expected.saturating_add(JUMP);
+                return Ok((index, text.get(..size).unwrap_or(&[])));
             }
+            unsure |= slot.jumped;
         }
         if known.is_some() {
-            return None;
+            return Err(unsure);
         }
-        let keys = Keys::new(p.second_version, p.to, true);
-        let mut next = 0;
-        let text = keys.open(p.packet, p.at, &mut next, text)?;
+        let mut new = Old {
+            second_version: p.second_version,
+            server_id: Id::new(p.to),
+            keys: Keys::new(p.second_version, p.to, true),
+            ..Old::EMPTY
+        };
+        let size = new
+            .keys
+            .open(p.packet, p.at, &mut new.next, text)
+            .map(<[u8]>::len);
+        let text = if let Some(size) = size {
+            new.jumped = new.next > JUMP;
+            text.get(..size).unwrap_or(&[])
+        } else if unsure || f.start == 0 {
+            return Err(unsure);
+        } else {
+            let (old, text) = self.pushed_out(f, p, before, text)?;
+            new = old;
+            text
+        };
         self.clock = self.clock.checked_add(1).unwrap_or(1);
         if f.start == 0 {
             f.start = self.clock;
         }
         // Free ones first, then finished ones, then the oldest.
         let order = |s: &Slot| (s.used != 0, !s.done, s.used);
-        let (index, slot) = self.slot.iter_mut().enumerate().min_by_key(|(_, s)| order(s))?;
+        let Some((index, slot)) = self.slot.iter_mut().enumerate().min_by_key(|(_, s)| order(s)) else {
+            return Err(false);
+        };
+        if slot.used != 0 {
+            if let Some(old) = self.old.get_mut(self.pushed_out as usize % PUSHED_OUT) {
+                *old = Old {
+                    used: slot.used,
+                    owner: slot.owner,
+                    next: slot.next,
+                    second_version: slot.second_version,
+                    jumped: slot.jumped,
+                    server_id: slot.server_id,
+                    keys: slot.keys,
+                };
+            }
+            self.pushed_out = self.pushed_out.wrapping_add(1);
+        }
         slot.used = self.clock;
         slot.owner = f.start;
-        slot.next = next;
+        slot.next = new.next;
+        slot.jumped = new.jumped;
         slot.len = 0;
+        slot.from = 0;
         slot.parts = 0;
         slot.done = false;
         slot.odd = false;
-        slot.second_version = p.second_version;
-        slot.server_id = Id::new(p.to);
+        slot.second_version = new.second_version;
+        slot.server_id = new.server_id;
         slot.client_id = Id::new(p.from);
-        slot.keys = keys;
+        slot.keys = new.keys;
         slot.seen = [0; NAME_BYTES / 8];
         f.len = f.len.saturating_add(1);
-        Some((index, text))
+        f.mark = f.mark.saturating_add(1);
+        Ok((index, text))
     }
 
     fn initial(&mut self, f: &mut NameFlow, p: &Initial<'_>) -> Reading {
         let mut text = [0; TEXT_MAX];
-        let Some((index, text)) = self.message(f, p, &mut text) else {
-            return Reading::Nothing;
+        let (index, text) = match self.message(f, p, &mut text) {
+            Ok(found) => found,
+            Err(true) => return Reading::Unreadable,
+            Err(false) => return Reading::Nothing,
         };
         f.slot = index as u8; // below QUIC_SLOTS
         let Some(slot) = self.slot.get_mut(index) else {
@@ -386,17 +530,25 @@ impl QuicReader {
         };
         f.ticket = slot.used as u16;
         // A packet without a frame is as wrong as one with a frame that does not belong there, or too long for us.
-        let any = if text.is_empty() { None } else { slot.frames(text) };
+        let any = if text.is_empty() {
+            None
+        } else {
+            frames(text, |at, p| slot.put(at, p))
+        };
         if any == Some(false) {
             return Reading::Nothing;
         }
         slot.parts = slot.parts.saturating_add(1);
+        let finished = slot.done;
         let found = if any.is_none() || slot.odd {
             slot.odd = true;
             Scan::Bad
         } else {
             slot.scan()
         };
+        if finished && !slot.done {
+            f.len = f.len.saturating_add(1); // a second message has begun
+        }
         if found.unfinished() {
             return Reading::Going;
         }
@@ -412,14 +564,17 @@ impl QuicReader {
     }
 
     /// `datagram`: what follows the UDP header. `f` belongs to one direction of a flow and starts with zeros. While
-    /// `f.len` is not zero, parts of so many messages are missing.
+    /// `f.len` is not zero, parts of so many messages are missing. `f.mark` counts all messages.
     pub fn read(&mut self, f: &mut NameFlow, datagram: &[u8]) -> Reading {
         let mut result = Reading::Nothing;
         let mut rest = datagram;
-        for _ in 0..PACKETS_MAX {
+        for n in 0..=PACKETS_MAX {
             let Some((kind, after)) = next_packet(rest) else {
                 break;
             };
+            if n == PACKETS_MAX {
+                return Reading::Unreadable; // no client sends so many, and a server may read them all
+            }
             let new = match kind {
                 Kind::Initial(p) => self.initial(f, &p),
                 Kind::CutInitial => Reading::Unreadable, // rest in another fragment of the IP packet, or ignored
@@ -532,17 +687,22 @@ mod tests {
     }
 
     fn packet(second: bool, keys_of: &[u8], to: &[u8], frames: &[u8]) -> Vec<u8> {
+        with(second, keys_of, to, &[], 0, frames)
+    }
+
+    fn with(second: bool, keys_of: &[u8], to: &[u8], token: &[u8], number: u32, frames: &[u8]) -> Vec<u8> {
         let version = if second { VERSION_2 } else { VERSION_1 };
         let mut out = [&[0xc3 | u8::from(second) << 4][..], &version.to_be_bytes()].concat();
         for id in [to, FROM] {
             out.push(id.len() as u8);
             out.extend(id);
         }
-        out.push(0);
+        out.extend((0x4000 | token.len() as u16).to_be_bytes());
+        out.extend(token);
         let size = frames.len().max(4) + 4 + 16;
         out.extend((0x4000 | size as u16).to_be_bytes());
         let at = out.len();
-        out.extend([0; 4]);
+        out.extend(number.to_be_bytes());
         out.extend(frames);
         out.resize(at + size, 0);
         Keys::new(second, keys_of, true).seal(&mut out, at).unwrap();
@@ -684,6 +844,135 @@ mod tests {
         }
         // Whoever lost its place is not taken for a connection without a name.
         assert_ne!(r.read(&mut flows[QUIC_SLOTS + 7], &[0x40; 40]), Reading::Nothing);
+    }
+
+    #[test]
+    fn nothing_hides_a_real_packet() {
+        let (h, other) = (hello(NAME, 0), hello(b"harmless.example", 0));
+        // A long token, as a server may ask for one.
+        for size in [16, 1100, 1190, 1400] {
+            let p = with(false, TO, TO, &vec![7; size], 0, &crypto(0, &h));
+            assert_eq!(
+                name(reader().read(&mut NameFlow::default(), &p)).as_deref(),
+                Some(NAME),
+                "{size}"
+            );
+        }
+        // The server never got the high number, so it completes the next one in another way.
+        for number in [100, 1 << 16, 1 << 30, u32::MAX] {
+            for id in [TO, &[9; 20]] {
+                let (mut r, mut f) = (reader(), NameFlow::default());
+                r.read(&mut f, &with(false, TO, TO, &[], number, &crypto(0, &other)));
+                let mut real = with(false, TO, id, &[], 1, &crypto(0, &h));
+                assert_eq!(r.read(&mut f, &real), Reading::Unreadable, "{number}");
+                *real.last_mut().unwrap() ^= 1;
+                let unsure = if number > JUMP {
+                    Reading::Unreadable
+                } else {
+                    Reading::Nothing
+                };
+                assert_eq!(r.read(&mut f, &real), unsure, "{number}");
+            }
+        }
+        // Packets that a server passes over.
+        let rubbish = [&[0xe3, 0, 0, 0, 1, 8][..], TO, &[0, 5, 1, 2, 3, 4, 5]].concat();
+        for n in [1, PACKETS_MAX - 1, PACKETS_MAX, 40] {
+            let p = [rubbish.repeat(n), first(&crypto(0, &h))].concat();
+            assert!(may_begin(&p));
+            let got = reader().read(&mut NameFlow::default(), &p);
+            assert_eq!(
+                name(got).as_deref(),
+                Some(NAME).filter(|_| n < PACKETS_MAX),
+                "{n}"
+            );
+            assert_ne!(got, Reading::Nothing);
+        }
+        assert!(!may_begin(&rubbish) && !may_begin(&[0x40; 40]) && !may_begin(&[]));
+        // The first fragment of an IP packet, wherever it ends.
+        let whole = first(&crypto(0, &h));
+        for n in 5..whole.len() {
+            assert!(may_begin(&whole[..n]));
+            assert_eq!(
+                reader().read(&mut NameFlow::default(), &whole[..n]),
+                Reading::Unreadable,
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_client_hello() {
+        let (a, b) = (hello(b"harmless.example", 0), hello(NAME, 0));
+        let all = [&a[..], &b].concat();
+        let part = |from: usize, to: usize| first(&crypto(from, &all[from..to]));
+        let (mut r, mut f) = (reader(), NameFlow::default());
+        assert!(name(r.read(&mut f, &part(0, a.len()))).is_some());
+        assert_eq!(r.read(&mut f, &part(a.len(), a.len() + 40)), Reading::Going);
+        assert_eq!(f.len, 1);
+        assert_eq!(
+            name(r.read(&mut f, &part(a.len() + 40, all.len()))).as_deref(),
+            Some(NAME)
+        );
+        assert_eq!(f.len, 0);
+        // No answer of the server came between them.
+        assert_eq!(
+            r.read(
+                &mut NameFlow::default(),
+                &packet(false, &[1; 8], &[1; 8], &crypto(0, &all))
+            ),
+            Reading::Unreadable
+        );
+    }
+
+    #[test]
+    fn what_comes_for_a_message_without_a_place() {
+        let (h, made_up) = (hello(NAME, 0), hello(b"harmless.example", 0));
+        for others in [
+            0,
+            5,
+            QUIC_SLOTS,
+            QUIC_SLOTS + 5,
+            QUIC_SLOTS + PUSHED_OUT - 1,
+            QUIC_SLOTS + PUSHED_OUT,
+        ] {
+            let gone = others >= QUIC_SLOTS + PUSHED_OUT;
+            let with = |frames: &[u8]| packet(false, TO, &[9; 20], frames); // the ID that the server gave itself
+            let (mut r, mut f) = (reader(), NameFlow::default());
+            assert!(name(r.read(&mut f, &first(&crypto(0, &made_up)))).is_some());
+            for i in 0..others {
+                let id = [&[7; 8][..], &i.to_be_bytes()].concat();
+                r.read(&mut NameFlow::default(), &packet(false, &id, &id, &crypto(0, &h)));
+            }
+            // An acknowledgement says nothing.
+            let result = r.read(&mut f, &with(&[2, 0, 0, 0, 0]));
+            assert_eq!(
+                result,
+                if gone {
+                    Reading::Unreadable
+                } else {
+                    Reading::Nothing
+                },
+                "{others}"
+            );
+            if !gone {
+                // The same message again is read again.
+                let again = r.read(&mut f, &with(&crypto(0, &made_up)));
+                assert_eq!(name(again).as_deref(), Some(&b"harmless.example"[..]), "{others}");
+                assert_eq!(f.len, 0);
+            }
+        }
+        for others in [0, QUIC_SLOTS + 5] {
+            let (mut r, mut f) = (reader(), NameFlow::default());
+            r.read(&mut f, &first(&crypto(0, &made_up)));
+            for i in 0..others {
+                let id = [&[7; 8][..], &i.to_be_bytes()].concat();
+                r.read(&mut NameFlow::default(), &packet(false, &id, &id, &crypto(0, &h)));
+            }
+            // A part may have other bytes than those that were read.
+            let part = r.read(&mut f, &packet(false, TO, &[9; 20], &crypto(50, &h[50..])));
+            let later = r.read(&mut f, &[0x40; 40]);
+            assert!([part, later].contains(&Reading::Unreadable), "{others}");
+        }
     }
 
     #[test]

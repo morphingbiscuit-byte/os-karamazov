@@ -279,6 +279,15 @@ struct dpi_engine {
 #endif
 };
 
+#ifdef KARAMAZOV_QUIC
+/* A first fragment that ends with the UDP header, on the port of HTTP/3: no client sends such small ones, and what the rest
+ * holds is not seen. */
+static int hides_quic(const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t *size = frame + pkt->l4_offset + 4u;
+    return pkt->l4_proto == 17u && pkt->payload_len == 0u && pkt->dst_port == 443u && (size[0] != 0u || size[1] > 8u);
+}
+#endif
+
 /* The server name of a TLS or HTTP connection over TCP, also from several segments, or of a QUIC connection. */
 static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame, dpi_result_t *out) {
     char name[256];
@@ -292,6 +301,7 @@ static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_
     if (pkt->l4_proto == 17u) {
         found = read_quic(&eng->quic, &flow->name, frame + pkt->payload_offset, pkt->payload_len, name);
         out->quic_begins = found != NAME_NOTHING;
+        if (hides_quic(pkt, frame)) { found = NAME_UNREADABLE; }
     }
 #endif
     if (found == NAME_FOUND) {
@@ -343,7 +353,7 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
 
 #ifdef KARAMAZOV_QUIC
     if (pkt->l4_proto == 17u) { /* a new connection on the same ports, or one that is not read to its end */
-        return flow->name.len != 0u || quic_may_begin(p, pkt->payload_len);
+        return flow->name.len != 0u || quic_may_begin(p, pkt->payload_len) || hides_quic(pkt, frame);
     }
 #endif
     if (pkt->l4_proto != 6u) { return 0; }

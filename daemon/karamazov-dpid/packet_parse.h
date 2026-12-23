@@ -113,7 +113,7 @@ int read_name(name_reader_t *reader, name_flow_t *flow, const uint8_t *tcp, uint
  * are those that nDPI finds.
  */
 typedef struct quic_reader {
-    uint32_t space[1u + 32u * 1178u]; /* empty when all are zero */
+    uint32_t space[2u + 128u * 1179u + 256u * 20u]; /* empty when all are zero */
 } quic_reader_t;
 
 #define QUIC_CLOSE_BYTES 120u
