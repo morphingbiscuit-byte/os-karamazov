@@ -125,7 +125,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 - Installed at `/usr/local/libexec/karamazov/karamazov-avd/` (`scanner.py`, `file_heuristics.py`, `clamd_client.py`, `quarantine.py`, `icap_server.py`, `scan_load.py`).
 - **5-Stage Pipeline (`scanner.py`, 25 MiB cap):**
   1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs.
-  2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback).
+  2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback). No feed supplies a list for it yet, so this step is skipped in the released packages.
   3. Deep static heuristics (`file_heuristics.py`): PE/ELF section entropy (`> 7.2`), suspicious API imports, OLE2/OOXML macros (`vbaProject.bin`), PDF active actions (`/JavaScript`, `/Launch`, `/OpenAction`, `/EmbeddedFile`), LNK/ISO/VHD/OneNote/HTA smuggling, script obfuscation, magic-vs-MIME mismatch, and zero-extraction ZIP/GZIP bomb guard (ratio `> 100:1` or depth `> 3`), fused with `karamazov-ml` GBDT.
   4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows).
   5. ClamAV `clamd` (`zINSTREAM` over `/var/run/clamav/clamd.sock` or optional remote TCP host) configured with `OLE2BlockMacros yes`, `StreamMaxLength 25M`, `HeuristicScanPrecedence yes`, `AlertBrokenExecutables yes`, `AlertBrokenMedia yes`, `AlertEncrypted yes`, and `DetectPUA yes`.

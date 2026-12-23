@@ -22,18 +22,6 @@
         <help>For downloads through the web proxy (zones with proxy scanning on), blocks what can run: every program for Windows or Linux, archives that hold one, Office files with macros, and PDF files that start a program or run a script. Turn it off if people here download programs through the proxy.</help>
     </field>
     <field>
-        <id>karamazov.antivirus.vtEnabled</id>
-        <label>Ask VirusTotal about unclear files</label>
-        <type>checkbox</type>
-        <help>For files with a borderline score, looks up the file's hash on VirusTotal. Only the hash is sent, never the file. Needs an API key.</help>
-    </field>
-    <field>
-        <id>karamazov.antivirus.vtApiKey</id>
-        <label>VirusTotal API key</label>
-        <type>password</type>
-        <help>Your personal VirusTotal key. The free tier allows 4 lookups a minute.</help>
-    </field>
-    <field>
         <type>header</type>
         <label>Limits and actions</label>
     </field>
