@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""karamazov-dpid on real network adapters: python3 capture_live.py <karamazov-dpid>. Needs Linux, root and iproute2.
+"""karamazov-dpid on real network adapters: python3 capture_live.py <karamazov-dpid>. Needs root, and Linux with iproute2
+or FreeBSD.
 
-Two networks behind a router, each in a network namespace of its own. Checks that both adapters are read and
+Two networks behind a router, each in a network namespace (FreeBSD: a jail) of its own. Checks that both adapters are read and
 named, that one that is missing, goes away or comes back does not end the others, and that the program starts
 again when that brings one back.
 """
@@ -20,38 +21,63 @@ import time
 
 A, B, GONE = "kzta0", "kztb0", "kztc0"
 RESTART_AFTER = 60.0
+FREEBSD = sys.platform.startswith("freebsd")
+FORWARD = "net.inet.ip.forwarding" if FREEBSD else "net.ipv4.ip_forward"
 
 
-def ip(*args: str, check: bool = True) -> None:
-    subprocess.run(["ip", *args], check=check, stderr=None if check else subprocess.DEVNULL)
+def ip(*args: str) -> None:
+    subprocess.run(["ip", *args], check=True)
+
+
+def run(*args: str) -> str:
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
+
+
+def inside(name: str) -> list[str]:
+    return ["jexec", f"ns-{name}"] if FREEBSD else ["ip", "netns", "exec", f"ns-{name}"]
 
 
 def network(name: str, net: int) -> None:
+    here, there = f"198.51.100.{net + 1}", f"198.51.100.{net + 2}/28"
+    if FREEBSD:
+        pair = run("ifconfig", "epair", "create")[:-1]
+        run("jail", "-c", f"name=ns-{name}", "vnet", "persist")
+        run("ifconfig", f"{pair}b", "vnet", f"ns-{name}")
+        run("ifconfig", f"{pair}a", "name", name)
+        run("ifconfig", name, "inet", f"{here}/28", "up")
+        run(*inside(name), "ifconfig", f"{pair}b", "inet", there, "up")
+        run(*inside(name), "route", "add", "default", here)
+        return
     ip("netns", "add", f"ns-{name}")
     ip("link", "add", name, "type", "veth", "peer", "name", "eth0", "netns", f"ns-{name}")
-    ip("addr", "add", f"198.51.100.{net + 1}/28", "dev", name)
+    ip("addr", "add", f"{here}/28", "dev", name)
     ip("link", "set", name, "up")
-    ip("-n", f"ns-{name}", "addr", "add", f"198.51.100.{net + 2}/28", "dev", "eth0")
+    ip("-n", f"ns-{name}", "addr", "add", there, "dev", "eth0")
     ip("-n", f"ns-{name}", "link", "set", "eth0", "up")
-    ip("-n", f"ns-{name}", "route", "add", "default", "via", f"198.51.100.{net + 1}")
+    ip("-n", f"ns-{name}", "route", "add", "default", "via", here)
 
 
-def remove() -> None:
-    for name in (A, B, GONE):
-        ip("link", "del", name, check=False)
-        ip("netns", "del", f"ns-{name}", check=False)
+def switch(name: str, state: str) -> None:
+    run("ifconfig", name, state) if FREEBSD else ip("link", "set", name, state)
+
+
+def remove(*names: str) -> None:
+    for name in names:
+        for args in ((("ifconfig", name, "destroy"), ("jail", "-r", f"ns-{name}")) if FREEBSD else
+                     (("ip", "link", "del", name), ("ip", "netns", "del", f"ns-{name}"))):
+            subprocess.run(args, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def talk(source: str, address: str) -> None:
     code = ("import socket,sys\ns=socket.create_connection((sys.argv[1],8080),5)\n"
             "s.sendall(b'GET / HTTP/1.1\\r\\nHost: watched.example\\r\\n\\r\\n')\ns.recv(100)")
-    subprocess.run(["ip", "netns", "exec", f"ns-{source}", sys.executable, "-I", "-c", code, address], check=True, timeout=20)
+    subprocess.run([*inside(source), sys.executable, "-I", "-c", code, address], check=True, timeout=20)
 
 
 def serve(where: str) -> subprocess.Popen:
     code = ("import socket\ns=socket.create_server(('',8080))\nprint('up',flush=True)\n"
             "while True:\n c,_=s.accept(); c.recv(500); c.sendall(b'HTTP/1.1 204 No Content\\r\\n\\r\\n'); c.close()")
-    p = subprocess.Popen(["ip", "netns", "exec", f"ns-{where}", sys.executable, "-I", "-c", code], stdout=subprocess.PIPE)
+    p = subprocess.Popen([*inside(where), sys.executable, "-I", "-c", code], stdout=subprocess.PIPE)
     assert p.stdout is not None
     p.stdout.readline()
     return p
@@ -124,12 +150,11 @@ def main() -> None:
     work = Path(tempfile.mkdtemp())
     server = None
     daemon = None
-    forward = Path("/proc/sys/net/ipv4/ip_forward")
-    before = forward.read_text(encoding="ascii")
-    remove()
+    before = run("sysctl", "-n", FORWARD)
+    remove(A, B, GONE)
     try:
         os.chmod(work, 0o777)
-        forward.write_text("1", encoding="ascii")
+        run("sysctl", f"{FORWARD}=1")
         network(A, 0)
         network(B, 16)
         server = serve(B)
@@ -143,17 +168,16 @@ def main() -> None:
         check("both adapters see the connection, and it is reported by the name of each",
               {e["in_iface"] for e in events} == {A, B}, events)
 
-        ip("link", "set", B, "down")
+        switch(B, "down")
         time.sleep(1)
-        ip("link", "set", B, "up")
+        switch(B, "up")
         talk(A, "198.51.100.18")
         got = daemon.interfaces()
         check("one that goes down and up is still read", got[B]["state"] == "watching", got)
         check("the new connection is seen on both", {e["in_iface"] for e in daemon.events()} == {A, B})
 
         server.kill()
-        ip("link", "del", B)
-        ip("netns", "del", f"ns-{B}")
+        remove(B)
         got = daemon.interfaces()
         got = daemon.interfaces()
         check("one that is removed is reported as missing, the other is still read",
@@ -183,8 +207,8 @@ def main() -> None:
             daemon.process.kill()
         if server is not None:
             server.kill()
-        remove()
-        forward.write_text(before, encoding="ascii")
+        remove(A, B, GONE)
+        run("sysctl", f"{FORWARD}={before}")
         shutil.rmtree(work, ignore_errors=True)
 
 
