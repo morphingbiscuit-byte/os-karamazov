@@ -655,8 +655,7 @@ class FilestoreWatcher:
         remover: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.filestore_dir = Path(filestore_dir)
-        # On OPNsense the store belongs to root, so that a taken-over scanner cannot plant links in it for
-        # Suricata to follow. The enforcer deletes there on request.
+        # On OPNsense the store belongs to root and is read-only here. The enforcer deletes on request.
         self.remover = remover
         self._kept: dict[Path, tuple[int, int]] = {}  # done, but not deleted yet: inode and change time
         self.scanner = scanner or PipelineScanner(max_scan_bytes=max_scan_bytes)

@@ -347,6 +347,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - Generated scenarios showed that the first form of that joining could hide a device behind three noisy ones for good. It was changed:
   it starts again after a day, repeated logins inside the network are always told, and the 8th, 16th, 32nd and 64th device is told.
 - `tests/freebsd_services.sh` starts the behaviour engine, the file scanner and the ICAP server as `_karamazov` on FreeBSD 15.0 and 15.1.
+  On 15.1 a real Suricata 8.0.9 loads all 65 supplied rules, its stored file is quarantined and its events reach the engine.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
 
 ## Next steps

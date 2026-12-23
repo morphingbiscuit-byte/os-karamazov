@@ -1,6 +1,6 @@
 # Sourced by the rc.d scripts of the enforcer, which only needs the user to exist, and of the services
-# that run as _karamazov: the behaviour engine, the file scanner and the ICAP server. Everything here
-# runs as root, before daemon(8) gives up root.
+# that run as _karamazov: the behaviour engine, the file scanner, the ICAP server and the watchdog.
+# Everything here runs as root, before daemon(8) gives up root.
 #
 # The service user can write in some of these folders, so root never follows a link in them and
 # never changes owners recursively there after the first start: FreeBSD lets any user hard-link a
@@ -17,14 +17,47 @@ karamazov_make_user()
         pw useradd _karamazov -g _karamazov -d /nonexistent -s /usr/sbin/nologin -c "Karamazov NGFW" || return 1
 }
 
+# Folders of root's inside the shared one: whatever has such a name and does not belong to root is removed.
+karamazov_root_folders()
+{
+    for _name in feeds custom staging snapshots enforcer; do
+        _dir="${karamazov_db}/${_name}"
+        if [ -L "${_dir}" ] || { [ -e "${_dir}" ] && [ ! -d "${_dir}" ]; }; then
+            rm -f "${_dir}"
+        elif [ -d "${_dir}" ] && [ "$(stat -f %u "${_dir}")" != 0 ]; then
+            # With the rights of the service user, so that nothing of root's can be removed.
+            su -m _karamazov -c "rm -rf '${_dir}'"
+        fi
+        [ -e "${_dir}" ] || mkdir -m 0750 "${_dir}" || return 1
+        [ "$(stat -f '%HT %u' "${_dir}")" = "Directory 0" ] || return 1
+        chown -h root:_karamazov "${_dir}"
+        chmod -h 0750 "${_dir}"
+    done
+}
+
+# The models, the marks and what was learned: only processes of the service user open them.
+karamazov_models()
+{
+    _dir="${karamazov_db}/models"
+    mkdir -m 0750 "${_dir}" 2>/dev/null
+    # Handed over once: the files while the folder is still root's, then the folder.
+    if [ "$(stat -f '%HT %u' "${_dir}")" = "Directory 0" ]; then
+        find "${_dir}" -maxdepth 1 -type f -links 1 -exec chown -h _karamazov:_karamazov {} +
+        chown -h _karamazov:_karamazov "${_dir}"
+        chmod -h 0750 "${_dir}"
+    fi
+    # A cache that an earlier version wrote as root; the service user cannot replace it.
+    rm -f "${karamazov_db}/karamazov.db.summary.json"
+}
+
 # karamazov_service_user <service>: set the folders, hand over old files once.
 karamazov_service_user()
 {
     karamazov_make_user || return 1
     # Settings and lists: root writes them, the services read them. New files get the folder's group.
-    install -d -m 0750 -o root -g _karamazov "${karamazov_etc}" "${karamazov_db}/feeds" "${karamazov_db}/custom"
-    install -d -m 1770 -o root -g _karamazov "${karamazov_db}/models"
-    for _file in heuristics.json avd.json protected-nets.conf; do
+    install -d -m 0750 -o root -g _karamazov "${karamazov_etc}"
+    karamazov_root_folders || return 1
+    for _file in heuristics.json avd.json protected-nets.conf karamazov.json clamd.conf; do
         if [ -f "${karamazov_etc}/${_file}" ]; then
             chown -h root:_karamazov "${karamazov_etc}/${_file}"
             chmod -h g+r "${karamazov_etc}/${_file}"
@@ -53,9 +86,6 @@ karamazov_hand_over()
     if [ "$1" = karamazov_heuristics ]; then
         find "${karamazov_db}" -maxdepth 1 -type f -links 1 -name 'karamazov.db*' \
             -exec chown -h _karamazov:_karamazov {} +
-        find "${karamazov_db}/models" -maxdepth 1 -type f -links 1 \
-            \( -name adaptive-state.json -o -name flow-rules.json -o -name flow-reservoir.json \) \
-            -exec chown -h _karamazov:_karamazov {} +
         return
     fi
     chown -h _karamazov:_karamazov "${karamazov_db}/quarantine"
@@ -65,8 +95,8 @@ karamazov_hand_over()
     fi
 }
 
-# Suricata writes here as root and follows links, so nobody else may write here. The scanner reads
-# through its group and asks the enforcer to delete what it has scanned.
+# Suricata writes here as root, so the store belongs to root. The scanner reads through its group and
+# asks the enforcer to delete what it has scanned.
 karamazov_filestore()
 {
     install -d -m 0755 /var/spool/karamazov
@@ -79,7 +109,7 @@ karamazov_filestore()
         done
     done
     install -d -m 0750 -o root -g _karamazov ${_dirs}
-    # In 2.1 these folders belonged to the service user: remove any link it could have left in them.
+    # Suricata stores plain files only.
     find "${karamazov_spool}" -mindepth 1 \( -type l -o -type f -links +1 \) -delete
 }
 

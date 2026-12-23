@@ -59,18 +59,20 @@ PY
 echo private >"${db}/roots-own-file"
 chmod 0600 "${db}/roots-own-file"
 ln "${db}/roots-own-file" "${db}/models/flow-reservoir.json"
+echo '{}' >"${db}/karamazov.db.summary.json"
+rm -rf "${db}/staging"
 echo kept >"${work}/target"
 ln -s "${work}/target" "${run}/karamazov_avd.pid"
 
 echo "== start"
 kldload pf 2>/dev/null
-for s in enforcer heuristics avd icapd; do
+for s in enforcer heuristics avd icapd watchdog; do
   sysrc "karamazov_${s}_enable=YES" >/dev/null
   service "karamazov_${s}" start || bad "karamazov_${s} starts"
 done
 wait_for "[ -S ${run}/eve.sock ] && [ -S ${run}/enforcer.sock ] && sockstat -4l | grep -q ':1344 '" || bad "the sockets are there"
 sleep 2
-for s in heuristics avd icapd; do
+for s in heuristics avd icapd watchdog; do
   pid="$(cat "${run}/karamazov_${s}.pid" 2>/dev/null)"
   check "karamazov_${s} runs as _karamazov" [ "$(ps -o user= -p "${pid:-0}" | tr -d ' ')" = _karamazov ]
   check "karamazov_${s} has no group of root" [ -z "$(ps -o groups= -p "${pid:-0}" | tr ',' '\n' | grep -E '^ *(wheel|0) *$')" ]
@@ -96,6 +98,10 @@ check "links left in the file store are gone" [ ! -L "${fs}/ab/planted" ]
 deny "no link can be put into the file store" as_user "ln -s ${work}/target ${fs}/ab/x"
 deny "root's pidfile cannot be replaced" as_user "rm -f ${run}/karamazov_avd.pid && [ ! -e ${run}/karamazov_avd.pid ]"
 
+deny "the update folder cannot be taken" as_user "touch ${db}/staging/x || rmdir ${db}/staging"
+check "the models folder was handed over" owner _karamazov:_karamazov "${db}/models"
+check "the old summary cache is gone" [ ! -e "${db}/karamazov.db.summary.json" ]
+
 echo "== a harmful file, stored the way Suricata does it, as root"
 /usr/local/bin/python3 - <<'PY'
 import hashlib, json, os
@@ -118,6 +124,32 @@ check "the engine recorded it" wait_for "/usr/local/bin/python3 -c \"
 import sqlite3; c = sqlite3.connect('file:${db}/karamazov.db?mode=ro', uri=True)
 raise SystemExit(0 if c.execute(\\\"select count(*) from findings where src_ip='198.51.100.7' or dst_ip='198.51.100.7'\\\").fetchone()[0] else 1)\""
 check "the enforcer got the ban" wait_for "grep -q 198.51.100.7 ${db}/*.json ${db}/*/*.json || pfctl -a karamazov -t karamazov_ban -T show | grep -q 198.51.100.7"
+
+echo "== jobs of the web UI, started as root the way configd does it"
+ui=/usr/local/opnsense/scripts/OPNsense/Karamazov
+job() { _what="$1"; shift; if timeout 60 "$@" >"${work}/job" 2>&1 && ! grep -q Traceback "${work}/job"; then ok "${_what}"; else bad "${_what}"; tail -5 "${work}/job"; fi; }
+grep_job() { _what="$1"; _text="$2"; shift 2; timeout 60 "$@" >"${work}/job" 2>&1; if grep -q "${_text}" "${work}/job"; then ok "${_what}"; else bad "${_what}"; tail -5 "${work}/job"; fi; }
+id="$(/usr/local/bin/python3 -c "
+import sqlite3; print(sqlite3.connect('file:${db}/karamazov.db?mode=ro', uri=True).execute('select max(id) from findings').fetchone()[0] or 0)")"
+grep_job "events are listed" 198.51.100.7 "${ui}/query_db.py" events --limit=20
+job "the summary is made" "${ui}/query_db.py" summary
+check "its cache belongs to the service user" owner _karamazov:_karamazov "${db}/karamazov.db.summary.json"
+job "a finding is marked as a false alarm" "${ui}/karamazovctl.py" false-alarm "--id=${id}" --set=yes
+job "the mark is taken back" "${ui}/karamazovctl.py" false-alarm "--id=${id}" --set=no
+job "a finding is confirmed" "${ui}/karamazovctl.py" confirm-attack "--id=${id}" --set=yes
+job "silenced findings are listed" "${ui}/karamazovctl.py" silenced
+grep_job "the quarantine is listed" sha256 "${ui}/karamazovctl.py" quarantine-list
+job "the model is rolled back" "${ui}/karamazovctl.py" ml-rollback --target=factory-default
+job "the setup check runs" "${ui}/health.py"
+job "a snapshot is made" "${ui}/karamazovctl.py" snapshot
+"${ui}/self_test.py" --json >"${work}/job" 2>&1
+check "the self-test opens the database and the models" /usr/local/bin/python3 -c "
+import json, sys
+checks = json.load(open('${work}/job'))['checks']
+sys.exit(not (checks['ml_models']['ok'] and checks['sqlite']['ok']))"
+cat "${work}/job"
+deny "no file of root's is in the models folder" sh -c "find ${db}/models -user root -links 1 | grep ."
+deny "no file of the database is root's" sh -c "find ${db} -maxdepth 1 -name 'karamazov.db*' -user root | grep ."
 
 echo "== web filter"
 check "the ICAP server answers" sh -c "printf 'OPTIONS icap://127.0.0.1/respmod ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | nc -w 3 127.0.0.1 1344 | grep -q 'ICAP/1.0 200'"
@@ -184,7 +216,7 @@ else
 fi
 
 echo "== stop and start again"
-for s in icapd avd heuristics; do
+for s in watchdog icapd avd heuristics; do
   check "karamazov_${s} stops" service "karamazov_${s}" stop
 done
 check "no parser is left" sh -c "! pgrep -u _karamazov ."
