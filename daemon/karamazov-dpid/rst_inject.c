@@ -51,68 +51,81 @@ static uint16_t finalize_ones_complement(uint32_t sum) {
     return (uint16_t)(~sum & 0xFFFFu);
 }
 
-int rst_build_ipv4_tcp(uint32_t src_ip_be,
-                       uint32_t dst_ip_be,
-                       uint16_t src_port,
-                       uint16_t dst_port,
-                       uint32_t seq_num,
-                       uint32_t ack_num,
-                       uint8_t *buf,
-                       size_t buf_cap,
-                       size_t *out_len) {
-    uint8_t *ip;
-    uint8_t *tcp;
-    uint8_t pseudo[12];
-    uint16_t ip_csum;
-    uint32_t tcp_sum;
-    uint16_t tcp_csum;
+/* The IP header before `l4`, which has `len` bytes and a checksum of zero at `sum_at`. Both checksums are filled in. */
+static int build_ip(uint8_t ip_version, const uint8_t *src, const uint8_t *dst, uint8_t proto, uint8_t *buf, size_t len, size_t sum_at) {
+    size_t head = ip_version == 6u ? 40u : 20u, size = ip_version == 6u ? 16u : 4u;
+    uint8_t *l4 = buf + head;
+    uint32_t sum;
 
-    if (buf == NULL || out_len == NULL || buf_cap < KARAMAZOV_RST_IPV4_TCP_LEN) {
+    memset(buf, 0, head);
+    if (ip_version == 6u) {
+        buf[0] = 0x60u;
+        write_be16(buf + 4u, (uint16_t)len);
+        buf[6] = proto;
+        buf[7] = 64u; /* hop limit */
+        memcpy(buf + 8u, src, 16u);
+        memcpy(buf + 24u, dst, 16u);
+    } else {
+        buf[0] = 0x45u; /* Version=4, IHL=5 (20 bytes) */
+        write_be16(buf + 2u, (uint16_t)(head + len));
+        write_be16(buf + 6u, 0x4000u); /* Don't Fragment */
+        buf[8] = 64u;                  /* TTL */
+        buf[9] = proto;
+        memcpy(buf + 12u, src, 4u);
+        memcpy(buf + 16u, dst, 4u);
+        write_be16(buf + 10u, finalize_ones_complement(sum_16bit_words(buf, 20u)));
+    }
+    /* The pseudo header: addresses, protocol, length (RFC 9293, RFC 8200). */
+    sum = sum_16bit_words(src, size) + sum_16bit_words(dst, size) + proto + (uint32_t)len + sum_16bit_words(l4, len);
+    write_be16(l4 + sum_at, finalize_ones_complement(sum));
+    if (proto == 17u && l4[sum_at] == 0u && l4[sum_at + 1u] == 0u) {
+        write_be16(l4 + sum_at, 0xFFFFu); /* zero would mean "no checksum" */
+    }
+    return (int)(head + len);
+}
+
+int rst_build_tcp(uint8_t ip_version, const uint8_t *src_ip, const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
+                  uint32_t seq_num, uint32_t ack_num, uint8_t *buf, size_t buf_cap, size_t *out_len) {
+    size_t head = ip_version == 6u ? 40u : 20u;
+    uint8_t *tcp;
+
+    if (buf == NULL || out_len == NULL || src_ip == NULL || dst_ip == NULL || buf_cap < head + 20u) {
         return -1;
     }
-
-    memset(buf, 0, KARAMAZOV_RST_IPV4_TCP_LEN);
-    ip = buf;
-    tcp = buf + 20u;
-
-    /* IPv4 header (20 bytes) */
-    ip[0] = 0x45u; /* Version=4, IHL=5 (20 bytes) */
-    ip[1] = 0x00u;
-    write_be16(ip + 2u, (uint16_t)KARAMAZOV_RST_IPV4_TCP_LEN);
-    write_be16(ip + 4u, 0u);
-    write_be16(ip + 6u, 0x4000u); /* Don't Fragment */
-    ip[8] = 64u;                  /* TTL */
-    ip[9] = 6u;                   /* Protocol: TCP */
-    write_be16(ip + 10u, 0u);     /* Checksum placeholder */
-    memcpy(ip + 12u, &src_ip_be, 4u);
-    memcpy(ip + 16u, &dst_ip_be, 4u);
-
-    ip_csum = finalize_ones_complement(sum_16bit_words(ip, 20u));
-    write_be16(ip + 10u, ip_csum);
-
-    /* TCP header (20 bytes) */
+    tcp = buf + head;
+    memset(tcp, 0, 20u);
     write_be16(tcp + 0u, src_port);
     write_be16(tcp + 2u, dst_port);
     write_be32(tcp + 4u, seq_num);
     write_be32(tcp + 8u, ack_num);
     tcp[12] = 0x50u; /* Data offset = 5 (20 bytes) */
     tcp[13] = 0x14u; /* RST (0x04) | ACK (0x10) */
-    write_be16(tcp + 14u, 0u);
-    write_be16(tcp + 16u, 0u); /* Checksum placeholder */
-    write_be16(tcp + 18u, 0u);
+    *out_len = (size_t)build_ip(ip_version, src_ip, dst_ip, 6u, buf, 20u, 16u);
+    return 0;
+}
 
-    /* RFC 793 IPv4 TCP pseudo-header */
-    memcpy(pseudo + 0u, ip + 12u, 4u);
-    memcpy(pseudo + 4u, ip + 16u, 4u);
-    pseudo[8] = 0u;
-    pseudo[9] = 6u;
-    write_be16(pseudo + 10u, 20u);
+int rst_build_ipv4_tcp(uint32_t src_ip_be, uint32_t dst_ip_be, uint16_t src_port, uint16_t dst_port, uint32_t seq_num,
+                       uint32_t ack_num, uint8_t *buf, size_t buf_cap, size_t *out_len) {
+    return rst_build_tcp(4u, (const uint8_t *)&src_ip_be, (const uint8_t *)&dst_ip_be, src_port, dst_port, seq_num, ack_num,
+                         buf, buf_cap, out_len);
+}
 
-    tcp_sum = sum_16bit_words(pseudo, sizeof(pseudo)) + sum_16bit_words(tcp, 20u);
-    tcp_csum = finalize_ones_complement(tcp_sum);
-    write_be16(tcp + 16u, tcp_csum);
+int rst_build_quic(uint8_t ip_version, const uint8_t *src_ip, const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
+                   const uint8_t quic[QUIC_CLOSE_BYTES], uint8_t *buf, size_t buf_cap, size_t *out_len) {
+    size_t head = ip_version == 6u ? 40u : 20u;
+    uint8_t *udp;
 
-    *out_len = KARAMAZOV_RST_IPV4_TCP_LEN;
+    if (buf == NULL || out_len == NULL || src_ip == NULL || dst_ip == NULL || quic == NULL ||
+        buf_cap < head + 8u + QUIC_CLOSE_BYTES) {
+        return -1;
+    }
+    udp = buf + head;
+    write_be16(udp + 0u, src_port);
+    write_be16(udp + 2u, dst_port);
+    write_be16(udp + 4u, (uint16_t)(8u + QUIC_CLOSE_BYTES));
+    write_be16(udp + 6u, 0u);
+    memcpy(udp + 8u, quic, QUIC_CLOSE_BYTES);
+    *out_len = (size_t)build_ip(ip_version, src_ip, dst_ip, 17u, buf, 8u + QUIC_CLOSE_BYTES, 6u);
     return 0;
 }
 

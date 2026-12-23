@@ -296,6 +296,13 @@ static void remove_entry(flow_table_t *ft, int32_t idx) {
 
     lru_remove(ft, idx);
     hash_remove_slot(ft, e->hash_slot);
+    if (e->peer != NULL) {
+        e->peer->peer = NULL;
+        if (e->peer->ndpi_flow == NULL) {
+            e->peer->ndpi_flow = e->ndpi_flow;
+            e->ndpi_flow = NULL;
+        }
+    }
     if (ft->free_flow_cb != NULL && e->ndpi_flow != NULL) {
         ft->free_flow_cb(e->ndpi_flow);
     }
@@ -326,6 +333,16 @@ flow_entry_t *flow_table_find(const flow_table_t *ft, const flow_key_t *key) {
         slot = (slot + 1u) & ft->bucket_mask;
     }
     return NULL;
+}
+
+static flow_entry_t *find_other_direction(const flow_table_t *ft, const flow_key_t *key) {
+    flow_key_t back = *key;
+
+    memcpy(back.src_ip, key->dst_ip, sizeof(back.src_ip));
+    memcpy(back.dst_ip, key->src_ip, sizeof(back.dst_ip));
+    back.src_port = key->dst_port;
+    back.dst_port = key->src_port;
+    return flow_table_find(ft, &back);
 }
 
 flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
@@ -387,6 +404,10 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
     e->key = *key;
     e->last_seen_ms = now_ms;
     e->hash_slot = (uint32_t)slot;
+    e->peer = find_other_direction(ft, key); /* not in the index itself yet */
+    if (e->peer != NULL) {
+        e->peer->peer = e;
+    }
     e->lru_prev = -1;
     e->lru_next = -1;
     e->in_use = 1u;

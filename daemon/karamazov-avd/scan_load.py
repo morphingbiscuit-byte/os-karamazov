@@ -1,12 +1,16 @@
 """Limits for the web proxy scanner, so that a few slow or huge downloads cannot stop everyone else's.
 
-Shares divides something limited among clients. ScanProcesses scans large bodies in processes of their
-own: Python runs one thread at a time, so a large file scanned in the server would hold up every small one.
+Shares divides something limited among clients. ScanProcesses scans files in processes of their own. Python runs one
+thread at a time, so a large file scanned in the server would hold up every small one. Such a process also gives up all
+it does not need before it looks at a file: a file that takes over the scanner finds no other file, folder, address or
+program there.
 """
 
 from __future__ import annotations
 
 from collections import Counter
+import ctypes
+import errno
 import ipaddress
 import json
 import logging
@@ -16,12 +20,18 @@ import signal
 import socket
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 LOGGER = logging.getLogger("karamazov-avd.icap")
 
 SCAN_CPU_SEC = 30
+MAX_CLAMD = 2
+MAX_SCAN_ADDRESS_SPACE = 4 << 30
+MAX_ANSWER_BYTES = 256 * 1024
 _PIECE = 1 << 20
+
+
+Work = Callable[[dict[str, Any], bytearray, list[socket.socket]], tuple[Any, bytes]]
 
 
 def physical_memory() -> int:
@@ -88,14 +98,35 @@ def _send(sock: socket.socket, *parts: bytes | bytearray) -> None:
         sock.sendall(part)
 
 
+def find_capsicum() -> Any:
+    """cap_enter() of FreeBSD, or None where the system has none. To be looked up before files are out of reach."""
+    try:
+        return ctypes.CDLL(None, use_errno=True).cap_enter
+    except (AttributeError, OSError):
+        return None
+
+
+def lock_down(cap_enter: Any) -> None:
+    """For the rest of its life this process opens no file, makes no connection and starts no program."""
+    # The one place left is number 0, which is in use: poll() refuses to wait for anything at a limit of 0 on Linux.
+    for what, limit in ((resource.RLIMIT_NOFILE, 1), (resource.RLIMIT_NPROC, 0), (resource.RLIMIT_CORE, 0),
+                        (resource.RLIMIT_AS, MAX_SCAN_ADDRESS_SPACE)):
+        hard = resource.getrlimit(what)[1]
+        limit = limit if hard == resource.RLIM_INFINITY else min(limit, hard)
+        resource.setrlimit(what, (limit, limit))
+    if cap_enter is not None and cap_enter() != 0 and ctypes.get_errno() != errno.ENOSYS:
+        raise OSError(ctypes.get_errno(), "cap_enter")
+
+
 class ScanProcesses:
-    """Runs work(info, body) in a process that ends afterwards, and returns its answer, which must fit in JSON.
+    """Runs work(info, body, clamd) in a locked process that ends afterwards, and returns its answer: something that fits in
+    JSON, and bytes. clamd is a list of connections to it, which the process could not make itself.
 
     A keeper process is made before the server has threads, and makes the others. It holds nothing of the
     server but the scanner, and ends with the server.
     """
 
-    def __init__(self, work: Callable[[dict[str, Any], bytearray], Any], before: Callable[[], None]) -> None:
+    def __init__(self, work: Work, before: Callable[[], None]) -> None:
         self._control, theirs = socket.socketpair()
         self._lock = threading.RLock()  # close() may run in a signal handler
         pid = os.fork()
@@ -110,16 +141,18 @@ class ScanProcesses:
         theirs.close()
 
     @staticmethod
-    def _keep(control: socket.socket, work: Callable[[dict[str, Any], bytearray], Any], before: Callable[[], None]) -> None:
+    def _keep(control: socket.socket, work: Work, before: Callable[[], None]) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_DFL)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGCHLD, signal.SIG_IGN)  # nobody waits for the scans
         keep = control.fileno()
         os.closerange(3, keep)
         os.closerange(keep + 1, 65536)  # the limit itself may be "none"
+        cap_enter = find_capsicum()
         while True:
-            # Room for two: FreeBSD aligns what it hands over, and closes a descriptor that does not fit with its padding.
-            _, fds, _, _ = socket.recv_fds(control, 1, 2)
+            # Room for more than are sent: FreeBSD aligns what it hands over, and closes a descriptor that does not fit with
+            # its padding.
+            _, fds, _, _ = socket.recv_fds(control, 1, MAX_CLAMD + 2)
             if not fds:
                 return
             try:
@@ -132,25 +165,35 @@ class ScanProcesses:
                 control.close()
                 resource.setrlimit(resource.RLIMIT_CPU, (SCAN_CPU_SEC, SCAN_CPU_SEC))
                 os.nice(5)
+                lock_down(cap_enter)
+                clamd = [socket.socket(fileno=fd) for fd in fds[1:]]
                 with socket.socket(fileno=fds[0]) as job:
                     sizes = _read(job, 8)
                     info = json.loads(_read(job, int.from_bytes(sizes[:4], "big")))
                     body = _read(job, int.from_bytes(sizes[4:], "big"))
-                    _send(job, json.dumps(work(info, body)).encode())
+                    answer, blob = work(info, body, clamd)
+                    _send(job, json.dumps(answer, default=str).encode(), blob)
                 return
-            os.close(fds[0])
+            for fd in fds:
+                os.close(fd)
 
-    def run(self, info: dict[str, Any], body: bytes | bytearray, timeout: float) -> Any:
-        """The answer; an OSError or EOFError when the process died or took too long."""
+    def run(self, info: dict[str, Any], body: bytes | bytearray, timeout: float, clamd: Sequence[socket.socket] = (),
+            most: int = 0) -> tuple[Any, bytes]:
+        """The answer, with at most most bytes; an OSError, EOFError or ValueError when the process died, took too long or
+        answered something else, as one that a file has taken over might."""
         ours, theirs = socket.socketpair()
         with ours:
             with theirs, self._lock:
-                socket.send_fds(self._control, [b"s"], [theirs.fileno()])
+                socket.send_fds(self._control, [b"s"], [theirs.fileno(), *(c.fileno() for c in clamd[:MAX_CLAMD])])
             ends = time.monotonic() + timeout
             ours.settimeout(timeout)
             _send(ours, json.dumps(info).encode(), body)
             ours.settimeout(max(0.001, ends - time.monotonic()))
-            return json.loads(_read(ours, int.from_bytes(_read(ours, 4), "big")))
+            sizes = _read(ours, 8)
+            size, more = int.from_bytes(sizes[:4], "big"), int.from_bytes(sizes[4:], "big")
+            if size > MAX_ANSWER_BYTES or more > most:
+                raise ValueError("a scan gave an answer that is too long")
+            return json.loads(_read(ours, size)), bytes(_read(ours, more))
 
     def alive(self) -> bool:
         with self._lock:

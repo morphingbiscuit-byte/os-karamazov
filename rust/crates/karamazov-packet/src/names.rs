@@ -117,7 +117,7 @@ const URG: u8 = 0x20;
 const METHOD_MAX: usize = 32;
 
 #[allow(clippy::large_enum_variant)]
-enum Scan {
+pub(crate) enum Scan {
     /// No message that has a name.
     No,
     /// May still become one.
@@ -139,7 +139,7 @@ impl Scan {
         }
     }
 
-    fn unfinished(&self) -> bool {
+    pub(crate) fn unfinished(&self) -> bool {
         matches!(self, Self::More | Self::Sure)
     }
 }
@@ -167,7 +167,7 @@ fn take_name(p: &[u8]) -> Scan {
 }
 
 /// `p`: what is there of a ClientHello of `total` bytes. `More` if the name may still come.
-fn hello_name(p: &[u8], total: usize) -> Scan {
+pub(crate) fn hello_name(p: &[u8], total: usize) -> Scan {
     let mut pos = 38; // type, length, version, random
     if total < pos {
         return Scan::Bad;
