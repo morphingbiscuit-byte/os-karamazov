@@ -55,7 +55,7 @@ class OpenTunnels:
     """Whether this router ends a tunnel without keys (GRE, IP in IP, 6in4, VXLAN and the like). Its records then do not
     prove well enough who called. VPNs with keys (WireGuard, OpenVPN) do not count. True also when it cannot be found out."""
     KINDS = frozenset({768, 769, 776, 778, 823})  # ip(6) tunnels, 6in4, GRE for IPv4 and IPv6, as in linux/if_arp.h
-    NAMES = frozenset({"vxlan", "geneve", "gretap", "ip6gretap", "erspan", "ip6erspan", "fou"})
+    NAMES = frozenset({"vxlan", "geneve", "gretap", "ip6gretap", "erspan", "ip6erspan", "fou", "bareudp", "l2tpeth", "gtp", "amt"})
     EVERY = 30.0
 
     def __init__(self, root: str = "/sys/class/net") -> None:

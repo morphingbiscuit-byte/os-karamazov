@@ -206,7 +206,8 @@ class TestGuessingFromOutside(unittest.TestCase):
             device("sit0", 776, "0x80")
             (Path(tmp) / "bonding_masters").write_text("bond0\n")
             self.assertFalse(OpenTunnels(tmp)())
-            for name, kind, more in (("6in4-wan6", 776, ""), ("gre4-x", 778, ""), ("vx0", 1, "DEVTYPE=vxlan\n"), ("ds-wan", 769, "")):
+            for name, kind, more in (("6in4-wan6", 776, ""), ("gre4-x", 778, ""), ("vx0", 1, "DEVTYPE=vxlan\n"), ("ds-wan", 769, ""),
+                                     ("l2tpeth0", 1, "DEVTYPE=l2tpeth\n"), ("bareudp0", 65534, "DEVTYPE=bareudp\n")):
                 device(name, kind, more=more)
                 self.assertTrue(OpenTunnels(tmp)(), name)
                 shutil.rmtree(Path(tmp) / name)
