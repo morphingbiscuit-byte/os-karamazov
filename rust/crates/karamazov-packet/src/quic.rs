@@ -906,11 +906,7 @@ mod tests {
             let p = [rubbish.repeat(n), first(&crypto(0, &h))].concat();
             assert!(may_begin(&p));
             let got = reader().read(&mut NameFlow::default(), &p);
-            assert_eq!(
-                name(got).as_deref(),
-                Some(NAME).filter(|_| n < PACKETS_MAX),
-                "{n}"
-            );
+            assert_eq!(name(got).as_deref(), (n < PACKETS_MAX).then_some(NAME), "{n}");
             assert_ne!(got, Reading::Nothing);
         }
         assert!(!may_begin(&rubbish) && !may_begin(&[0x40; 40]) && !may_begin(&[]));
