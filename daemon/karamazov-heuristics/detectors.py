@@ -527,6 +527,14 @@ _NO_DETAILS: dict[str, Any] = {
 }
 
 
+def _flags(value: Any) -> int:
+    """The TCP flags one side sent, which Suricata writes in hexadecimal. 0 when they are not known."""
+    try:
+        return int(value, 16) if isinstance(value, str) and len(value) <= 4 else 0
+    except ValueError:
+        return 0
+
+
 class HeuristicDetectors:
     """Stateful bounded sliding-window behavioral detectors plus the domain blocklist check."""
 
@@ -664,8 +672,11 @@ class HeuristicDetectors:
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
         f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
+        tcp = get("tcp")
+        f["flags_out"], f["flags_in"] = (_flags(tcp.get("tcp_flags_ts")), _flags(tcp.get("tcp_flags_tc"))) if isinstance(tcp, dict) else (0, 0)
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
+        f["timed"] = bool(flow_obj.get("start"))  # otherwise begun is a guess
         if not _DETAIL_KEYS.isdisjoint(event):
             self._extract_details(event, f)
         return f

@@ -120,6 +120,19 @@ _CT_TS_RE = re.compile(r"^\[(\d+(?:\.\d+)?)\]\s*")
 _CT_KV_RE = re.compile(r"([a-z-]+)=(\S+)")
 
 
+@lru_cache(maxsize=1024)
+def _public(ip: str) -> bool:
+    return ipaddress.ip_address(ip).is_global
+
+
+def _forwarded(src: str, dst: str, port: int, server: str, server_port: int) -> tuple[str, int]:
+    """Where a connection from the internet really went: for a forwarded port the device behind it, which sends the
+    answers, and not the router's own outside address."""
+    if server and server != dst and _public(src) and not _public(server):
+        return server, server_port
+    return dst, port
+
+
 def parse_conntrack_line(line: str, now: Callable[[], float] = time.time) -> Optional[dict[str, Any]]:
     """One `conntrack -E -e DESTROY -o timestamp` line -> a finished-flow event.
 
@@ -153,6 +166,7 @@ def parse_conntrack_line(line: str, now: Callable[[], float] = time.time) -> Opt
     dst, dst_loopback = _address(orig.get("dst", ""))
     if not src or not dst or src_loopback or dst_loopback:
         return None
+    dst, dst_port = _forwarded(src, dst, _port(orig.get("dport")), _address(reply.get("src", ""))[0], _port(reply.get("sport")))
 
     # A counter the kernel did not report is left out: zero would read as "nobody answered".
     flow: dict[str, Any] = {}
@@ -171,7 +185,7 @@ def parse_conntrack_line(line: str, now: Callable[[], float] = time.time) -> Opt
         "src_ip": src,
         "src_port": _port(orig.get("sport")),
         "dest_ip": dst,
-        "dest_port": _port(orig.get("dport")),
+        "dest_port": dst_port,
         "proto": "IPV6-ICMP" if proto == "ICMPV6" else proto,
         "flow": flow,
     }
@@ -342,7 +356,7 @@ _NETLINK_NETFILTER = 12
 _SO_RCVBUFFORCE, _SO_MEMINFO, _MEMINFO_DROPS = 33, 55, 8
 _GROUP_DESTROY = 1 << 2  # NFNLGRP_CONNTRACK_DESTROY
 _MSG_DESTROY = (1 << 8) | 2  # NFNL_SUBSYS_CTNETLINK, IPCTNL_MSG_CT_DELETE
-_TUPLE_ORIG, _COUNTERS_ORIG, _COUNTERS_REPLY, _TIMESTAMP = 1, 9, 10, 20
+_TUPLE_ORIG, _TUPLE_REPLY, _COUNTERS_ORIG, _COUNTERS_REPLY, _TIMESTAMP = 1, 2, 9, 10, 20
 _FLOW_PROTOS = {1: "ICMP", 6: "TCP", 17: "UDP", 33: "DCCP", 58: "IPV6-ICMP", 132: "SCTP", 136: "UDPLITE"}
 _ATTR = struct.Struct("=HH")
 
@@ -442,6 +456,9 @@ def _finished_flow(buf: bytes, top: dict[int, tuple[int, int]], now: Callable[[]
     dst, dst_loopback = _address(raw_dst)
     if not src or not dst or src_loopback or dst_loopback:
         return None
+    answer = _ends(buf, top[_TUPLE_REPLY]) if _TUPLE_REPLY in top else None
+    if answer is not None and answer[0] != raw_dst:
+        dst, dst_port = _forwarded(src, dst, dst_port, _address(answer[0])[0], answer[3])
     # A counter the kernel did not report is left out: zero would read as "nobody answered".
     flow: dict[str, Any] = {}
     for kind, side in ((_COUNTERS_ORIG, "toserver"), (_COUNTERS_REPLY, "toclient")):
