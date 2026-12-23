@@ -386,6 +386,8 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - 857 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - Generated scenarios on four new networks, with records in the order in which Suricata writes them: 1,012 of 1,248 attacks noticed
   instead of 973 with 2.2.0, and 274 of 640 harmless look-alikes instead of 281. None could cause a block.
+- The two rules for name servers and pings after their security review, on four more networks: ways around them were noticed in 48 of
+  48 cases instead of 18, and 18 instead of 37 of 192 harmless changes gave a notice.
 - Simulated company with 60 devices, 75 days (seeds 401, 402): 167 and 179 false notices (2.2.0: 160 and 179). The same five attacks were
   reported and no ordinary traffic qualified for a block. Two runs of one version with the same seed also differ in single notices.
 - Generated input: 17 million packets, records and files without a wrong answer for packets and records; 0 of 299,945 harmless generated
