@@ -65,8 +65,8 @@ karamazov_hand_over()
     fi
 }
 
-# Suricata runs as root and creates only the folders that are missing. The scanner has to delete what
-# it has scanned, so the 256 folders belong to it; the top folder and tmp/ stay with root.
+# Suricata writes here as root and follows links, so nobody else may write here. The scanner reads
+# through its group and asks the enforcer to delete what it has scanned.
 karamazov_filestore()
 {
     install -d -m 0755 /var/spool/karamazov
@@ -78,7 +78,9 @@ karamazov_filestore()
             _dirs="${_dirs} ${karamazov_spool}/${_a}${_b}"
         done
     done
-    install -d -m 0750 -o _karamazov -g _karamazov ${_dirs}
+    install -d -m 0750 -o root -g _karamazov ${_dirs}
+    # In 2.1 these folders belonged to the service user: remove any link it could have left in them.
+    find "${karamazov_spool}" -mindepth 1 \( -type l -o -type f -links +1 \) -delete
 }
 
 # The engine reads eve.json when Suricata does not deliver to the socket.

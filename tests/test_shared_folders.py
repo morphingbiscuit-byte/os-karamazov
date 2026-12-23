@@ -176,12 +176,20 @@ class TestServiceScripts(unittest.TestCase):
                 self.assertIn("karamazov_service_user ${name} && ", text)
         self.assertEqual(subprocess.run(["sh", "-n", str(SERVICE_USER)], check=False).returncode, 0)
 
+    def test_the_service_user_cannot_write_where_suricata_writes_as_root(self) -> None:
+        text = SERVICE_USER.read_text(encoding="utf-8")
+        body = text[text.index("karamazov_filestore()"):text.index("karamazov_suricata_log()")]
+        self.assertNotIn("-o _karamazov", body)
+        self.assertEqual(body.count("install -d -m 0750 -o root -g _karamazov "), 3)
+        self.assertLess(body.index("${_dirs}\n"), body.index("find "))  # take the folders first, then clean them
+
     def test_nothing_is_handed_over_recursively_or_by_a_hard_link(self) -> None:
         text = SERVICE_USER.read_text(encoding="utf-8")
         self.assertNotRegex(text, r"ch(own|mod) -h?R")
         finds = re.findall(r"^\s*find .*$", text, flags=re.M)
-        self.assertEqual(len(finds), 4)
-        for line in finds:
+        clean = [f for f in finds if f.endswith("-delete")]
+        self.assertEqual((len(finds), len(clean)), (5, 1))
+        for line in set(finds) - set(clean):
             self.assertIn("-type f -links 1", line)
 
 

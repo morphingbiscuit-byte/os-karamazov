@@ -34,6 +34,7 @@ umask 022
 install -d -m 0750 "${etc}" "${db}/custom" "${fs}/ab" /var/log/suricata "${etc}/keys"
 install -d -m 0755 "${run}"
 install -d -m 0700 "${db}/quarantine"
+ln -s "${work}/target" "${fs}/ab/planted"
 echo '{"mode": "enforce", "clamav_enabled": false, "icap_listen_port": 1344}' >"${etc}/avd.json"
 echo '{"mode": "monitor"}' >"${etc}/heuristics.json"
 echo '192.0.2.250' >"${etc}/protected-nets.conf"
@@ -90,6 +91,9 @@ deny "the feed keys cannot be read" as_user "cat ${etc}/keys/abusech"
 deny "the settings cannot be changed" as_user "echo x >>${etc}/avd.json"
 deny "no file can be added to the settings" as_user "touch ${etc}/new"
 deny "the feeds cannot be changed" as_user "touch ${db}/feeds/new"
+check "no folder of the file store belongs to the service user" [ -z "$(find "${fs}" -user _karamazov)" ]
+check "links left in the file store are gone" [ ! -L "${fs}/ab/planted" ]
+deny "no link can be put into the file store" as_user "ln -s ${work}/target ${fs}/ab/x"
 deny "root's pidfile cannot be replaced" as_user "rm -f ${run}/karamazov_avd.pid && [ ! -e ${run}/karamazov_avd.pid ]"
 
 echo "== a harmful file, stored the way Suricata does it, as root"
