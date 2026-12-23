@@ -25,7 +25,7 @@ LOGGER = logging.getLogger("karamazov-heuristics.detectors")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Printable ASCII without the characters the patterns below look for. Only "javascript:" can still be in it.
-_HARMLESS_RE = re.compile(r"[ !#-&(-;?-\[\]-~]*")
+_HARMLESS_RE = re.compile(r"""[^\x00-\x1f"'<=>\\\x7f-\U0010ffff]*""")
 _XSS_CHAR_RE = re.compile(r'[<>"\'\\]')
 _EVENT_HANDLER_RE = re.compile(r"(?i)\b(on[a-z]+)\s*=")
 _JS_URI_RE = re.compile(r"(?i)javascript\s*:")
