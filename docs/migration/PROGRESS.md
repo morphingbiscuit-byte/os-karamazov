@@ -398,9 +398,9 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   from a name rule.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
 
-## Website names in several packets (2.4.0)
+## Website names in several packets and faster rules (2.4.0)
 
-- 857 Python tests, the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
+- 861 Python tests, the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
 - Generated sequences with made-up packets: 20 million without a name lost without notice. The C and the Rust reader gave the same
   answers in 1.4 million fuzz runs.
 - FreeBSD 15 with nDPI 6.0 and the Rust reader: the packet inspector's own tests and the services pass.
@@ -409,6 +409,8 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   source ports 53 and 5353. The same connections to another name on the same address worked.
 - The same router with 60,000 connections that begin a TLS message and never end it: the packet inspector stayed at 47 MB and went on
   resetting the website.
+- Faster rules: findings and state files are byte for byte those of 2.3.0 on nine simulated recordings with 3.6 million events, with a
+  save and a reload in the middle. `docs/BENCHMARKS.md` has the figures.
 - Known gap: a connection that uses the same two ports as another one within two minutes and sends its first message in pieces is
   reported as `unreadable.invalid` and not with its name.
 - Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance.
