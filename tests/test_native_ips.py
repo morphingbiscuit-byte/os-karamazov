@@ -22,6 +22,7 @@ sys.path.insert(0, str(PKG / "files" / "lib"))
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-heuristics"))
 import karamazov_openwrt as kow  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
+from incidents import Incidents  # noqa: E402
 
 FW4 = """table inet fw4 {
 	chain forward { # handle 2
@@ -197,13 +198,31 @@ class TestSettings(unittest.TestCase):
 class TestFindings(unittest.TestCase):
     """An alert about a sender that never proved its address must not count as evidence against that address."""
 
-    def finding(self, **alert: object) -> Finding:
+    def finding(self, turned: bool = False, **alert: object) -> Finding:
         event = {"event_type": "alert", "timestamp": "2026-12-23T12:00:00.000000+0000", "src_ip": "203.0.113.7", "src_port": 4000,
                  "dest_ip": "192.168.1.20", "dest_port": 53413, "proto": "UDP",
                  "alert": {"action": "blocked", "signature_id": 4466001, "signature": "KARAMAZOV test", "severity": 1, **alert}}
+        if turned:
+            event.update(src_ip=event["dest_ip"], dest_ip=event["src_ip"])
         found = [f for f in HeuristicDetectors().process_event(event) if f.detector == "ids_alert"]
         self.assertEqual(len(found), 1)
         return found[0]
+
+    def test_who_is_attacked_from_here_is_not_blocked(self) -> None:
+        for category in ("web-application-attack", "attempted-admin", "Attempted Administrator Privilege Gain", "Web Application Attack"):
+            attack = self.finding(turned=True, category=category)
+            self.assertIs(attack.evidence.get("victim"), True, category)
+            other = self.finding(turned=True, category="trojan-activity")
+            other.detector, other.evidence = "dpi_verdict", {"behaviour": "risk", "about": "x"}
+            i = Incidents()
+            i.judge(other, "203.0.113.7", True)
+            self.assertIn("attacked", i.judge(attack, "203.0.113.7", True).hold)
+            self.assertIn("attacked", i.judge(attack, "203.0.113.7", True).hold)  # nor when it goes on
+            self.assertTrue(i.judge(other, "203.0.113.7", True).hold)             # nor does it confirm another finding
+            # The other way round it is the attacker, and a call home is no attack on the other end.
+            self.assertNotIn("victim", self.finding(category=category).evidence)
+        self.assertNotIn("victim", self.finding(turned=True, category="trojan-activity").evidence)
+        self.assertNotIn("victim", self.finding(turned=True, category="successful-admin").evidence)
 
     def test_a_made_up_sender_is_marked(self) -> None:
         self.assertIs(self.finding(proven=False).evidence.get("unconfirmed"), True)

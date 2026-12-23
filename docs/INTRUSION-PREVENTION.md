@@ -55,6 +55,8 @@ five minutes until connections are read from their beginning again.
   processor time, it ends and is started again.
 - An alert says whether the sender proved that it is at its address. Without that proof, it does not count as evidence
   against the address, because the address may be made up.
+- When a device of yours attacks an address outside, that address is the victim. The request is stopped in `prevent` and
+  the device is named in the findings, but the address is not blocked and the alert does not count against it.
 
 ## Limits
 
