@@ -32,6 +32,7 @@ No setting has to be changed for the upgrade.
 
 Known limits: those of 2.0.0 below. In addition, one device that keeps contacting neighbours of an address it was reported for
 gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
+On OPNsense, partial downloads that a crash of Suricata leaves in the `tmp` folder of its file store are no longer removed.
 
 ## New in 2.0.0
 
