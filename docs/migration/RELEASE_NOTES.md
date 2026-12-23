@@ -27,11 +27,16 @@ No setting has to be changed for the upgrade.
   the packet inspector still run as root, because they change the firewall and capture packets. This was tested on FreeBSD 15.0 and
   15.1, on the latter together with Suricata 8.0.9, not on an OPNsense appliance.
 - Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
+- Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
+  archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
+  find out. Fifteen original OpenWrt 23.05.6 images, whole, cut in half and cut to three quarters, are no longer blocked.
 - Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
   Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
 
 Known limits: those of 2.0.0 below. In addition, one device that keeps contacting neighbours of an address it was reported for
 gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
+While three other devices already cause many notices, an attack of a few hours that only the device model sees may appear in the list
+without a notice (146 instead of 149 of 184 simulated attacks were told).
 On OPNsense, partial downloads that a crash of Suricata leaves in the `tmp` folder of its file store are no longer removed.
 
 ## New in 2.0.0
