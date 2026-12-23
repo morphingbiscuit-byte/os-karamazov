@@ -2,6 +2,24 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.6.0
+
+No setting has to be changed for the upgrade, and nothing changes without the new package.
+
+**Intrusion detection and prevention for OpenWrt (`karamazov-ips`)**
+
+- A new optional package, off by default, compares the first packets of each connection with 141 rules for known attacks on routers, cameras,
+  storage and web servers. Your own rules in the language of Suricata can be added. `docs/INTRUSION-PREVENTION.md` describes it.
+- Choose off, detect or prevent in the settings page. Prevent cuts off a connection that matches a rule for an attack, and works only in the
+  mode Enforce. It bans no address. Start with detect.
+- The program is written in Rust and runs as an ordinary user with one right, which it gives up in detect. If it is missing, stops or cannot
+  keep up, packets pass.
+- Between network namespaces on one test computer it needed 7 MB of memory and forwarded 19.3 Gbit/s in prevent; Suricata 7.0.3 with the same
+  rules and every packet held needed 148 MB and forwarded 1.4 Gbit/s. A request of 10 KB took 251 microseconds instead of 109 without inspection.
+- Of 163 attack requests in a published list of a botnet it finds 158, and 128 with the general rules that were written before the list was
+  read. Of 16,160 harmless requests chosen to be hard, 1 was cut off.
+- For x86-64, 64-bit ARM and ARMv7 with OpenWrt 23.05 and later. There is no package for MIPS. It was not tested on a physical router.
+
 ## New in 2.5.0
 
 No setting has to be changed for the upgrade. A single interface chosen for packet inspection is kept.
