@@ -30,7 +30,7 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 | --- | --- | --- |
 | Versions | 26.7 (amd64) | 22.03, 23.05, 24.10 and 25.12, any CPU |
 | Where to find it | Services > Karamazov NGFW | Services > Karamazov (LuCI) |
-| What you get | Everything below | Blocking, feeds, DNS blocking, behaviour checks, the learning model and, from 23.05, app detection. No Suricata or file scanning. |
+| What you get | Everything below | Blocking, feeds, DNS blocking, behaviour checks, the learning model and, from 23.05, app detection and intrusion prevention (optional packages). No Suricata or file scanning. |
 
 > [!NOTE]
 > Karamazov installs switched off and starts in Monitor mode, where it only records what it finds. This is still a young project: it runs on real firewalls and routers, but not yet on many different setups.
@@ -209,18 +209,18 @@ Traffic outside every zone shows as `UNZONED` and is only monitored unless you c
 
 ## Install on OpenWrt
 
-You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at least 256 MB of RAM and about 25 MB of free storage, mostly for Python. App detection (karamazov-dpid) needs OpenWrt 23.05 or later and is best on routers with 512 MB of RAM or more.
+You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at least 256 MB of RAM and about 25 MB of free storage, mostly for Python. App detection (karamazov-dpid) needs OpenWrt 23.05 or later and is best on routers with 512 MB of RAM or more. Intrusion prevention ([karamazov-ips](docs/INTRUSION-PREVENTION.md)) needs OpenWrt 23.05 or later on an x86-64, 64-bit ARM or ARMv7 router; it cuts off connections that match a rule for a known attack.
 
 <p align="center"><sub>TABLE V<br>OPENWRT PACKAGES</sub></p>
 
-| OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid |
-| --- | --- | --- | --- |
-| 22.03 | `.ipk` | yes | no (its nDPI 4.0 is too old) |
-| 23.05 | `.ipk` | yes | yes |
-| 24.10 | `.ipk` | yes | yes |
-| 25.12 | `.apk` | yes | yes |
+| OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid | karamazov-ips |
+| --- | --- | --- | --- | --- |
+| 22.03 | `.ipk` | yes | no (its nDPI 4.0 is too old) | no |
+| 23.05 | `.ipk` | yes | yes | yes, not for MIPS |
+| 24.10 | `.ipk` | yes | yes | yes, not for MIPS |
+| 25.12 | `.apk` | yes | yes | yes, not for MIPS |
 
-1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. For app detection also get `openwrt-23.05_<your CPU>_karamazov-dpid_...`; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints your CPU type. Check them against `SHA256SUMS-openwrt`.
+1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. For app detection also get `openwrt-23.05_<your CPU>_karamazov-dpid_...`, and for intrusion prevention `openwrt-23.05_<your CPU>_karamazov-ips_...`. Install them in the same way after the first two; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints your CPU type. Check them against `SHA256SUMS-openwrt`.
 2. Copy them to `/tmp` on the router (with `scp`, or with `wget` on the router itself).
 3. Install, letting the package manager fetch Python and the other dependencies from the OpenWrt feeds:
 
@@ -318,8 +318,8 @@ sh /usr/local/share/karamazov/uninstall.sh --purge  # also remove data, quaranti
 OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` is kept. To remove:
 
 ```sh
-opkg remove luci-app-karamazov karamazov-dpid karamazov   # 22.03 to 24.10
-apk del luci-app-karamazov karamazov-dpid karamazov       # 25.12 and later
+opkg remove luci-app-karamazov karamazov-ips karamazov-dpid karamazov   # 22.03 to 24.10
+apk del luci-app-karamazov karamazov-ips karamazov-dpid karamazov       # 25.12 and later
 ```
 
 Removing it also removes its firewall table, DNS block list and scheduled jobs.

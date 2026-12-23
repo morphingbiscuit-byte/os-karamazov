@@ -11,7 +11,8 @@ No setting has to be changed for the upgrade, and nothing changes without the ne
 - A new optional package, off by default, compares the first packets of each connection with 141 rules for known attacks on routers, cameras,
   storage and web servers. Your own rules in the language of Suricata can be added. `docs/INTRUSION-PREVENTION.md` describes it.
 - Choose off, detect or prevent in the settings page. Prevent cuts off a connection that matches a rule for an attack, and works only in the
-  mode Enforce. It bans no address. Start with detect.
+  mode Enforce. Start with detect. The program bans no address. Its alerts count as evidence like those of Suricata on OPNsense, so a second
+  kind of evidence about the same address can lead to a ban. An address that a device of yours attacks is never banned for it.
 - The program is written in Rust and runs as an ordinary user with one right, which it gives up in detect. If it is missing, stops or cannot
   keep up, packets pass.
 - Between network namespaces on one test computer it needed 7 MB of memory and forwarded 19.3 Gbit/s in prevent; Suricata 7.0.3 with the same
