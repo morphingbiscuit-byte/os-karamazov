@@ -47,6 +47,7 @@ DEFAULT_DPI_SOCK = Path("/var/run/karamazov/dpi.sock")
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
 DEFAULT_MAX_DB_BYTES = 250 * 1024 * 1024
 RESERVOIR_SAVE_INTERVAL_SEC = 600.0
+DB_RETRY_SEC = 300.0
 FIRST_RULES_SAVE_SEC = 600.0
 RULES_SAVE_INTERVAL_SEC = 6 * 3600.0  # flash wear on routers
 MARKS_READ_INTERVAL_SEC = 10.0  # one look at the time stamp of a file
@@ -778,7 +779,7 @@ def open_findings_db(path: Path) -> TelemetryDB | None:
             if db is not None:
                 db.close()
             if attempt or isinstance(exc, (sqlite3.OperationalError, OSError)):  # full, locked or not writable
-                LOGGER.error("No findings database (%s); findings are judged but not stored until a restart", exc)
+                LOGGER.error("No findings database (%s); findings are judged but not stored until it can be opened", exc)
                 return None
             LOGGER.error("The findings database is damaged (%s); kept as %s.damaged, a new one starts", exc, path.name)
             try:
@@ -806,6 +807,7 @@ class HeuristicEngine:
         reservoir_save_interval: float = RESERVOIR_SAVE_INTERVAL_SEC,
         is_protected: Callable[[str], bool] = lambda _ip: False,
         marks_path: Path | None = None,
+        db_path: Path | None = None,
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
         self.responder = responder or GraduatedResponder()
@@ -813,6 +815,7 @@ class HeuristicEngine:
         if zones is not None:
             self.responder.is_inside = zones.is_own
         self.db = db
+        self.db_path = db_path  # to try again when there is no database yet
         self.reader = reader
         self.max_db_bytes = int(max_db_bytes)
         self.prune_interval = max(1, int(prune_interval))
@@ -1005,10 +1008,16 @@ class HeuristicEngine:
     ) -> None:
         """Continuously poll EVE reader until stop_event is set."""
         next_maintenance = self._clock() + self.maintenance_interval
+        next_open = self._clock() + DB_RETRY_SEC
         while stop_event is None or not stop_event.is_set():
             self._last_batch_size = 0
             self.poll_once()
             now = self._clock()
+            if self.db is None and self.db_path is not None and now >= next_open:
+                next_open = now + DB_RETRY_SEC
+                self.db = open_findings_db(self.db_path)
+                if self.db is not None:
+                    LOGGER.warning("The findings database can be used now; findings are stored again")
             if self.db is not None and now >= next_maintenance:
                 next_maintenance = now + self.maintenance_interval
                 self._trim_db()
@@ -1246,7 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     cfg = _load_heuristics_config(Path(args.config))
     responder = build_responder_from_config(cfg)
-    db = open_findings_db(Path(str(cfg.get("db_path", DEFAULT_DB_PATH))))
+    db_path = Path(str(cfg.get("db_path", DEFAULT_DB_PATH)))
+    db = open_findings_db(db_path)
     reader = build_reader(cfg)
     ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
     engine = HeuristicEngine(
@@ -1254,6 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
         marks_path=Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent / MARKS_FILE,
         responder=responder,
         db=db,
+        db_path=db_path,
         reader=reader,
         max_db_bytes=_cfg_int(cfg, "max_db_bytes", DEFAULT_MAX_DB_BYTES, 1024 * 1024, DEFAULT_MAX_DB_BYTES),
         reservoir_save_interval=_cfg_int(cfg.get("ml", {}), "reservoir_save_sec", int(RESERVOIR_SAVE_INTERVAL_SEC), 60, 86400),
@@ -1278,8 +1289,8 @@ def main(argv: list[str] | None = None) -> int:
         engine.save_adaptive()
         engine.save_flow_rules()
         reader.close()
-        if db is not None:
-            db.close()
+        if engine.db is not None:
+            engine.db.close()
     return 0
 
 
