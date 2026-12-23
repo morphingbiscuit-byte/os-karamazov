@@ -723,9 +723,26 @@ class TestIncidents(unittest.TestCase):
         self.assertIn("many devices", both(Incidents(), widespread=True))
 
     def test_decoy_blocks_the_one_who_touched_it_and_nobody_else(self) -> None:
-        f = finding("deception_canary", "", src=BAD, dst=NAS)
+        f = finding("deception_canary", "", src=BAD, dst=NAS, canary_hit=True)
         self.assertEqual(self.i.judge(f, BAD, True).hold, "")
         self.assertTrue(self.i.judge(finding("deception_canary", ""), BAD).hold)
+
+    def test_a_tunnelled_packet_cannot_get_an_address_blocked(self) -> None:
+        # Suricata reads the inner source of a tunnel, which a sender outside can forge. A decoy touch does not block,
+        for ev in ({"canary_hit": True, "tunnelled": True}, {"tunnelled": True}):
+            i = Incidents()
+            self.assertTrue(i.judge(finding("deception_canary", "", src=BAD, dst=NAS, **ev), BAD, True).hold)
+        # and a tunnelled severe alert is not the second kind of evidence that confirms another finding.
+        i = Incidents()
+        i.judge(finding("c2_beacon", "beacon", src=PC, dst=BAD))
+        self.assertTrue(i.judge(finding("ids_alert", "", src=PC, dst=BAD, tunnelled=True), BAD).hold)
+        i.judge(finding("ids_alert", "", src=PC, dst=BAD))  # the same from a plain packet does confirm
+        self.assertEqual(i.judge(finding("c2_beacon", "beacon", src=PC, dst=BAD), BAD).hold, "")
+
+    def test_an_outside_decoy_touch_without_an_alert_needs_a_second_kind(self) -> None:
+        # A bare flow to the decoy port from an outside address can only be a forged or tunnelled packet.
+        i = Incidents()
+        self.assertTrue(i.judge(finding("deception_canary", "", src=BAD, dst=NAS), BAD, True).hold)
 
     def test_evidence_of_the_day_before_does_not_count(self) -> None:
         self.i.judge(finding())
@@ -904,6 +921,15 @@ class TestEngine(unittest.TestCase):
         check = protected_addresses({"dns_resolver_ip": "10.9.0.1"}, conf)
         self.assertEqual([check(x) for x in ("192.0.2.53", "10.9.0.1", "fe80::1", BAD, "", "x")],
                          [True, True, True, False, False, False])
+
+    def test_a_tunnelled_canary_flow_is_marked(self) -> None:
+        det = self.engine.detectors
+        out = det.process_event({**self.event(NOW, dst=NAS, dest_port=31337), "pkt_src": "gre tunnel"})
+        canary = [f for f in out if f.detector == "deception_canary"]
+        self.assertTrue(canary and canary[0].evidence.get("tunnelled") is True)
+        out = det.process_event(self.event(NOW, dst=NAS, dest_port=31337))
+        canary = [f for f in out if f.detector == "deception_canary"]
+        self.assertTrue(canary and "tunnelled" not in canary[0].evidence)
 
     def test_a_decoy_port_on_the_internet_is_not_a_decoy(self) -> None:
         det = self.engine.detectors
