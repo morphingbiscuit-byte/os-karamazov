@@ -46,6 +46,15 @@ void dpi_engine_destroy(dpi_engine_t *eng);
  */
 void dpi_engine_free_flow(void *ndpi_flow);
 
+/* Bytes that nDPI holds for flows at present. */
+size_t dpi_engine_flow_memory(const dpi_engine_t *eng);
+
+/*
+ * How many it may hold: a sixteenth of the memory, between 8 and 64 MiB. A flow takes about 1 KiB, but one
+ * that begins a TLS handshake and never goes on takes several, and anybody inside can begin 65536 of them.
+ */
+size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes);
+
 /*
  * Release what nDPI keeps for a flow (about 1 KiB, more for TLS) once policy_needs_inspection()
  * says that no later packet of it is inspected. The entry with its verdict stays in the table.

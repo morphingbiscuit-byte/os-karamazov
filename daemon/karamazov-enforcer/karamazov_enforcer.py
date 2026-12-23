@@ -50,6 +50,7 @@ MIN_TTL_SEC = 60
 MAX_TTL_SEC = 2592000
 DEFAULT_TTL_SEC = 900
 MAX_ACTIVE_BANS = 65536
+BANS_BEFORE_EVICTION = 32  # a full table gets the new address first, and then loses the oldest
 MAX_IPC_LINE_BYTES = 4096
 MAX_IPC_WORKERS = 8
 MAX_CONN_DEADLINE_SEC = 10.0
@@ -621,23 +622,44 @@ def root_works(backend: PfBackend, site_protected_nets: frozenset[IPNetwork], st
     """The five things that the root helper does for the enforcer, each checked again there."""
     from root_helper import REFUSED, run_streamed  # noqa: PLC0415
 
+    # What the ban table holds. pf has one limit for the entries of all tables, so a table without end would
+    # keep the firewall's own ones from loading.
+    in_table: set[str] = set()
+    count = threading.Lock()
+
     def command(payload: bytes, send: Callable[[bytes], None]) -> tuple[int, str]:
         argv = payload.decode("ascii").split("\0")
         if not permitted_command(argv, backend, site_protected_nets):
             return REFUSED, "not a command of the enforcer"
-        return run_streamed(argv, command_timeout(argv), send)
+        target = argv[-1]
+        if argv in backend.add_cmds(target):
+            with count:
+                if target not in in_table and len(in_table) >= MAX_ACTIVE_BANS + BANS_BEFORE_EVICTION:
+                    return REFUSED, "too many addresses"
+                in_table.add(target)
+        code, error = run_streamed(argv, command_timeout(argv), send)
+        if code == 0 and argv in backend.delete_cmds(target):
+            with count:
+                in_table.discard(target)
+        return code, error
 
     def bans(payload: bytes, send: Callable[[bytes], None]) -> tuple[int, str]:
         targets = payload.decode("ascii").split()
         if len(targets) > MAX_ACTIVE_BANS:
             return REFUSED, "too many addresses"
+        clean = set()
         for target in targets:
             net = validate_target_network(target)
             if classify_target_block(net, allow_internal=True, site_protected_nets=site_protected_nets) is not None:
                 return REFUSED, f"{net} is protected"
-        with list_file(targets, state_path.parent) as path:
+            clean.add(str(net))  # what was checked, and not what was sent, is what pfctl reads
+        with list_file(clean, state_path.parent) as path, count:
             argv = backend.replace_cmds("ban", path)[0]
-            return run_streamed(argv, command_timeout(argv), send)
+            code, error = run_streamed(argv, command_timeout(argv), send)
+            if code == 0:
+                in_table.clear()
+                in_table.update(clean)
+            return code, error
 
     def save(payload: bytes, _send: Callable[[bytes], None]) -> tuple[int, str]:
         _atomic_write_text(state_path, payload.decode("ascii"), 0o600)
@@ -675,10 +697,12 @@ def list_file(targets: Iterable[str], folder: Path) -> Iterator[str]:
 def read_state_file(path: Path) -> bytes:
     """The saved bans as bytes, or nothing. Root reads them; they are taken apart after it gave up root."""
     try:
-        if path.is_symlink() or not path.is_file():
-            return b""
-        with path.open("rb") as fh:
-            raw = fh.read(MAX_STATE_BYTES + 1)
+        # Other services can add files to the folder, so neither follow a link nor wait for a pipe.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(MAX_STATE_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b""
+    except FileNotFoundError:
+        return b""
     except OSError as exc:
         LOGGER.error("Unreadable enforcer state %s (%s); starting empty", path, exc)
         return b""
@@ -714,8 +738,11 @@ def shared_group() -> int | None:
 
 def bind_socket(path: Path) -> socket.socket:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        path.unlink()
+    if os.path.lexists(path):
+        try:
+            path.unlink()
+        except OSError:  # a folder of that name, which would keep the enforcer from starting
+            path.rename(path.with_name(f".{path.name}.{time.time_ns()}"))
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         srv.bind(str(path))
@@ -1095,7 +1122,8 @@ class KaramazovEnforcer:
             try:
                 net = validate_target_network(meta.get("target"))
                 expires_at = float(meta.get("expires_at", 0))
-            except (ValueError, TypeError):
+                banned_at = float(meta["banned_at"]) if isinstance(meta.get("banned_at"), (int, float)) else ts
+            except (ValueError, TypeError, OverflowError):
                 continue
             if not math.isfinite(expires_at) or expires_at <= ts or expires_at > ts + MAX_TTL_SEC:
                 continue
@@ -1111,10 +1139,10 @@ class KaramazovEnforcer:
                 "target": target,
                 "ttl": int(expires_at - ts),
                 "reason": sanitize_reason(meta.get("reason", DEFAULT_REASON)),
-                "banned_at": float(meta.get("banned_at", ts)) if isinstance(meta.get("banned_at"), (int, float)) else ts,
+                "banned_at": banned_at if math.isfinite(banned_at) else ts,
                 "expires_at": expires_at,
                 "allow_internal": allow_internal,
-                "repeat": int(meta.get("repeat", 0)) if isinstance(meta.get("repeat"), int) else 0,
+                "repeat": max(0, min(MAX_ESCALATION_STEPS, meta["repeat"])) if isinstance(meta.get("repeat"), int) else 0,
             }
 
         offenders: dict[str, dict[str, float]] = {}
@@ -1127,8 +1155,7 @@ class KaramazovEnforcer:
             if not isinstance(rec, dict):
                 continue
             level, last_end = rec.get("level"), rec.get("last_end")
-            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-                       for v in (level, last_end)):
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (level, last_end)):
                 continue
             if not (0 <= level <= MAX_ESCALATION_STEPS) or not (ts - OFFENCE_WINDOW_SEC < last_end <= ts + MAX_TTL_SEC):
                 continue

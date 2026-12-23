@@ -23,13 +23,18 @@ jobs:
           usesh: true
           sync: rsync
           prepare: |
-            pkg install -y bash python3
+            pkg install -y bash python3 ndpi pkgconf gmake
             v="$(/usr/local/bin/python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')"
             pkg install -y "py${v}-sqlite3"
             pkg install -y yara || echo "yara is not available"
             pkg install -y suricata || echo "suricata is not available"
           run: |
             rc=0
+            pkg info ndpi | head -3
+            gmake -C daemon/karamazov-dpid print-ndpi-flags HAVE_NDPI=1
+            timeout -k 10 200 gmake -C daemon/karamazov-dpid test-ndpi HAVE_NDPI=1 || rc=1
+            timeout -k 10 200 bash deploy/build_pkg.sh --cpu=generic --with-ndpi | grep -iE "ndpi|error|pkg" || rc=1
+            ls -l dist || true
             timeout -k 10 200 sh tests/freebsd_install.sh --throwaway-machine || rc=1
             timeout -k 10 300 sh tests/freebsd_services.sh --throwaway-machine || rc=1
             exit $rc

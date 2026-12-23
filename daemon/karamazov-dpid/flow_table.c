@@ -292,6 +292,30 @@ void flow_table_destroy(flow_table_t *ft) {
     flow_table_destroy_with_cb(ft, ft->free_flow_cb);
 }
 
+static void remove_entry(flow_table_t *ft, int32_t idx) {
+    flow_entry_t *e = &ft->entries[idx];
+
+    lru_remove(ft, idx);
+    hash_remove_slot(ft, e->hash_slot);
+    if (ft->free_flow_cb != NULL && e->ndpi_flow != NULL) {
+        ft->free_flow_cb(e->ndpi_flow);
+    }
+    memset(e, 0, sizeof(*e));
+    e->lru_prev = -1;
+    e->lru_next = ft->free_head;
+    ft->free_head = idx;
+    ft->count--;
+}
+
+int flow_table_evict_oldest(flow_table_t *ft) {
+    if (ft == NULL || ft->lru_tail == -1) {
+        return 0;
+    }
+    remove_entry(ft, ft->lru_tail);
+    ft->evictions++;
+    return 1;
+}
+
 flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
                                        const flow_key_t *key,
                                        uint64_t now_ms,
@@ -327,27 +351,15 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
         slot = (slot + 1u) & mask;
     }
 
-    if (ft->free_head != -1) {
-        idx = ft->free_head;
-        ft->free_head = ft->entries[idx].lru_next;
-        ft->count++;
-    } else {
-        idx = ft->lru_tail;
-        if (idx == -1) {
+    idx = ft->free_head;
+    if (idx == -1) {
+        if (flow_table_evict_oldest(ft) == 0) {
             if (is_new != NULL) {
                 *is_new = 0;
             }
             return NULL;
         }
-
-        e = &ft->entries[idx];
-        lru_remove(ft, idx);
-        hash_remove_slot(ft, e->hash_slot);
-
-        if (ft->free_flow_cb != NULL && e->ndpi_flow != NULL) {
-            ft->free_flow_cb(e->ndpi_flow);
-        }
-        ft->evictions++;
+        idx = ft->free_head;
 
         /* Re-locate empty insertion slot after backward-shift deletion. */
         slot = (size_t)h & mask;
@@ -355,6 +367,8 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
             slot = (slot + 1u) & mask;
         }
     }
+    ft->free_head = ft->entries[idx].lru_next;
+    ft->count++;
 
     e = &ft->entries[idx];
     memset(e, 0, sizeof(*e));
@@ -392,18 +406,7 @@ size_t flow_table_sweep_idle(flow_table_t *ft,
             break;
         }
 
-        lru_remove(ft, idx);
-        hash_remove_slot(ft, e->hash_slot);
-
-        if (ft->free_flow_cb != NULL && e->ndpi_flow != NULL) {
-            ft->free_flow_cb(e->ndpi_flow);
-        }
-
-        memset(e, 0, sizeof(*e));
-        e->lru_prev = -1;
-        e->lru_next = ft->free_head;
-        ft->free_head = idx;
-        ft->count--;
+        remove_entry(ft, idx);
         swept++;
     }
 
