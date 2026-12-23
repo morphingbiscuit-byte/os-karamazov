@@ -356,6 +356,8 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   attack buttons, stop and start were tried.
 - Feed update there with 59,308 addresses and 125,157 domains from a local server: ran out of memory before, afterwards every
   update finished; with the final code the lowest free memory was 30 MB.
+- The upgrade, detection, blocking and feed update were repeated there with the final packages, and the FreeBSD 15.0 and 15.1 checks with
+  the final state. File counts of the scanner rules, with the packages kept out of the tuning: docs/BENCHMARKS.md.
 - `tests/freebsd_install.sh` installs the package on FreeBSD 15.0 and 15.1, installs it again over the files of a version that ran as
   root, and removes it. OPNsense's own programs are stand-ins there.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
