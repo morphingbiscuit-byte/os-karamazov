@@ -50,6 +50,21 @@ SCRIPT = (rf"(?:\s|\+|%20){{0,4}}(?:cd{SPACE}(?:\/|%2f)|rm{SPACE}-|killall{SPACE
           rf"|\(?wget{SPACE}|\(?curl{SPACE}|\(?tftp{SPACE})")
 RUN = r"(?:(?:\||%7c)(?:\s|\+|%20){0,4}(?:ba|a)?sh\b|chmod|\bsh\b|\.\/)"
 
+# Services that collect logs and build output. They store whatever text comes, and log lines often quote the attacks that
+# other servers saw. So the general rules leave out the bodies sent to exactly these addresses. The body alone decides
+# nothing here: an attack has to call the page that has the fault.
+COLLECTORS = "|".join((
+    r"(?:\/[\w.*-]{1,80})?\/_bulk",  # Elasticsearch, OpenSearch
+    r"\/loki\/api\/v1\/push", r"\/services\/collector(?:\/event|\/raw)?(?:\/1\.0)?", r"\/gelf",
+    r"\/v1\/logs", r"\/api\/\d{1,9}\/(?:envelope|store)\/",  # OpenTelemetry, Sentry
+    r"\/api\/v4\/jobs\/\d{1,12}\/trace"))  # GitLab
+ELSEWHERE = rf'http.uri.raw; pcre:!"/^(?:{COLLECTORS})(?:\?[^\s]{{0,400}})?$/"; '
+
+
+def outside_logs(tests: str) -> str:
+    return (ELSEWHERE if "http.request_body;" in tests else "") + tests
+
+
 # A command smuggled into a value of a device's settings page.
 SMUGGLED = r"(?:[\x3b|\x60\n]|\x26\x26|\x24\(|\x24\x7b)"
 
@@ -105,20 +120,20 @@ def general() -> None:
     title("Commands that fetch a program, in a web request to a device of this network")
     for name in FETCH:
         for place, buffer in (("a web address", "http.uri;"), ("a form value", "http.request_body;")):
-            web(f"{name} command in {place}", smuggled(name, buffer), header=IN)
-            web(f"{name} from a bare address in {place}", smuggled(name, buffer, SOFT), header=IN)
-            web(f"script with {name} in {place}", rf'{fetches(name, buffer)} pcre:"/{START[buffer]}{SCRIPT}/i"; '
-                rf'pcre:"/{name}[^\n]{{0,80}}{BARE}[^\n]{{0,240}}{RUN}/i";', header=IN)
+            web(f"{name} command in {place}", outside_logs(smuggled(name, buffer)), header=IN)
+            web(f"{name} from a bare address in {place}", outside_logs(smuggled(name, buffer, SOFT)), header=IN)
+            web(f"script with {name} in {place}", outside_logs(rf'{fetches(name, buffer)} pcre:"/{START[buffer]}{SCRIPT}/i"; '
+                rf'pcre:"/{name}[^\n]{{0,80}}{BARE}[^\n]{{0,240}}{RUN}/i";'), header=IN)
         web(f"{name} command in a request header",
             rf'{fetches(name, "http.header;")} pcre:"/(?:^|\n)[\w-]{{1,40}}:[^\n]{{0,200}}{BREAK}[^\n]{{0,200}}{name}/i";', header=IN)
     for name in ("wget", "curl"):
         for place, buffer in (("a web address", "http.uri;"), ("a form", "http.request_body;")):
-            web(f"{name} from a bare address into a shell in {place}", rf'{fetches(name, buffer)} '
-                rf'pcre:"/{name}[^\n]{{0,80}}{BARE}[^\n]{{0,120}}(?:\||%7c)(?:\s|\+|%20){{0,4}}(?:ba|a)?sh\b/i";', header=IN)
+            web(f"{name} from a bare address into a shell in {place}", outside_logs(rf'{fetches(name, buffer)} '
+                rf'pcre:"/{name}[^\n]{{0,80}}{BARE}[^\n]{{0,120}}(?:\||%7c)(?:\s|\+|%20){{0,4}}(?:ba|a)?sh\b/i";'), header=IN)
     title("The same requests from a device of this network to the internet: the device attacks others")
     for name in FETCH:
         for place, buffer in (("a web address", "http.uri;"), ("a form value", "http.request_body;")):
-            web(f"device sends a {name} command in {place}", smuggled(name, buffer), "alert", OUT)
+            web(f"device sends a {name} command in {place}", outside_logs(smuggled(name, buffer)), "alert", OUT)
 
 
 def routers() -> None:
