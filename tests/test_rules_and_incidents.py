@@ -723,15 +723,13 @@ class TestIncidents(unittest.TestCase):
         self.assertIn("many devices", both(Incidents(), widespread=True))
 
     def test_decoy_blocks_the_one_who_touched_it_and_nobody_else(self) -> None:
-        f = finding("deception_canary", "", src=BAD, dst=NAS, canary_hit=True)
-        self.assertEqual(self.i.judge(f, BAD, True).hold, "")
+        i = Incidents(is_own=lambda ip: ip == PC)
+        self.assertEqual(i.judge(finding("deception_canary", "", src=PC, dst=NAS), PC).hold, "")
         self.assertTrue(self.i.judge(finding("deception_canary", ""), BAD).hold)
 
     def test_a_tunnelled_packet_cannot_get_an_address_blocked(self) -> None:
         # Suricata reads the inner source of a tunnel, which a sender outside can forge. A decoy touch does not block,
-        for ev in ({"canary_hit": True, "tunnelled": True}, {"tunnelled": True}):
-            i = Incidents()
-            self.assertTrue(i.judge(finding("deception_canary", "", src=BAD, dst=NAS, **ev), BAD, True).hold)
+        self.assertTrue(Incidents().judge(finding("deception_canary", "", src=BAD, dst=NAS, tunnelled=True), BAD, True).hold)
         # and a tunnelled severe alert is not the second kind of evidence that confirms another finding.
         i = Incidents()
         i.judge(finding("c2_beacon", "beacon", src=PC, dst=BAD))
@@ -739,10 +737,10 @@ class TestIncidents(unittest.TestCase):
         i.judge(finding("ids_alert", "", src=PC, dst=BAD))  # the same from a plain packet does confirm
         self.assertEqual(i.judge(finding("c2_beacon", "beacon", src=PC, dst=BAD), BAD).hold, "")
 
-    def test_an_outside_decoy_touch_without_an_alert_needs_a_second_kind(self) -> None:
-        # A bare flow to the decoy port from an outside address can only be a forged or tunnelled packet.
-        i = Incidents()
-        self.assertTrue(i.judge(finding("deception_canary", "", src=BAD, dst=NAS), BAD, True).hold)
+    def test_an_outside_decoy_touch_needs_a_second_kind(self) -> None:
+        for ev in ({}, {"canary_hit": True}):  # one forged packet is enough for a touch
+            i = Incidents()
+            self.assertTrue(i.judge(finding("deception_canary", "", src=BAD, dst=NAS, **ev), BAD, True).hold)
 
     def test_evidence_of_the_day_before_does_not_count(self) -> None:
         self.i.judge(finding())

@@ -303,10 +303,8 @@ class Incidents:
         never = self._never(f, target)
         if never:
             return never
-        if (SOURCES.get(f.detector) == "decoy" and target == f.src_ip and f.evidence.get("tunnelled") is not True
-                and (self.is_own(f.src_ip) or f.evidence.get("canary_hit") is True)):
-            return ""  # nobody has a reason to touch a decoy; an outside source must be a real packet, not a bare flow
-                       # to the port that a tunnel or a forged address could fake
+        if SOURCES.get(f.detector) == "decoy" and target == f.src_ip and f.evidence.get("tunnelled") is not True and self.is_own(f.src_ip):
+            return ""  # no device here has a reason to touch a decoy. An outside address may be forged
         if SOURCES.get(f.detector) == "threat list" and f.evidence.get("source") == "custom":
             return ""  # the administrator listed this domain by hand: an instruction, not a guess
         agree = {s for s, ts in self.pointing.get(target, {}).items() if abs(f.ts - ts) < QUIET_SEC}

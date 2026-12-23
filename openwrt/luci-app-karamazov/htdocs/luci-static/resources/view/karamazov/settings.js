@@ -26,7 +26,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'mode', _('Mode'),
-			_('Monitor records what it finds and what it would have blocked. Enforce also blocks, but only when two different kinds of evidence point at the same address, a domain is on your own list, or an outside address touches a decoy.'));
+			_('Monitor records what it finds and what it would have blocked. Enforce also blocks, but only when two different kinds of evidence point at the same address, or a domain is on your own list.'));
 		o.value('monitor', _('Monitor (records only)'));
 		o.value('enforce', _('Enforce (blocks)'));
 		o.default = 'monitor';
