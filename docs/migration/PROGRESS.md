@@ -425,6 +425,17 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   number has risen by 1 MiB or more. Otherwise it is reported as `unreadable.invalid`.
 - Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance.
 
+## Interfaces, packet inspection and file scanning (2.5.0)
+
+- 922 Python tests, 106,527 checks of the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
+- FreeBSD 15 with nDPI 6.0, the Rust reader and several interfaces: the packet inspector's own tests and the services pass.
+- OpenWrt 23.05.6 (x86-64 image in QEMU, nDPI 4.8, Rust reader): two interfaces are read at once, rules on website names work for TCP,
+  connections with a made-up source caused no ban, and a real TLS connection had its server banned.
+- QUIC on the same router: the connection to a listed name was ended in 9 of 9 attempts with a server 20, 60 and 150 ms away, in 1 of 3
+  at 5 ms, and in none of 5 with a server on the next network.
+- The figures on applications, instructions, memory and files are in the release notes, with the data they come from.
+- Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance, real malware.
+
 ## Next steps
 
 1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.
