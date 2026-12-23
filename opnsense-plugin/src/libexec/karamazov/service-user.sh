@@ -58,6 +58,20 @@ karamazov_models()
     rm -f "${karamazov_db}/karamazov.db.summary.json"
 }
 
+# SQLite cannot open the database when it, or a file beside it, is a link or belongs to someone else, and in the
+# sticky folder the engine cannot remove that itself: no finding would be stored again. Nothing is deleted.
+karamazov_database()
+{
+    for _file in karamazov.db karamazov.db-wal karamazov.db-shm; do
+        _state="$(ls -ldn "${karamazov_db}/${_file}" 2>/dev/null)" || continue
+        case "$(echo "${_state}" | awk '{ print substr($1, 1, 1), $3 }')" in
+            "- $(id -u _karamazov)") ;;
+            *) logger -t karamazov "${_file} was not made by the engine; set aside"
+               mv -f "${karamazov_db}/${_file}" "${karamazov_db}/.${_file}.$(date +%s).$$" ;;
+        esac
+    done
+}
+
 # karamazov_service_user <service>: set the folders, hand over old files once.
 karamazov_service_user()
 {

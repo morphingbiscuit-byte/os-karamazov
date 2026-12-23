@@ -38,7 +38,7 @@ karamazov_heuristics_prestart()
     # an existing one, and in the sticky folder nobody else can replace it.
     rm -f "${pidfile}"
     (set -C; : > "${pidfile}") || return 1
-    karamazov_service_user ${name} && karamazov_models && karamazov_suricata_log || return 1
+    karamazov_service_user ${name} && karamazov_models && karamazov_database && karamazov_suricata_log || return 1
     # Sockets left by a run as root: the service user cannot remove them from the sticky folder.
     rm -f /var/run/karamazov/eve.sock /var/run/karamazov/dpi.sock
 }
