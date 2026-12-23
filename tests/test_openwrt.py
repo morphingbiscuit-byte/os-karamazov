@@ -847,6 +847,7 @@ class TestPackageFiles(unittest.TestCase):
             REPO_ROOT / "daemon" / "karamazov-heuristics" / "sources.py",
             REPO_ROOT / "daemon" / "karamazov-heuristics" / "engine.py",
             REPO_ROOT / "daemon" / "karamazov-enforcer" / "karamazov_enforcer.py",
+            REPO_ROOT / "daemon" / "karamazov-enforcer" / "root_helper.py",
         ]
         for f in files:
             ast.parse(f.read_text(encoding="utf-8"), filename=str(f), feature_version=(3, 10))

@@ -79,6 +79,12 @@ for s in heuristics avd icapd watchdog; do
   check "service status finds karamazov_${s}" service "karamazov_${s}" status
   check "its pidfile belongs to root" owner root:_karamazov "${run}/karamazov_${s}.pid"
 done
+front="$(cat "${run}/karamazov_enforcer.pid" 2>/dev/null)"
+helper="$(pgrep -P "${front:-0}")"
+check "the enforcer runs as _karamazov_enf" [ "$(ps -o user= -p "${front:-0}" | tr -d ' ')" = _karamazov_enf ]
+check "the enforcer has no group of root" [ -z "$(ps -o groups= -p "${front:-0}" | tr ',' '\n' | grep -E '^ *(wheel|0) *$')" ]
+check "one helper of the enforcer is root" [ "$(ps -o user= -p "${helper:-0}" | tr -d ' ')" = root ]
+check "service status finds karamazov_enforcer" service karamazov_enforcer status
 ps -axo user,pid,ppid,command | grep -E 'karamazov|USER' | grep -v grep
 check "a linked pidfile was not followed" [ "$(cat "${work}/target")" = kept ]
 
@@ -248,6 +254,28 @@ else
   echo "skip Suricata does not run here: $(tail -1 "${work}/version")"
 fi
 
+echo "== the enforcer without root"
+ask() { /usr/local/bin/python3 -c "
+import socket, sys
+s = socket.socket(socket.AF_UNIX); s.settimeout(20); s.connect('${run}/enforcer.sock')
+s.sendall(sys.argv[1].encode() + b'\\n'); print(s.makefile().readline())" "$1"; }
+in_table() { pfctl -a karamazov -t "$1" -T show 2>/dev/null | grep -q "$2"; }
+ask '{"action": "ban", "ip": "198.51.100.9", "ttl": 3600, "reason": "test"}'
+check "the banned address is in the table" in_table karamazov_ban 198.51.100.9
+ask '{"action": "ban", "ip": "192.0.2.250"}'
+deny "a protected address is not" in_table karamazov_ban 192.0.2.250
+ask '{"action": "ban", "ip": "198.51.100.10"}'
+ask '{"action": "unban", "ip": "198.51.100.10"}'
+deny "an unbanned address is gone from it" in_table karamazov_ban 198.51.100.10
+echo 198.51.100.11 >"${db}/feeds/karamazov-blocklist.txt"
+ask '{"action": "reload_feed_table"}'
+check "a new feed list reaches pf" in_table karamazov_feed_ban 198.51.100.11
+check "the bans are saved by root" wait_for "grep -q 198.51.100.9 ${db}/enforcer/bans.json && [ \"\$(stat -f '%Su %Lp' ${db}/enforcer/bans.json)\" = 'root 600' ]"
+pfctl -a karamazov -t karamazov_ban -T flush
+service karamazov_enforcer restart
+check "the bans are back after a restart" wait_for "pfctl -a karamazov -t karamazov_ban -T show | grep -q 198.51.100.9"
+check "the old helper is gone" sh -c "! kill -0 ${helper:-0} 2>/dev/null"
+
 echo "== stop and start again"
 # Not with timeout(1): it waits for everything the command started, so for the new watchdog too.
 begin="$(date +%s)"
@@ -261,6 +289,7 @@ check "the learned state is saved by the service user" owner _karamazov:_karamaz
 for s in heuristics avd icapd; do service "karamazov_${s}" start >/dev/null || bad "karamazov_${s} starts again"; done
 check "the engine listens again" wait_for "[ -S ${run}/eve.sock ]"
 for s in icapd avd heuristics enforcer; do service "karamazov_${s}" stop >/dev/null 2>&1; done
+check "nothing of the enforcer is left" wait_for "! pgrep -f karamazov_enforcer.py"
 
 echo "== log"
 grep -h karamazov /var/log/messages /var/log/daemon.log 2>/dev/null | grep -iE 'error|warn|denied|permission|traceback|not permitted' | tail -30

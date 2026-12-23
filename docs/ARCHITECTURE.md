@@ -132,7 +132,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 | `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table, zero hot-path `malloc` |
 | `karamazov-ml` | `~574 KiB` (`< 1 MiB`) | 64-tree iForest (`~511 KiB`) + 64-tree GBDT (`~63 KiB`) |
 | `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons |
-| `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | Root IPC server + periodic self-test |
+| `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | IPC server without root and its root helper (OPNsense) + periodic self-test |
 | `/var/spool/karamazov/filestore` (`tmpfs`) | 256 MiB | Hard `tmpfs` size cap, `noexec,nosuid,nodev` |
 | Unbound DNS block list (optional) | ~50 MiB per 100,000 domains | Capped by `dnsBlockMax` (default 200,000) |
 | **Total Peak Footprint** | **~4.1 GiB** | Comfortable on 8 GiB; offload or disable ClamAV on 4 GiB systems |
@@ -143,6 +143,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 |---|---|
 | `daemon/karamazov-dpid/karamazov-dpid` | `/usr/local/sbin/karamazov-dpid` |
 | `daemon/karamazov-enforcer/karamazov_enforcer.py` | `/usr/local/libexec/karamazov/karamazov_enforcer.py` |
+| `daemon/karamazov-enforcer/root_helper.py` | `/usr/local/libexec/karamazov/root_helper.py` |
 | `daemon/karamazov-heuristics/*.py` | `/usr/local/libexec/karamazov/karamazov-heuristics/` |
 | `daemon/karamazov-avd/*.py` | `/usr/local/libexec/karamazov/karamazov-avd/` |
 | `daemon/karamazov-ml/*.py`, `libkaramazov_ml.so` | `/usr/local/libexec/karamazov/karamazov-ml/` |
