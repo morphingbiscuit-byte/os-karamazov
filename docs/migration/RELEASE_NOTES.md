@@ -31,6 +31,8 @@ No setting has to be changed for the upgrade.
 - Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
   archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
   find out. Fifteen original OpenWrt 23.05.6 images, whole, cut in half and cut to three quarters, are no longer blocked.
+- Fixed on OPNsense: the watchdog could take up to a minute to stop. Apply gives up on a service after 15 seconds, so it could
+  end early, without the watchdog and without your new lists. The watchdog now stops at once, and a slow service is only reported.
 - Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
   Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
 

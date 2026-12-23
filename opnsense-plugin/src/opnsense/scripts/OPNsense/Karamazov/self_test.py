@@ -398,7 +398,10 @@ def main(argv: list[str] | None = None) -> int:
                 consecutive_failures=consecutive,
             )
             consecutive = int(res["consecutive_failures"])
-            time.sleep(interval)
+            # In short steps: Python goes back to sleep after a signal, and a stop must not wait for the next cycle.
+            wake = time.monotonic() + interval
+            while not stop and time.monotonic() < wake:
+                time.sleep(0.5)
         return 0
 
     report = run_self_test(
