@@ -49,6 +49,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 - FreeBSD refuses `sendto()` with an address in capability mode. On OPNsense a second process (`rst_helper.c`), which runs as `_karamazov` outside capability mode, therefore keeps the raw socket. It accepts only 40-byte IPv4 TCP packets with exactly the RST and ACK flags from a pipe, can open no files and start no processes, and ends with the daemon. Checked on FreeBSD 15 with `tests/freebsd_rst.sh`, which runs before every release build; not on an OPNsense appliance.
 - Maintains a fixed, pre-allocated 65,536-slot cache-aligned (`_Alignas(64)`) LRU flow table (zero hot-path `malloc`/`free`) and a 256-entry precomputed `log2` LUT for Shannon entropy.
 - Parses L2 Ethernet / 802.1Q / IPv4 / IPv6 (`ext_depth <= 8`) / TCP / UDP headers with strict bounds checking, strips L2 headers before invoking `ndpi_detection_process_packet()`, and uses `ndpi_detection_get_sizeof_ndpi_flow_struct()`.
+- Server names of TLS and HTTP connections over TCP are read by the daemon's own code (`read_name()`), also when the ClientHello or the request header comes in several packets, in several TLS records or out of order. It keeps up to 64 unfinished beginnings of 4 KiB each in one block of 296 KiB, which is taken off the memory limit for flows. Bytes are placed by sequence number. If a byte comes twice with different content, a gap stays open or the lengths are wrong, the name counts as `unreadable.invalid`, and a policy rule can match that name.
 - Policy violations trigger `< 2 ms` dual-direction TCP RST injection and an IPC request to `karamazov-enforcer` for `pfctl -k` state kill and `<karamazov_ban>` insertion. Stopping or restarting `karamazov-dpid` never blackholes forwarded traffic.
 
 ### Path 0: DNS blocking (optional, `dns_blocklist.py`)
@@ -131,7 +132,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 |---|---|---|
 | Suricata IPS (4 queues) | ~1.8 GiB | Inline `pf` divert port 8000 |
 | ClamAV `clamd` | ~1.4 GiB | Local Unix socket (or remote TCP offload) |
-| `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table; the oldest connections are forgotten early when nDPI's data for them exceeds a sixteenth of the memory (8 to 64 MiB) |
+| `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table; the oldest connections are forgotten early when nDPI's data for them exceeds a sixteenth of the memory (8 to 64 MiB, including 296 KiB for unfinished server names) |
 | `karamazov-ml` | `~574 KiB` (`< 1 MiB`) | 64-tree iForest (`~511 KiB`) + 64-tree GBDT (`~63 KiB`) |
 | `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons; large downloads through the proxy add to it, see section 5 |
 | `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | IPC server without root and its root helper (OPNsense) + periodic self-test |
