@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/karamazov-ml", "crates/karamazov-ffi", "crates/karamazov-packet", "crates/karamazov-packet-ffi"]
+members = ["crates/karamazov-ml", "crates/karamazov-ffi", "crates/karamazov-packet", "crates/karamazov-packet-ffi", "crates/karamazov-ips", "crates/karamazov-ipsd"]
 
 [workspace.package]
 version = "0.1.0"

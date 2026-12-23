@@ -145,6 +145,7 @@ jobs:
           ls "openwrt-25.12_karamazov-${VERSION}"*.apk "openwrt-25.12_luci-app-karamazov-${VERSION}"*.apk
           for line in 23.05 24.10 25.12; do
             [ "$(ls "openwrt-${line}"_*_karamazov-dpid* | wc -l)" -ge 1 ]
+            [ "$(ls "openwrt-${line}"_*_karamazov-ips* | wc -l)" -eq 6 ]
           done
           sha256sum -- * > ../SHA256SUMS-openwrt
 
@@ -174,5 +175,5 @@ jobs:
             exit 0
           fi
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "os-karamazov ${VERSION}" \
-            --notes "OPNsense: install as root, see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. OpenWrt 22.03 and later: files starting openwrt-<release>_ (karamazov and luci-app-karamazov for every router; karamazov-dpid per CPU type, 23.05 and later). Verify downloads with SHA256SUMS and SHA256SUMS-openwrt." \
+            --notes "OPNsense: install as root, see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. OpenWrt 22.03 and later: files starting openwrt-<release>_ (karamazov and luci-app-karamazov for every router; karamazov-dpid and karamazov-ips per CPU type, 23.05 and later, karamazov-ips not for MIPS). Verify downloads with SHA256SUMS and SHA256SUMS-openwrt." \
             os-karamazov-"${VERSION}"* SHA256SUMS SHA256SUMS-openwrt openwrt/*

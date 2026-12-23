@@ -7,6 +7,7 @@
 | Boundary | Untrusted Input | Primary Defense |
 |---|---|---|
 | 1. Raw L2/L3/L4 Packets (`karamazov-dpid`) | Malformed Ethernet/VLAN/IPv6 chains, flood traffic | Parser in safe Rust (C on MIPS), strict bounds checks, `ext_depth <= 8`, fixed 65,536-slot LRU table, `_karamazov` user + FreeBSD Capsicum (`cap_enter(2)`) |
+| 1a. First packets of connections on OpenWrt (`karamazov-ipsd`) | Damaged packets, contradicting TCP data, requests made to be slow, forged senders | Engine in Rust without `unsafe`, fixed limits for memory and work, never root on OpenWrt, one right (none in `detect`), system call filter, packets pass when it fails; alerts from unproven senders do not count as evidence |
 | 2. Local ML Weights (`karamazov-ml`) | Corrupted/tampered `.karamazovml` files, adversarial drift | Embedded pure-C11 SHA-256 verification before load; clean-only (`score < 20`) Welford updates; auto-rollback driven by admin false-alarm marks |
 | 3. Suricata Filestore (`karamazov-avd`) | Malicious executables, macro docs, ZIP bombs, symlinks | `256 MiB` `tmpfs` (`noexec,nosuid,nodev`), `O_NOFOLLOW`, 25 MiB cap, zero disk extraction, `0600` `.karamazovq` vault |
 | 4. Squid HTTP Streams (`karamazov-icapd`) | Slowloris, chunk smuggling, `0; ieof` desync, exploit payloads | Strict RFC 3507 parser, connection/request deadlines, exact `Encapsulated` offsets, per-zone opt-in |
