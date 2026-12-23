@@ -1,0 +1,31 @@
+name: FreeBSD service check
+on:
+  push:
+    branches: [test/freebsd-check]
+permissions:
+  contents: read
+jobs:
+  services:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ['15.0', '15.1']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Start the services on FreeBSD 15
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915
+        with:
+          release: ${{ matrix.release }}
+          usesh: true
+          sync: rsync
+          prepare: |
+            pkg install -y bash python3
+            v="$(/usr/local/bin/python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')"
+            pkg install -y "py${v}-sqlite3"
+            pkg install -y suricata || echo "suricata is not available"
+          run: |
+            timeout -k 10 300 sh tests/freebsd_services.sh --throwaway-machine
