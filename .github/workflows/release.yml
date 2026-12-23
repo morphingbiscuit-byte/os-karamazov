@@ -138,15 +138,17 @@ jobs:
           cd dist/openwrt
           ls -l
           # The package Makefiles carry the version, so a tag must match it. Release numbering is
-          # -1 up to 23.05 and -r1 from 24.10, LuCI packages carry none, and 25.12 builds .apk.
-          for line in 22.03 23.05 24.10; do
-            ls "openwrt-${line}_karamazov_${VERSION}"-*_all.ipk "openwrt-${line}_luci-app-karamazov_${VERSION}"*_all.ipk
-          done
-          ls "openwrt-25.12_karamazov-${VERSION}"*.apk "openwrt-25.12_luci-app-karamazov-${VERSION}"*.apk
-          for line in 23.05 24.10 25.12; do
-            [ "$(ls "openwrt-${line}"_*_karamazov-dpid* | wc -l)" -ge 1 ]
-            [ "$(ls "openwrt-${line}"_*_karamazov-ips* | wc -l)" -eq 6 ]
-          done
+          # -1 up to 23.05 and -r1 from 24.10, LuCI packages carry none before 24.10, and 25.12 builds .apk.
+          # The compiled packages are for one processor only. A file that is missing or not listed stops the release.
+          v="${VERSION}"
+          cpu=aarch64_cortex-a53
+          diff <(printf 'openwrt-%s\n' \
+            "22.03_karamazov_${v}-1_all.ipk" "22.03_luci-app-karamazov_${v}_all.ipk" \
+            "23.05_karamazov_${v}-1_all.ipk" "23.05_luci-app-karamazov_${v}_all.ipk" \
+            "24.10_karamazov_${v}-r1_all.ipk" "24.10_luci-app-karamazov_${v}-r1_all.ipk" \
+            "25.12_karamazov-${v}-r1.apk" "25.12_luci-app-karamazov-${v}-r1.apk" \
+            "25.12_${cpu}_karamazov-dpid-${v}-r1.apk" "25.12_${cpu}_karamazov-ips-${v}-r1.apk" | sort) \
+            <(printf '%s\n' * | sort)
           sha256sum -- * > ../SHA256SUMS-openwrt
 
       - name: Attest build provenance
@@ -175,5 +177,5 @@ jobs:
             exit 0
           fi
           gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --target "${GITHUB_SHA}" --title "os-karamazov ${VERSION}" \
-            --notes "OPNsense: install as root, see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. OpenWrt 22.03 and later: files starting openwrt-<release>_ (karamazov and luci-app-karamazov for every router; karamazov-dpid and karamazov-ips per CPU type, 23.05 and later, karamazov-ips not for MIPS). Verify downloads with SHA256SUMS and SHA256SUMS-openwrt." \
+            --notes "OPNsense: install as root, see the README. os-karamazov-${VERSION} has every component; the -lite package leaves out Active DPI and file scanning. OpenWrt 22.03 and later: files starting openwrt-<release>_ (karamazov and luci-app-karamazov for every router; karamazov-dpid and karamazov-ips for OpenWrt 25.12 on aarch64_cortex-a53; the README says how to build them for another processor). Verify downloads with SHA256SUMS and SHA256SUMS-openwrt." \
             os-karamazov-"${VERSION}"* SHA256SUMS SHA256SUMS-openwrt openwrt/*

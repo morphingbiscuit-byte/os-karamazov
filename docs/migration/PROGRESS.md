@@ -446,6 +446,10 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   the server behind the router received only the ordinary ones.
 - That test showed the server outside being banned when a device inside attacked it. After the correction the attack is still cut off
   and reported, and no address is banned.
+- `karamazov-dpid` and `karamazov-ips` build in the official OpenWrt 25.12.6 SDK container for `aarch64_cortex-a53`, the one processor that
+  releases are built for. Under QEMU user emulation the C tests pass with the packaged nDPI 5.0 (106,527 checks), the Rust parser and
+  intrusion rule tests pass, and the packaged programs start and load the 141 rules. One test of `karamazov-ipsd` that starts itself
+  again could not run under that emulation.
 - Not verified: ARM devices, a physical router, traffic of a real network.
 
 ## Next steps

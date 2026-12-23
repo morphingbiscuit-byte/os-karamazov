@@ -19,7 +19,14 @@ No setting has to be changed for the upgrade, and nothing changes without the ne
   rules and every packet held needed 148 MB and forwarded 1.4 Gbit/s. A request of 10 KB took 251 microseconds instead of 109 without inspection.
 - Of 163 attack requests in a published list of a botnet it finds 158, and 128 with the general rules that were written before the list was
   read. Of 16,160 harmless requests chosen to be hard, 1 was cut off.
-- For x86-64, 64-bit ARM and ARMv7 with OpenWrt 23.05 and later. There is no package for MIPS. It was not tested on a physical router.
+- The code supports x86-64, 64-bit ARM and ARMv7 with OpenWrt 23.05 and later, not MIPS. It was not tested on a physical router.
+
+**Fewer compiled packages for OpenWrt**
+
+- `karamazov-dpid` and `karamazov-ips` are published for one processor and the newest OpenWrt only: `aarch64_cortex-a53` on 25.12. Few compiled
+  files keep the supply chain small. `karamazov` and `luci-app-karamazov` stay available for every router with OpenWrt 22.03 or later.
+- On another processor or release, build the two packages from source before you upgrade (see "Build the OPNsense and OpenWrt packages" in the README). An older
+  `karamazov-dpid` beside a newer `karamazov` was not tested.
 
 ## New in 2.5.0
 

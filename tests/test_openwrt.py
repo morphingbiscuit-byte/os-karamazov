@@ -926,6 +926,19 @@ class TestPackageFiles(unittest.TestCase):
             if "uses:" in line and "./" not in line:
                 self.assertRegex(line, r"@[0-9a-f]{40}\b", line)
 
+    def test_release_expects_the_compiled_packages_that_are_built(self) -> None:
+        flows = REPO_ROOT / ".github" / "workflows"
+        wf = (flows / "openwrt.yml").read_text(encoding="utf-8")
+        built = re.findall(r"release: \[ '([\d.]+)' \]\n(?: +#.*\n)* +arch: \[ (\S+) \]\n", wf)
+        self.assertEqual(len(built), 2, "karamazov-dpid and karamazov-ips, one processor each")
+        self.assertEqual(wf.count(" arch: "), 2)
+        self.assertEqual(len(set(built)), 1)
+        release, cpu = built[0]
+        text = (flows / "release.yml").read_text(encoding="utf-8")
+        self.assertIn(f"cpu={cpu}\n", text)
+        for package in ("karamazov-dpid", "karamazov-ips"):
+            self.assertIn(f'"{release.rsplit(".", 1)[0]}_${{cpu}}_{package}-', text)
+
 
 if __name__ == "__main__":
     unittest.main()

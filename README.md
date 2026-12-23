@@ -216,11 +216,11 @@ You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at lea
 | OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid | karamazov-ips |
 | --- | --- | --- | --- | --- |
 | 22.03 | `.ipk` | yes | no (its nDPI 4.0 is too old) | no |
-| 23.05 | `.ipk` | yes | yes | yes, not for MIPS |
-| 24.10 | `.ipk` | yes | yes | yes, not for MIPS |
-| 25.12 | `.apk` | yes | yes | yes, not for MIPS |
+| 23.05 | `.ipk` | yes | from source | from source, not for MIPS |
+| 24.10 | `.ipk` | yes | from source | from source, not for MIPS |
+| 25.12 | `.apk` | yes | `aarch64_cortex-a53`; others from source | `aarch64_cortex-a53`; others from source, not for MIPS |
 
-1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. For app detection also get `openwrt-23.05_<your CPU>_karamazov-dpid_...`, and for intrusion prevention `openwrt-23.05_<your CPU>_karamazov-ips_...`. Install them in the same way after the first two; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints your CPU type. Check them against `SHA256SUMS-openwrt`.
+1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. Releases carry the compiled packages for one processor only, `aarch64_cortex-a53` with OpenWrt 25.12, which many current Wi-Fi 6 routers have; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints yours. For app detection also get `openwrt-25.12_aarch64_cortex-a53_karamazov-dpid-...`, and for intrusion prevention `openwrt-25.12_aarch64_cortex-a53_karamazov-ips-...`, and install them in the same way after the first two. For another processor, build them from source: see "Build the OPNsense and OpenWrt packages" below. Check them against `SHA256SUMS-openwrt`.
 2. Copy them to `/tmp` on the router (with `scp`, or with `wget` on the router itself).
 3. Install, letting the package manager fetch Python and the other dependencies from the OpenWrt feeds:
 
@@ -351,8 +351,16 @@ OpenWrt: this repository is also an OpenWrt package feed. In an [OpenWrt SDK](ht
 ```sh
 echo "src-git karamazov https://github.com/morphingbiscuit-byte/os-karamazov.git" >> feeds.conf.default
 ./scripts/feeds update -a
-./scripts/feeds install -p karamazov karamazov luci-app-karamazov karamazov-dpid
+./scripts/feeds install -p karamazov karamazov luci-app-karamazov karamazov-dpid karamazov-ips
+make defconfig
 make package/karamazov/compile package/luci-app-karamazov/compile package/karamazov-dpid/compile
+```
+
+With [Rust](https://rustup.rs) installed, two scripts add the parts written in Rust for your CPU (as printed by `grep DISTRIB_ARCH /etc/openwrt_release`). Run the first before you compile `karamazov-dpid`, which otherwise uses its parser in C, and the second before `karamazov-ips`, which has no version for MIPS:
+
+```sh
+feeds/karamazov/deploy/build_rust_parser.sh <CPU>
+feeds/karamazov/deploy/build_rust_ips.sh <CPU> && make package/karamazov-ips/compile
 ```
 
 On Linux, `make test` runs the full test suite without building anything.

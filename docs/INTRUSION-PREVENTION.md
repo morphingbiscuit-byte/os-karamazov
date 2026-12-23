@@ -5,12 +5,13 @@ and web servers. It takes the place of Suricata or Snort on routers that have to
 Karamazov keeps using Suricata, and nothing changes there.
 
 It is an optional package, off by default. It needs OpenWrt 23.05 or later and an x86-64, 64-bit ARM or ARMv7 processor.
-There is no package for MIPS, because Rust has no ready standard library for it.
+There is none for MIPS, because Rust has no ready standard library for it. Releases carry the package for OpenWrt 25.12
+on `aarch64_cortex-a53`; for another processor or release build it from source (see the README).
 
 ## Use
 
 ```sh
-opkg install ./openwrt-23.05_<processor>_karamazov-ips_*.ipk
+apk add --allow-untrusted ./openwrt-25.12_aarch64_cortex-a53_karamazov-ips-*.apk
 uci set karamazov.main.ips=detect      # off, detect or prevent
 uci commit karamazov
 /etc/init.d/karamazov restart

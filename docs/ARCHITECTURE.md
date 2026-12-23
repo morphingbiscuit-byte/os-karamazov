@@ -202,5 +202,5 @@ Storage: findings, feeds and the runtime ban list live in `/var` (RAM). The mode
 
 Files: `/usr/libexec/karamazov/` (daemons and scripts), `/usr/share/karamazov/factory-default.karamazovml`, `/usr/sbin/karamazov` (command line), `/etc/init.d/karamazov`, `/etc/config/karamazov`, `/etc/karamazov/dpi-policy.conf`.
 
-Builds: `.github/workflows/openwrt.yml` builds the packages in the official OpenWrt SDK containers for 22.03, 23.05 and 24.10 (`.ipk`) and 25.12 (`.apk`), and `karamazov-dpid` for eight CPU families from 23.05 and `karamazov-ips` for six.
+Builds: `.github/workflows/openwrt.yml` builds the packages in the official OpenWrt SDK containers for 22.03, 23.05 and 24.10 (`.ipk`) and 25.12 (`.apk`), and `karamazov-dpid` and `karamazov-ips` for one processor, `aarch64_cortex-a53`, on 25.12. Few compiled files keep the supply chain small. Other processors build them from source, see "Build the OPNsense and OpenWrt packages" in the [README](../README.md).
 
