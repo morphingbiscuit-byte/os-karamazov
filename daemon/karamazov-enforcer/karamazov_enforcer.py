@@ -745,14 +745,19 @@ def bind_socket(path: Path) -> socket.socket:
             path.rename(path.with_name(f".{path.name}.{time.time_ns()}"))
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        srv.bind(str(path))
-        gid = shared_group()
-        if gid is not None:
-            try:
-                os.chown(path, -1, gid)
-            except OSError:
-                pass
-        os.chmod(path, 0o660)
+        # Made with 0660 from the start: the group of the services may connect, others never.
+        before = os.umask(0o117)
+        try:
+            srv.bind(str(path))
+        finally:
+            os.umask(before)
+        try:
+            gid = shared_group()
+            if gid is None:
+                raise PermissionError("no group for the services")
+            os.chown(path, -1, gid)
+        except OSError:
+            os.chmod(path, 0o600)
     except BaseException:
         srv.close()
         raise
