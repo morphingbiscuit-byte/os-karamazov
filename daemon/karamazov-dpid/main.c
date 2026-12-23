@@ -109,6 +109,12 @@ static void handle_signal(int sig) {
 #endif
 }
 
+/* The sockets, or the pipe to the process that has them, for packets that end a connection. */
+typedef struct reset_out {
+    int v4;
+    int v6; /* Linux only: FreeBSD does not send IPv6 packets with the address of somebody else */
+} reset_out_t;
+
 static uint64_t now_monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
@@ -257,6 +263,14 @@ static void emit_telemetry_json(ipc_link_t *telemetry,
     }
 }
 
+static int open_raw_ipv6_socket(void) {
+#ifdef __linux__
+    return socket(AF_INET6, SOCK_RAW, IPPROTO_RAW); /* with this protocol the caller writes the header */
+#else
+    return -1;
+#endif
+}
+
 static int open_raw_ipv4_socket(void) {
     int fd = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
     int on = 1;
@@ -275,59 +289,59 @@ static uint32_t read_be32(const uint8_t *p) {
            ((uint32_t)p[2] << 8) | (uint32_t)p[3];
 }
 
-/* raw_fd is the raw socket, or the pipe to the process that has it. */
-static int send_rst(int raw_fd, const uint8_t *rst_pkt, size_t rst_len, uint32_t dst_ip_be) {
+/* Sends a packet of rst_build_tcp() or rst_build_quic() to the address in it. */
+static int send_end(const reset_out_t *out, const uint8_t *pkt, size_t len) {
 #if KARAMAZOV_RST_HELPER
-    (void)dst_ip_be; /* the helper reads it from the packet */
-    return rst_helper_send(raw_fd, rst_pkt, rst_len);
+    return (pkt[0] >> 4) == 4u ? rst_helper_send(out->v4, pkt, len) : -1;
 #else
-    struct sockaddr_in sin;
-    memset(&sin, 0, sizeof(sin));
-    sin.sin_family = AF_INET;
-    sin.sin_addr.s_addr = dst_ip_be;
-    return sendto(raw_fd, rst_pkt, rst_len, 0, (struct sockaddr *)&sin, sizeof(sin)) >= 0 ? 0 : -1;
+    if ((pkt[0] >> 4) == 4u) {
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        memcpy(&sin.sin_addr, pkt + 16u, 4u);
+        return sendto(out->v4, pkt, len, 0, (struct sockaddr *)&sin, sizeof(sin)) >= 0 ? 0 : -1;
+    } else {
+        struct sockaddr_in6 sin6;
+        memset(&sin6, 0, sizeof(sin6));
+        sin6.sin6_family = AF_INET6;
+        memcpy(&sin6.sin6_addr, pkt + 24u, 16u);
+        return sendto(out->v6, pkt, len, 0, (struct sockaddr *)&sin6, sizeof(sin6)) >= 0 ? 0 : -1;
+    }
 #endif
 }
 
-/* Returns 1 if both sides were told. */
-static int send_dual_tcp_rst(int raw_fd,
-                             const parsed_packet_t *pkt,
-                             const uint8_t *frame,
-                             dpid_stats_t *st) {
+/* Tells both sides that the connection is over. Returns 1 if both were told. */
+static int end_connection(const reset_out_t *out, const dpi_engine_t *eng, const flow_entry_t *flow, const parsed_packet_t *pkt,
+                          const uint8_t *frame, const dpi_result_t *res, dpid_stats_t *st) {
+    uint8_t buf[KARAMAZOV_RST_MAX_LEN];
+    size_t len = 0u;
     int told = 0;
-    uint8_t rst_pkt[KARAMAZOV_RST_IPV4_TCP_LEN];
-    size_t rst_len = 0u;
-    uint32_t src_ip_be = 0u;
-    uint32_t dst_ip_be = 0u;
-    uint32_t seq = 0u;
-    uint32_t ack = 0u;
 
-    if (raw_fd < 0 || pkt == NULL || frame == NULL ||
-        pkt->ip_version != 4u || pkt->l4_proto != 6u) {
+    if ((pkt->ip_version == 4u ? out->v4 : out->v6) < 0) {
         return 0;
     }
+    for (int to_source = 1; to_source >= 0; to_source--) { /* as if it came from the other side */
+        const uint8_t *from = to_source ? pkt->dst_ip : pkt->src_ip, *to = to_source ? pkt->src_ip : pkt->dst_ip;
+        uint16_t from_port = to_source ? pkt->dst_port : pkt->src_port, to_port = to_source ? pkt->src_port : pkt->dst_port;
+        int rc = -1;
 
-    memcpy(&src_ip_be, pkt->src_ip, 4u);
-    memcpy(&dst_ip_be, pkt->dst_ip, 4u);
-    seq = read_be32(frame + pkt->l4_offset + 4u);
-    ack = read_be32(frame + pkt->l4_offset + 8u);
-
-    /* Direction 1: spoofed server -> client RST/ACK */
-    if (rst_build_ipv4_tcp(dst_ip_be, src_ip_be, pkt->dst_port, pkt->src_port,
-                           ack, seq + (uint32_t)pkt->payload_len + 1u,
-                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0 &&
-        send_rst(raw_fd, rst_pkt, rst_len, src_ip_be) == 0) {
-        st->rst_sent_total++;
-        told++;
-    }
-
-    /* Direction 2: spoofed client -> server RST/ACK */
-    if (rst_build_ipv4_tcp(src_ip_be, dst_ip_be, pkt->src_port, pkt->dst_port,
-                           seq + (uint32_t)pkt->payload_len, ack,
-                           rst_pkt, sizeof(rst_pkt), &rst_len) == 0 &&
-        send_rst(raw_fd, rst_pkt, rst_len, dst_ip_be) == 0) {
-        st->rst_sent_total++;
-        told++;
+        if (pkt->l4_proto == 6u) {
+            uint32_t seq = read_be32(frame + pkt->l4_offset + 4u);
+            uint32_t ack = read_be32(frame + pkt->l4_offset + 8u);
+            uint32_t next = seq + (uint32_t)pkt->payload_len;
+            rc = rst_build_tcp(pkt->ip_version, from, to, from_port, to_port, to_source ? ack : next, to_source ? next + 1u : ack,
+                               buf, sizeof(buf), &len);
+        } else if (pkt->l4_proto == 17u && res->quic_begins != 0u) {
+            uint8_t quic[QUIC_CLOSE_BYTES];
+            rc = dpi_engine_quic_close(eng, flow, !to_source, quic);
+            if (rc == 0) {
+                rc = rst_build_quic(pkt->ip_version, from, to, from_port, to_port, quic, buf, sizeof(buf), &len);
+            }
+        }
+        if (rc == 0 && send_end(out, buf, len) == 0) {
+            st->rst_sent_total++;
+            told++;
+        }
     }
     return told == 2;
 }
@@ -469,7 +483,7 @@ int main(int argc, char **argv) {
     dpid_stats_t stats;
 
     int pcap_fd = -1;
-    int raw_fd = -1;
+    reset_out_t raw = { -1, -1 };
     ipc_link_t enforcer = { -1, -1, NULL, 0u };
     ipc_link_t telemetry = { -1, -1, NULL, 0u };
     int run_dir_fd = -1;
@@ -482,6 +496,7 @@ int main(int argc, char **argv) {
     char pcap_err[PCAP_ERRBUF_SIZE];
     pcap_t *pcap = NULL;
     size_t flow_memory_limit = 0u;
+    int link = KARAMAZOV_LINK_ETHERNET;
 #endif
 
     for (int i = 1; i < argc; i++) {
@@ -555,7 +570,7 @@ int main(int argc, char **argv) {
     }
     (void)pcap_set_snaplen(pcap, 65535);
     (void)pcap_set_promisc(pcap, 1);
-    (void)pcap_set_timeout(pcap, 10);
+    (void)pcap_set_timeout(pcap, 2); /* ms: a QUIC server on a near network cannot be told later that the connection ends */
     if (pcap_set_buffer_size(pcap, KARAMAZOV_PCAP_BUFFER_BYTES) != 0) {
         fprintf(stderr, "karamazov-dpid: could not set an 8 MiB capture buffer; using the default\n");
     }
@@ -571,6 +586,12 @@ int main(int argc, char **argv) {
                     iface, pcap_geterr(pcap));
         }
     }
+    link = pcap_datalink(pcap);
+    if (!parse_knows_link(link)) {
+        const char *kind = pcap_datalink_val_to_name(link);
+        fprintf(stderr, "karamazov-dpid: cannot read the frames of %s (%s)\n", iface, kind != NULL ? kind : "unknown kind");
+        goto cleanup;
+    }
     pcap_fd = pcap_fileno(pcap);
 #ifdef __linux__
     /* The Linux read timeout does not end a wait without packets, so a quiet interface would never
@@ -581,7 +602,8 @@ int main(int argc, char **argv) {
     }
 #endif
     g_pcap = pcap;
-    raw_fd = open_raw_ipv4_socket();
+    raw.v4 = open_raw_ipv4_socket();
+    raw.v6 = open_raw_ipv6_socket();
 #else
     (void)iface;
 #endif
@@ -595,15 +617,15 @@ int main(int argc, char **argv) {
     }
 
 #if defined(HAVE_PCAP) && KARAMAZOV_RST_HELPER
-    raw_fd = rst_helper_start(raw_fd);
+    raw.v4 = rst_helper_start(raw.v4);
 #endif
 #ifdef HAVE_PCAP
-    if (raw_fd < 0) {
+    if (raw.v4 < 0) {
         fprintf(stderr, "karamazov-dpid: cannot send TCP resets; rules that block will only report\n");
     }
 #endif
 
-    if (enter_sandbox(pcap_fd, raw_fd, enforcer.fd,
+    if (enter_sandbox(pcap_fd, raw.v4, enforcer.fd,
                       telemetry.fd, run_dir_fd) != 0) {
         goto cleanup;
     }
@@ -622,7 +644,7 @@ int main(int argc, char **argv) {
             parsed_packet_t pkt;
             stats.packets_total++;
 
-            if (parse_l2_l3_l4(frame, hdr->caplen, &pkt) == 0) {
+            if (parse_frame(link, frame, hdr->caplen, &pkt) == 0) {
                 int is_new = 0;
                 flow_entry_t *flow;
 
@@ -647,7 +669,7 @@ int main(int argc, char **argv) {
                             stats.alerts_total++;
                             emit_telemetry_json(&telemetry, now_ms, &pkt, frame, &res, act, rule_id);
                         }
-                        if (policy_should_reset(&pkt, act) && send_dual_tcp_rst(raw_fd, &pkt, frame, &stats)) {
+                        if (policy_should_reset(&pkt, act) && end_connection(&raw, eng, flow, &pkt, frame, &res, &stats)) {
                             dpi_engine_note_reset(eng, flow, &pkt, frame);
                         }
                         if (act == KARAMAZOV_ACT_BAN && report &&
@@ -725,8 +747,11 @@ cleanup:
         pcap_close(pcap);
     }
 #endif
-    if (raw_fd >= 0) {
-        close(raw_fd);
+    if (raw.v4 >= 0) {
+        close(raw.v4);
+    }
+    if (raw.v6 >= 0) {
+        close(raw.v6);
     }
     ipc_link_close(&enforcer);
     ipc_link_close(&telemetry);

@@ -260,6 +260,7 @@ else
     PARSER="${DPID_DIR}/packet_parse.c"
     if [[ -f "${DPID_DIR}/rust-parser.a" ]]; then
       PARSER="${DPID_DIR}/rust-parser.a"
+      EXTRA_DPID_CFLAGS="${EXTRA_DPID_CFLAGS} -DKARAMAZOV_QUIC"
     fi
     echo "Packet parser: ${PARSER##*/}"
 

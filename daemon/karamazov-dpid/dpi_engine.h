@@ -19,6 +19,7 @@ typedef struct dpi_result {
     char sni[256];
     char ja4[64];
     uint8_t detection_done;
+    uint8_t quic_begins; /* this datagram holds a part of a QUIC ClientHello: dpi_engine_quic_close() can answer it */
 } dpi_result_t;
 
 typedef struct dpi_engine dpi_engine_t;
@@ -46,7 +47,7 @@ void dpi_engine_destroy(dpi_engine_t *eng);
  */
 void dpi_engine_free_flow(void *ndpi_flow);
 
-/* res->sni when a connection begins with a TLS ClientHello or an HTTP request whose server name cannot be told: bytes that
+/* res->sni when a connection begins with a TLS ClientHello, also in QUIC, or an HTTP request whose server name cannot be told: bytes that
  * came twice with different content, a gap that is not filled, wrong lengths, or a beginning of more than 4 KiB.
  * No real server has it (RFC 2606). */
 #define KARAMAZOV_UNREADABLE_NAME "unreadable.invalid"
@@ -57,13 +58,13 @@ size_t dpi_engine_flow_memory(const dpi_engine_t *eng);
 /*
  * How many it may hold: a sixteenth of the memory, between 8 and 64 MiB. A flow takes about 1 KiB, but one
  * that begins a TLS handshake and never goes on takes several, and anybody inside can begin 65536 of them.
- * The buffers for names in several segments (296 KiB, allocated at the start) are taken off this limit.
+ * The buffers for names in several segments (444 KiB, allocated at the start) are taken off this limit.
  */
 size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes);
 
 /*
- * Release what nDPI keeps for a flow (about 1 KiB, more for TLS) once policy_needs_inspection()
- * says that no later packet of it is inspected. The entry with its verdict stays in the table.
+ * Release what nDPI keeps for a connection (about 1 KiB, more for TLS) once policy_needs_inspection()
+ * says that no later packet of it is inspected. The entries with their verdict stay in the table.
  */
 void dpi_engine_forget_flow(flow_entry_t *flow);
 
@@ -72,6 +73,9 @@ void dpi_engine_forget_flow(flow_entry_t *flow);
  * Without it, the next connection on the same ports looks like a second, made-up beginning.
  */
 void dpi_engine_note_reset(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+
+/* The QUIC packet that ends the connection to which a datagram with quic_begins belongs. Returns 0, or -1 if there is none. */
+int dpi_engine_quic_close(const dpi_engine_t *eng, const flow_entry_t *flow, int to_server, uint8_t out[QUIC_CLOSE_BYTES]);
 
 /*
  * For a flow whose packets are no longer inspected: whether this one may be, or belong to, a TLS ClientHello, or lies

@@ -2,7 +2,7 @@
  * Fuzz target for karamazov-dpid: every byte an attacker controls in a captured frame
  * goes through the same calls, in the same order, as the capture loop in main.c.
  *
- * Input: a list of frames, each as [length high][length low][time step][frame bytes].
+ * Input: a list of frames, each as [kind of interface, length high][length low][time step][frame bytes].
  * The flow table is kept very small, so evictions, collisions and idle sweeps happen often.
  *
  * Build and run: see tests/fuzz/run.sh
@@ -68,7 +68,14 @@ static void make_policy(policy_set_t *ps) {
     }
 }
 
-static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *ps,
+/* The kind of interface comes with the frame, in bits that its length does not need. */
+static int link_of(uint8_t first) {
+    static const int kinds[8] = { KARAMAZOV_LINK_ETHERNET, KARAMAZOV_LINK_NULL, KARAMAZOV_LINK_PPP, KARAMAZOV_LINK_RAW,
+                                  KARAMAZOV_LINK_PPP_ETHER, KARAMAZOV_LINK_LINUX_SLL, KARAMAZOV_LINK_LINUX_SLL2, 105 };
+    return kinds[first >> 5];
+}
+
+static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *ps, int link,
                       const uint8_t *data, uint32_t len, uint64_t now) {
     parsed_packet_t pkt;
     dpi_result_t res;
@@ -84,7 +91,7 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
     if (len != 0u) {
         memcpy(frame, data, len);
     }
-    if (parse_l2_l3_l4(frame, len, &pkt) != 0) {
+    if (parse_frame(link, frame, len, &pkt) != 0) {
         free(frame);
         return;
     }
@@ -107,17 +114,21 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
         act = policy_match(ps, &res, &rule);
         flow->action = (uint8_t)act;
         report = policy_should_report(flow, act, now);
-        if (policy_should_reset(&pkt, act) && pkt.ip_version == 4u && pkt.l4_proto == 6u) {
-            uint8_t rst[KARAMAZOV_RST_IPV4_TCP_LEN];
-            size_t rst_len = 0u;
+        if (policy_should_reset(&pkt, act)) {
+            uint8_t end[KARAMAZOV_RST_MAX_LEN], quic[QUIC_CLOSE_BYTES];
+            size_t end_len = 0u;
             dpi_engine_note_reset(eng, flow, &pkt, frame);
-            uint32_t a;
-            uint32_t b;
-            memcpy(&a, pkt.src_ip, 4u);
-            memcpy(&b, pkt.dst_ip, 4u);
-            REQUIRE(rst_build_ipv4_tcp(a, b, pkt.src_port, pkt.dst_port, 1u, 2u, rst,
-                                       sizeof(rst), &rst_len) == 0);
-            REQUIRE(rst_len == sizeof(rst));
+            if (pkt.l4_proto == 6u) {
+                REQUIRE(rst_build_tcp(pkt.ip_version, pkt.src_ip, pkt.dst_ip, pkt.src_port, pkt.dst_port, 1u, 2u, end,
+                                      sizeof(end), &end_len) == 0);
+                REQUIRE(end_len == (pkt.ip_version == 4u ? 40u : 60u));
+            }
+            if (pkt.l4_proto == 17u && res.quic_begins != 0u && dpi_engine_quic_close(eng, flow, (int)(now & 1u), quic) == 0) {
+                REQUIRE((quic[0] & 0x80u) != 0u);
+                REQUIRE(rst_build_quic(pkt.ip_version, pkt.src_ip, pkt.dst_ip, pkt.src_port, pkt.dst_port, quic, end,
+                                       sizeof(end), &end_len) == 0);
+                REQUIRE(end_len == (pkt.ip_version == 4u ? 28u : 48u) + QUIC_CLOSE_BYTES);
+            }
         }
         if (act == KARAMAZOV_ACT_BAN && report && policy_ban_address(&pkt) != NULL) {
             char json[256];
@@ -149,13 +160,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     flow_table_set_free_cb(ft, dpi_engine_free_flow);
 
     while (pos + 3u <= size) {
-        size_t want = ((size_t)data[pos] << 8) | data[pos + 1u];
+        int link = link_of(data[pos]);
+        size_t want = ((size_t)(data[pos] & 31u) << 8) | data[pos + 1u];
         now += (uint64_t)data[pos + 2u] * 100u;
         pos += 3u;
         if (want > size - pos) {
             want = size - pos;
         }
-        one_frame(ft, eng, &ps, data + pos, (uint32_t)want, now);
+        one_frame(ft, eng, &ps, link, data + pos, (uint32_t)want, now);
         REQUIRE(flow_table_count(ft) <= 4u);
         if ((now & 7u) == 0u) {
             (void)flow_table_sweep_idle(ft, now, 5000u);

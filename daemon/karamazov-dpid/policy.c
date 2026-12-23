@@ -305,16 +305,31 @@ int policy_should_report(flow_entry_t *flow, policy_action_t act, uint64_t now_m
     return 1;
 }
 
-int policy_needs_inspection(const flow_entry_t *flow) {
+static int is_encrypted(const flow_entry_t *flow) {
     const uint16_t tls = 91u, quic = 188u; /* nDPI's numbers, used by the portable engine too */
+
+    return flow->detection_done != 0u && (flow->master_proto == tls || flow->app_proto == tls ||
+                                          flow->master_proto == quic || flow->app_proto == quic);
+}
+
+int policy_needs_inspection(const flow_entry_t *flow) {
+    const flow_entry_t *peer;
+    uint64_t packets;
+    uint8_t action;
 
     if (flow == NULL) {
         return 0;
     }
-    return !(flow->packets > KARAMAZOV_INSPECT_PACKETS && flow->detection_done != 0u &&
-             flow->action <= (uint8_t)KARAMAZOV_ACT_ALERT &&
-             (flow->master_proto == tls || flow->app_proto == tls ||
-              flow->master_proto == quic || flow->app_proto == quic));
+    peer = flow->peer;
+    packets = flow->packets;
+    action = flow->action;
+    if (peer != NULL) {
+        packets += peer->packets;
+        action = peer->action > action ? peer->action : action;
+    }
+    /* Each request of a DNS connection has another name. */
+    return packets <= KARAMAZOV_INSPECT_PACKETS || flow_is_dns(flow) || action > (uint8_t)KARAMAZOV_ACT_ALERT ||
+           (action == (uint8_t)KARAMAZOV_ACT_ALERT && !is_encrypted(flow) && !(peer != NULL && is_encrypted(peer)));
 }
 
 int policy_should_reset(const parsed_packet_t *pkt, policy_action_t act) {
