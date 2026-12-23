@@ -2,6 +2,27 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.2.0
+
+No setting has to be changed for the upgrade.
+
+- **An internet outage is one notice.** When many devices lose their connections at the same moment, the list says so once instead of
+  naming each device.
+- **Fewer notices about administrators.** The devices that somebody administers inside the network are remembered apart from outside
+  addresses, so a busy day outside no longer pushes them out of memory. In 75 simulated days of a company with 60 devices, two runs gave
+  167 and 179 false notices instead of 187 and 214.
+- **Two more signs of a quiet back door**: a device that is no name server is asked something over UDP port 53, with or without an
+  answer, and at once contacts a new outside address; and a connection to an address right after the first ping to it. In simulation, on one network used for development, 132 instead of 121 of 152 attack cases and 21 instead of 29 of 64
+  harmless cases were reported. These findings only report, they never block.
+- **Threat feeds are downloaded and unpacked without root.** Each download runs in a process of its own, as `_karamazov_feed` on
+  OPNsense and as `karamazov` on OpenWrt. Archives, JSON, CSV and YARA rules are read there as well. Root checks what comes back
+  and installs it.
+- Every feed, not only address and domain lists, keeps its last good copy when a download fails. When Suricata refuses a new rule list,
+  only that list is put back. The other lists stay up to date.
+- Fixed: a kept copy of a feed could contain networks that you protected after it was made.
+- Fixed: the packet inspector ignored a stop while it was still loading.
+- The setup check reads the models and statistics only if they are ordinary files, and wrong values in them no longer end it.
+
 ## New in 2.1.0
 
 No setting has to be changed for the upgrade.
@@ -31,6 +52,13 @@ No setting has to be changed for the upgrade.
 - Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
   archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
   find out. Fifteen original OpenWrt 23.05.6 images, whole, cut in half and cut to three quarters, are no longer blocked.
+- Fixed on OpenWrt: **no threat feed was downloaded** unless `python3-codecs` happened to be installed ("unknown encoding: idna").
+  The package now works without it. After the upgrade, look for the number of active feeds in the status.
+- Updating feeds needs far less memory. On an emulated OpenWrt router with 256 MB, lists of 59,308 addresses and 125,157 domains made
+  the system run out of memory, which stopped the update. Now at least 30 MB stayed free, with app detection running. The lists are
+  merged in files, the firewall takes them in parts once the updater has ended, and only one update runs at a time. On OpenWrt a list
+  of more than about 8,000 addresses is therefore incomplete for a few seconds while it is replaced; connections to its
+  addresses that were opened meanwhile are closed afterwards.
 - Fixed on OPNsense: `deploy/install.sh` stopped halfway when an earlier version was already installed, because `cp -n` reports a
   file that it skips as an error on FreeBSD. It now finishes, and `uninstall.sh` also removes its switches in `/etc/rc.conf.d`.
 - Fixed on OPNsense: the watchdog could take up to a minute to stop. Apply gives up on a service after 15 seconds, so it could

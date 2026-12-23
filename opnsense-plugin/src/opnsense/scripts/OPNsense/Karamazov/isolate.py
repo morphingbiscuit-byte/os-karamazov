@@ -17,7 +17,7 @@ from typing import Any, Callable
 # The first of these that exists. The feed account of OPNsense shares nothing with the services.
 USERS = ("_karamazov_feed", "_karamazov", "karamazov")
 MAX_ERROR_BYTES = 2000
-_CHUNK = 1 << 20
+_CHUNK = 1 << 16
 _HEAD = 9
 
 
@@ -94,7 +94,7 @@ def _child(out: int, entry: Any, work: Callable[[Any], bytes], prepare: Callable
 
 
 def run_isolated(work: Callable[[Any], bytes], *, max_bytes: int, timeout_sec: float,
-                 prepare: Callable[[], Any] | None = None) -> bytes:
+                 prepare: Callable[[], Any] | None = None) -> bytes | bytearray:
     """Return work(prepare()), run without root when this process is root and an account exists.
 
     `prepare` still runs as root, in the child: a secret read there is never in the parent, so the
@@ -144,9 +144,10 @@ def run_isolated(work: Callable[[Any], bytes], *, max_bytes: int, timeout_sec: f
         _, status = os.waitpid(pid, 0)
     if problem:
         raise IsolatedError(problem)
-    kind, body = bytes(buf[:1]), bytes(memoryview(buf)[_HEAD:])
-    if len(buf) < _HEAD or len(body) != int.from_bytes(buf[1:_HEAD], "big"):
+    kind, size, body = bytes(buf[:1]), int.from_bytes(buf[1:_HEAD], "big"), buf
+    if len(buf) < _HEAD or len(buf) - _HEAD != size:
         kind = b""  # it ended halfway
+    del body[:_HEAD]  # in place: a second copy of a long list would not fit in a small router
     if kind == b"+":
         return body
     if kind == b"-":

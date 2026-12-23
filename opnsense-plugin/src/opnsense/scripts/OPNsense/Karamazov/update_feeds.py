@@ -5,10 +5,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+from bisect import bisect_right
+import codecs
+import contextlib
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import fcntl
 import hashlib
+import heapq
 import hmac
 import http.client
 import io
@@ -27,7 +32,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Any, Callable, Iterable, Union
+from typing import Any, Callable, Iterable, Iterator, Union
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -191,6 +196,30 @@ def default_cmd_runner(argv: list[str], timeout_sec: float | None = None) -> sub
         timeout=timeout_sec or (SURICATA_TEST_TIMEOUT_SEC if "-T" in argv else 30.0),
         check=False,
     )
+
+
+def _idna_codec(name: str) -> codecs.CodecInfo | None:
+    """Host names in ASCII, for a Python without unicodedata."""
+    if name != "idna":
+        return None
+
+    def encode(text: str, errors: str = "strict") -> tuple[bytes, int]:
+        if any(len(label) > 63 for label in text.split(".")):
+            raise UnicodeError("label too long")
+        return text.encode("ascii"), len(text)
+
+    return codecs.CodecInfo(encode, lambda data, errors="strict": (bytes(data).decode("ascii"), len(data)), name=name)
+
+
+def ensure_idna() -> None:
+    """socket and ssl need this codec for every host name. OpenWrt has it only with python3-codecs."""
+    try:
+        codecs.lookup("idna")
+    except LookupError:
+        codecs.register(_idna_codec)
+
+
+ensure_idna()
 
 
 def default_dns_resolver(hostname: str, port: int = 443) -> list[str]:
@@ -560,16 +589,23 @@ def load_protected_nets(
     return frozenset(loaded)
 
 
-def _overlaps_protected(net: IPNetwork, protected_nets: Iterable[IPNetwork]) -> bool:
-    if any(net.overlaps(base) for base in IMMUTABLE_PROTECTED_NETS):
-        return True
-    if any(net.overlaps(priv) for priv in PRIVATE_INTERNAL_NETS):
-        return True
-    if any(net.overlaps(tr) for tr in _SSRF_TRANSITION_NETS):
-        return True
-    if net.version == 6 and net.overlaps(_V4_MAPPED_V6_NET):
-        return True
-    return any(net.overlaps(prot) for prot in protected_nets)
+def _protected_test(protected_nets: Iterable[IPNetwork]) -> Callable[[IPNetwork], bool]:
+    """A test whether a network overlaps a protected one. Joined ranges and a binary search: lists are long."""
+    spans: dict[int, list[list[int]]] = {4: [], 6: []}
+    everything = {*IMMUTABLE_PROTECTED_NETS, *PRIVATE_INTERNAL_NETS, *_SSRF_TRANSITION_NETS, _V4_MAPPED_V6_NET, *protected_nets}
+    for net in sorted(everything, key=lambda n: (n.version, int(n.network_address))):
+        first, last, have = int(net.network_address), int(net.broadcast_address), spans[net.version]
+        if have and first <= have[-1][1]:
+            have[-1][1] = max(last, have[-1][1])
+        else:
+            have.append([first, last])
+    starts = {version: [first for first, _ in have] for version, have in spans.items()}
+
+    def overlaps(net: IPNetwork) -> bool:
+        at = bisect_right(starts[net.version], int(net.broadcast_address)) - 1
+        return at >= 0 and spans[net.version][at][1] >= int(net.network_address)
+
+    return overlaps
 
 
 def _check_not_html_or_empty(text: str, label: str) -> None:
@@ -600,7 +636,7 @@ def parse_and_filter_ip_blocklist(
 ) -> tuple[list[str], int]:
     """Parse IPv4/IPv6 CIDRs, reject corrupt/HTML feeds, and strip protected overlaps."""
     _check_not_html_or_empty(raw_text, "IP blocklist")
-    protected_tuple = tuple(protected_nets)
+    is_protected = _protected_test(protected_nets)
     accepted: list[str] = []
     seen: set[str] = set()
     stripped_count = 0
@@ -630,7 +666,7 @@ def parse_and_filter_ip_blocklist(
             stripped_count += 1
             continue
 
-        if _overlaps_protected(net, protected_tuple):
+        if is_protected(net):
             stripped_count += 1
             continue
 
@@ -1330,7 +1366,43 @@ def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_s
 
 
 # Targets whose parsed entries are merged into one list and kept per feed as a last good copy.
-CACHED_TARGETS: dict[str, Callable[[list[str], list[str], list[str]], list[str]]] = {
+class MergedList:
+    """One list made of the entries of many feeds, kept in files: a router has little memory."""
+
+    def __init__(self, directory: Path, name: str) -> None:
+        self._dir = directory
+        self._name = name
+        self._parts: list[Path] = []
+
+    def __bool__(self) -> bool:
+        return bool(self._parts)
+
+    def extend(self, entries: Iterable[str]) -> Path | None:
+        """Take the entries of one feed over into a sorted file."""
+        unique = sorted(set(entries))
+        if not unique:
+            return None
+        part = self._dir / f"{self._name}.part{len(self._parts)}"
+        with open(part, "w", encoding="utf-8") as fh:
+            fh.writelines(f"{entry}\n" for entry in unique)
+        self._parts.append(part)
+        return part
+
+    def write(self, path: Path) -> int:
+        """Write all entries once, in order; returns how many."""
+        count, last = 0, ""
+        with contextlib.ExitStack() as stack, open(path, "w", encoding="utf-8") as out:
+            parts = [stack.enter_context(open(part, encoding="utf-8")) for part in self._parts]
+            for line in heapq.merge(*parts):
+                if line != last:
+                    out.write(line)
+                    count, last = count + 1, line
+            if not count:
+                out.write("\n")
+        return count
+
+
+CACHED_TARGETS: dict[str, Callable[[MergedList, MergedList, MergedList], MergedList]] = {
     "pf_blocklist": lambda ips, _doms, _hashes: ips,
     "domain_list": lambda _ips, doms, _hashes: doms,
     "av_hashes": lambda _ips, _doms, hashes: hashes,
@@ -1625,7 +1697,7 @@ class FeedUpdater:
             protected_nets = load_protected_nets(self.protected_nets_path) | frozenset(feed_guard.guard_networks())
             guard_domains = feed_guard.load_guard_domains()
             cache = feed_guard.FeedCache(self.feeds_dir / "cache")
-            pending_cache: dict[str, tuple[list[str], str]] = {}
+            pending_cache: dict[str, tuple[Path | list[str] | None, str]] = {}
             disabled_set = {f.strip() for f in (disabled_feeds or set()) if f.strip()}
 
             selected = []
@@ -1643,11 +1715,11 @@ class FeedUpdater:
                     continue
                 selected.append(feed)
 
-            ip_entries: list[str] = []
+            ip_entries = MergedList(stage_dir, "ip")
             suricata_rules: list[str] = []
             yara_blocks: list[str] = []
-            sha256_hashes: list[str] = []
-            domains: list[str] = []
+            sha256_hashes = MergedList(stage_dir, "sha256")
+            domains = MergedList(stage_dir, "domain")
             clamav_artifacts: dict[str, bytes] = {}
             feed_records: dict[str, dict[str, Any]] = {}
 
@@ -1678,9 +1750,10 @@ class FeedUpdater:
                     )
                     payload = self._fetch_feed(feed, max_bytes)
                     payload_sha = self._verify_integrity(feed, payload, stage_dir)
+                    payload_size = len(payload)
 
                     if target in CACHED_TARGETS:
-                        text = payload.decode("utf-8", errors="replace")
+                        text, payload = payload.decode("utf-8", errors="replace"), b""  # frees the memory early
                         if feed.get("allow_empty") and not text.strip():
                             entries = []  # a list its publisher has emptied, not a broken download
                         elif target == "pf_blocklist":
@@ -1694,18 +1767,21 @@ class FeedUpdater:
                                 raw_domains = parse_domain_list(text)
                             entries, dropped = feed_guard.filter_domains(raw_domains, guard_domains)
                             result.guarded_domains += len(dropped)
+                            del raw_domains
                         else:
                             found = self._apart(lambda: "\n".join(parse_sha256_hashes(text, fmt=fmt)).encode("ascii"))
                             entries = [h for h in found.decode("ascii", "replace").split() if _SHA256_HEX_RE.match(h)]
-                        previous = cache.load(fid)
+                        text = ""
                         problem = feed_guard.shrink_problem(
-                            len(entries), int(previous.get("count", 0)) if previous else 0,
+                            len(entries), cache.count(fid),
                             allow_empty=bool(feed.get("allow_empty")),
                         )
                         if problem:
                             raise FeedValidationError(problem)
-                        CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(entries)
-                        pending_cache[fid] = (entries, target)
+                        part = CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(entries)
+                        pending_cache[fid] = (part, target)
+                        entry_count = len(entries)
+                        entries = []
                     elif target == "suricata_rules":
                         if fmt in ("suricata_tar_gz", "suricata_rules_targz") or str(feed["url"]).endswith(".tar.gz"):
                             text = self._apart(lambda: _extract_from_tar_gz(payload, (".rules",)).encode("utf-8")).decode("utf-8", "replace")
@@ -1750,12 +1826,12 @@ class FeedUpdater:
                     feed_records[fid] = {
                         "status": "updated",
                         "sha256": payload_sha,
-                        "bytes": len(payload),
+                        "bytes": payload_size,
                         "target": target,
                         "fetched_at": int(time.time()),
                     }
                     if fid in pending_cache and target in COUNTED_TARGETS:
-                        feed_records[fid]["entries"] = len(pending_cache[fid][0])
+                        feed_records[fid]["entries"] = entry_count if target in CACHED_TARGETS else len(pending_cache[fid][0] or ())
                 except Exception as exc:  # noqa: BLE001 - whatever one feed sends, the others go on
                     # One unreachable or invalid feed must not block the others (database.clamav.net,
                     # for example, answers 403 to anything that is not freshclam). Its artifacts stay out
@@ -1772,7 +1848,8 @@ class FeedUpdater:
                         # would vanish until it recovers.
                         # The user may have protected more networks since the copy was made.
                         ips, doms, hashes, rules, yara, clam = _split_kept(target, kept["entries"])
-                        ip_entries.extend(ip for ip in ips if not _overlaps_protected(ipaddress.ip_network(ip), protected_nets))
+                        is_protected = _protected_test(protected_nets)
+                        ip_entries.extend(ip for ip in ips if not is_protected(ipaddress.ip_network(ip)))
                         domains.extend(feed_guard.filter_domains(doms, guard_domains)[0])
                         sha256_hashes.extend(hashes)
                         suricata_rules.extend(rules)
@@ -1801,12 +1878,12 @@ class FeedUpdater:
 
             # Materialize staged artifacts
             swap_pairs: list[tuple[Path, Path]] = []
+            counts = {"ip": 0, "sha256": 0, "domain": 0}
 
             has_pf = bool(ip_entries) or emptied("pf_blocklist", self.feeds_dir / "karamazov-blocklist.txt")
             if has_pf:
-                dedup_cidrs = sorted(set(ip_entries))
                 staged_bl = stage_dir / "karamazov-blocklist.txt"
-                staged_bl.write_text("\n".join(dedup_cidrs) + "\n", encoding="utf-8")
+                counts["ip"] = ip_entries.write(staged_bl)
 
                 # Preflight pfctl -nf checks the STAGED blocklist path before swapping active files.
                 staged_pf_preflight = stage_dir / "karamazov-pf-blocklist.preflight.conf"
@@ -1855,12 +1932,12 @@ class FeedUpdater:
 
             if sha256_hashes or emptied("av_hashes", self.feeds_dir / "karamazov-sha256.txt"):
                 staged_hashes = stage_dir / "karamazov-sha256.txt"
-                staged_hashes.write_text("\n".join(sorted(set(sha256_hashes))) + "\n", encoding="utf-8")
+                counts["sha256"] = sha256_hashes.write(staged_hashes)
                 swap_pairs.append((staged_hashes, self.feeds_dir / "karamazov-sha256.txt"))
 
             if domains or emptied("domain_list", self.feeds_dir / "karamazov-domains.txt"):
                 staged_domains = stage_dir / "karamazov-domains.txt"
-                staged_domains.write_text("\n".join(sorted(set(domains))) + "\n", encoding="utf-8")
+                counts["domain"] = domains.write(staged_domains)
                 swap_pairs.append((staged_domains, self.feeds_dir / "karamazov-domains.txt"))
 
             for clam_name, clam_bytes in clamav_artifacts.items():
@@ -1902,10 +1979,10 @@ class FeedUpdater:
                 "active_feed_count": active_updated,
                 "stripped_protected_cidrs": result.stripped_protected_cidrs,
                 "guarded_domains": result.guarded_domains,
-                "ip_cidr_count": len(set(ip_entries)),
+                "ip_cidr_count": counts["ip"],
                 "suricata_rule_count": len(suricata_rules),
-                "sha256_hash_count": len(set(sha256_hashes)),
-                "domain_count": len(set(domains)),
+                "sha256_hash_count": counts["sha256"],
+                "domain_count": counts["domain"],
                 "feeds": feed_records,
             }
             staged_meta = stage_dir / "feeds_metadata.json"
@@ -1947,18 +2024,20 @@ class FeedUpdater:
                 else:
                     result.reloaded_suricata = True
 
-            if has_pf:
-                # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
-                metadata["feed_table_reload"] = self.enforcer_notifier()
             rejected = {t for t, wanted_check, good in (("suricata_rules", bool(suricata_rules), has_suri),
                                                         ("yara_compiled", bool(yara_blocks), has_yara)) if wanted_check and not good}
-            for cached_id, (entries, kind) in pending_cache.items():
+            for cached_id, (kept_list, kind) in pending_cache.items():
                 if kind in rejected:
                     continue
                 try:
-                    cache.store(cached_id, entries, kind)
+                    if isinstance(kept_list, Path):
+                        kept_list = kept_list.read_text(encoding="utf-8").split()
+                    cache.store(cached_id, kept_list or [], kind)
                 except OSError as exc:
                     LOGGER.warning("Could not keep a last good copy of %s: %s", cached_id, exc)
+            if has_pf:
+                # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
+                metadata["feed_table_reload"] = self.enforcer_notifier()
             result.ok = not result.rolled_back or any(r.get("status") == "updated" for r in feed_records.values())
             result.updated_feeds = sum(r.get("status") == "updated" for r in feed_records.values())
             result.metadata = metadata
@@ -2104,6 +2183,22 @@ def dns_blocklist_config(config_path: Path) -> dict[str, Any]:
     return data if isinstance(data, dict) else {}
 
 
+@contextlib.contextmanager
+def _only_one(staging_root: Path) -> Iterator[bool]:
+    """Whether no other update runs. The one after a start, cron and the button can meet."""
+    staging_root.mkdir(parents=True, exist_ok=True)
+    fd = os.open(staging_root / ".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Karamazov NGFW threat feed updater")
     parser.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
@@ -2122,7 +2217,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ca-bundle", default=str(DEFAULT_CA_BUNDLE))
     parser.add_argument("--dns-backend", choices=("unbound", "dnsmasq"), default="unbound")
     parser.add_argument("--dns-out", default="", help="dnsmasq: file to write (default: its conf-dir)")
+    parser.add_argument("--leave-table", action="store_true",
+                        help="do not ask the enforcer to load the list: the caller does it")
     args = parser.parse_args(argv)
+    with _only_one(Path(args.staging_root)) as alone:
+        if not alone:
+            print(json.dumps({"ok": False, "errors": ["Another feed update is running"]}))
+            return 1
+        # What an update left behind that was stopped halfway. On OpenWrt these files are in memory.
+        for left in Path(args.staging_root).glob("karamazov-stage-*"):
+            shutil.rmtree(left, ignore_errors=True)
+        return _update(args)
+
+
+def _update(args: argparse.Namespace) -> int:
     targets = {t.strip() for t in args.targets.split(",") if t.strip()} or None
 
     updater = FeedUpdater(
@@ -2135,6 +2243,7 @@ def main(argv: list[str] | None = None) -> int:
         custom_yara_path=args.custom_yara,
         ca_bundle=args.ca_bundle,
         firewall=args.firewall,
+        enforcer_notifier=(lambda: {"ok": True, "status": "left_to_caller"}) if args.leave_table else None,
     )
 
     def _dns() -> dict[str, Any]:
