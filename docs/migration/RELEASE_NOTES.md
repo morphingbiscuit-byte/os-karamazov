@@ -2,6 +2,16 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.3.0
+
+No setting has to be changed for the upgrade.
+
+- **The firewall service on OPNsense runs without root**, as `_karamazov_enf`. A small helper with root does only five things for it
+  and checks each request again: addresses that you protected are refused there too, and the number of blocked addresses is limited.
+- Saved bans or left-over files of any kind no longer keep the firewall service from starting.
+- **Data hidden in answers to pings is recognised**, because a real answer is never larger than the ping. Answers of equal size are not
+  recognised. The rule only reports.
+
 ## New in 2.2.0
 
 No setting has to be changed for the upgrade.
