@@ -288,6 +288,31 @@ def _detect_magic_type(data: bytes, filename: str = "") -> str:
     return "binary"
 
 
+# A word that every match of a slow pattern holds. Looking for the word first takes a hundredth of the time.
+_NEEDS = {
+    pattern: words for pattern, words in (
+        (_PS_INVOKE_RE, (b"invoke-expression",)), (_SCRIPT_OBFUSCATION_PATTERNS[2], (b"downloadstring",)),
+        (_SCRIPT_OBFUSCATION_PATTERNS[3], (b"frombase64string",)), (_SCRIPT_OBFUSCATION_PATTERNS[5], (b"base64_decode",)),
+        (_SCRIPT_OBFUSCATION_PATTERNS[7], (b"wscript.shell", b"activexobject")), (_SCRIPT_OBFUSCATION_PATTERNS[8], (b"atob",)),
+        (_IEX_RE, (b"iex",)), (_IEX_IN_TEXT_RE, (b"iex",)), (_PS_DOWNLOAD_STR_RE, (b"downloadstring",)),
+        (_PS_IEX_RE, (b"iex", b"invoke-expression")), (_VBS_WSH_RE, (b"wscript.shell",)),
+        (_WEBSHELL_PATTERNS[3], (b"request.getparameter",)),
+    )
+}
+
+
+class _Text:
+    """A file as the script patterns read it."""
+
+    def __init__(self, data: bytes) -> None:
+        self.data = data
+        self._lower = data.lower()
+
+    def has(self, pattern: re.Pattern[bytes]) -> bool:
+        words = _NEEDS.get(pattern)
+        return (words is None or any(w in self._lower for w in words)) and pattern.search(self.data) is not None
+
+
 def _plain_text(data: bytes, detected_type: str) -> bytes:
     """What the script patterns should read: the same content without the usual disguises. Only the start of a very
     large file is changed; the rest is read as it is, so that a hostile file cannot take memory many times its size."""
@@ -325,6 +350,11 @@ class Unpacked:
     bomb: bool = False
     looked_at_all: bool = True
     odd: bool = False
+
+
+def is_archive(data: bytes | bytearray) -> bool:
+    """Whether unpack() would look for files in it."""
+    return data.startswith((b"PK\x03\x04", b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")) or data[257:262] == b"ustar"
 
 
 def _open_stream(data: bytes, limit: int, box: Unpacked) -> tuple[bytes, bool]:
@@ -905,10 +935,11 @@ def analyze_bytes(
     macro_hits = 0 if detected_type in ("pe", "elf") and b"PK\x05\x06" not in buf[-65557:] else sum(1 for m in _MACRO_MARKERS if m in buf)
     text = _plain_text(buf, detected_type)
     pdf_action_hits = _pdf_actions(buf) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
-    script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if pat.search(text))
-    if not _PS_INVOKE_RE.search(text) and (_IEX_RE if detected_type in _TEXT_TYPES else _IEX_IN_TEXT_RE).search(text):
+    seen = _Text(text)
+    script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if seen.has(pat))
+    if not seen.has(_PS_INVOKE_RE) and seen.has(_IEX_RE if detected_type in _TEXT_TYPES else _IEX_IN_TEXT_RE):
         script_hits += 1  # the short and the long name count once, as one command
-    webshell_hits = sum(1 for pat in _WEBSHELL_PATTERNS if pat.search(text)) if b"(" in text else 0
+    webshell_hits = sum(1 for pat in _WEBSHELL_PATTERNS if seen.has(pat)) if b"(" in text else 0
     if b"<?" in text[:4096] and _PHP_VARIABLE_CALL_RE.search(text) and _PHP_COMMAND_NAME_RE.search(_PHP_JOINED_RE.sub(b"", text[:MAX_MEMBER_BYTES])):
         webshell_hits += 1
 
@@ -924,8 +955,8 @@ def analyze_bytes(
     if (
         _PS_ENCODED_CMD_RE.search(text)
         or _PS_SHORT_ENC_RE.search(text[:MAX_MEMBER_BYTES])
-        or (_PS_DOWNLOAD_STR_RE.search(text) and _PS_IEX_RE.search(text))
-        or (_VBS_WSH_RE.search(text) and _VBS_EXEC_CTX_RE.search(text))
+        or (seen.has(_PS_DOWNLOAD_STR_RE) and seen.has(_PS_IEX_RE))
+        or (seen.has(_VBS_WSH_RE) and _VBS_EXEC_CTX_RE.search(text))
         or script_hits >= 3
     ):
         reasons.append("script_cradle_payload")
