@@ -121,7 +121,7 @@ These figures compare versions. They do not predict what you will see on your ne
 | The same on a simulated company network of 200 devices | 32 of 32 attacks reported, 3 to 5 notices on an ordinary day |
 | A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, 3 to 4 false notices a day, no ordinary traffic qualified for a block |
 | First day after a simulated change of internet provider | 2 to 7 notices at home, 5 to 8 in the company of 200 |
-| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours, when it began to scan. Nothing qualified for a block. About 70, 220 and 100 notices on the three days. |
+| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours, when it began to scan. Nothing qualified for a block. 80, 103 and 70 notices on the three days. |
 
 The recording is noisy because it covers a whole public address range with peer-to-peer programs and scans. The [release notes](docs/migration/RELEASE_NOTES.md) list all figures, and [`tests/bench_rules_and_model.py`](tests/bench_rules_and_model.py) repeats the simulated ones.
 
