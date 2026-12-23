@@ -124,6 +124,74 @@ class TestPipe(unittest.TestCase):
                 self.assertNotEqual(code, 0, bad)
             self.assertEqual(os.listdir(tmp), [])
 
+    def test_the_ban_table_has_an_end(self) -> None:
+        """pf counts the entries of all tables together, so the firewall's own tables would no longer load."""
+        add = ["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T", "add"]
+        delete = [*add[:-1], "delete"]
+        lists = []
+
+        def run(argv: list[str], _timeout: float, _send: object) -> tuple[int, str]:
+            if "-f" in argv:
+                lists.append(Path(argv[-1]).read_text().split())
+            return 0, ""
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(root_helper, "run_streamed", run), \
+                mock.patch.multiple(ke, MAX_ACTIVE_BANS=3, BANS_BEFORE_EVICTION=1):
+            works = ke.root_works(ke.PfBackend(), SITE, Path(tmp) / "bans.json")
+
+            def command(argv: list[str], n: int) -> int:
+                return works[b"c"][1]("\0".join([*argv, f"203.0.113.{n}/32"]).encode(), lambda _part: None)[0]
+
+            self.assertEqual(works[b"b"][1](b"203.0.113.1 203.0.113.9/24", lambda _part: None)[0], 0)
+            self.assertEqual(sorted(lists[0]), ["203.0.113.0/24", "203.0.113.1/32"])  # as checked, not as sent
+            self.assertEqual([command(add, n) for n in (1, 2, 3, 4)], [0, 0, 0, root_helper.REFUSED])
+            self.assertEqual([command(delete, 2), command(add, 4), command(add, 5)], [0, 0, root_helper.REFUSED])
+            works[b"b"][1](b"", lambda _part: None)
+            self.assertEqual(command(add, 5), 0)
+
+
+class TestWhatAnIntruderLeavesBehind(unittest.TestCase):
+    """Saved bans and the socket's folder outlive the process, so nothing there may keep the next one from starting."""
+
+    def test_saved_bans_of_any_content(self) -> None:
+        huge = "9" * 400
+        ban = '{"target":"203.0.113.%d","expires_at":%s,"banned_at":%s,"repeat":%s}'
+        bans = ",".join([ban % (1, huge, 1, 0), ban % (2, 1500, huge, 0), ban % (3, 1500, "NaN", huge), ban % (4, 1500, 1, "-1"),
+                         ban % (5, "Infinity", 1, 0), "[]", "null", '{"target":[]}'])
+        offenders = ",".join(['"203.0.113.6":{"level":%s,"last_end":1}' % huge, '"203.0.113.7":{"level":1,"last_end":%s}' % huge,
+                              '"203.0.113.8":{"level":NaN,"last_end":NaN}', '"x":1', '"203.0.113.9":[]'])
+        whole = '{"schema":%s,"bans":[%s],"offenders":{%s}}' % (json.dumps(ke.STATE_SCHEMA), bans, offenders)
+        for text in (whole, "[" * 200_000, '{"schema":%s,"bans":%s}' % (json.dumps(ke.STATE_SCHEMA), "[" * 200_000), huge * 20, "\0", "\xff"):
+            with self.subTest(text[:20]), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp) / "bans.json"
+                state.write_bytes(text.encode("latin-1"))
+                enf = ke.KaramazovEnforcer(protected_nets_path=Path(tmp) / "none", state_path=state, time_fn=lambda: 1000.0,
+                                           cmd_runner=lambda argv: subprocess.CompletedProcess(argv, 0, "", ""))
+                self.assertTrue(enf.restore()["ok"])
+                self.assertTrue(json.loads(state.read_text())["schema"])
+                if text is whole:
+                    self.assertEqual([(b["target"], b["repeat"]) for b in enf.list_bans()],
+                                     [("203.0.113.3/32", ke.MAX_ESCALATION_STEPS), ("203.0.113.4/32", 0)])
+
+    def test_state_that_is_no_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bans.json"
+            os.mkfifo(path)
+            self.assertEqual(ke.read_state_file(path), b"")
+            path.unlink()
+            (Path(tmp) / "secret").write_text("secret")
+            path.symlink_to(Path(tmp) / "secret")
+            with self.assertLogs("karamazov-enforcer"):
+                self.assertEqual(ke.read_state_file(path), b"")
+
+    def test_whatever_has_the_name_of_the_socket(self) -> None:
+        for squat in (lambda p: p.symlink_to("/nonexistent"), lambda p: (p / "x").mkdir(parents=True), lambda p: p.write_text("")):
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "e.sock"
+                squat(path)
+                ke.bind_socket(path).close()
+                self.assertTrue(path.is_socket())
+
 
 @unittest.skipUnless(sys.platform == "linux" and os.geteuid() == 0, "needs root on Linux")
 class TestWithoutRoot(unittest.TestCase):
