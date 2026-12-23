@@ -1390,7 +1390,7 @@ class TestFeedGuards(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def _run(self, **kw: object):
+    def _run(self, fail: str = "", **kw: object):
         import update_feeds  # noqa: E402
 
         def fetcher(url: str, max_bytes: int, **_kw: object) -> bytes:
@@ -1399,11 +1399,13 @@ class TestFeedGuards(unittest.TestCase):
             return self.payloads[url]
 
         def runner(argv: list[str]) -> object:
-            return type("Proc", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+            if argv[0] == "yarac":
+                Path(argv[-1]).write_bytes(b"YARC")
+            return type("Proc", (), {"returncode": int(argv[0] == fail), "stdout": "", "stderr": "no"})()
 
         return update_feeds.FeedUpdater(
             manifest_path=self.manifest, feeds_dir=self.feeds_dir, staging_root=self.root / "staging",
-            suricata_rules_dir=self.root / "rules", protected_nets_path=self.root / "none.conf",
+            suricata_rules_dir=self.root / "rules", clamav_dir=self.root / "clamav", protected_nets_path=self.root / "none.conf",
             custom_yara_path=None, base_yara_path=None, fetcher=fetcher, cmd_runner=runner,
             enforcer_notifier=lambda: {"ok": True}, dns_resolver=lambda host: ["203.0.113.10"],
         ).run(**kw)
@@ -1472,6 +1474,64 @@ class TestFeedGuards(unittest.TestCase):
         self.assertEqual(rec["status"], "stale_cached")
         self.assertEqual(rec["entries"], 2)
         self.assertIn("timed out", rec["error"])
+
+    def _more_feeds(self) -> dict[str, Path]:
+        url = "https://feeds.example.org/"
+        kinds = {"suri": ("suricata_rules", "rules_txt"), "yar": ("yara_compiled", "yara_txt"),
+                 "clam": ("clamav_db", "clamav_hdb"), "otx": ("ioc_feed", "otx_json")}
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        manifest["feeds"] = manifest["feeds"][:1] + [
+            {"id": k, "target": t, "format": f, "enabled": True, "url": url + k, "max_bytes": 1048576} for k, (t, f) in kinds.items()]
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        self.payloads = {
+            url + "ips.txt": b"45.1.2.3\n", url + "suri": b'alert ip any any -> any any (msg:"One"; sid:9200001; rev:1;)\n',
+            url + "yar": b'rule One { strings: $a = "ONE_ATOM" condition: $a }\n', url + "clam": b"a" * 32 + b":68:One\n" + b"b" * 64 + b":68:Two\n",
+            url + "otx": json.dumps({"results": [{"indicators": [
+                {"type": "domain", "indicator": "bad-login.example"}, {"type": "IPv4", "indicator": "45.7.7.7"}]}]}).encode()}
+        (self.root / "clamav").mkdir()
+        return {"suri": self.root / "rules" / "karamazov-feeds.rules", "yar": self.feeds_dir / "karamazov-feeds.yar",
+                "clam": self.root / "clamav" / "karamazov-clamav.hdb", "hsb": self.root / "clamav" / "karamazov-clamav.hsb",
+                "otx": self.feeds_dir / "karamazov-domains.txt"}
+
+    def test_feeds_of_every_kind_keep_their_last_good_copy(self) -> None:
+        files = self._more_feeds()
+        self.assertTrue(self._run().ok)
+        before = {k: p.read_bytes() for k, p in files.items()}
+        self.payloads = {"https://feeds.example.org/ips.txt": b"45.1.2.4\n"}
+        res = self._run()
+        self.assertEqual({k: p.read_bytes() for k, p in files.items()}, before)
+        self.assertEqual(self._ips(), {"45.1.2.4/32", "45.7.7.7/32"})
+        self.assertEqual({res.metadata["feeds"][k]["status"] for k in ("suri", "yar", "clam", "otx")}, {"stale_cached"})
+        (self.root / "none.conf").write_text("45.7.7.0/24\n", encoding="utf-8")  # protected since the copy was made
+        self.assertTrue(self._run().ok)
+        self.assertEqual(self._ips(), {"45.1.2.4/32"})
+
+    def test_clamav_files_go_when_their_feeds_are_switched_off(self) -> None:
+        files = self._more_feeds()
+        self._run()
+        self._run(feed_ids={"ips"})
+        self.payloads["https://feeds.example.org/clam"] = b"a" * 32 + b":68:One\n"
+        self.assertTrue(files["hsb"].is_file())
+        self._run()
+        self.assertEqual((files["clam"].is_file(), files["hsb"].is_file()), (True, False))
+        self.assertTrue(self._run(disabled_feeds={"clam"}).ok)
+        self.assertFalse(files["clam"].exists())
+        self.assertTrue((self.feeds_dir / "previous" / "karamazov-clamav.hdb").is_file())
+
+    def test_a_failed_suricata_reload_puts_back_only_its_own_rules(self) -> None:
+        files = self._more_feeds()
+        self._run()
+        old = files["suri"].read_bytes()
+        self.payloads["https://feeds.example.org/ips.txt"] = b"45.1.2.5\n"
+        self.payloads["https://feeds.example.org/suri"] = b'alert ip any any -> any any (msg:"New"; sid:9200002; rev:1;)\n'
+        res = self._run(fail="configctl", reload_suricata=True)
+        self.assertEqual((res.ok, res.rolled_back, files["suri"].read_bytes() == old), (True, True, True))
+        self.assertIn("45.1.2.5/32", self._ips())
+        meta = json.loads((self.feeds_dir / "feeds_metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual((meta["feeds"]["suri"]["status"], meta["feeds"]["ips"]["status"]), ("failed", "updated"))
+        del self.payloads["https://feeds.example.org/suri"]
+        self._run()
+        self.assertEqual(files["suri"].read_bytes(), old, "rules that failed are not kept as a good copy")
 
     def test_a_stale_copy_is_eventually_dropped(self) -> None:
         import feed_guard  # noqa: E402
