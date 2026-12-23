@@ -10,7 +10,7 @@ LUCI_DESCRIPTION:=Overview of findings, blocks and self-learning state, and a se
 LUCI_DEPENDS:=+luci-base +karamazov
 LUCI_PKGARCH:=all
 
-PKG_VERSION:=2.6.0
+PKG_VERSION:=2.5.0
 PKG_RELEASE:=1
 PKG_LICENSE:=BSD-2-Clause
 # luci.mk takes the maintainer from LUCI_MAINTAINER and leaves the release number out of

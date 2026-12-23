@@ -10,17 +10,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "karamazov-ips"
-version = "0.1.0"
-
-[[package]]
-name = "karamazov-ipsd"
-version = "0.1.0"
-dependencies = [
- "karamazov-ips",
-]
-
-[[package]]
 name = "karamazov-ml"
 version = "0.1.0"
 

@@ -19,8 +19,7 @@ var SERVICE_NAMES = {
 	enforcer: _('Blocking'),
 	heuristics: _('Behaviour engine'),
 	collect: _('Connection and DNS collector'),
-	dpid: _('Deep packet inspection'),
-	ips: _('Intrusion prevention')
+	dpid: _('Deep packet inspection')
 };
 
 var CAPTURE_STATES = {
@@ -108,22 +107,12 @@ function renderStatus(st) {
 		if (ad.errors)
 			adText += ' ' + _('(%d events could not be used, see the system log)').format(ad.errors);
 	}
-	var ips = st.ips || {};
-	var ipsText = _('Off');
-	if (ips.mode === 'detect' || ips.mode === 'prevent') {
-		ipsText = (ips.mode === 'prevent' ? _('Prevent') : _('Detect')) + ': ' +
-			_('%d rules, %d packets read, %d matches, %d connections cut off').format(ips.rules || 0, ips.packets || 0, ips.alerts || 0, ips.blocked || 0);
-		if (ips.chains_loaded === false)
-			ipsText += '. ' + _('The firewall does not hand over packets; see the system log');
-		else if (ips.offload_hides_traffic)
-			ipsText += '. ' + _('Flow offloading hides traffic from it at the moment');
-	}
 	var modeText = !st.enabled ? _('Off') : (st.mode === 'enforce' ? _('Enforce') : _('Monitor'));
 
 	var services = E('ul', { 'style': 'margin:0' });
 	Object.keys(SERVICE_NAMES).forEach(function(k) {
 		var running = st.services && st.services[k];
-		if ((k === 'dpid' || (k === 'ips' && (st.ips || {}).mode === 'off')) && !running)
+		if (k === 'dpid' && !running)
 			return;
 		services.appendChild(E('li', {}, [
 			E('span', { 'style': 'color:' + (running ? '#2a7d2a' : '#b00020') }, running ? '\u25cf ' : '\u25cb '),
@@ -149,7 +138,6 @@ function renderStatus(st) {
 			(st.zones || []).length ? zoneList(st.zones) : '',
 			E('p', {}, [ E('strong', {}, _('Firewall table')), ' ',
 				st.firewall_table_loaded ? _('loaded (runs before firewall4)') : _('not loaded') ]),
-			E('p', {}, [ E('strong', {}, _('Intrusion prevention')), ' ', ipsText ]),
 			E('p', {}, [ E('strong', {}, _('Device behaviour')), ' ', adText ]),
 			E('p', {}, [ E('strong', {}, _('Self-learning')), ' ', learnText ]),
 			E('p', {}, [ E('strong', {}, _('Feeds')), ' ',

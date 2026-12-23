@@ -9,8 +9,6 @@ own addresses, DNS servers and default gateways, and writes:
   /var/etc/karamazov/protected-nets.conf  addresses that must never be blocked
   /var/etc/karamazov/dpi-interfaces    network adapters for karamazov-dpid, one on each line
   /var/etc/karamazov/karamazov.nft     the "inet karamazov" table, loaded with nft -f
-  /var/etc/karamazov/ips.nft           the rules that hand packets to karamazov-ips, or that take them away
-  /var/etc/karamazov/ips.home          the networks behind the router, for karamazov-ips
 
 The other subcommands print JSON for the LuCI app and the command line: status, threats, bans,
 unban, update-feeds, learn.
@@ -29,7 +27,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 from typing import Any, Callable, Optional
 
 LIB_DIR = Path(os.environ.get("KARAMAZOV_LIBEXEC_DIR") or "/usr/libexec/karamazov")
@@ -41,19 +38,12 @@ FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 DPI_STATS = Path("/var/run/karamazov/dpi-stats.json")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "2.6.0"
+VERSION = "2.5.0"
 
 Runner = Callable[[list[str]], str]
 
 MODES = ("monitor", "enforce")
 DNS_MODES = ("off", "custom", "all")
-# Intrusion prevention: detect reads copies of packets, prevent holds the packets until they were read.
-IPS_MODES = ("off", "detect", "prevent")
-# Packets from the caller go to this queue (or group of copies), answers to the next one.
-IPS_NUMBER = 77
-IPS_PROGRAM = Path("/usr/sbin/karamazov-ipsd")
-IPS_LOCAL_RULES = Path("/etc/karamazov/ips-local.rules")
-IPS_STATS = Path("/var/run/karamazov/ips-stats.json")
 # Feed targets a router can use: IP lists (nftables) and domain lists (dnsmasq, heuristics).
 OPENWRT_FEED_TARGETS = "pf_blocklist,domain_list"
 
@@ -66,8 +56,6 @@ DEFAULTS: dict[str, str] = {
     "dns_events": "0",
     "dpi": "0",
     "dpi_interface": "br-lan",
-    "ips": "off",
-    "ips_memory": "4",
     "ml_adaptive": "1", "ml_self_learning": "0",
     "include_opt_in": "0",
     "alert_threshold": "40",
@@ -159,11 +147,6 @@ def main_options(uci: dict[str, Any]) -> dict[str, Any]:
         opts["mode"] = "monitor"
     if str(opts["dns_blocking"]) not in DNS_MODES:
         opts["dns_blocking"] = "off"
-    if str(opts["ips"]) not in IPS_MODES:
-        opts["ips"] = "off"
-    # Monitor never blocks, so there is no reason to hold packets.
-    if opts["ips"] == "prevent" and opts["mode"] != "enforce":
-        opts["ips"] = "detect"
     return opts
 
 
@@ -259,47 +242,6 @@ def interface_networks(ifaces: list[dict[str, Any]]) -> dict[str, dict[str, list
             out[name] = {"devices": device_names([str(iface.get("l3_device") or iface.get("device") or "")]),
                          "networks": sorted(set(nets))}
     return out
-
-
-def _default_route(iface: dict[str, Any]) -> bool:
-    return any(isinstance(r, dict) and r.get("mask") == 0 and r.get("target") in ("0.0.0.0", "::")
-               for r in iface.get("route", []) or [])
-
-
-def _net(address: Any, mask: Any) -> str:
-    try:
-        return str(ipaddress.ip_network(f"{str(address).split('%')[0]}/{int(mask)}", strict=False))
-    except (ValueError, TypeError):
-        return ""
-
-
-def wan_devices(ifaces: list[dict[str, Any]]) -> list[str]:
-    """The devices that lead to the internet."""
-    names = {str(i.get("l3_device") or i.get("device") or "") for i in ifaces if _default_route(i)}
-    return sorted(n for n in names if re.fullmatch(r"[A-Za-z0-9_.@-]{1,15}", n))
-
-
-def home_networks(ifaces: list[dict[str, Any]]) -> list[str]:
-    """The networks behind the router and the router's own addresses.
-
-    Not simply every private address: with a second router in front, the sender of a private address can be outside.
-    """
-    nets = set(router_addresses(ifaces))
-    for iface in ifaces:
-        for entry in iface.get("ipv6-prefix-assignment", []) or []:
-            if isinstance(entry, dict):
-                nets.add(_net(entry.get("address"), entry.get("mask")))
-        if _default_route(iface):
-            continue
-        for key in ("ipv4-address", "ipv6-address"):
-            for entry in iface.get(key, []) or []:
-                if isinstance(entry, dict):
-                    nets.add(_net(entry.get("address"), entry.get("mask")))
-        for route in iface.get("route", []) or []:
-            if isinstance(route, dict):
-                nets.add(_net(route.get("target"), route.get("mask")))
-    # Any network this large is a mistake in the settings and would make the whole internet "home".
-    return sorted(n for n in nets if n and ("/" not in n or ipaddress.ip_network(n).prefixlen >= 8))
 
 
 def interface_dns(ifaces: list[dict[str, Any]]) -> list[str]:
@@ -438,80 +380,6 @@ def render_protect_update(protected: list[str], early: bool = False) -> str:
     return _nft_body(protected, early)
 
 
-IPS_CHAINS = (("ips_input", "input"), ("ips_forward", "forward"), ("ips_output", "output"))
-# Ports where everything after the first message is encrypted.
-IPS_ENCRYPTED = "{ 22, 443, 465, 853, 990, 993, 995, 8443 }"
-
-
-def render_ips_nft(mode: str, wan: list[str], extra: bool = False) -> str:
-    """The chains that hand the first packets of each connection to karamazov-ips.
-
-    They run after the block lists, so nothing that is dropped anyway is read. Without the program, or when it cannot
-    keep up, packets pass ("bypass"). Only a connection's beginning is read, and more of it when it was opened from
-    the internet, because that is where attacks on devices and servers are. `extra`: the user has rules of their own,
-    which may look at the answers from the internet and at server names too.
-
-    Counts start at 1, so nothing is read if the kernel does not count packets, instead of everything.
-    """
-    head = "table inet karamazov {\n" + "".join(
-        f"\tchain {n} {{ type filter hook {h} priority -90; policy accept; }}\n" for n, h in IPS_CHAINS) + "}\n"
-    if mode not in ("detect", "prevent"):
-        return head + "".join(f"flush chain inet karamazov {n}\ndelete chain inet karamazov {n}\n" for n, _ in IPS_CHAINS)
-    ask, answer = ((f"queue num {n} bypass" if mode == "prevent" else f"log group {n} queue-threshold 32")
-                   for n in (IPS_NUMBER, IPS_NUMBER + 1))
-    outside = "{ " + ", ".join(f'"{w}"' for w in wan) + " }"
-    start = '\t\tiifname "lo" return\n'
-    tcp = "\t\tct state != established return\n\t\tmeta l4proto != tcp return\n"
-    # The answer to a caller from outside shows later that the caller really is at its address.
-    proof = f"\t\toifname {outside} tcp flags & (syn | ack) == (syn | ack) limit rate 500/second burst 500 packets {answer}\n"
-    called = (f"\t\tiifname {outside} meta l4proto udp ct direction original ct original packets 1-4 {ask}\n" + tcp +
-              "\t\ttcp flags & (syn | rst) != 0 return\n"
-              f"\t\tiifname {outside} ct direction original ct original packets 1-1000 {ask}\n")
-    answers = f"\t\toifname {outside} ct direction reply ct reply packets 1-12 {answer}\n"
-    calls = f"\t\ttcp dport {IPS_ENCRYPTED} return\n\t\tct direction original ct original packets 1-24 {ask}\n"
-    if extra:
-        calls = (f"\t\tct direction reply tcp sport != {IPS_ENCRYPTED} ct reply packets 1-12 {answer}\n"
-                 f"\t\ttcp dport {IPS_ENCRYPTED} ct original packets 5-4294967295 return\n"
-                 f"\t\tct direction original ct original packets 1-24 {ask}\n")
-    rules = {
-        "ips_input": start + called if wan else "",
-        "ips_forward": (proof + called + answers if wan else tcp + "\t\ttcp flags & (syn | rst) != 0 return\n") + calls,
-        "ips_output": '\t\toifname "lo" return\n' + proof + tcp + "\t\ttcp flags & (syn | rst) != 0 return\n" + answers if wan else "",
-    }
-    return (head + "".join(f"flush chain inet karamazov {n}\n" for n, _ in IPS_CHAINS) + "table inet karamazov {\n"
-            + "".join(f"\tchain {n} {{\n{text}\t}}\n" for n, text in rules.items() if text) + "}\n")
-
-
-# With flow offloading, fw4 takes a connection out of the firewall after its first packets. While packets are read,
-# this many of both directions pass first.
-IPS_OFFLOAD_AFTER = 60
-
-
-def offload_changes(chain: str, reading: bool) -> list[str]:
-    """Commands for nft that make fw4's offloading rule wait, or not wait any more. `chain`: from `nft -a list chain`."""
-    out = []
-    for line in chain.splitlines():
-        m = re.match(r"\s*meta l4proto \{ tcp, udp \} (ct packets [^f]{1,20})?flow add @(\w+) # handle (\d+)$", line)
-        if m and bool(m[1]) != reading:
-            wait = f"ct packets > {IPS_OFFLOAD_AFTER} " if reading else ""
-            out.append(f"replace rule inet fw4 forward handle {m[3]} meta l4proto {{ tcp, udp }} {wait}flow add @{m[2]}")
-    return out
-
-
-def ips_mode(opts: dict[str, Any]) -> str:
-    """What is really read: nothing while Karamazov is off or karamazov-ips is not installed."""
-    return str(opts["ips"]) if _bool(opts, "enabled") and IPS_PROGRAM.exists() else "off"
-
-
-def cmd_ips_offload(reading: Optional[bool] = None, run: Runner = _run) -> dict[str, Any]:
-    if reading is None:
-        reading = ips_mode(main_options(parse_uci_show(run(["uci", "-q", "show", "karamazov"])))) != "off"
-    changes = offload_changes(run(["nft", "-a", "list", "chain", "inet", "fw4", "forward"]), reading)
-    for change in changes:
-        run(["nft", change])
-    return {"ok": True, "changed": len(changes)}
-
-
 def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str], list[str]]:
     """Your own block lists from UCI: (networks, domains). Protected networks are dropped."""
     prot = [ipaddress.ip_network(n) for n in protected]
@@ -633,8 +501,6 @@ def render_karamazov_json(uci: dict[str, Any]) -> dict[str, Any]:
 def gather_facts(run: Runner = _run) -> dict[str, Any]:
     ifaces = interface_dump(run)
     return {
-        "wan_devices": wan_devices(ifaces),
-        "home": home_networks(ifaces),
         "addresses": router_addresses(ifaces),
         "dns": sorted(set(interface_dns(ifaces)) | set(upstream_dns())),
         "gateways": default_gateways(ifaces),
@@ -656,31 +522,6 @@ def _write(path: Path, content: str, mode: int = 0o640) -> None:
         raise
 
 
-def has_local_rules(path: Optional[Path] = None) -> bool:
-    try:
-        text = (path or IPS_LOCAL_RULES).read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return False
-    return any(line.strip() and not line.lstrip().startswith("#") for line in text.splitlines())
-
-
-def ips_status(opts: dict[str, Any], run: Runner = _run) -> dict[str, Any]:
-    out: dict[str, Any] = {"mode": opts["ips"]}
-    if opts["ips"] == "off":
-        return out
-    try:
-        stats = json.loads(IPS_STATS.read_text(encoding="utf-8")[:4096])
-        # Written every ten seconds; an old file is from a program that does not run any more.
-        if abs(time.time() - int(stats["time"])) < 60:
-            out.update({k: v for k, v in stats.items() if isinstance(v, (int, bool))})
-    except (OSError, ValueError, AttributeError, KeyError, TypeError):
-        pass
-    out["chains_loaded"] = "chain ips_forward" in run(["nft", "list", "table", "inet", "karamazov"])
-    # Packets that fw4 offloads at once are never read.
-    out["offload_hides_traffic"] = bool(offload_changes(run(["nft", "-a", "list", "chain", "inet", "fw4", "forward"]), True))
-    return out
-
-
 def cmd_render(run: Runner = _run, out_dir: Path = RUN_ETC, custom_dir: Path = CUSTOM_DIR) -> dict[str, Any]:
     uci = parse_uci_show(run(["uci", "-q", "show", "karamazov"]))
     opts = main_options(uci)
@@ -694,8 +535,6 @@ def cmd_render(run: Runner = _run, out_dir: Path = RUN_ETC, custom_dir: Path = C
     _write(out_dir / "dpi-interfaces", "".join(f"{i}\n" for i in dpi_interfaces(opts)), 0o644)
     _write(out_dir / "karamazov.nft", render_nft(protected, early), 0o600)
     _write(out_dir / "protect-update.nft", render_protect_update(protected, early), 0o600)
-    _write(out_dir / "ips.nft", render_ips_nft(ips_mode(opts), facts["wan_devices"], has_local_rules()), 0o600)
-    _write(out_dir / "ips.home", ",".join(facts["home"]) + "\n", 0o644)
     nets, domains = custom_lists(opts, protected)
     _write(custom_dir / "blocklist.txt", "".join(f"{n}\n" for n in nets), 0o644)
     _write(custom_dir / "domains.txt", "".join(f"{d}\n" for d in domains), 0o644)
@@ -771,8 +610,7 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         "enabled": _bool(opts, "enabled"),
         "mode": opts["mode"],
         "dns_blocking": opts["dns_blocking"],
-        "services": {n: service_running(n, run) for n in ("enforcer", "heuristics", "collect", "dpid", "ips")},
-        "ips": ips_status(opts, run),
+        "services": {n: service_running(n, run) for n in ("enforcer", "heuristics", "collect", "dpid")},
     }
     out["dpi_interfaces"] = capture_status(opts, out["services"]["dpid"]) if _bool(opts, "dpi") else []
     out["zones"] = [{k: z[k] for k in ("name", "mode", "interfaces", "networks")}
@@ -860,8 +698,6 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="karamazov", description="Karamazov for OpenWrt")
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("render", help="write daemon configs and the nftables table from UCI")
-    p_off = sub.add_parser("ips-offload", help="make flow offloading wait until karamazov-ips has read a connection's first packets")
-    p_off.add_argument("wait", nargs="?", choices=("on", "off"), help="default: as the settings say")
     sub.add_parser("status", help="services, counts, feeds and learning state as JSON")
     p_th = sub.add_parser("threats", help="recent findings as JSON")
     p_th.add_argument("--limit", type=int, default=50)
@@ -884,8 +720,6 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     if args.cmd == "render":
         res: dict[str, Any] = cmd_render()
-    elif args.cmd == "ips-offload":
-        res = cmd_ips_offload(None if args.wait is None else args.wait == "on")
     elif args.cmd == "status":
         res = cmd_status()
     elif args.cmd == "threats":

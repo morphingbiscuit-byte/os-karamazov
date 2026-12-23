@@ -46,7 +46,6 @@ CONFIRMING = frozenset({"threat list", "antivirus", "signature"})
 # Some behaviour needs no second opinion, because no ordinary program shows it and a wrong block would cost little.
 # None of it depends on what kind of device it is or on what the model learned. See _proven.
 MADE_UP = "the address may be made up"
-VICTIM = "this address is attacked, not the attacker"
 FAST_FLOOD = 1000  # unanswered connections in a minute, more than a web page can make a browser open
 BLOCK_SCORE = 75   # a short block
 SERVICE_PORTS = frozenset({53, 123, 853})
@@ -193,8 +192,7 @@ class Incidents:
                     return self._again(old, f, "")  # decided anew each time: the sign it rests on may end or be marked
                 old.blocks = True
             return self._again(old, f, self._never(f, target) if old.blocks else
-                               MADE_UP if f.evidence.get("unconfirmed") is True else
-                               VICTIM if f.evidence.get("victim") is True else "needs a second kind of evidence")
+                               MADE_UP if f.evidence.get("unconfirmed") is True else "needs a second kind of evidence")
 
         group = _group(f, outside)
         inc = self.open.get(group)
@@ -299,7 +297,7 @@ class Incidents:
     # Blocking -----------------------------------------------------------------------------------
 
     def _note(self, target: str, source: str, f: Any) -> None:
-        if not target or any(f.evidence.get(k) is True for k in ("learning", "tunnelled", "victim")):
+        if not target or f.evidence.get("learning") is True or f.evidence.get("tunnelled") is True:
             return  # a tunnelled or encapsulated packet carries a source the sender outside chose
         if source == "antivirus" and f.evidence.get("exact") is not True:
             source = "file check"  # a guess from the shape of a file, not a known piece of malware
@@ -313,8 +311,6 @@ class Incidents:
             return "still learning this network"
         if f.evidence.get("unconfirmed") is True:
             return MADE_UP
-        if f.evidence.get("victim") is True:
-            return VICTIM
         if f.evidence.get("behaviour") in OUTSIDE_LOGINS and f.evidence.get("since_start") is True:
             return "has done so since the first day"
         if f.evidence.get("widespread") is True or f.evidence.get("behaviour") == "network_change":

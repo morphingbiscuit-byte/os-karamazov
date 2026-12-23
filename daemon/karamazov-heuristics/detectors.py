@@ -542,11 +542,6 @@ _NO_DETAILS: dict[str, Any] = {
 MAY_BLOCK = OUTSIDE_LOGINS | {"flood"}
 
 
-# Classes of rules about an attack on a service: as karamazov-ipsd writes them, and as Suricata does.
-ATTEMPTS = frozenset({"web-application-attack", "attempted-admin", "attempted-user", "web application attack",
-                      "attempted administrator privilege gain", "attempted user privilege gain"})
-
-
 class HeuristicDetectors:
     """Stateful bounded sliding-window behavioral detectors plus the domain blocklist check."""
 
@@ -801,14 +796,10 @@ class HeuristicDetectors:
             if _parse_int(v.get("severity")) != 1:
                 return None
             sid = _parse_int(v.get("signature_id"))
-            stopped = " and the traffic was stopped" if v.get("action") == "blocked" else ""
-            category = str(v.get("category") or "")[:64]
-            # A device here attacks somebody outside. The other end is the victim, so nothing may be held against it.
-            victim = category.lower() in ATTEMPTS and self.is_inside(f["src_ip"]) and not self.is_inside(f["dst_ip"])
             return self._mk_finding(
-                f, "ids_alert", "T1071", 75, f"Intrusion rule matched{stopped}: {str(v.get('signature') or sid)[:160]}",
-                {"behaviour": "signature", "signature_id": sid, "category": category, "about": f"{sid}|{f['dst_ip']}",
-                 **({} if v.get("proven", True) is True else {"unconfirmed": True}), **({"victim": True} if victim else {})})
+                f, "ids_alert", "T1071", 75, f"Intrusion rule matched: {str(v.get('signature') or sid)[:160]}",
+                {"behaviour": "signature", "signature_id": sid, "category": str(v.get("category") or "")[:64],
+                 "about": f"{sid}|{f['dst_ip']}"})
         if kind == "av":
             # Told from the device's side: Suricata names the sender of a file first.
             inside = f["src_ip"] if self.is_inside(f["src_ip"]) else f["dst_ip"]

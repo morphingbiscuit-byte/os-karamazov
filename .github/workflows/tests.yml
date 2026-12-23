@@ -135,7 +135,6 @@ jobs:
           export "CARGO_TARGET_${target_env}_RUNNER=${{ matrix.qemu }}"
           cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ffi --lib
           cargo test --release --locked --target ${{ matrix.target }} -p karamazov-packet --lib
-          cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ips --lib
           cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ml --lib --test golden
 
   rust-mips:
