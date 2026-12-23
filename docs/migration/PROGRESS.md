@@ -383,7 +383,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 
 ## Firewall service without root and changed name servers (2.3.0)
 
-- 885 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- 887 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - Generated scenarios on four new networks, with records in the order in which Suricata writes them: 1,012 of 1,248 attacks noticed
   instead of 973 with 2.2.0, and 274 of 640 harmless look-alikes instead of 281. None could cause a block.
 - The two rules for name servers and pings after their security review, on four more networks: ways around them were noticed in 48 of

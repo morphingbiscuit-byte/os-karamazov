@@ -18,6 +18,7 @@ No setting has to be changed for the upgrade.
 - On OpenWrt, connections to a forwarded port are now listed for the device behind it and no longer for the router's outside address.
 - **The firewall service on OPNsense runs without root**, as `_karamazov_enf`. A small helper with root does only five things for it
   and checks each request again: addresses that you protected are refused there too, and the number of blocked addresses is limited.
+- With the web proxy scanner in Enforce mode, ordinary web pages with a script in their head are no longer refused as disguised programs.
 - Files beside the findings database that the service did not make are set aside at the start, and the behaviour engine tries again
   every five minutes when it cannot open the database. The setup check reports both.
 - Saved bans or left-over files of any kind no longer keep the firewall service from starting.
