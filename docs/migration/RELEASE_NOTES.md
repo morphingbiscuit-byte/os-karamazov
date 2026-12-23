@@ -16,6 +16,9 @@ No setting has to be changed for the upgrade.
   2.1.0 (2.3.0 took 3 to 4 percent more), and the behaviour engine needs 86 MB instead of 97 MB with 211 devices. Findings and saved
   state are the same as those of 2.3.0 on 3.6 million simulated events.
 - Not read are names hidden by Encrypted Client Hello, names in QUIC beyond what nDPI reads, and a second HTTP request inside one packet.
+- **Strip active content** in the web proxy scanner refuses fewer harmless files. A PDF is refused when it starts a program, or when it runs a
+  script and holds no form, and a script needs more than one suspicious sign. Of 697 PDF files from published packages 2 are refused
+  instead of 81. The help text now says that the setting also blocks every program for Windows and Linux.
 
 ## New in 2.3.0
 
