@@ -436,6 +436,18 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - The figures on applications, instructions, memory and files are in the release notes, with the data they come from.
 - Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance, real malware.
 
+## Intrusion prevention for OpenWrt (2.6.0)
+
+- 942 Python tests, the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
+- OpenWrt 23.05.6 (x86-64 image in QEMU, packages built with the official SDK, the release's own kernel modules): the package installs over
+  2.5.0 and its program runs as the user `karamazov` with 141 rules loaded.
+- Requests through that router, from the internet to a forwarded port and from inside to a server outside: in `detect`, two ordinary and
+  three attack requests pass and the attacks are reported. In `prevent`, the ordinary requests pass and the three attacks are cut off;
+  the server behind the router received only the ordinary ones.
+- That test showed the server outside being banned when a device inside attacked it. After the correction the attack is still cut off
+  and reported, and no address is banned.
+- Not verified: ARM devices, a physical router, traffic of a real network.
+
 ## Next steps
 
 1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.
