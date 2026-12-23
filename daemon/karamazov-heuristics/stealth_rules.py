@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from array import array
 from collections import deque
+import ipaddress
 import json
 import logging
 import math
@@ -64,7 +65,11 @@ SLOW_PORTS = 8            # in a day; flow_rules.py looks for as many within two
 HABIT_CALLS, HABIT_SPAN = 16, HOUR
 PAUSE, NONSTOP_CALLS = 5 * HOUR, 12  # people sleep longer than this, and their programs with them
 NONSTOP_TELL = DAY + 3 * HOUR  # a program just installed on several devices is on the list of each by then
+PING_ANSWERS = 4          # answers to one ping that are taken for copies, as a broken network makes them
 LOOKUPS = 8  # name lookups after which a device counts as a user of a name server, not one that asked in passing
+LOOKUP_BYTES, LOOKUP_REST = 5e5, 6 * HOUR  # in an hour, about 5,000 lookups; more is looked at like any other traffic
+WEEKEND = 3 * DAY
+OWN_NAME_SERVERS = 16  # of one device; one that looks names up itself, as a resolver does, asks thousands
 SENT_MIN, SENT_TIMES = 500_000_000, 5  # videos and photos of a day are often 100 MB
 
 
@@ -74,6 +79,14 @@ PUBLIC_RESOLVERS = frozenset({  # NOSONAR (S1313) well-known public addresses
     "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
     "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15",
     "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe", "2620:fe::9"})
+
+
+def _is_public_resolver(ip: str) -> bool:
+    """Suricata writes IPv6 addresses with all their zeros."""
+    try:
+        return str(ipaddress.ip_address(ip)) in PUBLIC_RESOLVERS
+    except ValueError:
+        return False
 
 
 class _Contact:
@@ -159,6 +172,7 @@ class StealthRules:
         self.firsts: Capped = Capped(256)     # local address -> its last calls to addresses that nobody here had used
         self.name_servers: Capped = Capped(256)  # outside name server -> (first asked regularly, the first few devices that do)
         self.name_servers_from = self.rules.t
+        self.lookups: Capped = Capped(1024)   # local address -> [hour, bytes it sent to outside name servers, when they were too many]
         self.spreads: Capped = Capped(256)    # (device, day) -> the most it sent to new addresses in half a day
         self.zones: Capped = Capped(min(4096, 32 * cap))     # domain -> [first seen, the first few devices that asked]
 
@@ -186,8 +200,9 @@ class StealthRules:
                 port == 53 and (not inside or f["proto"] != "TCP" and self.asked.get(rules._id(src)) == math.inf)):
             return []
         replies = f.get("pkts_in")
-        if replies and f["proto"] in ("ICMP", "IPV6-ICMP") and inside != rules.is_inside(dst) and (
-                0 < f["bytes_out"] + PING_EXTRA + PING_FILL * replies < f["bytes_in"] and replies <= (f.get("pkts_out") or 0)):
+        pings = f.get("pkts_out") or 0
+        if replies and pings and f["proto"] in ("ICMP", "IPV6-ICMP") and inside != rules.is_inside(dst) and (
+                0 < (f["bytes_out"] + PING_EXTRA) * min(PING_ANSWERS, max(1.0, replies / pings)) + PING_FILL * replies < f["bytes_in"]):
             return [self._ping_answers(f, inside)]
         failed = replies == 0 or (replies == 1 and f["proto"] == "TCP" and f["bytes_in"] < 100)
         if not inside:
@@ -213,6 +228,7 @@ class StealthRules:
         if known is None or not known.answers:  # nothing has ever answered it: the address may be made up
             return []
         if port == 53:  # of name servers, only one that is new to this device and has just knocked
+            self._looked_up(device, f["bytes_out"])
             lookups = known.flows.get((rules._id(dst), 53)) or ()
             moved = [] if failed or len(lookups) < LOOKUPS else self._name_server(f, rules._id(dst), device)
             if failed or len(lookups) > 8 or any(f["ts"] - x >= DAY for x in lookups):
@@ -232,21 +248,35 @@ class StealthRules:
         """Several devices change to the same new name server at once when somebody changed the settings they get from the router."""
         rules = self.rules
         first, users = seen = self.name_servers.get(where) or (rules.t, [])
-        self.name_servers.put(where, seen)
         if device in users or len(users) >= MANY_USE:
+            self.name_servers.put(where, seen)
+            return []
+        # A device that is new here has changed nothing, and one computer can take several addresses to look like many. Nor may
+        # one device fill the table.
+        if not rules._may_vouch(device) or sum(device in u for _, u in self.name_servers.values()) >= OWN_NAME_SERVERS:
             return []
         users.append(device)
-        # In the first day of this table every name server would be new, and so would one that a full table forgot.
-        if len(users) < MANY_USE or rules.learning or rules.network_moved or first - self.name_servers_from < DAY or (
-                rules.t - first >= DAY or len(self.name_servers) >= self.name_servers.cap or f["dst_ip"] in PUBLIC_RESOLVERS):
+        self.name_servers.put(where, seen)
+        # In the first days of this table a name server may be new to it only because an office was closed, and one that a full
+        # table forgot is not new either.
+        if len(users) < MANY_USE or rules.learning or rules.network_moved or first - self.name_servers_from < WEEKEND or (
+                rules.t - first >= DAY or len(self.name_servers) >= self.name_servers.cap or _is_public_resolver(f["dst_ip"])):
             return []
         return [self._found(f, "rogue_doh_dot", "T1557", 74, "new_name_server", f"{MANY_USE} devices have begun to ask the name server {f['dst_ip']} "
                             "within a day, and nobody here had used it before. If you did not change it, check the name servers set in the router "
                             "and its password", {"devices": MANY_USE}, about=f["dst_ip"])]
 
-    def asked_by_many(self, dst: str) -> bool:
-        """Whether an outside address is a name server that several devices use."""
-        return len(self.name_servers.get(self.rules._id(dst), (0, ()))[1]) >= MANY_USE
+    def _looked_up(self, device: str, sent: int) -> None:
+        hour, total, over = self.lookups.get(device) or (0, 0, -math.inf)
+        now = int(self.rules.t // HOUR)
+        total = sent + (total if hour == now else 0)
+        self.lookups.put(device, (now, total, self.rules.t if total > LOOKUP_BYTES else over))
+
+    def only_looks_up(self, src: str, dst: str) -> bool:
+        """Whether an outside address is a name server that several devices use, and this one sends no more than lookups need."""
+        if len(self.name_servers.get(self.rules._id(dst), (0, ()))[1]) < MANY_USE:
+            return False
+        return self.rules.t - self.lookups.get(self.rules._id(src), (0, 0, -math.inf))[2] > LOOKUP_REST
 
     def _watched(self, device: str) -> _Watched:
         today = int(self.rules.t // DAY)

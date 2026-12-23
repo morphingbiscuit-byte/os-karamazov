@@ -1374,7 +1374,7 @@ class HeuristicDetectors:
                 for a in alerts
                 # Lookups at a name server that several devices use are many and regular as a matter of course.
                 if a["dst_port"] != 53 or a["evidence"].get("behaviour") not in ADDRESS_BEHAVIOURS | {"repeated_login"}
-                or not self.stealth_rules.asked_by_many(a["dst_ip"])
+                or not self.stealth_rules.only_looks_up(a["src_ip"], a["dst_ip"])
             ]
         except Exception:  # noqa: BLE001 - a model error must not end detection, nor switch the model off
             errors = self.adaptive.counts["errors"] = self.adaptive.counts["errors"] + 1
