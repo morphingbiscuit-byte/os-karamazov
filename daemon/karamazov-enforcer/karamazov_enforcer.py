@@ -446,6 +446,8 @@ NFT_CHUNK = 1000
 NFT_CHUNKS_PER_PART = 8
 # After a list changes, open connections to at most this many listed addresses are cut.
 MAX_SWEEP_KILLS = 512
+# Nearly every line of a feed is one IPv4 address: this test costs a tenth of ipaddress.
+_IPV4_RE = re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?!\Z)|\Z)){4}")
 _STATE_ADDR_RE = re.compile(r"[0-9a-fA-F:.]{3,45}")
 
 
@@ -461,14 +463,20 @@ def list_lines(path: str) -> Iterator[str]:
 def listed_addresses(addresses: Iterable[IPAddress], entries: Iterable[str]) -> set[IPAddress]:
     """Which of these addresses lie in one of the listed networks.
 
-    Only the addresses are kept in memory, never the list.
+    Only the addresses are kept in memory, never the list. Entries carry no spaces around them.
     """
     by_version: dict[int, dict[int, IPAddress]] = {4: {}, 6: {}}
     for addr in addresses:
         by_version[addr.version][int(addr)] = addr
     values = {version: sorted(known) for version, known in by_version.items()}
+    by_text = {str(addr): addr for addr in by_version[4].values()}
     found: set[IPAddress] = set()
     for raw in entries:
+        if raw in by_text:
+            found.add(by_text[raw])
+            continue
+        if "/" not in raw and ":" not in raw:
+            continue  # one IPv4 address that nobody talks to
         try:
             net = ipaddress.ip_network(raw.strip(), strict=False)
         except ValueError:
@@ -545,14 +553,17 @@ class NftBackend:
             waiting[name].clear()
 
         for raw in entries:
-            try:
-                net = ipaddress.ip_network(raw.strip(), strict=False)
-            except ValueError:
-                continue
-            if hosts and net.prefixlen == net.max_prefixlen:
-                name, text = hosts[net.version == 6], str(net.network_address)
+            if hosts and _IPV4_RE.fullmatch(raw):
+                name, text = hosts[0], raw
             else:
-                name, text = (v4_set if net.version == 4 else v6_set), str(net)
+                try:
+                    net = ipaddress.ip_network(raw.strip(), strict=False)
+                except ValueError:
+                    continue
+                if hosts and net.prefixlen == net.max_prefixlen:
+                    name, text = hosts[net.version == 6], str(net.network_address)
+                else:
+                    name, text = (v4_set if net.version == 4 else v6_set), str(net)
             waiting[name].append(text)
             if len(waiting[name]) >= NFT_CHUNK:
                 add(name)

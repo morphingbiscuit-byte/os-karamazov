@@ -170,6 +170,15 @@ class TestNftBackend(unittest.TestCase):
             ok, err = enf._replace_from_file("feed", str(path))
         self.assertEqual((ok, err, len(calls)), (False, "exit 1: no memory", 3))
 
+    def test_the_quick_address_test_agrees_with_ipaddress(self) -> None:
+        for text in ("0.0.0.0", "255.255.255.255", "198.51.100.7", "249.250.199.99", "256.1.1.1", "1.2.3", "1.2.3.4.5",
+                     "01.2.3.4", "1.2.3.4.", ".1.2.3.4", "1..2.3", "1.2.3.4\n", "1.2.3.4 }", "1.2.3.\u0664", "", "1234"):
+            try:
+                valid = str(ipaddress.IPv4Address(text)) == text
+            except ValueError:
+                valid = False
+            self.assertEqual(ke._IPV4_RE.fullmatch(text) is not None, valid, repr(text))
+
     def test_listed_addresses(self) -> None:
         want = {"198.51.100.77": True, "203.0.113.9": True, "203.0.113.8": False, "2001:db8:5::1": True,
                 "2001:db9::1": False, "0.0.0.0": False}
