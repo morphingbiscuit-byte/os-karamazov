@@ -64,7 +64,16 @@ SLOW_PORTS = 8            # in a day; flow_rules.py looks for as many within two
 HABIT_CALLS, HABIT_SPAN = 16, HOUR
 PAUSE, NONSTOP_CALLS = 5 * HOUR, 12  # people sleep longer than this, and their programs with them
 NONSTOP_TELL = DAY + 3 * HOUR  # a program just installed on several devices is on the list of each by then
+LOOKUPS = 8  # name lookups after which a device counts as a user of a name server, not one that asked in passing
 SENT_MIN, SENT_TIMES = 500_000_000, 5  # videos and photos of a day are often 100 MB
+
+
+NEW_PROGRAM = "New mail, weather or update programs do this too: check whether one was installed"
+# Large public name servers. Whoever changes to one of them has most likely done so on purpose.
+PUBLIC_RESOLVERS = frozenset({  # NOSONAR (S1313) well-known public addresses
+    "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
+    "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15",
+    "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe", "2620:fe::9"})
 
 
 class _Contact:
@@ -148,6 +157,8 @@ class StealthRules:
         # connection. So the record of what woke a device may come after that of the call it made, and both orders count.
         self.calls: Capped = Capped(1024)     # (outside address, local address) -> the last calls that nothing had come before
         self.firsts: Capped = Capped(256)     # local address -> its last calls to addresses that nobody here had used
+        self.name_servers: Capped = Capped(256)  # outside name server -> (first asked regularly, the first few devices that do)
+        self.name_servers_from = self.rules.t
         self.spreads: Capped = Capped(256)    # (device, day) -> the most it sent to new addresses in half a day
         self.zones: Capped = Capped(min(4096, 32 * cap))     # domain -> [first seen, the first few devices that asked]
 
@@ -203,11 +214,12 @@ class StealthRules:
             return []
         if port == 53:  # of name servers, only one that is new to this device and has just knocked
             lookups = known.flows.get((rules._id(dst), 53)) or ()
+            moved = [] if failed or len(lookups) < LOOKUPS else self._name_server(f, rules._id(dst), device)
             if failed or len(lookups) > 8 or any(f["ts"] - x >= DAY for x in lookups):
-                return []
+                return moved
             if f["proto"] == "TCP" and self._knocked(f, rules._id(dst), device):
                 return [self._knocked_found(f)]
-            return self._woken(f, rules._id(dst), device)
+            return moved or self._woken(f, rules._id(dst), device)
         if self.outages != rules.outages:
             self.outages = rules.outages
             for other in self.devices.values():
@@ -215,6 +227,26 @@ class StealthRules:
                 other.dead.clear()
         watched = self._watched(device)
         return rules.explain(f, self._flow(f, device, known, watched, failed))
+
+    def _name_server(self, f: dict[str, Any], where: str, device: str) -> list[dict[str, Any]]:
+        """Several devices change to the same new name server at once when somebody changed the settings they get from the router."""
+        rules = self.rules
+        first, users = seen = self.name_servers.get(where) or (rules.t, [])
+        self.name_servers.put(where, seen)
+        if device in users or len(users) >= MANY_USE:
+            return []
+        users.append(device)
+        # In the first day of this table every name server would be new, and so would one that a full table forgot.
+        if len(users) < MANY_USE or rules.learning or rules.network_moved or first - self.name_servers_from < DAY or (
+                rules.t - first >= DAY or len(self.name_servers) >= self.name_servers.cap or f["dst_ip"] in PUBLIC_RESOLVERS):
+            return []
+        return [self._found(f, "rogue_doh_dot", "T1557", 74, "new_name_server", f"{MANY_USE} devices have begun to ask the name server {f['dst_ip']} "
+                            "within a day, and nobody here had used it before. If you did not change it, check the name servers set in the router "
+                            "and its password", {"devices": MANY_USE}, about=f["dst_ip"])]
+
+    def asked_by_many(self, dst: str) -> bool:
+        """Whether an outside address is a name server that several devices use."""
+        return len(self.name_servers.get(self.rules._id(dst), (0, ()))[1]) >= MANY_USE
 
     def _watched(self, device: str) -> _Watched:
         today = int(self.rules.t // DAY)
@@ -502,10 +534,10 @@ class StealthRules:
                 continue
             if regular and timing < 0.3 and max(gaps) < 3 * every and min(gaps) > 0.15 * every:
                 say("c2_beacon", "T1102", 60, "service_calls", f"This device has begun to call a service in use here about every {every / 60:.0f} "
-                    "minutes in the same way each time", {"callbacks": n, "interval_sec": round(every), "spread": round(timing, 3)})
+                    f"minutes in the same way each time. {NEW_PROGRAM}", {"callbacks": n, "interval_sec": round(every), "spread": round(timing, 3)})
             elif begun - calls[0] >= NONSTOP_TELL:
                 say("c2_beacon", "T1102", 60, "service_calls", "This device has begun to call a service in use here by day and by night, in the "
-                    "same way each time and never pausing for long", {"callbacks": n, "hours": round((begun - calls[0]) / HOUR)})
+                    f"same way each time and never pausing for long. {NEW_PROGRAM}", {"callbacks": n, "hours": round((begun - calls[0]) / HOUR)})
 
     def _shared(self, where: str, device: str) -> bool:
         users = self.users.get(where) or []
@@ -647,7 +679,8 @@ class StealthRules:
             "version": STATE_VERSION, "of": self._of(),
             "zones": [[k, round(first), users] for k, (first, users) in self.zones.items()],
             "users": list(self.users.items()), "spreads": [[*k, v] for k, v in self.spreads.items()],
-            "regulars_from": round(self.regulars_from),
+            "regulars_from": round(self.regulars_from), "name_servers_from": round(self.name_servers_from),
+            "name_servers": [[k, round(first), users] for k, (first, users) in self.name_servers.items()],
             "regulars": [[k, *(x for d, v in who.items() for x in (d, round(v)))] for k, who in self.regulars.items()],
         }, ([k, w.day, w.active, {kind: sorted(v) for kind, v in w.today.items()}, list(w.past), [w.logins, w.sent], [
             [c, round(x.first), round(x.since), round(x.begun), [round(v) for v in x.times], [round(v) for v in x.sizes],
@@ -677,6 +710,9 @@ class StealthRules:
         for key, day, sent in st["spreads"]:
             self.spreads.put((str(key), int(number(day, today))), int(number(sent)))
         self.regulars_from = min(number(st.get("regulars_from", now)), now)  # not in the state of 2.0
+        self.name_servers_from = min(number(st.get("name_servers_from", now)), now)
+        for key, first, users in st.get("name_servers", ()):
+            self.name_servers.put(str(key), (min(number(first), now), [str(u) for u in users[:MANY_USE]]))
         for key, *who in st.get("regulars", ()):
             self.regulars.put(str(key), {str(d): min(number(v), now) for d, v in zip(who[:2 * MANY_USE:2], who[1::2], strict=False)})
         for key, day, active, new, past, *totals, contacts in st["devices"]:

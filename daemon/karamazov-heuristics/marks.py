@@ -41,7 +41,7 @@ DESTINATION_DEVICES = 3
 ZONE_DEVICES, ZONE_DAYS = 5, 3
 # Behaviour that is about one outside address. A scan or a spread names its last victim, which says nothing.
 DESTINATION_BEHAVIOURS = frozenset({"beacon", "upload", "lasting_contact", "calls_dead_address", "transfer", "steady_contact",
-                                    "rare_port", "settled_contact"})
+                                    "rare_port", "settled_contact", "new_name_server"})
 MODEL = "ml_adaptive_device"
 # Which number says how large a finding is. Counts that only grow with time (callbacks, tries) are not a size.
 SIZES = {"upload": "bytes_out", "port_scan": "unique_dst_ports", "outside_scan": "unique_dst_ports", "host_sweep": "unique_hosts",
