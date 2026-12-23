@@ -161,7 +161,7 @@ class StealthRules:
             self._asked(rules._id(dst), f)
             return []
         if f["event_type"] != "flow" or not dst or port == 123 or dst == "255.255.255.255" or (
-                port == 53 and (f["proto"] != "TCP" or not inside)):
+                port == 53 and (not inside or f["proto"] != "TCP" and self.asked.get(rules._id(src), 0.0) in (0.0, math.inf))):
             return []
         replies = f.get("pkts_in")
         failed = replies == 0 or (replies == 1 and f["proto"] == "TCP" and f["bytes_in"] < 100)
@@ -179,7 +179,9 @@ class StealthRules:
         if port == 53:  # of name servers, only one that is new to this device and has just knocked
             lookups = known.flows.get((rules._id(dst), 53)) or ()
             new = not failed and len(lookups) <= 8 and all(f["ts"] - x < DAY for x in lookups)
-            return [self._knocked_found(f)] if new and self._knocked(f, rules._id(dst), device) else self._woken(f, device) if new else []
+            if new and f["proto"] == "TCP" and self._knocked(f, rules._id(dst), device):
+                return [self._knocked_found(f)]
+            return self._woken(f, device) if new else []
         watched = self._watched(device)
         return self._flow(f, device, known, watched, failed)
 
