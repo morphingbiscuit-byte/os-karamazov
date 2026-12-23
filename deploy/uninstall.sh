@@ -61,7 +61,7 @@ configctl filter reload >/dev/null 2>&1 || true
 if [ "${PURGE}" -eq 1 ]; then
   note "Purging data and the _karamazov account"
   rm -rf -- /var/db/karamazov /var/spool/karamazov /var/run/karamazov
-  for account in _karamazov_enf _karamazov_feed _karamazov; do
+  for account in _karamazov _karamazov_feed; do
     if pw user show "${account}" >/dev/null 2>&1; then pw userdel "${account}"; fi
     if pw group show "${account}" >/dev/null 2>&1; then pw groupdel "${account}"; fi
   done
