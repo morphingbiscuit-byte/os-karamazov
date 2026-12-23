@@ -1212,6 +1212,19 @@ static void test_flow_actions(void) {
     CHECK(policy_ban_address(&pkt) == NULL);
     set_addresses(&pkt, AF_INET6, "fd00::5", 50000u, "fe80::1", 443u);
     CHECK(policy_ban_address(&pkt) == NULL);
+    /* A name in a UDP first packet is unconfirmed: a forged QUIC Initial or DNS question with a spoofed
+     * source must never ban that source. Same addresses as the first TCP cases, now over UDP. */
+    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
+    pkt.l4_proto = 17u; /* QUIC */
+    CHECK(policy_ban_address(&pkt) == NULL);
+    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u);
+    pkt.l4_proto = 17u;
+    CHECK(policy_ban_address(&pkt) == NULL);
+    set_addresses(&pkt, AF_INET, "203.0.113.9", 53u, "192.168.1.5", 50000u);
+    pkt.l4_proto = 17u; /* DNS answer with a spoofed source */
+    CHECK(policy_ban_address(&pkt) == NULL);
+    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
+    CHECK(policy_ban_address(&pkt) == pkt.src_ip); /* TCP still bans, so the handshake path is unchanged */
 
     /* One report per flow and action, then one a minute. */
     memset(&flow, 0, sizeof(flow));

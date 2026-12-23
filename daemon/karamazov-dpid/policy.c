@@ -345,6 +345,13 @@ const uint8_t *policy_ban_address(const parsed_packet_t *pkt) {
     if (pkt == NULL) {
         return NULL;
     }
+    /* A name in a UDP first packet (a QUIC Initial, a DNS question) arrives before the source has answered
+     * anything, so the address is unconfirmed and may be forged with a chosen source. Only a TCP connection,
+     * whose name comes after the handshake, confirms the address well enough to ban it. The connection is
+     * still ended either way; this only withholds the lasting ban of an address nobody has confirmed. */
+    if (pkt->l4_proto != 6u) {
+        return NULL;
+    }
     src_local = is_local_address(pkt->ip_version, pkt->src_ip);
     dst_local = is_local_address(pkt->ip_version, pkt->dst_ip);
     if (src_local != dst_local) {
