@@ -126,7 +126,11 @@ if [ -d "${ROOT}/var/db/karamazov" ]; then
   karamazov_root_folders || die "the folders in /var/db/karamazov could not be prepared."
   # The models folder belongs to the service user, so root does not write in it.
   mv "${ROOT}/var/db/karamazov/models" "${WORKDIR}/models"
-  cp -Rn "${ROOT}/var/db/karamazov/" /var/db/karamazov/
+  # Not with cp -n: on FreeBSD that fails as soon as one file is already there.
+  for seed in "${ROOT}/var/db/karamazov/feeds/"*; do
+    [ -f "${seed}" ] && [ ! -e "/var/db/karamazov/feeds/${seed##*/}" ] || continue
+    cp "${seed}" /var/db/karamazov/feeds/  # new files get the group of the folder
+  done
 fi
 install -d -m 0755 /usr/local/share/karamazov
 tar -tzf "${TARBALL}" | sed -n 's|^\./|/|p' | grep -v '/$' > /usr/local/share/karamazov/installed-files.txt

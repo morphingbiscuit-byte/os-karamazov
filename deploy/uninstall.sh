@@ -41,7 +41,7 @@ while IFS= read -r path; do
 done < "${LIST}"
 rm -f -- "${LIST}" /usr/local/share/karamazov/VERSION
 rm -rf -- /usr/local/libexec/karamazov /usr/local/etc/karamazov
-rm -f -- /usr/local/etc/suricata/conf.d/karamazov.yaml
+rm -f -- /usr/local/etc/suricata/conf.d/karamazov.yaml /etc/rc.conf.d/karamazov_*
 # DNS block list: remove it and restart Unbound so the blocked names resolve again.
 if [ -f /usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf ]; then
   rm -f -- /usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf
