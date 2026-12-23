@@ -15,7 +15,7 @@ failed=0
 ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; failed=1; }
 check() { _what="$1"; shift; if "$@" >/dev/null 2>&1; then ok "${_what}"; else bad "${_what}"; fi; }
-owner() { [ "$(stat -f '%Su:%Sg %Lp' "$2")" = "$1" ]; }
+owner() { [ "$(stat -f '%Su:%Sg %Mp%Lp' "$2")" = "$1" ]; }
 install_it() {
   if sh "${root}/deploy/install.sh" --no-deps --file "${tarball}" >"${work}/install" 2>&1; then ok "$1"; else bad "$1"; fi
   grep -E 'WARNING|ERROR|denied|not permitted' "${work}/install"
@@ -34,15 +34,15 @@ chmod 0755 /usr/local/etc/rc.d/configd /usr/local/sbin/configctl
 echo "== a new installation"
 install_it "it installs"
 check "the shared folder is root's and sticky" owner "root:_karamazov 1770" "${db}"
-check "the models folder is the service user's" owner "_karamazov:_karamazov 750" "${db}/models"
+check "the models folder is the service user's" owner "_karamazov:_karamazov 0750" "${db}/models"
 for m in active factory-default; do
   check "${m} is there" cmp "${db}/models/${m}.karamazovml" "${db}/models/factory-default.karamazovml"
-  check "${m} is not root's" owner "_karamazov:_karamazov 640" "${db}/models/${m}.karamazovml"
+  check "${m} is not root's" owner "_karamazov:_karamazov 0640" "${db}/models/${m}.karamazovml"
 done
 for d in feeds custom staging snapshots enforcer; do
-  check "${d} is root's" owner "root:_karamazov 750" "${db}/${d}"
+  check "${d} is root's" owner "root:_karamazov 0750" "${db}/${d}"
 done
-check "the quarantine is the service user's" owner "_karamazov:_karamazov 700" "${db}/quarantine"
+check "the quarantine is the service user's" owner "_karamazov:_karamazov 0700" "${db}/quarantine"
 check "the database is the service user's" [ "$(stat -f %Su "${db}/karamazov.db")" = _karamazov ]
 
 echo "== over a version that ran as root"
@@ -67,7 +67,7 @@ sysrc karamazov_heuristics_enable=YES >/dev/null
 check "the engine starts" service karamazov_heuristics start
 sleep 3
 check "it still runs" service karamazov_heuristics status
-check "the models folder was handed over" owner "_karamazov:_karamazov 750" "${db}/models"
+check "the models folder was handed over" owner "_karamazov:_karamazov 0750" "${db}/models"
 check "nothing in it is root's" sh -c "! find ${db}/models -user root | grep ."
 check "the database was handed over" [ "$(stat -f %Su "${db}/karamazov.db")" = _karamazov ]
 
@@ -77,6 +77,8 @@ check "no service is left" sh -c "! pgrep -f karamazov-heuristics"
 for p in "${db}" "${etc}" /usr/local/libexec/karamazov /usr/local/etc/rc.d/karamazov_heuristics; do
   check "${p} is gone" [ ! -e "${p}" ]
 done
+check "no switch in rc.conf.d is left" sh -c "! ls /etc/rc.conf.d/karamazov_*"
+sysrc -x karamazov_heuristics_enable >/dev/null
 check "the account is gone" sh -c "! pw usershow _karamazov"
 
 [ "${failed}" -eq 0 ] || { cat "${work}/install"; grep -h karamazov /var/log/messages | tail -30; ls -laR "${db}" | head -60; }
