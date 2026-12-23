@@ -2,6 +2,40 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.5.0
+
+No setting has to be changed for the upgrade. A single interface chosen for packet inspection is kept.
+
+**Choice of network interfaces**
+
+- Deep packet inspection reads up to 16 interfaces at once. Choose them on OPNsense under Inspection and on OpenWrt under Settings, What to
+  watch. An interface that is missing or goes away does not stop the others; the setup check and the overview name it.
+- PPPoE, WireGuard and OpenVPN interfaces are inspected. An interface of an unknown kind is refused with a message.
+- On OpenWrt a zone can name interfaces, and its mode can be Off, Monitor or Enforce. Findings of a zone that is Off are not stored.
+- The choice limits packet inspection only: block lists, connection records and DNS checks cover every network. Do not choose a bridge
+  together with its ports, because each connection would be reported twice. On OPNsense choose Apply when an interface has come back.
+- With 1, 4 and 16 interfaces the inspector needs 29, 54 and 152 MB on a machine with 16 GB, and 29, 29 and 54 MB with 256 MB of RAM.
+
+**Packet inspection**
+
+- Website names in QUIC (HTTP/3) are read, also when the first message comes in many pieces. Rules that end or ban a connection now work for
+  QUIC while the connection begins, and on Linux for IPv6. FreeBSD ends no IPv6 connections.
+- In nDPI's public test recordings (131,310 packets, nDPI's own lists taken as the truth) the application is recognised for 75.1 percent with
+  nDPI 4.8 (OpenWrt; before 72.4) and 97.8 percent with nDPI 6.0 (FreeBSD; before 93.5).
+- Most packets need 5 to 53 percent fewer instructions. Long QUIC connections need 13 percent more with nDPI 6.0, DNS 2 percent more, and the
+  first packet of a QUIC connection about twice as many.
+- Not covered: Encrypted Client Hello, QUIC versions other than 1 and 2, and QUIC on MIPS beyond the names that nDPI finds.
+
+**File scanning (OPNsense)**
+
+- The scanner reads what formats hide: macros and old macro sheets, links and fields that start something, embedded files, packed PDF objects,
+  RTF objects, disc images, and files carried in web pages. Of 2,265 generated harmless stand-ins with this structure 2,265 are blocked
+  (2.4.0: 195), and of 1,535 ordinary generated files none. Rules and stand-ins have the same author, and no real malware was used.
+- Of 71,231 harmless files from published packages 16 are blocked (2.4.0: 17). A scan takes about half the time.
+- Each untrusted file is scanned in a process of its own that can open no file, make no connection and start no program.
+- New YARA rules from a feed update are used without a restart.
+- 7z, RAR and CAB archives are left to ClamAV. Files under a password are judged by their names only.
+
 ## New in 2.4.0
 
 No setting has to be changed for the upgrade.
