@@ -193,6 +193,19 @@ class TestWhatAnIntruderLeavesBehind(unittest.TestCase):
                 ke.bind_socket(path).close()
                 self.assertTrue(path.is_socket())
 
+    def test_only_the_group_of_the_services_may_connect(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "e.sock"
+            for group, mode in ((os.getgid(), 0o660), (None, 0o600)):
+                before = os.umask(0)
+                try:
+                    with mock.patch.object(ke, "shared_group", return_value=group):
+                        ke.bind_socket(path).close()
+                finally:
+                    os.umask(before)
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+                self.assertEqual(os.umask(before), before)
+
 
 class TestWithoutRoot(unittest.TestCase):
     """The real program with the account `nobody` and a pfctl that writes down who ran it."""
@@ -201,7 +214,7 @@ class TestWithoutRoot(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
-        os.chmod(self.dir, 0o755)
+        os.chmod(self.dir, 0o711)
         (self.dir / "bin").mkdir()
         fake = self.dir / "bin" / "pfctl"
         fake.write_text(f'#!/bin/sh\necho "$(id -u) $*" >>{self.dir}/log\ncase "$*" in\n*replace*) cat "$8" >>{self.dir}/lists ;;\n'
