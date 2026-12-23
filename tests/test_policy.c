@@ -885,6 +885,22 @@ static void test_names_over_several_segments(void) {
     CHECK(strcmp(name_seen(eng, ft, port, 177u, 0x18u, "\x17\x03\x03\x00\x01x", 6u, &res), "") == 0 && res.app_name[0] == '\0');
     CHECK(strcmp(name_seen(eng, ft, port, 100u, 0x18u, other, sizeof(other) - 1u, &res), "harmless.example") == 0 ||
           strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0);
+    /* The second ClientHello after a HelloRetryRequest, whose name the server takes: after a change of ciphers and a
+     * warning, whole and in two parts, also when the connection is no longer inspected. */
+    for (size_t cut = 0u; cut < 13u + sizeof(hello) - 1u; cut++) {
+        const size_t end = sizeof(hello) - 1u, all = 13u + end;
+        char first[sizeof(hello)], second[13u + sizeof(hello)];
+        memcpy(first, hello, end);
+        memcpy(first + end - 15u, "another.example", 15u);
+        memcpy(second, "\x14\x03\x03\x00\x01\x01\x15\x03\x03\x00\x02\x01\x5a", 13u);
+        memcpy(second + 13u, hello, end);
+        port++;
+        (void)name_seen(eng, ft, port, 99u, 2u, "", 0u, &res);
+        for (int i = 0; i < 70; i++) { (void)name_seen(eng, ft, port, 100u, 0x18u, first, end, &res); }
+        if (cut != 0u) { (void)name_seen(eng, ft, port, 100u + (uint32_t)end, 0x18u, second, cut, &res); }
+        (void)name_seen(eng, ft, port, 100u + (uint32_t)(end + cut), 0x18u, second + cut, all - cut, &res);
+        CHECK(strcmp(res.sni, "blocked.example") == 0 && strcmp(res.app_name, "TLS") == 0);
+    }
     /* The same ports again after a long connection, in both orders. */
     for (int turned = 0; turned < 2; turned++) {
         uint32_t next = 100u + (1u << 24);

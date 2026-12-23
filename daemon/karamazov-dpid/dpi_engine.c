@@ -306,7 +306,7 @@ static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_
 static int begins_with_tls(const dpi_engine_t *eng, const flow_entry_t *flow, const uint8_t *payload) {
     const name_slot_t *s = &eng->names.slot[flow->name.slot % NAME_SLOTS];
     int several = flow->name.ticket != 0u && s->used != 0u && s->ticket == flow->name.ticket && s->start == flow->name.start;
-    return (several ? s->data[0] : payload[0]) == 0x16u;
+    return (several ? s->data[0] : payload[0]) - 0x14u <= 2u;
 }
 
 int dpi_engine_quic_close(const dpi_engine_t *eng, const flow_entry_t *flow, int to_server, uint8_t out[QUIC_CLOSE_BYTES]) {
@@ -359,7 +359,7 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
      * with three such bytes by chance. */
     while (letters < 3u && letters < pkt->payload_len &&
            ((p[letters] | 0x20u) - 'a' < 26u || p[letters] == '\r' || p[letters] == '\n')) { letters++; }
-    return flow->name.state >= NAME_STATE_READING || NAME_STATE_BEGINS(flow->name.state) || p[0] == 0x16u || behind < (1u << 20) ||
+    return flow->name.state >= NAME_STATE_READING || NAME_STATE_BEGINS(flow->name.state) || p[0] - 0x14u <= 2u || behind < (1u << 20) ||
            letters == 3u || letters == pkt->payload_len;
 }
 
