@@ -21,6 +21,7 @@ MAX_PE_SECTIONS = 96
 MAX_ELF_SECTIONS = 128
 MAX_ARCHIVE_DEPTH = 3
 MAX_ARCHIVE_RATIO = 100.0
+MIN_BOMB_BYTES = 1024 * 1024  # what unpacks to less is no danger, however well it packs: an empty database file, say
 MAX_SINGLE_ARCHIVE_ENTRY_BYTES = 512 * 1024 * 1024
 MAX_GZIP_PROBE_CHUNK = 64 * 1024
 MAX_GZIP_PROBE_TOTAL = 64 * 1024 * 1024
@@ -48,6 +49,8 @@ _SUSPICIOUS_PE_IMPORTS = (
     b"WinHttpOpen",
     b"URLDownloadToFile",
 )
+
+_ORDINARY_PE_IMPORTS = (b"IsDebuggerPresent", b"CryptEncrypt", b"WinHttpOpen")
 
 _SYSCALL_PE_IMPORTS = (
     b"NtAllocateVirtualMemory",
@@ -85,9 +88,11 @@ _MACRO_MARKERS = (
 _AUTO_START = (b"AutoOpen", b"Document_Open", b"Workbook_Open", b"Auto_Open", b"AutoExec")
 _ARCHIVE_TYPES = frozenset({"zip", "gzip", "bzip2", "xz", "tar"})
 
+# The two short names also turn up by chance in packed data, so what has to follow them counts as well.
 _PDF_ACTION_RE = re.compile(
-    rb"/(?:JavaScript|JS|Launch|OpenAction|AA|EmbeddedFile|RichMedia)(?![A-Za-z0-9_])"
+    rb"/(?:JavaScript|Launch|OpenAction|EmbeddedFile|RichMedia)(?![A-Za-z0-9_])|/(?:JS|AA)(?=\s{0,8}(?:\(|<|\d{1,8}\s))"
 )
+_PDF_ACTION_NAMES = frozenset({b"/JavaScript", b"/JS", b"/Launch", b"/OpenAction", b"/AA", b"/EmbeddedFile", b"/RichMedia"})
 
 _PS_INVOKE_RE = re.compile(rb"(?i)\bInvoke-Expression\b")
 _SCRIPT_OBFUSCATION_PATTERNS = (
@@ -299,7 +304,7 @@ def _pdf_actions(data: bytes) -> int:
     """Names of active parts, also when letters are written as #61 (/J#61vaScript is /JavaScript)."""
     found = len(_PDF_ACTION_RE.findall(data))
     for m in _PDF_HEX_NAME_RE.finditer(data):
-        found += _PDF_ACTION_RE.fullmatch(_PDF_HEX_RE.sub(lambda h: bytes((int(h.group(1), 16),)), m.group(0))) is not None
+        found += _PDF_HEX_RE.sub(lambda h: bytes((int(h.group(1), 16),)), m.group(0)) in _PDF_ACTION_NAMES
         if found >= 16:
             break
     return found
@@ -377,7 +382,7 @@ def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
         out, more = _open_stream(data, limit, box)
         if more:  # a small file that packs well is no danger to anyone
             box.looked_at_all = False
-            box.bomb |= len(out) > MAX_ARCHIVE_RATIO * len(data)
+            box.bomb |= len(out) > max(MIN_BOMB_BYTES, MAX_ARCHIVE_RATIO * len(data))
         yield Member("", out)
     elif data[257:262] == b"ustar":
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:
@@ -675,7 +680,7 @@ def _probe_zip_stream_for_nested(
         try:
             decomp = zlib.decompressobj(-zlib.MAX_WBITS)
             nested_bytes = decomp.decompress(comp_slice, max_length=remaining_budget)
-            if decomp.unconsumed_tail and info.file_size > max(len(comp_slice), 1) * MAX_ARCHIVE_RATIO:
+            if decomp.unconsumed_tail and info.file_size > max(MIN_BOMB_BYTES, len(comp_slice) * MAX_ARCHIVE_RATIO):
                 state["zip_bomb"] = True
         except zlib.error:
             return
@@ -735,12 +740,12 @@ def _inspect_zip_bytes(data: bytes, depth: int, state: dict[str, object]) -> Non
         ratio = max(ratio_container, ratio_entries)
         if ratio > float(state["max_ratio"]):
             state["max_ratio"] = ratio
-        if ratio > MAX_ARCHIVE_RATIO:
+        if ratio > MAX_ARCHIVE_RATIO and total_uncomp > MIN_BOMB_BYTES:
             state["zip_bomb"] = True
 
 
 def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
-    """Whether the data unpacks to more than 100 times its size, and the ratio seen. Memory stays small.
+    """Whether the data unpacks to more than 100 times its size and 1 MB, and the ratio seen. Memory stays small.
 
     The size in the last four bytes proves nothing: other bytes stand there when a download stopped early or something
     was appended, as OpenWrt does with its images. It only decides how far to unpack to find out.
@@ -748,7 +753,8 @@ def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
     size, claimed = max(len(data), 1), 0
     if len(data) >= 18:
         claimed = struct.unpack_from("<I", data, len(data) - 4)[0]
-    cap = min(size * 101 + 1024, MAX_GZIP_PROBE_CLAIMED if claimed > MAX_ARCHIVE_RATIO * size else MAX_GZIP_PROBE_TOTAL)
+    limit = max(MIN_BOMB_BYTES, MAX_ARCHIVE_RATIO * size)
+    cap = min(int(limit) + size + 1024, MAX_GZIP_PROBE_CLAIMED if claimed > MAX_ARCHIVE_RATIO * size else MAX_GZIP_PROBE_TOTAL)
     total_out = pos = 0
     try:
         for _ in range(MAX_GZIP_STREAMS):  # one file may hold several streams, one after the other
@@ -762,7 +768,7 @@ def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
                     chunk = stream.decompress(pending, MAX_GZIP_PROBE_CHUNK)
                     pending = stream.unconsumed_tail
                     total_out += len(chunk)
-                    if total_out > MAX_ARCHIVE_RATIO * size:
+                    if total_out > limit:
                         return True, total_out / size
             pos -= len(stream.unused_data)
     except zlib.error:
@@ -860,12 +866,14 @@ def analyze_bytes(
                 susp_import_hits += 1
         syscall_hits = sum(1 for sym in _SYSCALL_PE_IMPORTS if sym in buf)
         susp_import_hits += syscall_hits
-        if susp_import_hits >= 2:
+        if susp_import_hits:
             reasons.append(f"suspicious_pe_imports:{susp_import_hits}")
-            score += min(45, 15 + susp_import_hits * 10)
-        elif susp_import_hits == 1:
-            reasons.append("suspicious_pe_imports:1")
-            score += 12
+        # Downloads and encryption are ordinary alone, and every program with the usual C runtime asks for a debugger.
+        # They must not tip the scale for a tool that is merely packed.
+        strong_hits = susp_import_hits - sum(1 for sym in _ORDINARY_PE_IMPORTS if sym in buf)
+        if strong_hits:
+            counted = strong_hits + any(sym in buf for sym in _ORDINARY_PE_IMPORTS[1:])
+            score += min(45, 15 + counted * 10) if counted >= 2 else 12
         if syscall_hits >= 3:
             reasons.append(f"pe_syscall_loader:{syscall_hits}")
             score += 35
@@ -891,8 +899,8 @@ def analyze_bytes(
         reasons.append("high_section_entropy")
         score += 30
 
-    # Office programs hold these words as well. A document is no Linux program, unless a zip archive hangs at its end.
-    macro_hits = 0 if detected_type == "elf" and b"PK\x05\x06" not in buf[-65557:] else sum(1 for m in _MACRO_MARKERS if m in buf)
+    # Office programs and build tools hold these words as well. A document is no program, unless a zip archive hangs at its end.
+    macro_hits = 0 if detected_type in ("pe", "elf") and b"PK\x05\x06" not in buf[-65557:] else sum(1 for m in _MACRO_MARKERS if m in buf)
     text = _plain_text(buf, detected_type)
     pdf_action_hits = _pdf_actions(buf) if detected_type == "pdf" or b"%PDF-" in buf[:1024] else 0
     script_hits = sum(1 for pat in _SCRIPT_OBFUSCATION_PATTERNS if pat.search(text))

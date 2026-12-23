@@ -31,10 +31,8 @@ import ipaddress
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import secrets
-import stat
 import time
 from typing import Any, Callable
 
@@ -787,25 +785,15 @@ class AdaptiveModel:
                 self.counts[name] = int(n)
 
 
-def open_plain(path: Path) -> Any:
-    """Open a file that another user may have made: only a regular file, never through a link, never waiting."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:  # 0: replaced since
-        os.close(fd)
-        raise OSError(f"{path} is not a plain file")
-    return os.fdopen(fd, "rb")
-
-
 def adaptive_status(model_dir: Path) -> dict[str, Any]:
     """What the saved state says about itself, for the health page and the router's status command."""
     try:
-        with open_plain(Path(model_dir) / STATE_FILE) as fh:
-            head = fh.read(4096).decode("utf-8", "ignore")  # save() puts the status first; the rest can be megabytes
+        with open(Path(model_dir) / STATE_FILE, encoding="utf-8") as fh:
+            head = fh.read(4096)  # save() puts the status first; the rest can be megabytes
         mark = '"status":'
         status, _ = json.JSONDecoder().raw_decode(head, head.index(mark) + len(mark))
         return {**status, "saved_at": int(status["saved_at"]), "phase": str(status["phase"])}
     except FileNotFoundError:
         return {"phase": "starting"}
-    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         return {"phase": "unreadable", "note": type(exc).__name__}

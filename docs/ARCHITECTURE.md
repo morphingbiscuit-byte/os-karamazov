@@ -89,7 +89,6 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
      - 12 even calls, at least 10 minutes apart, to at most 4 addresses that never answer; 8 ports of one local device that do not answer within a day; mail sent directly to 6 new mail servers in a day by a device that never did so before;
      - 16 calls of about the same size at even intervals to a service that is in use here, if the device began this within the last seven days and no other device calls the service like this;
      - a connection to a new outside address within a minute of a TCP packet, or a UDP packet to a port below 1024, from it that this device did not answer, as a sleeping back door makes;
-     - since 2.2, a connection to a new outside address within 10 seconds of a name lookup that a local device sent here and that was not answered, if this device answers no lookups, and a TCP connection within a minute of the first ping to an address nobody here had used, on a port that few devices use;
      - at least 500 MB and five times its busiest recent day sent to services in use. With 50 devices or more it must also exceed what every other device sent on any day of the past week.
 
      Their state goes to `stealth-rules.json` with the same hashes. With every slot full it added 6 MB of memory with 64 devices, 17 MB with 200 and 42 MB with 512, and state files of 0.9, 2.6 and 6.1 MB (x86-64 test container). The tables of 2.1 add up to 9, 27 and 70 MB of memory and 0.3, 0.9 and 2.1 MB of state to that. In a simulated company with 60 devices the whole process grew by 3 MB.
@@ -117,7 +116,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
   1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs.
   2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback).
   3. Deep static heuristics (`file_heuristics.py`): PE/ELF section entropy (`> 7.2`), suspicious API imports, OLE2/OOXML macros (`vbaProject.bin`), PDF active actions (`/JavaScript`, `/Launch`, `/OpenAction`, `/EmbeddedFile`), LNK/ISO/VHD/OneNote/HTA smuggling, script obfuscation, magic-vs-MIME mismatch, and zero-extraction ZIP/GZIP bomb guard (ratio `> 100:1` or depth `> 3`), fused with `karamazov-ml` GBDT.
-  4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules).
+  4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows).
   5. ClamAV `clamd` (`zINSTREAM` over `/var/run/clamav/clamd.sock` or optional remote TCP host) configured with `OLE2BlockMacros yes`, `StreamMaxLength 25M`, `HeuristicScanPrecedence yes`, `AlertBrokenExecutables yes`, `AlertBrokenMedia yes`, `AlertEncrypted yes`, and `DetectPUA yes`.
 - **RFC 3507 ICAP (`icap_server.py`):** Listens on `127.0.0.1:1344` for Squid `REQMOD` (exploit-class patterns: JNDI, SQLi, XXE, SSRF metadata, command injection, path traversal) and `RESPMOD` (5-stage AV + CDR-Lite active content blocking). Advertises `Preview: 4096` and `Allow: 204`, handles `0; ieof\r\n\r\n` without spurious `100 Continue`, drains post-`100 Continue` chunks, and computes exact `Encapsulated: res-hdr=0, res-body=<exact_len>` offsets.
 

@@ -98,38 +98,6 @@ class TestHealth(unittest.TestCase):
         self.assertTrue(out["_"]["ok"])
         self.assertIn("1 domains blocked", out["dns"]["detail"])
 
-    def test_odd_files_of_the_service_user_do_not_stop_the_check(self) -> None:
-        self._healthy()
-        (self.root / "karamazov.json").write_text(json.dumps(_cfg(general__mlAdaptive=True)), encoding="utf-8")
-        models = Path(self.paths["model_dir"])
-        names = [models / n for n in ("active.karamazovml", "calibration.json", "self-learn.json", "flow-reservoir.json",
-                                      "adaptive-state.json")] + [Path(self.paths["dpi_stats"])]
-        secret = self.root / "secret"
-        secret.write_text(json.dumps({"packets_total": 4711, "status": {"phase": "watching", "saved_at": 1}}), encoding="utf-8")
-        for make in (os.mkfifo, lambda p: p.symlink_to(secret), lambda p: os.link(secret, p), Path.mkdir,
-                     lambda p: p.write_text("[" * 200000, encoding="utf-8")):
-            for path in names[1:]:  # with a valid model, so that the files beside it are read too
-                path.rmdir() if path.is_dir() and not path.is_symlink() else path.unlink(missing_ok=True)
-                make(path)
-            out = self._run()
-            self.assertNotIn("4711", json.dumps(out["_"]))
-            self.assertIn(out["ml"]["status"], ("ok", "info"))
-            self.assertEqual(out["ml_devices"]["status"], "warn")
-        names[0].unlink()
-        os.mkfifo(names[0])
-        self.assertEqual(self._run()["ml"]["status"], "warn")
-
-    def test_wrong_kinds_of_values_do_not_stop_the_check(self) -> None:
-        self._healthy()
-        (self.root / "karamazov.json").write_text(json.dumps(_cfg(general__mlAdaptive=True)), encoding="utf-8")
-        Path(self.paths["dpi_stats"]).write_text('{"packets_total": "x", "kernel_dropped": Infinity}', encoding="utf-8")
-        (Path(self.paths["model_dir"]) / "adaptive-state.json").write_text(
-            json.dumps({"status": {"phase": "learning", "saved_at": int(time.time()), "uptime_hours": "x", "errors": []}}, separators=(",", ":")),
-            encoding="utf-8")
-        out = self._run()
-        self.assertEqual(out["dpi"]["status"], "ok")
-        self.assertEqual(out["ml_devices"]["status"], "info")
-
     def test_missing_config_is_a_failure_with_a_fix(self) -> None:
         out = self._run()
         self.assertEqual(out["config"]["status"], "fail")

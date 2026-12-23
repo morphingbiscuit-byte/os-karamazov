@@ -16,7 +16,7 @@ import re
 import time
 from typing import Any, Callable, Sequence
 
-from flow_rules import FlowRules, plain_ping
+from flow_rules import FlowRules
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
@@ -1338,8 +1338,6 @@ class HeuristicDetectors:
 
     def _detect_adaptive(self, f: dict[str, Any]) -> list[Finding]:
         """Alerts of the per-device model; one may be about another device than this event's."""
-        if plain_ping(f) and not self.flow_rules.is_inside(f["dst_ip"]) and self.flow_rules.pinged_before(f):
-            return []
         try:
             alerts = self.adaptive.observe(f)
             if not alerts:
