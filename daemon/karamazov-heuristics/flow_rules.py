@@ -150,11 +150,12 @@ class _Users:
 
 class _Device:
     __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good",
-                 "seen", "logins")
+                 "seen", "logins", "near")
 
     def __init__(self, t: float, max_known: int) -> None:
         self.born = self.seen = t
         self.known: SmallCapped = SmallCapped(max_known)   # (destination, port) -> first seen
+        self.near: SmallCapped = SmallCapped(max_known)    # the same for local devices, so that web pages do not push them out
         self.ports: SmallCapped = SmallCapped(32)          # destination -> {port: time} of connections that failed
         self.hosts: SmallCapped = SmallCapped(32)          # port -> {destination: time} of connections that failed
         self.flows: SmallCapped = SmallCapped(128)         # (destination, port) -> times of the last connections
@@ -167,6 +168,16 @@ class _Device:
         self.good: SmallCapped = SmallCapped(64)           # port -> [time, answered connections to outside, fading]
         self.logins: dict = {}  # local address tried for remote administration -> time
         self.novel, self.answered = 0.0, 0       # share of its connections that go to unusual addresses
+
+    @property
+    def answers(self) -> bool:
+        """Something has answered it, so its address is not made up."""
+        return bool(self.known or self.near)
+
+    def met(self, inside: bool, key: tuple[str, int]) -> float | None:
+        """First use of a destination. The state of 2.1 kept local ones among the others."""
+        first = self.near.get(key) if inside else None
+        return self.known.get(key) if first is None else first
 
 
 def _distinct(table: dict, key: Any, t: float, window: float, cap: int = 64) -> int:
@@ -396,7 +407,7 @@ class FlowRules:
         while self.unproven:  # nothing has ever answered these; the one not looked at for longest is first
             key, looked = next(iter(self.unproven.items()))
             dev = self.devices.get(key)
-            if dev is None or dev.known:
+            if dev is None or dev.answers:
                 del self.unproven[key]
             elif self.t - dev.seen >= UNPROVEN_IDLE:
                 del self.unproven[key], self.devices[key]
@@ -495,12 +506,12 @@ class FlowRules:
         failed = None if replies is None else replies == 0 or (f["proto"] == "TCP" and replies <= 1 and down < 100)
         ntp = port == 123 and f["proto"] == "UDP" and up < 2000  # clocks ask many servers, at fixed intervals
         key = (where, port)
-        first = dev.known.get(key)
+        first = dev.met(inside, key)
         fresh = first is None
         if fresh:
             first = t
         if not failed:  # an address that never answers is not part of ordinary use
-            dev.known.put(key, first)
+            (dev.near if inside else dev.known).put(key, first)
         aged = not inside and self._aged(where)
         if not failed and not inside:
             self._used(self.users, where, me)
@@ -822,6 +833,7 @@ class FlowRules:
             "reported": [[k, round(last), *who] for k, (last, who) in self.reported.items()],
             "first_day": [[k, round(v), *users] for k, (v, users) in self.first_day.items()],
             "attacks": self.memory.state(),
+            "near": [[k, *(x for (a, p), v in d.near.items() for x in (a, p, round(v)))] for k, d in self.devices.items() if d.near],
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
         }, ([k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]] for k, d in self.devices.items())))
         for save in self.saved_with:
@@ -869,12 +881,15 @@ class FlowRules:
             if not math.isfinite(size) or size < 0:
                 raise ValueError("bad size")
             self.told_uploads.put(str(k), [when(first), when(last), float(size), [str(device), str(target)]])
+        near = {str(k): list(zip(row[::3], row[1::3], row[2::3], strict=True)) for k, *row in st.get("near", ())}  # not in the state of 2.1
         for k, born, known in st["devices"]:
             dev = _Device(when(born), self.max_known)
             dev.seen = self.t
             for a, p, v in known:
                 dev.known.put((str(a), int(p)), when(v))
-            if not dev.known:
+            for a, p, v in near.get(str(k), ()):
+                dev.near.put((str(a), int(p)), when(v))
+            if not dev.answers:
                 self.unproven[str(k)] = self.t
             self.devices.put(str(k), dev)
             if "users" not in st:  # made by 1.5; only outside addresses are in network

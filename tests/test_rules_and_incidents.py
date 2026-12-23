@@ -339,6 +339,18 @@ class TestFlowRules(unittest.TestCase):
         seen = [flow(self.t + i * 60, dst=BAD, port=50, down=0, pkts_in=0) for i in range(70)]
         self.assertEqual(self.see(*seen), {"calls_dead_address"})
 
+    def test_web_pages_do_not_push_out_the_local_devices_one_administers(self) -> None:
+        local = [flow(self.t + i, dst=f"10.9.0.{30 + i}", port=5985) for i in range(8)]
+        self.assertIn("lateral_movement", self.see(*local))
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in (None, Path(tmp) / "a.json"):
+                r = self.r if path is None else rules(state_path=path)
+                for i in range(1200):
+                    r.observe(flow(self.r.t + 40, dst=f"2001:db8:9::{i:x}"))
+                self.assertEqual(names(x for f in local for x in r.observe({**f, "ts": r.t + 9000})), set())
+                self.r.state_path = Path(tmp) / "a.json"
+                self.r.save(_atomic_write_text)
+
     def test_lateral_movement_and_repeated_login(self) -> None:
         self.assertEqual(self.see(*(flow(self.t + i, dst=f"10.9.0.{20 + i}", port=445) for i in range(3))), set())
         self.assertEqual(self.see(flow(self.t + 9, dst="10.9.0.30", port=445)), {"lateral_movement"})

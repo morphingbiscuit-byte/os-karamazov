@@ -174,7 +174,7 @@ class StealthRules:
             return []
         device = rules._id(src)
         known = rules.devices.get(device)
-        if known is None or not known.known:  # nothing has ever answered it: the address may be made up
+        if known is None or not known.answers:  # nothing has ever answered it: the address may be made up
             return []
         if port == 53:  # of name servers, only one that is new to this device and has just knocked
             lookups = known.flows.get((rules._id(dst), 53)) or ()
@@ -215,7 +215,7 @@ class StealthRules:
         say = lambda *a, **kw: out.append(self._found(f, *a, **kw))  # noqa: E731
 
         watched.active += 1
-        met = known.known.get((where, port))
+        met = known.met(inside, (where, port))
         fresh = met is None if failed else met == t
         kind = "in" if inside else "failed" if failed else "out"
         if fresh and not (inside and (f["proto"] != "TCP" or port not in LOCAL_PORTS)) and len(watched.today[kind]) < 256:
@@ -521,7 +521,7 @@ class StealthRules:
         if device not in seen[1] and len(seen[1]) < MANY_USE:
             seen[1].append(device)
         if rules.learning or seen[0] < LEARN_SEC or rules.t - seen[0] > WATCH or len(seen[1]) >= MANY_USE or (
-                max(map(len, parts[:-cut])) < LONG_LABEL) or not (known := rules.devices.get(device)) or not known.known:
+                max(map(len, parts[:-cut])) < LONG_LABEL) or not (known := rules.devices.get(device)) or not known.answers:
             return []
         watched = self._watched(device)
         names = watched.zones.get(key) or {}
