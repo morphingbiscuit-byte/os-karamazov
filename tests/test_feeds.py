@@ -1516,5 +1516,20 @@ class TestClamavSignatureFiles(unittest.TestCase):
             update_feeds.validate_clamav_payload(f"{'d' * 48}:1:Odd.Length\n".encode(), "clamav_hdb")
 
 
+class TestSmallPython(unittest.TestCase):
+    def test_host_names_work_without_unicodedata(self) -> None:
+        """OpenWrt's python3-light has no unicodedata, and with it no idna codec."""
+        code = (
+            "import sys; sys.modules['unicodedata'] = None\n"
+            "import socket, ssl\n"
+            "try:\n    socket.getaddrinfo('localhost', 443); sys.exit('the codec is there')\nexcept LookupError:\n    pass\n"
+            "sys.path.insert(0, sys.argv[1]); import update_feeds\n"
+            "assert update_feeds.default_dns_resolver('localhost')\n"
+            "ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname='feeds.example')\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", code, str(SCRIPTS_DIR)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

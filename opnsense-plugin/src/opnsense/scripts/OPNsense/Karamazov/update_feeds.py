@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 import csv
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -189,6 +190,30 @@ def default_cmd_runner(argv: list[str], timeout_sec: float | None = None) -> sub
         timeout=timeout_sec or (SURICATA_TEST_TIMEOUT_SEC if "-T" in argv else 30.0),
         check=False,
     )
+
+
+def _idna_codec(name: str) -> codecs.CodecInfo | None:
+    """Host names in ASCII, for a Python without unicodedata."""
+    if name != "idna":
+        return None
+
+    def encode(text: str, errors: str = "strict") -> tuple[bytes, int]:
+        if any(len(label) > 63 for label in text.split(".")):
+            raise UnicodeError("label too long")
+        return text.encode("ascii"), len(text)
+
+    return codecs.CodecInfo(encode, lambda data, errors="strict": (bytes(data).decode("ascii"), len(data)), name=name)
+
+
+def ensure_idna() -> None:
+    """socket and ssl need this codec for every host name. OpenWrt has it only with python3-codecs."""
+    try:
+        codecs.lookup("idna")
+    except LookupError:
+        codecs.register(_idna_codec)
+
+
+ensure_idna()
 
 
 def default_dns_resolver(hostname: str, port: int = 443) -> list[str]:
