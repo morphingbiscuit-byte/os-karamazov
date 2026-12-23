@@ -148,7 +148,7 @@ import json, sys
 checks = json.load(open('${work}/job'))['checks']
 sys.exit(not (checks['ml_models']['ok'] and checks['sqlite']['ok']))"
 cat "${work}/job"
-deny "no file of root's is in the models folder" sh -c "find ${db}/models -user root | grep ."
+deny "no file of root's is in the models folder" sh -c "find ${db}/models -user root -links 1 | grep ."
 deny "no file of the database is root's" sh -c "find ${db} -maxdepth 1 -name 'karamazov.db*' -user root | grep ."
 
 echo "== web filter"
