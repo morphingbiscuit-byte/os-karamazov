@@ -26,6 +26,7 @@ jobs:
             pkg install -y bash python3
             v="$(/usr/local/bin/python3 -c 'import sys; print("%d%d" % sys.version_info[:2])')"
             pkg install -y "py${v}-sqlite3"
+            pkg install -y yara || echo "yara is not available"
             pkg install -y suricata || echo "suricata is not available"
           run: |
             rc=0
