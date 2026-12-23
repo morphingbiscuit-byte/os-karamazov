@@ -1189,42 +1189,91 @@ static void set_addresses(parsed_packet_t *pkt, int family, const char *src, uin
     CHECK(inet_pton(family, dst, pkt->dst_ip) == 1);
 }
 
-static void test_flow_actions(void) {
-    parsed_packet_t pkt;
+static const uint8_t *tcp_packet(flow_entry_t *flow, parsed_packet_t *pkt, uint8_t flags, uint32_t seq, uint32_t ack) {
+    static uint8_t frame[64];
+
+    memset(frame, 0, sizeof(frame));
+    pkt->l4_offset = 34u;
+    pkt->tcp_flags = flags;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        frame[38u + i] = (uint8_t)(seq >> (24u - 8u * i));
+        frame[42u + i] = (uint8_t)(ack >> (24u - 8u * i));
+    }
+    policy_watch_peer(flow, pkt, frame);
+    return policy_ban_address(flow, pkt, frame);
+}
+
+/* Whom a ban rule means in a whole connection from a to b: 1 for a, 2 for b, 0 for nobody. */
+static int bans(int family, const char *a, uint16_t aport, const char *b, uint16_t bport) {
+    parsed_packet_t there, back;
+    flow_entry_t flow;
+    const uint8_t *one, *two;
+
+    memset(&flow, 0, sizeof(flow));
+    set_addresses(&there, family, a, aport, b, bport);
+    set_addresses(&back, family, b, bport, a, aport);
+    CHECK(tcp_packet(&flow, &there, 0x02u, 0xFFFFFFFFu, 0u) == NULL);
+    (void)tcp_packet(&flow, &back, 0x12u, 5000u, 0u); /* its acknowledgement: the other side's number + 1 */
+    one = tcp_packet(&flow, &there, 0x18u, 0u, 5001u);
+    two = tcp_packet(&flow, &back, 0x18u, 5001u, 100u);
+    CHECK((one == NULL) == (two == NULL));
+    if (one == NULL) {
+        return 0;
+    }
+    CHECK((one == there.dst_ip) == (two == back.src_ip));
+    return one == there.src_ip ? 1 : 2;
+}
+
+static void test_ban_address(void) {
+    parsed_packet_t in, out;
     flow_entry_t flow;
 
-    /* Ban the outside address, whichever way the packet goes. */
-    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u);
-    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
-    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
-    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
+    /* The outside address, whichever side began. */
+    CHECK(bans(AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u) == 2);
+    CHECK(bans(AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 443u) == 1);
     /* Devices with public IPv6 addresses: the server's side, never the device. */
-    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 443u);
-    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
-    set_addresses(&pkt, AF_INET6, "2001:db8:2::9", 443u, "2001:db8:1::5", 50000u);
-    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
-    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 51413u);
-    CHECK(policy_ban_address(&pkt) == NULL);
+    CHECK(bans(AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 443u) == 2);
+    CHECK(bans(AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 51413u) == 0);
     /* Local traffic and shared provider addresses are nobody to ban. */
-    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET6, "fd00::5", 50000u, "fe80::1", 443u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    /* A name in a UDP first packet is unconfirmed: a forged QUIC Initial or DNS question with a spoofed
-     * source must never ban that source. Same addresses as the first TCP cases, now over UDP. */
-    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
-    pkt.l4_proto = 17u; /* QUIC */
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u);
-    pkt.l4_proto = 17u;
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET, "203.0.113.9", 53u, "192.168.1.5", 50000u);
-    pkt.l4_proto = 17u; /* DNS answer with a spoofed source */
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
-    CHECK(policy_ban_address(&pkt) == pkt.src_ip); /* TCP still bans, so the handshake path is unchanged */
+    CHECK(bans(AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u) == 0);
+    CHECK(bans(AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u) == 0);
+    CHECK(bans(AF_INET6, "fd00::5", 50000u, "fe80::1", 443u) == 0);
+
+    /* Packets with a made-up source: whoever sent them never saw our side's number. */
+    set_addresses(&in, AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 80u);
+    set_addresses(&out, AF_INET, "192.168.1.5", 80u, "203.0.113.9", 50000u);
+    memset(&flow, 0, sizeof(flow));
+    CHECK(tcp_packet(&flow, &in, 0x18u, 1u, 1u) == NULL); /* one packet with a name, no connection */
+    CHECK(tcp_packet(&flow, &out, 0x04u, 1u, 0u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x02u, 7u, 0u) == NULL);
+    CHECK(tcp_packet(&flow, &out, 0x12u, 9000u, 8u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 0u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9000u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9002u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x08u, 8u, 9001u) == NULL); /* no ACK flag: the number means nothing */
+    CHECK(tcp_packet(&flow, &in, 0x14u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(&flow, &out, 0x12u, 9000u, 8u) == NULL); /* sent again */
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9001u) == in.src_ip);
+    CHECK(tcp_packet(&flow, &out, 0x12u, 9000u, 8u) == out.dst_ip); /* and a late copy changes nothing */
+    CHECK(tcp_packet(&flow, &in, 0x18u, 9u, 9001u + (1u << 19)) == in.src_ip);
+    /* One in an open connection: no ban from there on, and a new connection counts again. */
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 0x77777777u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(&flow, &out, 0x18u, 9001u, 8u) == NULL);
+    CHECK(tcp_packet(&flow, &out, 0x12u, 12000u, 8u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 12001u) == in.src_ip);
+
+    /* UDP: the name comes in the first packet (QUIC, DNS). */
+    flow.peer_state = PEER_CONFIRMED;
+    in.l4_proto = out.l4_proto = 17u;
+    CHECK(tcp_packet(&flow, &in, 0x18u, 8u, 12001u) == NULL);
+    CHECK(tcp_packet(&flow, &out, 0x18u, 8u, 12001u) == NULL);
+}
+
+static void test_flow_actions(void) {
+    parsed_packet_t pkt = { .l4_proto = 6u };
+    flow_entry_t flow;
 
     /* One report per flow and action, then one a minute. */
     memset(&flow, 0, sizeof(flow));
@@ -1334,7 +1383,11 @@ static void test_random_frames_through_the_chain(void) {
             parsed++;
             CHECK(flow != NULL);
             (void)dpi_engine_inspect(eng, flow, &pkt, frame, (uint64_t)round, &res);
-            (void)policy_ban_address(&pkt);
+            {
+                flow_entry_t any = { .peer_state = (uint8_t)(round % 4) };
+                policy_watch_peer(&any, &pkt, frame);
+                (void)policy_ban_address(&any, &pkt, frame);
+            }
         }
         free(frame);
     }
@@ -1359,6 +1412,7 @@ int main(void) {
     test_policy_load_and_match();
     test_rst_build_and_enforcer_json();
     test_ipc_link_repairs_itself();
+    test_ban_address();
     test_flow_actions();
     test_packet_parse_fragments();
     test_random_frames_through_the_chain();

@@ -336,24 +336,12 @@ static int is_local_address(uint8_t ip_version, const uint8_t ip[16]) {
     return (ip[0] & 0xE0u) != 0x20u; /* everything outside 2000::/3 */
 }
 
-const uint8_t *policy_ban_address(const parsed_packet_t *pkt) {
-    int src_local;
-    int dst_local;
+static const uint8_t *outside_address(const parsed_packet_t *pkt) {
+    int src_local = is_local_address(pkt->ip_version, pkt->src_ip);
+    int dst_local = is_local_address(pkt->ip_version, pkt->dst_ip);
     int src_service;
     int dst_service;
 
-    if (pkt == NULL) {
-        return NULL;
-    }
-    /* A name in a UDP first packet (a QUIC Initial, a DNS question) arrives before the source has answered
-     * anything, so the address is unconfirmed and may be forged with a chosen source. Only a TCP connection,
-     * whose name comes after the handshake, confirms the address well enough to ban it. The connection is
-     * still ended either way; this only withholds the lasting ban of an address nobody has confirmed. */
-    if (pkt->l4_proto != 6u) {
-        return NULL;
-    }
-    src_local = is_local_address(pkt->ip_version, pkt->src_ip);
-    dst_local = is_local_address(pkt->ip_version, pkt->dst_ip);
     if (src_local != dst_local) {
         return src_local ? pkt->dst_ip : pkt->src_ip;
     }
@@ -363,6 +351,52 @@ const uint8_t *policy_ban_address(const parsed_packet_t *pkt) {
         return NULL;
     }
     return src_service ? pkt->src_ip : pkt->dst_ip;
+}
+
+static uint32_t tcp_number(const parsed_packet_t *pkt, const uint8_t *frame, uint32_t at) {
+    const uint8_t *p = frame + pkt->l4_offset + at;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+void policy_watch_peer(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t syn = 0x02u, rst = 0x04u, ack = 0x10u;
+    const uint8_t *outside;
+
+    if (flow == NULL || pkt->l4_proto != 6u ||
+        ((pkt->tcp_flags & syn) == 0u && flow->peer_state != PEER_ASKED)) {
+        return;
+    }
+    outside = outside_address(pkt);
+    if (outside == NULL) {
+        return;
+    }
+    if (outside == pkt->dst_ip) {
+        if ((pkt->tcp_flags & syn) != 0u) {
+            uint32_t expected = tcp_number(pkt, frame, 4u) + 1u;
+            if (flow->peer_state == PEER_UNKNOWN || expected != flow->peer_ack) { /* not one that is sent again */
+                flow->peer_ack = expected;
+                flow->peer_state = PEER_ASKED;
+            }
+        }
+    } else if (flow->peer_state == PEER_ASKED && (pkt->tcp_flags & (ack | rst)) == ack &&
+               tcp_number(pkt, frame, 8u) == flow->peer_ack) {
+        flow->peer_state = PEER_CONFIRMED;
+    }
+}
+
+const uint8_t *policy_ban_address(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t *outside;
+
+    if (flow == NULL || pkt == NULL || pkt->l4_proto != 6u || flow->peer_state != PEER_CONFIRMED) {
+        return NULL;
+    }
+    outside = outside_address(pkt);
+    /* Made up for a connection that is open: its sender does not know our side's number either. */
+    if (outside == pkt->src_ip && tcp_number(pkt, frame, 8u) - flow->peer_ack >= (1u << 20)) {
+        flow->peer_state = PEER_DOUBTED;
+        return NULL;
+    }
+    return outside;
 }
 
 const char *policy_action_name(policy_action_t act) {

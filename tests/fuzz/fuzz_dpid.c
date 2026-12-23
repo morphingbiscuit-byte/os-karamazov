@@ -97,6 +97,7 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
     REQUIRE(flow != NULL);
     flow->packets++;
     flow->bytes += len;
+    policy_watch_peer(flow, &pkt, frame);
     if ((policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame)) &&
         dpi_engine_inspect(eng, flow, &pkt, frame, now, &res) == 0) {
         REQUIRE(printable(res.app_name, sizeof(res.app_name)));
@@ -119,7 +120,7 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
                                        sizeof(rst), &rst_len) == 0);
             REQUIRE(rst_len == sizeof(rst));
         }
-        if (act == KARAMAZOV_ACT_BAN && report && policy_ban_address(&pkt) != NULL) {
+        if (act == KARAMAZOV_ACT_BAN && report && policy_ban_address(flow, &pkt, frame) != NULL) {
             char json[256];
             REQUIRE(enforcer_format_ban_json("192.0.2.1", 900u,
                                              res.sni[0] != '\0' ? res.sni : res.app_name,

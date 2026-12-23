@@ -372,7 +372,6 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
     e = &ft->entries[idx];
     memset(e, 0, sizeof(*e));
     e->key = *key;
-    e->first_seen_ms = now_ms;
     e->last_seen_ms = now_ms;
     e->hash_slot = (uint32_t)slot;
     e->lru_prev = -1;

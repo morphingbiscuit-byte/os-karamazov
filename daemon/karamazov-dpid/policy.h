@@ -69,11 +69,24 @@ int policy_needs_inspection(const flow_entry_t *flow);
 int policy_should_reset(const parsed_packet_t *pkt, policy_action_t act);
 
 /*
+ * Whether the outside address of a TCP connection is really the one that talks. Anyone can send a single packet with a
+ * made-up source and a listed name. Only who receives our side's answers can acknowledge the random number in them.
+ */
+#define PEER_UNKNOWN 0u
+#define PEER_ASKED 1u     /* our side sent its number */
+#define PEER_CONFIRMED 2u /* it was acknowledged */
+#define PEER_DOUBTED 3u   /* a listed name came in a packet that does not fit this connection */
+
+/* Call it for every packet, before policy_ban_address(). */
+void policy_watch_peer(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+
+/*
  * The address a ban rule is about: the one outside address of the packet, or the server's side
  * when both are public. Returns 16 bytes inside *pkt, or NULL when there is no clear answer
- * (both addresses are local, or neither side looks like the server).
+ * (both addresses are local, or neither side looks like the server) or the address is not confirmed:
+ * always for UDP, where a name comes in the first packet, and for a TCP connection whose beginning was not seen.
  */
-const uint8_t *policy_ban_address(const parsed_packet_t *pkt);
+const uint8_t *policy_ban_address(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
 
 /* Return lowercase string representation of a policy_action_t. */
 const char *policy_action_name(policy_action_t act);

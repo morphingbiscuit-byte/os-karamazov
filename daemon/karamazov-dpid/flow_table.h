@@ -42,7 +42,8 @@ typedef struct name_flow {
  */
 typedef struct flow_entry {
     _Alignas(64) flow_key_t key;
-    uint64_t first_seen_ms;
+    uint32_t peer_ack;   /* policy_watch_peer(): what the outside address must acknowledge */
+    uint8_t peer_state;  /* PEER_ in policy.h */
     uint64_t last_seen_ms;
     uint64_t packets;
     uint64_t bytes;
