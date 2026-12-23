@@ -1094,7 +1094,7 @@ class TestKaramazovICAPServer(unittest.TestCase):
         finally:
             self._stop_server(server, thread)
 
-    def test_15_icap_respmod_oversize_returns_413_without_oom(self) -> None:
+    def test_15_icap_respmod_oversize_gets_a_page_without_oom(self) -> None:
         server, thread = self._start_server(
             scanner=PipelineScanner(),
             max_body_bytes=1024,
@@ -1115,9 +1115,11 @@ class TestKaramazovICAPServer(unittest.TestCase):
                 sock.sendall(wire)
                 resp_hdr = _recv_until(sock, b"\r\n\r\n", buf)
                 status, _hdrs = _parse_icap_headers(resp_hdr[:-4])
-                self.assertTrue(status.startswith("ICAP/1.0 413 "))
+                # A page, not an ICAP error: after ten of those Squid stops asking the scanner.
+                self.assertEqual(status, "ICAP/1.0 200 OK")
+                self.assertTrue(_recv_until(sock, b"\r\n\r\n", buf).startswith(b"HTTP/1.1 403 "))
 
-            # Verify server remains responsive after 413 rejection
+            # Verify server remains responsive after the refusal
             with socket.create_connection(("127.0.0.1", server.server_port), timeout=5.0) as sock:
                 sock.sendall(
                     f"OPTIONS icap://127.0.0.1:{server.server_port}/karamazov ICAP/1.0\r\n"

@@ -369,10 +369,11 @@ class PipelineScanner:
                 details={"size_bytes": len(buf), "hash_list": hash_source},
             )
 
-        # Stage 2: Structural TLSH fuzzy similarity hash.
-        tlsh_hash = compute_structural_tlsh(buf)
+        # Stage 2: Structural TLSH fuzzy similarity hash. Without a list to compare with it would only take time,
+        # four fifths of the scan of an ordinary web page.
+        tlsh_hash = compute_structural_tlsh(buf) if self.tlsh_cache else ""
         tlsh_suspicious_prox = 0.0
-        if tlsh_hash and self.tlsh_cache:
+        if tlsh_hash:
             best_dist = 1000
             best_sig = ""
             best_hash = ""
