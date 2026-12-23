@@ -190,6 +190,22 @@ PY
 then ok "a feed process is _karamazov_feed and reads nothing private"; else bad "a feed process is _karamazov_feed and reads nothing private"; fi
 cat "${work}/job"
 
+echo "== a name beside the database that is a link to root's file"
+service karamazov_watchdog stop >/dev/null
+service karamazov_heuristics stop >/dev/null
+echo "hard links by an ordinary user: $(sysctl security.bsd.hardlink_check_uid security.bsd.hardlink_check_gid | tr '\n' ' ')"
+echo private >"${db}/roots-own-file"
+chmod 0600 "${db}/roots-own-file"
+as_user "rm -f ${db}/karamazov.db-shm; ln ${db}/roots-own-file ${db}/karamazov.db-shm" && echo "the link could be made"
+timeout 60 "${ui}/query_db.py" events --limit=1 >/dev/null 2>&1
+timeout 60 "${ui}/self_test.py" --json >/dev/null 2>&1
+check "root's file kept its owner" owner root:wheel "${db}/roots-own-file"
+check "and its content" [ "$(cat "${db}/roots-own-file")" = private ]
+as_user "rm -f ${db}/karamazov.db-shm"
+service karamazov_heuristics start >/dev/null || bad "karamazov_heuristics starts again"
+service karamazov_watchdog start >/dev/null || bad "karamazov_watchdog starts again"
+wait_for "[ -S ${run}/eve.sock ]" || bad "the engine listens after that"
+
 echo "== web filter"
 check "the ICAP server answers" sh -c "printf 'OPTIONS icap://127.0.0.1/respmod ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | nc -w 3 127.0.0.1 1344 | grep -q 'ICAP/1.0 200'"
 
