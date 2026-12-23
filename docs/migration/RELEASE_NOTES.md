@@ -37,7 +37,10 @@ No setting has to be changed for the upgrade. A single interface chosen for pack
 - Of 71,231 harmless files from published packages 16 are blocked (2.4.0: 17). A scan takes about half the time.
 - Each untrusted file is scanned in a process of its own that can open no file, make no connection and start no program.
 - New YARA rules from a feed update are used without a restart.
-- 7z, RAR and CAB archives are left to ClamAV. Files under a password are judged by their names only.
+- PDF objects are read however their stream is described, for example with row filters, comments or misleading words. 1,157 PDF files from
+  published packages got the same verdicts with and without this.
+- 7z, RAR and CAB archives are left to ClamAV. Files under a password are judged by their names only. An encrypted PDF, also
+  one that opens without a password, shows only what stands outside its encrypted parts.
 
 ## New in 2.4.0
 
