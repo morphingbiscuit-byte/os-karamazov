@@ -100,6 +100,12 @@ def plain_ping(f: dict[str, Any]) -> bool:
     return bool(n) and f["proto"] in ("ICMP", "IPV6-ICMP") and max(f["bytes_out"], f["bytes_in"]) <= 104 * n
 
 
+def begun(f: dict[str, Any]) -> float:
+    """When the connection of this record began."""
+    start = f.get("begun")
+    return f["ts"] - f.get("age", 0.0) if start is None else start
+
+
 class Capped(OrderedDict):
     """Dict that forgets its least recently used entry when full."""
 
@@ -478,7 +484,7 @@ class FlowRules:
         scan do not look like this: they do not lose addresses in daily use while nobody at all gets an answer."""
         if not found or self.is_inside(f["dst_ip"]):
             return found
-        if not self._offline(f["ts"] - f.get("age", 0.0)):
+        if not self._offline(begun(f)):
             return found
         for x in found:
             if x["evidence"]["behaviour"] in OFFLINE_NOISE:
@@ -553,7 +559,7 @@ class FlowRules:
             (dev.near if inside else dev.known).put(key, first)
         aged = not inside and self._aged(where)
         if not inside and failed is not None:
-            began = ts - f.get("age", 0.0)
+            began = begun(f)
             if not failed:
                 if began > self.online_at:
                     if self._offline(began):

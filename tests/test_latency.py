@@ -84,6 +84,7 @@ class CollectorTests(unittest.TestCase):
         line = ("[1700000042.0] [DESTROY] tcp 6 src=192.168.1.5 dst=203.0.113.9 sport=51000 dport=443 packets=12 bytes=3400 "
                 "src=203.0.113.9 dst=198.51.100.2 sport=443 dport=51000 packets=10 bytes=8589934592 delta-time=42")
         got = sources.parse_conntrack_message(self.message(times=(1700000000, 1700000042)), now=lambda: 1700000050.0)
+        self.assertEqual(got[0]["flow"].pop("start"), 1700000000.0)  # the command gives whole seconds only
         self.assertEqual(got, [sources.parse_conntrack_line(line)])
 
     def test_kernel_message_variants(self) -> None:

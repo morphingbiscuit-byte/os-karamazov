@@ -455,7 +455,7 @@ def _finished_flow(buf: bytes, top: dict[int, tuple[int, int]], now: Callable[[]
         if start and stop:
             flow["age"] = max(0, stop - start) // 1_000_000_000
             if abs(ts - stop / 1e9) < MAX_EVENT_AGE_SEC:  # a clock that was just set can be far off
-                ts = stop / 1e9
+                ts, flow["start"] = stop / 1e9, start / 1e9
     return {
         "event_type": "flow",
         "source": "conntrack",

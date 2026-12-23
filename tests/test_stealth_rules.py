@@ -5,6 +5,7 @@ Offline tests: no sockets, no services, no attack traffic. Public addresses are 
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 import random
@@ -202,6 +203,47 @@ class TestStealthRules(unittest.TestCase):
         self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 900, down=200, pkts_in=1)))  # it is a name server
         self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 90)))  # someone keeps asking
         self.assertNotIn("lookup_wake", (p := Pair()).see(ask(p, p.t), flow(p.t + 5, USUAL, NAS)))
+
+    def test_records_in_the_order_in_which_suricata_writes_them(self) -> None:
+        """Records of real connections between network namespaces, by Suricata 7.0.3 with its default time limits: twice a name
+        lookup, a ping and an unanswered packet, each followed by a connection, first of 2 seconds and then of 90. Their
+        records come after those of the short connections, and by the time of the record a long one seems to begin too early."""
+        path = REPO_ROOT / "tests" / "data" / "suricata-flow-order.jsonl"
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        found = []
+        middle = sorted(r["flow"]["start"] for r in records)[len(records) // 2]
+        for part in (records, [r for r in records if r["flow"]["start"] > middle]):
+            d = HeuristicDetectors()
+            seconds = datetime.fromisoformat(records[0]["flow"]["start"]).timestamp() - 5 * DAY
+            for i in range(5 * 96):  # five ordinary days
+                for src in ("10.9.2.9", "10.9.1.5", "10.9.1.6"):
+                    d.process_event({"event_type": "flow", "timestamp": seconds + i * 900 - 1000, "src_ip": src, "dest_ip": USUAL, "dest_port": 443,
+                                     "proto": "TCP", "flow": {"pkts_toclient": 6, "bytes_toserver": 500, "bytes_toclient": 2000, "age": 0}})
+            found.append({(f.evidence["behaviour"], f.src_ip, f.dst_ip, f.dst_port) for r in part for f in d.process_event(r)})
+        first, long_only = found
+        self.assertLessEqual({("lookup_wake", "10.9.2.9", BAD, 4444), ("ping_first", "10.9.2.9", "203.0.113.67", 4445),
+                              ("knock_back", "10.9.2.9", BAD, 4446), ("knock_back", "10.9.2.9", BAD, 4452)}, first)
+        self.assertLessEqual({("lookup_wake", "10.9.2.9", BAD, 4450), ("knock_back", "10.9.2.9", BAD, 4452)}, long_only)
+
+    def test_what_woke_a_device_is_recorded_after_its_call(self) -> None:
+        def late(before, after, wait=5):
+            p = Pair()
+            p.t += 7200
+            call = {**flow(p.t + 20, BAD, NAS, **{"port": 4444, **after}), "begun": p.t + wait}
+            return p.see(call, {**flow(p.t + 31, **before), "begun": p.t})
+        asked = {"dst": NAS, "src": PC, "port": 53, "proto": "UDP", "pkts_in": 0, "down": 0}
+        knock = {"dst": NAS, "src": BAD, "port": 80, "pkts_in": 0, "down": 0}
+        ping = {"dst": BAD, "src": NAS, "port": 0, "proto": "ICMP", "up": 84, "down": 84, "pkts_in": 1}
+        for name, before, limit in (("lookup_wake", asked, 10), ("knock_back", knock, 60), ("ping_first", ping, 60)):
+            self.assertIn(name, late(before, {}))
+            self.assertNotIn(name, late(before, {}, wait=limit), "too late")
+            self.assertNotIn(name, late(before, {}, wait=-1), "the call came first")
+        self.assertNotIn("knock_back", late(knock, {"app_proto": "bittorrent"}))
+        held = {"dst": NAS, "src": BAD, "port": 80}  # the first connection stays open while the second is in use
+        self.assertIn("connect_back", late(held, {}))
+        self.assertNotIn("connect_back", late(held, {}, wait=-1))
+        self.assertNotIn("connect_back", late(held, {"port": 80}))
+        self.assertNotIn("lookup_wake", late({**asked, "pkts_in": 1, "down": 90}, {}), "a name server")
 
     def test_upload_over_many_addresses_or_many_hours(self) -> None:
         self.p.busy()

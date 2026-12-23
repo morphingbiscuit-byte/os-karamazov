@@ -254,6 +254,19 @@ def _parse_timestamp(raw_ts: Any) -> float:
     return time.time()
 
 
+def _started(raw: Any, ts: float, age: int) -> float:
+    """When a connection began. Suricata writes the record 15 seconds to ten minutes after the end, when it has
+    forgotten the connection, so the time of the record and the age do not tell."""
+    if raw:
+        try:
+            start = _parse_timestamp(raw) if isinstance(raw, float) else datetime.fromisoformat(raw).timestamp()
+            if start <= ts:
+                return start
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return ts - age
+
+
 def _parse_port(raw_port: Any) -> int:
     if type(raw_port) is int:
         return raw_port if 0 <= raw_port <= 65535 else 0
@@ -651,6 +664,7 @@ class HeuristicDetectors:
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
         f["age"] = _parse_int(flow_obj.get("age"))
+        f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
         if not _DETAIL_KEYS.isdisjoint(event):
             self._extract_details(event, f)
         return f
@@ -736,7 +750,8 @@ class HeuristicDetectors:
         """Beacons, uploads, scans, logins, lateral movement and DNS volume, judged against what is usual here."""
         return [
             self._mk_finding(
-                f, r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
+                {**f, **r["of"]} if "of" in r else f,  # it is about a connection whose record came before this one
+                r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
             for r in (*self.flow_rules.observe(f), *self.stealth_rules.observe(f))
             if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
         ]
