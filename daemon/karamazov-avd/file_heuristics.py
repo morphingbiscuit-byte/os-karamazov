@@ -473,6 +473,11 @@ def _check_mime_mismatch(detected_type: str, filename: str, declared_mime: str) 
     return False
 
 
+def _is_page_with_script(detected_type: str, declared_mime: str) -> bool:
+    """A web page or text that holds a script and is sent as text hides nothing, also under an address like /File:cat.jpg."""
+    return detected_type in ("script", "php") and declared_mime.strip().lower().startswith("text/")
+
+
 def _is_executable_masquerade(detected_type: str, filename: str, declared_mime: str) -> bool:
     """Return True when a PE/ELF binary masquerades as a document, image, or text payload."""
     if detected_type not in ("pe", "elf"):
@@ -870,7 +875,8 @@ def analyze_bytes(
         reasons.append("executable_masquerade")
         score = max(score, 85)
     elif mime_mismatch:
-        reasons.append("mime_extension_masquerade")
+        page = _is_page_with_script(detected_type, declared_mime)
+        reasons.append("script_in_text" if page else "mime_extension_masquerade")
         score += 38
 
     if detected_type in _ACTIVE_TYPES and _TWO_ENDINGS_RE.search(filename):
@@ -1067,7 +1073,7 @@ def analyze_bytes(
         score=final_score,
         reasons=reasons,
         detected_type=detected_type,
-        mime_mismatch=mime_mismatch,
+        mime_mismatch=mime_mismatch and "script_in_text" not in reasons,
         zip_bomb=zip_bomb,
         archive_depth=archive_depth,
         max_section_entropy=round(max_sec_ent, 4),
