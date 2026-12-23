@@ -78,16 +78,16 @@ seed 2. In capture 44 of the public CTU-13 recordings, days one and two after th
 ### Irregular calls to a service in use (since 2.2)
 
 Simulated on 2026-12-23 with `tests/bench_zero_day.py --quiet --only service_calls,irregular_calls,irregular_work,service_app,nonstop_program,waking_program
---attacks 72 --lookalikes 72` on networks 241 to 244, which were not used before. "Before" is the same program without the rule
+--attacks 72 --lookalikes 72` on networks 241 to 244, which were not used to choose limits, except that the wait of three hours before a notice was checked on them. "Before" is the same program without the rule
 for calls that go on day and night.
 
 | Cases | Before | After |
 | --- | --- | --- |
-| Bot, about even calls | 77 of 96 | 88 of 96 |
-| Bot, calls at wholly irregular times | 27 of 96 | 74 of 96 |
-| Bot, the same with work of any size in between | 34 of 96 | 91 of 96 |
-| New harmless program on one device, day and night, always alike | 37 of 96 | 69 of 96 |
-| New harmless program, requests of varying size | 18 of 96 | 26 of 96 |
+| Bot, about even calls | 77 of 96 | 87 of 96 |
+| Bot, calls at wholly irregular times | 27 of 96 | 72 of 96 |
+| Bot, the same with work of any size in between | 34 of 96 | 89 of 96 |
+| New harmless program on one device, day and night, always alike | 37 of 96 | 66 of 96 |
+| New harmless program, requests of varying size | 18 of 96 | 27 of 96 |
 | New harmless program that rests at night | 28 of 96 | 28 of 96 |
 | Notices on ordinary traffic, 160 device days | 6 | 6 |
 

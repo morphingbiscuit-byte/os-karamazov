@@ -59,6 +59,7 @@ SLOW_MAIL = 6
 SLOW_PORTS = 8            # in a day; flow_rules.py looks for as many within two hours
 HABIT_CALLS, HABIT_SPAN = 16, HOUR
 PAUSE, NONSTOP_CALLS = 5 * HOUR, 12  # people sleep longer than this, and their programs with them
+NONSTOP_TELL = DAY + 3 * HOUR  # a program just installed on several devices is on the list of each by then
 SENT_MIN, SENT_TIMES = 500_000_000, 5  # videos and photos of a day are often 100 MB
 
 
@@ -427,7 +428,7 @@ class StealthRules:
             if regular and timing < 0.3 and max(gaps) < 3 * every and min(gaps) > 0.15 * every:
                 say("c2_beacon", "T1102", 60, "service_calls", f"This device has begun to call a service in use here about every {every / 60:.0f} "
                     "minutes in the same way each time", {"callbacks": n, "interval_sec": round(every), "spread": round(timing, 3)})
-            elif nonstop:
+            elif begun - calls[0] >= NONSTOP_TELL:
                 say("c2_beacon", "T1102", 60, "service_calls", "This device has begun to call a service in use here by day and by night, in the "
                     "same way each time and never pausing for long", {"callbacks": n, "hours": round((begun - calls[0]) / HOUR)})
 
