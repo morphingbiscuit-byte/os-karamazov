@@ -79,19 +79,16 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
      - repeated logins and new remote-administration targets (`>= 4` in 2 hours);
      - the first use of an administration port (22, 135, 139, 445, 3389, 5985) from one zone to another, once per pair of zones; an attempt that is not answered does not become usual;
      - connections that stay open on a port that fewer than three devices use, floods, and an address that is tried 60 times and never answers;
-     - a flood inside one connection (1 MB or more at 100 KB/s without any answer), and pings that carry far more than a check of the line needs (6 MB or 10,000 pings an hour);
      - many different long names under one domain.
      Three limits follow the network, because on a busy one the fixed limits report ordinary work (since 1.5.1). With 50 devices or more, a single upload is reported only when it is larger than what other devices here send to new addresses about once a day; that limit counts each device once a day and never exceeds 1 GB, and repeated uploads keep the fixed limit. A sweep to the internet needs more failed connections than recent answered ones on that port. When at least 5 devices, or 3% of them, get a new regular contact within an hour, the following ones join the network change incident, which never blocks.
 
      The watching rules (`stealth_rules.py`) read the same events after these. They keep only contacts that were new to the network and follow each for up to seven days, so they see what the hourly windows cannot: at least 6 visits of steady size over 6 hours or more, 16 even calls spread over 5 or more new addresses, a connection back within an hour of an inbound one, more new addresses than on the device's busiest of its last seven days, uploads of 2 MB in small parts or 10 MB over 4 or more addresses, and 20 long names a day under a new domain.
 
      Since 2.1 they also look for quiet botnet behaviour:
-     - reaching for remote administration, file sharing or the maintenance ports of routers and cameras (2323, 5555, 7547, 8291, 37215) on more new local addresses in a day than usual for this device (at least 4 plus twice its busiest recent day), and many short, small connections to login services (at least 20 plus three times that day);
+     - reaching for remote administration or file sharing on more new local addresses in a day than usual for this device (at least 4 plus twice its busiest recent day), and many short, small connections to login services (at least 20 plus three times that day);
      - 12 even calls, at least 10 minutes apart, to at most 4 addresses that never answer; 8 ports of one local device that do not answer within a day; mail sent directly to 6 new mail servers in a day by a device that never did so before;
      - 16 calls of about the same size at even intervals to a service that is in use here, if the device began this within the last seven days and no other device calls the service like this;
-     - calls of about the same size to such a service at any times, if they go on for 27 hours without a pause of more than 5 hours, under the same two conditions. After 24 hours the device counts as one that has this habit, so a program installed on several devices within three hours is not reported. A program that rests when its owner sleeps is not reported;
      - a connection to a new outside address within a minute of a TCP packet, or a UDP packet to a port below 1024, from it that this device did not answer, as a sleeping back door makes;
-     - since 2.2, a connection to a new outside address within 10 seconds of a name lookup that a local device sent here and that was not answered, if this device answers no lookups, and a TCP connection within a minute of the first ping to an address nobody here had used, on a port that few devices use;
      - at least 500 MB and five times its busiest recent day sent to services in use. With 50 devices or more it must also exceed what every other device sent on any day of the past week.
 
      Their state goes to `stealth-rules.json` with the same hashes. With every slot full it added 6 MB of memory with 64 devices, 17 MB with 200 and 42 MB with 512, and state files of 0.9, 2.6 and 6.1 MB (x86-64 test container). The tables of 2.1 add up to 9, 27 and 70 MB of memory and 0.3, 0.9 and 2.1 MB of state to that. In a simulated company with 60 devices the whole process grew by 3 MB.
@@ -132,7 +129,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 | `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table, zero hot-path `malloc` |
 | `karamazov-ml` | `~574 KiB` (`< 1 MiB`) | 64-tree iForest (`~511 KiB`) + 64-tree GBDT (`~63 KiB`) |
 | `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons |
-| `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | IPC server without root and its root helper (OPNsense) + periodic self-test |
+| `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | Root IPC server + periodic self-test |
 | `/var/spool/karamazov/filestore` (`tmpfs`) | 256 MiB | Hard `tmpfs` size cap, `noexec,nosuid,nodev` |
 | Unbound DNS block list (optional) | ~50 MiB per 100,000 domains | Capped by `dnsBlockMax` (default 200,000) |
 | **Total Peak Footprint** | **~4.1 GiB** | Comfortable on 8 GiB; offload or disable ClamAV on 4 GiB systems |
@@ -143,7 +140,6 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 |---|---|
 | `daemon/karamazov-dpid/karamazov-dpid` | `/usr/local/sbin/karamazov-dpid` |
 | `daemon/karamazov-enforcer/karamazov_enforcer.py` | `/usr/local/libexec/karamazov/karamazov_enforcer.py` |
-| `daemon/karamazov-enforcer/root_helper.py` | `/usr/local/libexec/karamazov/root_helper.py` |
 | `daemon/karamazov-heuristics/*.py` | `/usr/local/libexec/karamazov/karamazov-heuristics/` |
 | `daemon/karamazov-avd/*.py` | `/usr/local/libexec/karamazov/karamazov-avd/` |
 | `daemon/karamazov-ml/*.py`, `libkaramazov_ml.so` | `/usr/local/libexec/karamazov/karamazov-ml/` |

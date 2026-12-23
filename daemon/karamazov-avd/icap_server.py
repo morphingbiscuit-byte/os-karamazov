@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import html
 import ipaddress
 import logging
+import os
 from pathlib import Path
 import re
 import signal
@@ -20,7 +21,9 @@ import urllib.parse
 import zlib
 
 try:
+    from file_heuristics import is_archive
     from quarantine import QuarantineVault
+    from scan_load import ScanProcesses, Shares, client_key, physical_memory
     from scanner import (
         DEFAULT_AVD_CONFIG,
         PipelineScanner,
@@ -31,7 +34,9 @@ try:
         load_avd_config,
     )
 except ImportError:  # pragma: no cover
+    from .file_heuristics import is_archive
     from .quarantine import QuarantineVault
+    from .scan_load import ScanProcesses, Shares, client_key, physical_memory
     from .scanner import (
         DEFAULT_AVD_CONFIG,
         PipelineScanner,
@@ -53,10 +58,19 @@ MAX_TRAILER_BYTES = 4096
 MAX_REQMOD_INSPECT_BYTES = 256 * 1024
 DEFAULT_PREVIEW_SIZE = 4096
 DEFAULT_MAX_BODY_BYTES = 25 * 1024 * 1024
-DEFAULT_MAX_WORKERS = 32
-DEFAULT_CONN_TIMEOUT_SEC = 10.0
+DEFAULT_MAX_WORKERS = 256
+DEFAULT_CONN_TIMEOUT_SEC = 30.0
 MAX_REQUEST_DEADLINE_SEC = 30.0
 MAX_CONN_DEADLINE_SEC = 120.0
+# A request gets more time while its body arrives at this speed at least, up to the longest time.
+MIN_BYTES_PER_SEC = 8192
+LONGEST_REQUEST_SEC = 600.0
+# Bodies up to this size, and what they unpack to, are scanned in the server itself; the rest in processes.
+LIGHT_BODY_BYTES = 64 * 1024
+LIGHT_UNPACKED_BYTES = 256 * 1024
+MEMORY_WAIT_SEC = 5.0
+SCAN_WAIT_SEC = 12.0
+SCAN_TIMEOUT_SEC = 28.0
 MAX_REQUESTS_PER_CONN = 100
 MAX_CONTENT_CODINGS = 3
 MAX_GZIP_PARTS = 10000
@@ -159,6 +173,10 @@ _REQMOD_EXPLOIT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+_SHORT_RULES = frozenset({"reqmod_cmd_injection", "reqmod_sqli"})
+_CONTROL_BYTES = bytes(b for b in range(32) if b not in b"\t\n\r")
+_READABLE_RUN_RE = re.compile(rb"[\t\n\r\x20-\x7e]{12,}")
+
 _FILENAME_STAR_RE = re.compile(r"filename\*\s*=([^;\r\n]+)", re.IGNORECASE)
 _FILENAME_QUOTED_RE = re.compile(r'filename\s*=\s*"([^"\r\n]+)"', re.IGNORECASE)
 _FILENAME_PLAIN_RE = re.compile(r"filename\s*=\s*([^;\r\n]+)", re.IGNORECASE)
@@ -171,12 +189,19 @@ class ICAPClientError(Exception):
 _ProtocolError = ICAPClientError
 
 
-class _PayloadTooLargeError(Exception):
-    """Raised when encapsulated body exceeds max_body_bytes."""
+class _Unscannable(Exception):
+    """The body cannot be read or scanned as a whole; the text says why, for the person who wanted it."""
+
+    def __init__(self, why: str, status: str) -> None:
+        super().__init__(why)
+        self.status = status
 
 
-class _CleanEOFError(Exception):
-    """Raised when peer closes cleanly on request boundary."""
+_TOO_LARGE = "it is larger than the limit for scanning"
+_STOPPED = "it arrived too slowly or stopped halfway"
+_BUSY = "the scanner is busy with other downloads, please try again"
+_FAILED = "the scan failed"
+_TOO_LARGE_UNPACKED = "too large once unpacked"
 
 
 @dataclass(frozen=True)
@@ -187,9 +212,10 @@ class _ICAPMessage:
     headers: dict[str, str]
     req_hdr: bytes
     res_hdr: bytes
-    body: bytes
+    body: bytes | bytearray
     body_kind: str
     saw_ieof: bool
+    rest: _ChunkedBody | None = None  # what has not been read yet
 
 
 class _ConnReader:
@@ -205,16 +231,21 @@ class _ConnReader:
         self._idle_timeout = float(idle_timeout)
         self._conn_deadline_at = float(conn_deadline_at)
         self._req_deadline_at: float | None = None
+        self._longest_at = 0.0
         self._buf = bytearray()
 
-    def set_request_deadline(self, req_deadline_at: float | None) -> None:
+    def wait_for_request(self) -> bool:
+        """Whether another request has begun before the peer hung up or the time for the connection was over."""
+        self._req_deadline_at = None
+        return bool(self._buf) or self._fill()
+
+    def set_request_deadline(self, req_deadline_at: float) -> None:
         self._req_deadline_at = req_deadline_at
+        self._longest_at = max(req_deadline_at, time.monotonic() + LONGEST_REQUEST_SEC)
 
     def _apply_deadline_timeout(self) -> None:
-        now = time.monotonic()
-        remaining = self._conn_deadline_at - now
-        if self._req_deadline_at is not None:
-            remaining = min(remaining, self._req_deadline_at - now)
+        ends = self._conn_deadline_at if self._req_deadline_at is None else min(self._req_deadline_at, self._longest_at)
+        remaining = ends - time.monotonic()
         if remaining <= 0.0:
             raise TimeoutError("ICAP deadline exceeded")
         self._conn.settimeout(max(0.001, min(self._idle_timeout, remaining)))
@@ -231,7 +262,6 @@ class _ConnReader:
         self,
         delim: bytes,
         max_bytes: int,
-        allow_clean_eof_at_start: bool = False,
     ) -> bytes:
         while True:
             idx = self._buf.find(delim)
@@ -245,9 +275,17 @@ class _ConnReader:
             if len(self._buf) > max_bytes:
                 raise ICAPClientError("Header or line exceeds max_bytes")
             if not self._fill():
-                if allow_clean_eof_at_start and not self._buf:
-                    raise _CleanEOFError()
                 raise ICAPClientError("Unexpected EOF while reading frame")
+
+    def read_some(self, n: int) -> bytes:
+        """Between 1 and n bytes of a body, which earns the request more time."""
+        if not self._buf and not self._fill():
+            raise ICAPClientError("Unexpected EOF during fixed read")
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        if self._req_deadline_at is not None:
+            self._req_deadline_at += len(out) / MIN_BYTES_PER_SEC
+        return out
 
     def read_exact(self, n: int) -> bytes:
         if n < 0:
@@ -260,6 +298,72 @@ class _ConnReader:
         out = bytes(self._buf[:n])
         del self._buf[:n]
         return out
+
+
+class _ChunkedBody:
+    """An ICAP body, read piece by piece."""
+
+    def __init__(self, reader: _ConnReader, preview: bool) -> None:
+        self._reader = reader
+        self.preview = preview  # the rest comes only when asked for
+        self.left = 0  # of the present chunk
+        self.done = False
+        self.ieof = False
+
+    def read(self, room: int | None = None) -> bytes:
+        """The next piece, or nothing at the end of the preview or of the body. A chunk larger than room is not read."""
+        if self.done:
+            return b""
+        if self.left == 0:
+            line = self._reader.read_until(b"\r\n", MAX_CHUNK_LINE_BYTES)[:-2].decode("ascii", errors="strict")
+            parts = line.split(";")
+            size_hex = parts[0].strip()
+            if not _CHUNK_HEX_RE.match(size_hex):
+                raise ICAPClientError("Invalid hex chunk size")
+            self.left = int(size_hex, 16)
+            if self.left == 0:
+                self._skip_trailers()
+                self.ieof = "ieof" in {ext.strip().lower() for ext in parts[1:]}
+                self.done = True
+                return b""
+        if room is not None and self.left > room:
+            raise _Unscannable(_TOO_LARGE, "403 Forbidden")
+        piece = self._reader.read_some(min(self.left, 65536))
+        self.left -= len(piece)
+        if self.left == 0 and self._reader.read_exact(2) != b"\r\n":
+            raise ICAPClientError("Missing CRLF after chunk payload")
+        return piece
+
+    def _skip_trailers(self) -> None:
+        trailer_lines = 0
+        trailer_bytes = 0
+        while True:
+            trailer = self._reader.read_until(b"\r\n", MAX_CHUNK_LINE_BYTES)[:-2]
+            if trailer == b"":
+                return
+            trailer_lines += 1
+            trailer_bytes += len(trailer) + 2
+            if trailer_lines > MAX_TRAILER_LINES or trailer_bytes > MAX_TRAILER_BYTES:
+                raise ICAPClientError("ICAP chunk trailers exceed bounds")
+
+
+class _Memory:
+    """What one request holds of the memory for bodies."""
+
+    def __init__(self, shares: Shares, who: str) -> None:
+        self._shares, self._who = shares, who
+        self._held = 0
+
+    def need(self, size: int) -> None:
+        while self._held < size:
+            step = 65536 if self._held < 1 << 20 else 1 << 20
+            if not self._shares.take(self._who, step, MEMORY_WAIT_SEC):
+                raise _Unscannable(_BUSY, "503 Service Unavailable")
+            self._held += step
+
+    def release(self) -> None:
+        self._shares.give(self._who, self._held)
+        self._held = 0
 
 
 def _parse_encapsulated_header(raw_value: str) -> list[tuple[str, int]]:
@@ -322,7 +426,7 @@ def _parse_http_headers(raw_hdr: bytes) -> dict[str, str]:
     return headers
 
 
-def _inflate(data: bytes, wbits: int, limit: int) -> tuple[bytes, bool, bool]:
+def _inflate(data: bytes | bytearray, wbits: int, limit: int) -> tuple[bytes, bool, bool]:
     """Decompress at most limit bytes: the output, whether all input was good, and whether there was more.
 
     Damaged or cut data keeps the output before the fault, because a browser shows that part too.
@@ -355,7 +459,7 @@ def _inflate(data: bytes, wbits: int, limit: int) -> tuple[bytes, bool, bool]:
     return bytes(out), False, True
 
 
-def _decode_content(res_hdr: bytes, body: bytes, limit: int) -> tuple[list[bytes], str]:
+def _decode_content(res_hdr: bytes, body: bytes | bytearray, limit: int) -> tuple[list[bytes | bytearray], str]:
     """What the browser may show for this body, and why a part of it could not be read ("" if all was).
 
     Codings that no browser knows ("aws-chunked", "utf-8") are skipped, as browsers do, and the body is
@@ -371,7 +475,7 @@ def _decode_content(res_hdr: bytes, body: bytes, limit: int) -> tuple[list[bytes
     whole = len(known) == len(codings)
     if len(known) > MAX_CONTENT_CODINGS:
         return [body], "too many content codings"
-    plain = body
+    plain: bytes | bytearray = body
     for coding in reversed(known):
         if coding in _UNREADABLE_CODINGS:
             return [body], f"content coding {coding} cannot be scanned"
@@ -389,7 +493,7 @@ def _decode_content(res_hdr: bytes, body: bytes, limit: int) -> tuple[list[bytes
             continue
         whole = whole and good
         if more:
-            return [plain, body], "too large once unpacked"
+            return [plain, body], _TOO_LARGE_UNPACKED
         if not plain and not good and coding == "deflate":
             plain = packed
         elif not plain and not good:
@@ -469,7 +573,22 @@ def detect_reqmod_exploit(http_req_hdr: bytes, http_req_body: bytes = b"") -> st
     if not hdr_slice.strip() and not body_slice.strip():
         return None
 
-    raw_blob = hdr_slice + b"\n" + body_slice
+    everything = _spellings(hdr_slice + b"\n" + body_slice)
+    readable = everything
+    controls = len(body_slice) - len(body_slice.translate(None, _CONTROL_BYTES))
+    if controls > len(body_slice) // 50 and b"form-urlencoded" not in hdr_slice.lower():
+        # A photo or an archive. In 256 KB of it a pair such as "|sh" or ";--" turns up by chance, in half of all uploads.
+        readable = _spellings(hdr_slice + b"\n" + b"\n".join(_READABLE_RUN_RE.findall(body_slice)))
+
+    for rule_name, pattern in _REQMOD_EXPLOIT_RULES:
+        for text in readable if rule_name in _SHORT_RULES else everything:
+            if pattern.search(text):
+                return rule_name
+    return None
+
+
+def _spellings(raw_blob: bytes) -> list[str]:
+    """The text as sent, and without the usual disguises."""
     decoded = raw_blob.decode("utf-8", errors="replace")
     unquoted_once = urllib.parse.unquote_plus(decoded)
     unquoted_twice = urllib.parse.unquote(unquoted_once)
@@ -478,18 +597,7 @@ def detect_reqmod_exploit(http_req_hdr: bytes, http_req_body: bytes = b"") -> st
     html_decoded = html.unescape(_LONG_CHAR_REF_RE.sub(_shorten_char_ref, unquoted_twice))
     jndi_collapsed = _collapse_jndi_obfuscation(html_decoded)
     path_collapsed = _collapse_path_obfuscation(html_decoded)
-
-    candidates = list(
-        dict.fromkeys(
-            (decoded, unquoted_once, unquoted_twice, html_decoded, jndi_collapsed, path_collapsed)
-        )
-    )
-
-    for rule_name, pattern in _REQMOD_EXPLOIT_RULES:
-        for text in candidates:
-            if pattern.search(text):
-                return rule_name
-    return None
+    return list(dict.fromkeys((decoded, unquoted_once, unquoted_twice, html_decoded, jndi_collapsed, path_collapsed)))
 
 
 def _cdr_lite_reason(verdict: ScanVerdict) -> str | None:
@@ -516,8 +624,8 @@ def _cdr_lite_reason(verdict: ScanVerdict) -> str | None:
     return None
 
 
-def _build_block_html(filename: str, signature: str, reason: str) -> bytes:
-    """Render an XSS-safe HTML 403 Forbidden block page."""
+def _build_block_html(filename: str, signature: str, reason: str, status: str = "403 Forbidden") -> bytes:
+    """Render an XSS-safe HTML block page."""
     safe_file = html.escape(filename or "unknown", quote=True)
     safe_sig = html.escape(signature or "Karamazov.Policy.Block", quote=True)
     safe_reason = html.escape(reason or "Blocked by Karamazov NGFW", quote=True)
@@ -527,10 +635,10 @@ def _build_block_html(filename: str, signature: str, reason: str) -> bytes:
         '<html lang="en">\n'
         "<head>\n"
         '<meta charset="utf-8">\n'
-        "<title>403 Forbidden - Blocked by Karamazov NGFW</title>\n"
+        f"<title>{status} - Blocked by Karamazov NGFW</title>\n"
         "</head>\n"
         "<body>\n"
-        "<h1>403 Forbidden - Blocked by Karamazov NGFW</h1>\n"
+        f"<h1>{status} - Blocked by Karamazov NGFW</h1>\n"
         f"<p><strong>File:</strong> {safe_file}</p>\n"
         f"<p><strong>Signature:</strong> {safe_sig}</p>\n"
         f"<p><strong>Reason:</strong> {safe_reason}</p>\n"
@@ -540,11 +648,11 @@ def _build_block_html(filename: str, signature: str, reason: str) -> bytes:
     return doc.encode("utf-8")
 
 
-def _build_403_icap_response(filename: str, signature: str, reason: str) -> bytes:
-    """Wrap an HTTP 403 Forbidden page inside an ICAP/1.0 200 OK with exact offsets."""
-    body_html = _build_block_html(filename=filename, signature=signature, reason=reason)
+def _build_403_icap_response(filename: str, signature: str, reason: str, status: str = "403 Forbidden") -> bytes:
+    """Wrap a block page inside an ICAP/1.0 200 OK with exact offsets."""
+    body_html = _build_block_html(filename=filename, signature=signature, reason=reason, status=status)
     http_403_hdr = (
-        "HTTP/1.1 403 Forbidden\r\n"
+        f"HTTP/1.1 {status}\r\n"
         "Content-Type: text/html; charset=utf-8\r\n"
         f"Content-Length: {len(body_html)}\r\n"
         "Connection: close\r\n"
@@ -574,7 +682,7 @@ def _build_204_response() -> bytes:
     ).encode("ascii")
 
 
-def _build_echo_200_response(hdr_name: str, hdr_bytes: bytes, body_kind: str, body: bytes) -> bytes:
+def _build_echo_200_response(hdr_name: str, hdr_bytes: bytes, body_kind: str, body: bytes | bytearray) -> bytes:
     """Re-emit original HTTP headers and body when client does not allow 204."""
     if not hdr_bytes:
         return (
@@ -605,6 +713,10 @@ def _build_echo_200_response(hdr_name: str, hdr_bytes: bytes, body_kind: str, bo
         "\r\n"
     ).encode("ascii")
     return icap_hdr + hdr_bytes
+
+
+def _bare_response(status: str) -> bytes:
+    return f"ICAP/1.0 {status}\r\nISTag: {ISTAG_VALUE}\r\nEncapsulated: null-body=0\r\n\r\n".encode("ascii")
 
 
 def _normalize_valid_ip(raw_ip: str) -> str | None:
@@ -639,6 +751,8 @@ class KaramazovICAPServer:
         request_deadline: float = MAX_REQUEST_DEADLINE_SEC,
         conn_deadline: float = MAX_CONN_DEADLINE_SEC,
         max_requests_per_conn: int = MAX_REQUESTS_PER_CONN,
+        body_memory: int | None = None,
+        scans_at_once: int | None = None,
     ) -> None:
         if not isinstance(host, str):
             scanner = host  # type: ignore[assignment]
@@ -660,10 +774,22 @@ class KaramazovICAPServer:
         self.conn_deadline = float(conn_deadline)
         self.max_requests_per_conn = max(1, int(max_requests_per_conn))
 
+        # No client gets more than a part: a quarter of the connections, half of the memory, all scans but one.
+        ram = physical_memory()
+        memory = min(512 << 20, ram // 8) if body_memory is None else body_memory
+        memory = max(2 * self.max_body_bytes + (4 << 20), memory)
+        scans = max(1, min(8, os.cpu_count() or 1, ram >> 30) if scans_at_once is None else scans_at_once)
+        self._busy = Shares(self.max_workers, max(1, self.max_workers // 4))
+        self._memory = Shares(memory, memory // 2)
+        self._scans = Shares(scans, max(1, scans - 1))
+        # First of all, while this process holds no socket and no other thread of its own.
+        self._processes = ScanProcesses(self._heavy_scan, self._before_scan)
+
         self._stop_event = threading.Event()
         self._conn_sem = threading.BoundedSemaphore(self.max_workers)
         self._conns_lock = threading.Lock()
         self._active_conns: set[socket.socket] = set()
+        self._idle: dict[socket.socket, None] = {}  # waiting for a request, the longest first
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_workers,
             thread_name_prefix="karamazov-icap",
@@ -672,57 +798,18 @@ class KaramazovICAPServer:
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind((self.host, self.port))
-        self._sock.listen(64)
+        self._sock.listen(256)
         self._sock.settimeout(0.5)
 
     @property
     def server_port(self) -> int:
         return int(self._sock.getsockname()[1])
 
-    def _read_chunk_sequence(self, reader: _ConnReader, body_buf: bytearray) -> bool:
-        """Read one ICAP chunk sequence until 0-chunk; returns True if '; ieof' seen."""
-        while True:
-            line_raw = reader.read_until(b"\r\n", MAX_CHUNK_LINE_BYTES)
-            line = line_raw[:-2].decode("ascii", errors="strict")
-            parts = line.split(";")
-            size_hex = parts[0].strip()
-            if not _CHUNK_HEX_RE.match(size_hex):
-                raise ICAPClientError("Invalid hex chunk size")
-            chunk_size = int(size_hex, 16)
-
-            exts = {ext.strip().lower() for ext in parts[1:] if ext.strip()}
-            if chunk_size == 0:
-                trailer_lines = 0
-                trailer_bytes = 0
-                while True:
-                    trailer = reader.read_until(b"\r\n", MAX_CHUNK_LINE_BYTES)[:-2]
-                    if trailer == b"":
-                        break
-                    trailer_lines += 1
-                    trailer_bytes += len(trailer) + 2
-                    if trailer_lines > MAX_TRAILER_LINES or trailer_bytes > MAX_TRAILER_BYTES:
-                        raise ICAPClientError("ICAP chunk trailers exceed bounds")
-                return "ieof" in exts
-
-            if len(body_buf) + chunk_size > self.max_body_bytes:
-                raise _PayloadTooLargeError("ICAP body exceeds max_body_bytes")
-
-            chunk_data = reader.read_exact(chunk_size)
-            crlf = reader.read_exact(2)
-            if crlf != b"\r\n":
-                raise ICAPClientError("Missing CRLF after chunk payload")
-            body_buf.extend(chunk_data)
-
-    def _read_encapsulated_message(
-        self,
-        reader: _ConnReader,
-        conn: socket.socket,
-    ) -> _ICAPMessage:
-        """Parse an ICAP request, HTTP header slices, Preview negotiation, and body."""
+    def _read_head(self, reader: _ConnReader) -> _ICAPMessage:
+        """Parse an ICAP request and the HTTP header slices in it."""
         raw_icap_hdr = reader.read_until(
             b"\r\n\r\n",
             MAX_ICAP_HEADER_BYTES,
-            allow_clean_eof_at_start=True,
         )
         lines = raw_icap_hdr[:-4].decode("latin-1").split("\r\n")
         if not lines or not lines[0].strip():
@@ -787,15 +874,6 @@ class KaramazovICAPServer:
                 saw_ieof=False,
             )
 
-        body_buf = bytearray()
-        has_preview = "preview" in headers
-        saw_ieof = self._read_chunk_sequence(reader, body_buf)
-
-        # RFC 3507 Section 4.5: NEVER send 100 Continue if preview ended with '; ieof'.
-        if has_preview and not saw_ieof:
-            conn.sendall(b"ICAP/1.0 100 Continue\r\n\r\n")
-            self._read_chunk_sequence(reader, body_buf)
-
         return _ICAPMessage(
             method=method,
             uri=uri,
@@ -803,10 +881,68 @@ class KaramazovICAPServer:
             headers=headers,
             req_hdr=req_hdr,
             res_hdr=res_hdr,
-            body=bytes(body_buf),
+            body=bytearray(),
             body_kind=body_kind,
-            saw_ieof=saw_ieof,
+            saw_ieof=False,
+            rest=_ChunkedBody(reader, "preview" in headers),
         )
+
+    def _read_body(self, conn: socket.socket, msg: _ICAPMessage, memory: _Memory) -> None:
+        """Read the body, of an upload only the part that is looked at."""
+        body, rest = msg.body, msg.rest
+        assert isinstance(body, bytearray) and rest is not None
+        upload = msg.method == "REQMOD"
+        while True:
+            try:
+                piece = rest.read(None if upload else self.max_body_bytes - len(body))
+            except TimeoutError:
+                raise _Unscannable(_STOPPED, "504 Gateway Timeout") from None
+            if not piece:
+                # RFC 3507 Section 4.5: NEVER send 100 Continue if preview ended with '; ieof'.
+                if not rest.preview or rest.ieof:
+                    return
+                if not upload and self._stated_length(msg) > self.max_body_bytes:
+                    raise _Unscannable(_TOO_LARGE, "403 Forbidden")
+                conn.sendall(b"ICAP/1.0 100 Continue\r\n\r\n")
+                rest.preview = rest.done = False
+                continue
+            memory.need(len(body) + len(piece))
+            body += piece
+            if upload and len(body) >= MAX_REQMOD_INSPECT_BYTES:
+                return
+
+    @staticmethod
+    def _stated_length(msg: _ICAPMessage) -> int:
+        value = _parse_http_headers(msg.res_hdr).get("content-length", "")
+        return int(value) if value.isascii() and value.isdigit() and len(value) < 20 else 0
+
+    def _relay(self, conn: socket.socket, msg: _ICAPMessage) -> None:
+        """Let a message through, with the part of its body that has not arrived yet."""
+        rest = msg.rest
+        name, header = ("res-hdr", msg.res_hdr) if msg.method == "RESPMOD" else ("req-hdr", msg.req_hdr)
+        if rest is None or rest.done:
+            if self._allow_204(msg) or (rest is not None and rest.preview):
+                conn.sendall(_build_204_response())
+                return
+        if rest is None or not header:
+            conn.sendall(_build_echo_200_response(name, header, msg.body_kind, msg.body))
+            return
+        conn.sendall(f"ICAP/1.0 200 OK\r\nISTag: {ISTAG_VALUE}\r\nEncapsulated: {name}=0, {msg.body_kind}={len(header)}\r\n\r\n"
+                     .encode("ascii") + header)
+        # As fast as the person's own connection takes it, which may be much slower than the scan.
+        ends = time.monotonic() + LONGEST_REQUEST_SEC
+        with memoryview(msg.body) as body:
+            for at in range(0, len(body), 65536):
+                self._send_piece(conn, body[at : at + 65536], ends)
+        while piece := rest.read():
+            self._send_piece(conn, piece, ends)
+        conn.sendall(b"0\r\n\r\n")
+
+    def _send_piece(self, conn: socket.socket, piece: bytes | memoryview, ends: float) -> None:
+        if time.monotonic() >= ends:
+            raise TimeoutError
+        conn.settimeout(self.idle_timeout)
+        conn.sendall(b"%x\r\n%b\r\n" % (len(piece), piece))
 
     def _handle_options(self) -> bytes:
         return (
@@ -847,7 +983,7 @@ class KaramazovICAPServer:
         return _build_echo_200_response(kind, header, msg.body_kind, msg.body)
 
     def _refuse(self, msg: _ICAPMessage, kind: str, header: bytes, filename: str, signature: str, reason: str,
-                cut: bool = True) -> bytes:
+                cut: bool = True, status: str = "403 Forbidden") -> bytes:
         """Answer with the block page and cut the client's connections; in Monitor mode only log it."""
         client_ip = _normalize_valid_ip(msg.headers.get("x-client-ip", "")) or ""
         if not self.block:
@@ -855,31 +991,91 @@ class KaramazovICAPServer:
             return self._pass(msg, kind, header)
         if client_ip and cut:
             self._notify_kill_state(client_ip)
-        return _build_403_icap_response(filename=filename, signature=signature, reason=reason)
+        return _build_403_icap_response(filename=filename, signature=signature, reason=reason, status=status)
 
-    def _handle_reqmod(self, msg: _ICAPMessage) -> bytes:
-        rule_hit = detect_reqmod_exploit(msg.req_hdr, msg.body)
+    def _refuse_unscanned(self, msg: _ICAPMessage, why: str, status: str = "403 Forbidden") -> bytes:
+        """Nobody knows that it is harmful, so the client keeps its other connections."""
+        kind, header = ("req-hdr", msg.req_hdr) if msg.method == "REQMOD" else ("res-hdr", msg.res_hdr)
+        filename, _ = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
+        what = "upload" if msg.method == "REQMOD" else "download"
+        LOGGER.warning("The %s could not be scanned: %r (%s)", what, filename[:200], why)
+        return self._refuse(msg, kind, header, filename, "Karamazov.Unscannable",
+                            f"The {what} could not be scanned: {why}", cut=False, status=status)
+
+    def _judge_reqmod(self, msg: _ICAPMessage) -> bytes | None:
+        if len(msg.body) <= LIGHT_BODY_BYTES:
+            rule_hit = detect_reqmod_exploit(msg.req_hdr, msg.body)
+        else:
+            rule_hit = self._in_process(msg, {"req_hdr": msg.req_hdr.decode("latin-1")})
         if rule_hit is None:
-            return self._pass(msg, "req-hdr", msg.req_hdr)
+            return None
         filename, _ = _extract_filename_and_mime(msg.req_hdr, b"")
         return self._refuse(msg, "req-hdr", msg.req_hdr, filename or msg.uri, rule_hit,
                             f"Blocked by Karamazov REQMOD ({rule_hit})")
 
-    def _handle_respmod(self, msg: _ICAPMessage) -> bytes:
-        filename, declared_mime = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
-        bodies, unread = _decode_content(msg.res_hdr, msg.body, self.max_body_bytes)
-        for body in bodies:
-            refusal = self._scan_body(msg, body, filename, declared_mime)
-            if refusal is not None:
-                return refusal
-        if unread:  # not known to be harmful, so the client keeps its other connections
-            LOGGER.warning("A download could not be scanned: %r (%s)", filename[:200], unread)
-            return self._refuse(msg, "res-hdr", msg.res_hdr, filename, "Karamazov.Unscannable",
-                                f"The download could not be scanned: {unread}", cut=False)
-        return self._pass(msg, "res-hdr", msg.res_hdr)
+    def _handle_reqmod(self, msg: _ICAPMessage) -> bytes:
+        return self._judge_reqmod(msg) or self._pass(msg, "req-hdr", msg.req_hdr)
 
-    def _scan_body(self, msg: _ICAPMessage, body: bytes, filename: str, declared_mime: str) -> bytes | None:
-        """The answer that refuses this body, or None if nothing was found."""
+    def _judge_respmod(self, msg: _ICAPMessage) -> bytes | None:
+        """The answer that refuses this download, or None."""
+        filename, declared_mime = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
+        client_ip = _normalize_valid_ip(msg.headers.get("x-client-ip", "")) or ""
+        if len(msg.body) <= LIGHT_BODY_BYTES:
+            bodies, unread = _decode_content(msg.res_hdr, msg.body, LIGHT_UNPACKED_BYTES)
+            if unread != _TOO_LARGE_UNPACKED and not any(is_archive(b) for b in bodies):
+                return self._respmod_answer(msg, filename, self._scan_bodies(bodies, unread, filename, declared_mime, client_ip))
+        info = {"res_hdr": msg.res_hdr.decode("latin-1"), "filename": filename, "mime": declared_mime, "client": client_ip}
+        return self._respmod_answer(msg, filename, self._in_process(msg, info))
+
+    def _in_process(self, msg: _ICAPMessage, info: dict[str, str]) -> Any:
+        """What _heavy_scan(info, body) returns, when it is this client's turn."""
+        who = client_key(msg.headers.get("x-client-ip", ""))
+        if not self._scans.take(who, 1, SCAN_WAIT_SEC):
+            raise _Unscannable(_BUSY, "503 Service Unavailable")
+        try:
+            return self._processes.run(info, msg.body, SCAN_TIMEOUT_SEC)
+        except (OSError, EOFError, ValueError) as exc:
+            LOGGER.exception("A scan did not finish")
+            if not self._processes.alive():  # the watchdog starts this service again
+                LOGGER.error("No more scans can be started, so the server ends")
+                self._stop_event.set()
+            raise _Unscannable(_FAILED, "500 Internal Server Error") from exc
+        finally:
+            self._scans.give(who, 1)
+
+    def _handle_respmod(self, msg: _ICAPMessage) -> bytes:
+        return self._judge_respmod(msg) or self._pass(msg, "res-hdr", msg.res_hdr)
+
+    def _respmod_answer(self, msg: _ICAPMessage, filename: str, found: dict[str, str] | None) -> bytes | None:
+        if found is None:
+            return None
+        if "unread" in found:
+            return self._refuse_unscanned(msg, found["unread"])
+        return self._refuse(msg, "res-hdr", msg.res_hdr, filename, found["signature"], found["reason"])
+
+    def _before_scan(self) -> None:
+        """In the process that makes the others: read changed hash lists once, not in every scan."""
+        refresh = getattr(self.scanner, "refresh_hash_files", None)
+        if refresh is not None:
+            refresh()
+
+    def _heavy_scan(self, info: dict[str, str], body: bytearray) -> Any:
+        """In a process of its own."""
+        if "req_hdr" in info:
+            return detect_reqmod_exploit(info["req_hdr"].encode("latin-1"), bytes(body))
+        bodies, unread = _decode_content(info["res_hdr"].encode("latin-1"), body, self.max_body_bytes)
+        return self._scan_bodies(bodies, unread, info["filename"], info["mime"], info["client"])
+
+    def _scan_bodies(self, bodies: list[bytes | bytearray], unread: str, filename: str, declared_mime: str,
+                     client_ip: str) -> dict[str, str] | None:
+        for body in bodies:
+            found = self._scan_body(bytes(body), filename, declared_mime, client_ip)
+            if found is not None:
+                return found
+        return {"unread": unread} if unread else None
+
+    def _scan_body(self, body: bytes, filename: str, declared_mime: str, client_ip: str) -> dict[str, str] | None:
+        """Why this body is refused, or None if nothing was found."""
         verdict = self.scanner.scan_bytes(
             body,
             filename=filename,
@@ -894,18 +1090,71 @@ class KaramazovICAPServer:
                         reason=verdict.signature,
                         stage=verdict.stage,
                         score=verdict.score,
-                        src_ip=_normalize_valid_ip(msg.headers.get("x-client-ip", "")) or "",
+                        src_ip=client_ip,
                     )
                 except (OSError, ValueError) as exc:
                     LOGGER.error("Quarantine write failed (verdict still applies): %s", exc)
-            return self._refuse(msg, "res-hdr", msg.res_hdr, filename, verdict.signature,
-                                f"Malware detected at stage {verdict.stage}")
+            return {"signature": verdict.signature, "reason": f"Malware detected at stage {verdict.stage}"}
 
         cdr_reason = _cdr_lite_reason(verdict) if self.cdr_lite_block else None
         if cdr_reason is not None:
-            return self._refuse(msg, "res-hdr", msg.res_hdr, filename, f"CDRLite.{cdr_reason}",
-                                f"Blocked by CDR-Lite policy ({cdr_reason})")
+            return {"signature": f"CDRLite.{cdr_reason}", "reason": f"Blocked by CDR-Lite policy ({cdr_reason})"}
         return None
+
+    def _answer(self, conn: socket.socket, msg: _ICAPMessage) -> bool:
+        """Read and judge one message, and answer it. Returns whether the connection can be used again.
+
+        Once the head of a message is read, every answer is one that Squid takes for a success, a block page
+        included. It counts errors, and after ten of them stops asking the scanner for minutes: then nobody
+        gets a page, or everything goes through unscanned.
+        """
+        who = client_key(msg.headers.get("x-client-ip", ""))
+        if not self._busy.take(who, 1):
+            return self._finish(conn, msg, self._refuse_unscanned(msg, _BUSY, "503 Service Unavailable"))
+        memory = _Memory(self._memory, who)
+        try:
+            try:
+                if msg.rest is not None:
+                    self._read_body(conn, msg, memory)
+                conn.settimeout(self.idle_timeout)
+                refusal = self._judge_reqmod(msg) if msg.method == "REQMOD" else self._judge_respmod(msg)
+            except _Unscannable as exc:
+                refusal = self._refuse_unscanned(msg, str(exc), exc.status)
+            except (ICAPClientError, UnicodeDecodeError, OSError):
+                raise
+            except Exception:  # noqa: BLE001 - keep the reason
+                LOGGER.exception("A web proxy request could not be scanned")
+                refusal = self._refuse_unscanned(msg, _FAILED, "500 Internal Server Error")
+            return self._finish(conn, msg, refusal)
+        finally:
+            memory.release()
+            self._busy.give(who, 1)
+
+    def _finish(self, conn: socket.socket, msg: _ICAPMessage, refusal: bytes | None) -> bool:
+        conn.settimeout(self.idle_timeout)
+        if refusal is None or not self.block:
+            self._relay(conn, msg)
+            return msg.rest is None or msg.rest.done
+        conn.sendall(refusal)
+        if msg.rest is None or msg.rest.done:
+            return True
+        # Closing with unread data would cut the answer off, so take what is still on its way.
+        conn.shutdown(socket.SHUT_WR)
+        ends = time.monotonic() + 5.0
+        while time.monotonic() < ends:
+            conn.settimeout(2.0)
+            if not conn.recv(65536):
+                break
+        return False
+
+    def _wait_for_request(self, conn: socket.socket, reader: _ConnReader) -> bool:
+        with self._conns_lock:
+            self._idle[conn] = None
+        try:
+            return reader.wait_for_request()
+        finally:
+            with self._conns_lock:
+                self._idle.pop(conn, None)
 
     def _handle_client(self, conn: socket.socket) -> None:
         try:
@@ -918,65 +1167,31 @@ class KaramazovICAPServer:
             for _ in range(self.max_requests_per_conn):
                 if self._stop_event.is_set() or time.monotonic() >= conn_deadline_at:
                     break
-                req_deadline_at = min(conn_deadline_at, time.monotonic() + self.request_deadline)
-                reader.set_request_deadline(req_deadline_at)
+                if not self._wait_for_request(conn, reader):
+                    break
+                reader.set_request_deadline(time.monotonic() + self.request_deadline)
                 try:
-                    msg = self._read_encapsulated_message(reader, conn)
-                except _CleanEOFError:
-                    break
-                except _PayloadTooLargeError:
+                    msg = self._read_head(reader)
                     conn.settimeout(self.idle_timeout)
-                    conn.sendall(
-                        (
-                            "ICAP/1.0 413 Payload Too Large\r\n"
-                            f"ISTag: {ISTAG_VALUE}\r\n"
-                            "Encapsulated: null-body=0\r\n"
-                            "\r\n"
-                        ).encode("ascii")
-                    )
-                    break
+                    if msg.method == "OPTIONS":
+                        conn.sendall(self._handle_options())
+                    elif msg.method not in ("REQMOD", "RESPMOD"):
+                        conn.sendall(_bare_response("405 Method Not Allowed"))
+                        if msg.rest is not None:
+                            break
+                    elif not self._answer(conn, msg):
+                        break
                 except (ICAPClientError, UnicodeDecodeError):
                     conn.settimeout(self.idle_timeout)
-                    conn.sendall(
-                        (
-                            "ICAP/1.0 400 Bad Request\r\n"
-                            f"ISTag: {ISTAG_VALUE}\r\n"
-                            "Encapsulated: null-body=0\r\n"
-                            "\r\n"
-                        ).encode("ascii")
-                    )
+                    conn.sendall(_bare_response("400 Bad Request"))
                     break
-
-                conn.settimeout(self.idle_timeout)
-                if msg.method == "OPTIONS":
-                    conn.sendall(self._handle_options())
-                elif msg.method == "REQMOD":
-                    conn.sendall(self._handle_reqmod(msg))
-                elif msg.method == "RESPMOD":
-                    conn.sendall(self._handle_respmod(msg))
-                else:
-                    conn.sendall(
-                        (
-                            "ICAP/1.0 405 Method Not Allowed\r\n"
-                            f"ISTag: {ISTAG_VALUE}\r\n"
-                            "Encapsulated: null-body=0\r\n"
-                            "\r\n"
-                        ).encode("ascii")
-                    )
         except OSError:
             pass
         except Exception:  # noqa: BLE001 - tell the proxy instead of hanging up, and keep the reason
             LOGGER.exception("A web proxy request could not be scanned")
             try:
                 conn.settimeout(self.idle_timeout)
-                conn.sendall(
-                    (
-                        "ICAP/1.0 500 Server Error\r\n"
-                        f"ISTag: {ISTAG_VALUE}\r\n"
-                        "Encapsulated: null-body=0\r\n"
-                        "\r\n"
-                    ).encode("ascii")
-                )
+                conn.sendall(_bare_response("500 Server Error"))
             except OSError:
                 pass
         finally:
@@ -988,6 +1203,21 @@ class KaramazovICAPServer:
                 pass
             self._conn_sem.release()
 
+    def _wait_for_place(self) -> bool:
+        """Before another connection is accepted. When all are taken, the one that has been idle longest ends."""
+        while not self._conn_sem.acquire(timeout=0.05):
+            if self._stop_event.is_set():
+                return False
+            with self._conns_lock:
+                oldest = next(iter(self._idle), None)
+                if oldest is not None:
+                    del self._idle[oldest]
+                    try:
+                        oldest.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+        return True
+
     def serve_forever(self) -> None:
         """Accept ICAP connections and dispatch on bounded worker pool until shutdown."""
         while not self._stop_event.is_set():
@@ -998,24 +1228,9 @@ class KaramazovICAPServer:
             except OSError:
                 break
 
-            if not self._conn_sem.acquire(timeout=0.5):
-                try:
-                    conn.settimeout(1.0)
-                    conn.sendall(
-                        (
-                            "ICAP/1.0 503 Service Unavailable\r\n"
-                            f"ISTag: {ISTAG_VALUE}\r\n"
-                            "Encapsulated: null-body=0\r\n"
-                            "\r\n"
-                        ).encode("ascii")
-                    )
-                except OSError:
-                    pass
-                try:
-                    conn.close()
-                except OSError:
-                    pass
-                continue
+            if not self._wait_for_place():
+                conn.close()
+                break
 
             with self._conns_lock:
                 self._active_conns.add(conn)
@@ -1050,6 +1265,7 @@ class KaramazovICAPServer:
             except OSError:
                 pass
         self._executor.shutdown(wait=True, cancel_futures=False)
+        self._processes.close()
 
 
 def main(argv: list[str] | None = None) -> int:

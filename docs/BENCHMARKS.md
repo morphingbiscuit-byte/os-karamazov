@@ -75,31 +75,7 @@ In the simulated company with 60 devices over 28 days there were 106 false notic
 seed 2. In capture 44 of the public CTU-13 recordings, days one and two after the learning day gave 38 and 23 notices instead of
 37 and 21. The recording was also used to narrow the rule for unanswered packets, so for that rule it is not an independent test.
 
-### Irregular calls to a service in use (since 2.2)
-
-Simulated on 2026-12-23 with `tests/bench_zero_day.py --quiet --only service_calls,irregular_calls,irregular_work,service_app,nonstop_program,waking_program
---attacks 72 --lookalikes 72` on networks 241 to 244, which were not used to choose limits, except that the wait of three hours before a notice was checked on them. "Before" is the same program without the rule
-for calls that go on day and night.
-
-| Cases | Before | After |
-| --- | --- | --- |
-| Bot, about even calls | 77 of 96 | 87 of 96 |
-| Bot, calls at wholly irregular times | 27 of 96 | 72 of 96 |
-| Bot, the same with work of any size in between | 34 of 96 | 89 of 96 |
-| New harmless program on one device, day and night, always alike | 37 of 96 | 66 of 96 |
-| New harmless program, requests of varying size | 18 of 96 | 27 of 96 |
-| New harmless program that rests at night | 28 of 96 | 28 of 96 |
-| Notices on ordinary traffic, 160 device days | 6 | 6 |
-
-A harmless new program that never rests and that only one device runs cannot be told from such a bot by its connections. How
-often one appears decides what the rule costs. The simulated company of 60 devices had 83 and 73 false notices in 28 days before
-and after (seeds 1 and 2), and the notices on capture 44 of CTU-13, about 2.8 days from 2011, were the same. Both contain few
-new programs of this kind, so a present-day network may see more of these notices. The rule only reports.
-
-A rule for one connection held open all day to a new address on a web port was examined and not added. In capture 44, four
-computers held such connections for 4 to 43 hours to addresses that fewer than three devices used, and none of them is marked as infected.
-
-Not seen: calls to a service in use whose size changes every time or that rest for more than 5 hours, a single long connection to a new
+Not seen: traffic hidden in ordinary use of a service with irregular times and sizes, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 
 ## Ordinary files

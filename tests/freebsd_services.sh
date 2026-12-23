@@ -193,6 +193,30 @@ cat "${work}/job"
 echo "== web filter"
 check "the ICAP server answers" sh -c "printf 'OPTIONS icap://127.0.0.1/respmod ICAP/1.0\r\nHost: 127.0.0.1\r\n\r\n' | nc -w 3 127.0.0.1 1344 | grep -q 'ICAP/1.0 200'"
 
+if /usr/local/bin/python3 - >"${work}/job" 2>&1 <<'PY'
+import os, socket
+def ask(body):
+    header = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n"
+    with socket.create_connection(("127.0.0.1", 1344), timeout=40) as s:
+        s.sendall(b"RESPMOD icap://127.0.0.1/respmod ICAP/1.0\r\nHost: 127.0.0.1\r\nAllow: 204\r\n"
+                  b"Encapsulated: res-hdr=0, res-body=%d\r\n\r\n" % len(header) + header)
+        s.sendall(b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n")
+        return s.recv(65536)
+marker = b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$" + b"EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+clean, harmful = ask(b"plain text\n" * 300000), ask(b"MZ" + bytes(3000000) + marker)
+print(clean[:200], harmful[:400])
+assert clean.startswith(b"ICAP/1.0 204") and b" 403 Forbidden" in harmful
+PY
+then ok "large downloads are scanned in processes of their own"; else bad "large downloads are scanned in processes of their own"; cat "${work}/job"; fi
+icap="$(cat "${run}/karamazov_icapd.pid")"
+keeper="$(pgrep -P "${icap}")"
+check "the web filter has one keeper process" [ "$(echo "${keeper}" | wc -w)" -eq 1 ]
+began="$(date +%s)"
+service karamazov_icapd stop >/dev/null 2>&1 || bad "karamazov_icapd stops"
+check "the web filter stops in time" [ "$(($(date +%s) - began))" -le 15 ]
+check "the web filter leaves no process behind" sh -c "! kill -0 ${icap} && ! kill -0 ${keeper:-0}"
+service karamazov_icapd start >/dev/null 2>&1 || bad "karamazov_icapd starts again"
+
 if suricata -V >"${work}/version" 2>&1; then
   echo "== $(cat "${work}/version")"
   cat >"${work}/s.yaml" <<YAML
