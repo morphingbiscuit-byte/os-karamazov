@@ -320,7 +320,7 @@ int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) 
 /* ENDED: after a FIN or RST. CUT: the same, after what may have been the first letters of a message. ODD: a second
  * beginning, which may be made up. */
 enum { FLOW_NEW, FLOW_ENDED, FLOW_FIRST, FLOW_ODD, FLOW_PLAIN, FLOW_NAMED, FLOW_CUT, FLOW_READING = NAME_STATE_READING, FLOW_SURE };
-_Static_assert(FLOW_FIRST == 2 && FLOW_ODD == 3 && FLOW_CUT == NAME_STATE_CUT, "NAME_STATE_ in packet_parse.h");
+_Static_assert(FLOW_ENDED == 1 && FLOW_FIRST == 2 && FLOW_ODD == 3 && FLOW_CUT == NAME_STATE_CUT, "NAME_STATE_ in packet_parse.h");
 /* In name_flow_t.slot, the higher the stricter: a message of several segments has been read, and another one after it,
  * and there was a second beginning, after which only a whole message in one segment says something. */
 #define ONE_READ 0x40u
@@ -330,7 +330,6 @@ _Static_assert(FLOW_FIRST == 2 && FLOW_ODD == 3 && FLOW_CUT == NAME_STATE_CUT, "
 enum { SCAN_NO, SCAN_MORE, SCAN_SURE, SCAN_NAMELESS, SCAN_NAME, SCAN_BAD };
 
 #define NAME_WAITS 16u
-#define NEXT_START (1u << 20)
 #define METHOD_MAX 32u
 #define FIN_OR_RST 0x05u
 #define SYN 0x02u
@@ -635,8 +634,7 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
             /* Another connection, or a packet that only we are meant to believe. So what was read is not forgotten. After
              * the end, systems count the number of the next one up from the last (RFC 6528, RFC 9293), and what still comes
              * for the last one is then told apart by its distance. */
-            uint32_t up = seq - f->start;
-            int next = f->state == FLOW_NEW || (f->state == FLOW_ENDED && up >= NEXT_START && up < (1u << 31));
+            int next = f->state == FLOW_NEW || NAME_USED_AGAIN(f, seq);
             go_to(f, next ? FLOW_FIRST : FLOW_ODD, seq, 0u);
             if (reading || cut) {
                 if (s != NULL) { s->used = 0u; }

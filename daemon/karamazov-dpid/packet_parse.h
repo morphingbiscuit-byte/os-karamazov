@@ -77,6 +77,10 @@ _Static_assert(sizeof(name_flow_t) == 12 && sizeof(name_slot_t) == 4624 && sizeo
 
 enum { NAME_NOTHING = 0, NAME_FOUND = 1, NAME_UNREADABLE = 2, NAME_READING = 3 };
 #define NAME_STATE_READING 7u /* name_flow_t.state from here on: the message is not complete */
+#define NAME_NEXT_START (1u << 20)
+/* Whether a SYN whose first byte will be `start` begins a real connection on the ports of one that has ended (state 1).
+ * Systems count its number up from the last one (RFC 6528, RFC 9293). */
+#define NAME_USED_AGAIN(f, start_) ((f)->state == 1u && (start_) - (f)->start >= NAME_NEXT_START && (start_) - (f)->start < (1u << 31))
 #define NAME_STATE_BEGINS(state) ((state) == 2u || (state) == 3u) /* a SYN came, and nothing after it yet */
 #define NAME_STATE_CUT 6u /* a FIN or RST came after what may have been the first letters of a message */
 

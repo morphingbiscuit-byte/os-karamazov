@@ -68,6 +68,12 @@ size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes);
 void dpi_engine_forget_flow(flow_entry_t *flow);
 
 /*
+ * After a reset was sent to both sides because of this packet: note the end of the connection, which nobody else may tell.
+ * Without it, the next connection on the same ports looks like a second, made-up beginning.
+ */
+void dpi_engine_note_reset(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+
+/*
  * For a flow whose packets are no longer inspected: whether this one may be, or belong to, a TLS ClientHello, or lies
  * not after what was read last. The packets until then may have been made up, for us and not for the server. The end of a
  * connection and the start of the next one on the same ports are noted here too, without nDPI.
