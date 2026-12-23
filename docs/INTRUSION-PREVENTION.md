@@ -40,6 +40,7 @@ of the package, because their licences differ from the licence of this project.
    something else than the program.
    Data that a device throws away, because its timestamp is old or it has a signature nobody asked for, is not counted
    as read. In `prevent`, the mark for urgent data is cleared, because most programs leave such a byte out.
+   Some devices do read it, so in `detect` it is searched as a second reading.
    When a packet is missing for more than a second, reading goes on behind it, and again from the gap if it comes late.
 3. An attack is answered with a reset in place of the packet. The device never sees the end of the request.
 

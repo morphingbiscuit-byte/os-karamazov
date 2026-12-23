@@ -104,6 +104,8 @@ struct Half {
     end: Option<u32>,
     /// A second reading: from a gap that was left open, or of repeated data that is too old to compare.
     again: Option<Box<Half>>,
+    /// In detect: a reading that contains what most receivers throw away.
+    other: Option<Box<Half>>,
     /// This second reading knows the stream from its beginning.
     whole: bool,
 }
@@ -112,6 +114,8 @@ struct Flow {
     halves: [Half; 2],
     proven: bool,
     quiet: bool,
+    /// Both sides agreed to send clock values, or it is not known. Without that, a receiver ignores them.
+    clocks: bool,
     /// Set when the connection was cut: the direction and the place of the first byte that was held back.
     cut: Option<(bool, u32)>,
 }
@@ -125,10 +129,11 @@ impl Half {
                 .as_ref()
                 .map_or(0, |h| h.bytes() + std::mem::size_of::<Message>())
             + (self.pending.capacity() + self.fired.capacity()) * 4
-            + self
-                .again
-                .as_ref()
-                .map_or(0, |a| a.held() + std::mem::size_of::<Half>())
+            + [&self.again, &self.other]
+                .into_iter()
+                .flatten()
+                .map(|a| a.held() + std::mem::size_of::<Half>())
+                .sum::<usize>()
     }
 
     fn clear(&mut self) {
@@ -150,6 +155,7 @@ impl Flow {
             halves: [half(client), half(server)],
             proven,
             quiet: false,
+            clocks: true,
             cut: None,
         }
     }
@@ -672,14 +678,14 @@ impl Matcher<'_> {
     }
 
     /// Reads data a second time, in its own order. Returns false if it differs from what came before.
-    fn again(&mut self, half: &mut Half, view: &View, p: &Packet) -> bool {
+    fn again(&mut self, slot: &mut Option<Box<Half>>, view: &View, p: &Packet) -> bool {
         let new = || {
             Box::new(Half {
                 next: Some(p.seq),
                 ..Half::default()
             })
         };
-        let mut second = half.again.take().unwrap_or_else(new);
+        let mut second = slot.take().unwrap_or_else(new);
         let next = second.next.unwrap_or(p.seq);
         let distance = p.seq.wrapping_sub(next) as i32;
         let old = distance.unsigned_abs() as usize;
@@ -707,7 +713,7 @@ impl Matcher<'_> {
             self.in_order(&mut earlier, view, p.payload, p.seq);
             second = earlier;
         }
-        half.again = Some(second);
+        *slot = Some(second);
         fits
     }
 
@@ -877,6 +883,7 @@ impl Engine {
                     f.proven = true;
                     f.halves[1].next = Some(g.server);
                     f.halves[0].stamp = g.clock;
+                    f.clocks = g.clock.is_some();
                 }
             }
         }
@@ -904,21 +911,48 @@ impl Engine {
         if let Some((way, seq)) = flow.cut {
             return Verdict::Reset(if way == reply { seq } else { p.seq });
         }
-        if flow.quiet || (p.payload.is_empty() && p.flags & FIN == 0) {
+        if flow.quiet {
             return Verdict::Pass;
         }
         let proven = flow.proven || client_home;
+        let clocks = flow.clocks;
         let half = &mut flow.halves[usize::from(reply)];
         let expected = half.next.unwrap_or(p.seq);
         let distance = p.seq.wrapping_sub(expected) as i32;
+        // How far the clock is behind the latest one. Linux accepts one tick. Far away, it is another connection that
+        // uses the same ports, with a clock of its own.
+        let behind = match (half.stamp, p.stamp) {
+            (Some(last), Some(this)) if clocks && distance.unsigned_abs() <= FAR as u32 => {
+                last.wrapping_sub(this) as i32
+            }
+            _ => 0,
+        };
+        // As a receiver does it: only what reaches the expected place sets the clock, and never back.
+        if p.stamp.is_some()
+            && behind <= 0
+            && distance <= 0
+            && distance.unsigned_abs() as usize <= p.payload.len()
+        {
+            half.stamp = p.stamp;
+        }
+        if p.payload.is_empty() && p.flags & FIN == 0 {
+            return Verdict::Pass;
+        }
         let mut verdict = Verdict::Pass;
         let signed = p.signed && !SIGNED_PORTS.iter().any(|&n| n == p.src.port || n == p.dst.port);
-        let stale =
-            matches!((half.stamp, p.stamp), (Some(last), Some(this)) if (last.wrapping_sub(this) as i32) > 0);
-        if signed || stale {
-            // The receiver throws this away, so it must not count as read.
+        if signed || behind > 1 {
+            // Most receivers throw this away, so it must not count as read. In detect it still reaches the device, and
+            // some do read it, so a second reading contains it.
             self.counters.conflicts += 1;
             m.alone(&view, p.payload);
+            if !prevent && !p.payload.is_empty() {
+                if half.other.is_none() {
+                    let mut other = half.clone();
+                    other.again = None;
+                    half.other = Some(Box::new(other));
+                }
+                m.again(&mut half.other, &view, &p);
+            }
             let (tested, left) = (m.tested, m.steps);
             let found = Found {
                 rules: m.found,
@@ -930,15 +964,16 @@ impl Engine {
             self.tell(&p, found, proven, now, alerts);
             return if prevent { Verdict::Drop } else { Verdict::Pass };
         }
-        if distance <= 0 && p.stamp.is_some() {
-            half.stamp = p.stamp;
-        }
         if p.flags & FIN != 0 {
             let end = Some(p.seq.wrapping_add(p.payload.len() as u32));
             half.end = end;
-            if let Some(a) = &mut half.again {
+            for a in [&mut half.again, &mut half.other].into_iter().flatten() {
                 a.end = end;
             }
+        }
+        if half.other.is_some() && !p.payload.is_empty() {
+            m.again(&mut half.other, &view, &p);
+            half.other = half.other.take().filter(|o| o.base <= MAX_AGAIN);
         }
         if p.payload.is_empty() {
             if distance == 0 {
@@ -970,7 +1005,7 @@ impl Engine {
                 }
             } else {
                 // Too old to compare, or behind a gap that was left open.
-                if (half.again.is_some() || old > half.raw.len()) && !m.again(half, &view, &p) {
+                if (half.again.is_some() || old > half.raw.len()) && !m.again(&mut half.again, &view, &p) {
                     self.counters.conflicts += 1;
                     if prevent {
                         verdict = Verdict::Drop;
@@ -1069,9 +1104,9 @@ fn caught_up(half: &mut Half) {
         if a.next == half.next {
             // It read everything, in the right order. The other reading missed the gap.
             if let Some(a) = half.again.take() {
-                let stamp = half.stamp;
+                let (stamp, other) = (half.stamp, half.other.take());
                 *half = *a;
-                half.stamp = stamp;
+                (half.stamp, half.other) = (stamp, other);
                 half.whole = false;
             }
         } else {
@@ -1101,7 +1136,7 @@ fn ahead(
         counters.conflicts += 1;
         return if prevent { Verdict::Drop } else { Verdict::Pass };
     }
-    if half.again.is_some() && !m.again(half, view, p) {
+    if half.again.is_some() && !m.again(&mut half.again, view, p) {
         counters.conflicts += 1;
         return if prevent { Verdict::Drop } else { Verdict::Pass };
     }
@@ -1116,6 +1151,7 @@ fn ahead(
         if half.again.is_none() {
             // If the missing part comes all the same, reading begins again at the gap.
             let mut second = half.clone();
+            second.other = None;
             second.ahead = parts.clone();
             second.whole = true;
             half.again = Some(Box::new(second));

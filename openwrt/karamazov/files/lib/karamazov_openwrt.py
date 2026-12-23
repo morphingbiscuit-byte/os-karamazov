@@ -468,8 +468,10 @@ def render_ips_nft(mode: str, wan: list[str], extra: bool = False) -> str:
     # program. Without the mark, both read the same.
     urgent = "tcp flags & urg == urg @th,104,8 set @th,104,8 & 0xdf\n" if mode == "prevent" else ""
     called = (f"\t\tiifname {outside} meta l4proto udp ct direction original ct original packets 1-4 {ask}\n"
-              # The first packet of all is read if it can carry data (TCP Fast Open).
-              f"\t\tiifname {outside} ct state new tcp flags & (syn | ack) == syn tcp option fastopen exists {ask}\n" + tcp +
+              # The first packet of all is read if it can carry data (TCP Fast Open). Its sender may be made up, so the
+              # limit keeps a flood from pushing other connections out of the table.
+              f"\t\tiifname {outside} ct state new tcp flags & (syn | ack) == syn tcp option fastopen exists "
+              f"limit rate 200/second burst 200 packets {ask}\n" + tcp +
               "\t\ttcp flags & (syn | rst) != 0 return\n"
               + (f"\t\tiifname {outside} ct direction original ct original packets 1-1000 {urgent}" if urgent else "") +
               f"\t\tiifname {outside} ct direction original ct original packets 1-1000 {ask}\n")

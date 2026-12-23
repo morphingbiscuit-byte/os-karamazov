@@ -84,7 +84,7 @@ class TestFirewall(unittest.TestCase):
             for line in kow.render_ips_nft("prevent", ["eth1"], extra).splitlines():
                 if "queue num" in line:
                     # Not "packets < n": without packet counters that would be every packet.
-                    self.assertRegex(line, r"packets 1-\d+ queue|limit rate 500/second|ct state new .* tcp option fastopen exists queue", line)
+                    self.assertRegex(line, r"packets 1-\d+ queue|limit rate 500/second|ct state new .* tcp option fastopen exists limit rate 200/second burst 200 packets queue", line)
 
     def test_off_takes_the_chains_away_and_works_when_there_are_none(self) -> None:
         text = kow.render_ips_nft("off", ["eth1"])
