@@ -31,6 +31,13 @@ No setting has to be changed for the upgrade.
 - Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
   archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
   find out. Fifteen original OpenWrt 23.05.6 images, whole, cut in half and cut to three quarters, are no longer blocked.
+- Fixed on OpenWrt: **no threat feed was downloaded** unless `python3-codecs` happened to be installed ("unknown encoding: idna").
+  The package now works without it. After the upgrade, look for the number of active feeds in the status.
+- Updating feeds needs far less memory. On an emulated OpenWrt router with 256 MB, lists of 59,308 addresses and 125,157 domains made
+  the system run out of memory, which stopped the update. Now at least 30 MB stayed free, with app detection running. The lists are
+  merged in files, the firewall takes them in parts once the updater has ended, and only one update runs at a time. On OpenWrt a list
+  of more than about 8,000 addresses is therefore incomplete for a few seconds while it is replaced; connections to its
+  addresses that were opened meanwhile are closed afterwards.
 - Fixed on OPNsense: `deploy/install.sh` stopped halfway when an earlier version was already installed, because `cp -n` reports a
   file that it skips as an error on FreeBSD. It now finishes, and `uninstall.sh` also removes its switches in `/etc/rc.conf.d`.
 - Fixed on OPNsense: the watchdog could take up to a minute to stop. Apply gives up on a service after 15 seconds, so it could

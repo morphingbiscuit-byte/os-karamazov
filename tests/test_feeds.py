@@ -1,5 +1,6 @@
 import ast
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -1574,6 +1575,91 @@ class TestClamavSignatureFiles(unittest.TestCase):
         self.assertEqual(update_feeds.DEFAULT_CLAMAV_DIR, Path("/var/db/clamav"), "where clamd reads databases")
         with self.assertRaises(update_feeds.FeedValidationError):
             update_feeds.validate_clamav_payload(f"{'d' * 48}:1:Odd.Length\n".encode(), "clamav_hdb")
+
+
+class TestLongLists(unittest.TestCase):
+    def test_protected_networks_and_guarded_names(self) -> None:
+        import feed_guard  # noqa: E402
+        import update_feeds  # noqa: E402
+
+        nets = [ipaddress.ip_network(n) for n in ("203.0.113.64/26", "203.0.113.64/28", "2001:db8:1::/48")]
+        for text, kept in (("203.0.113.63", True), ("203.0.113.64", False), ("203.0.113.127", False), ("203.0.113.128", True),
+                           ("203.0.112.0/23", False), ("10.1.2.3", False), ("100.128.0.0/10", True), ("100.64.0.0/9", False),
+                           ("2001:db8:1::9", False), ("2001:db8:2::/48", True), ("::ffff:9.9.0.0/120", False)):
+            entries, stripped = update_feeds.parse_and_filter_ip_blocklist(text, nets)
+            self.assertEqual((len(entries), stripped), (1, 0) if kept else (0, 1), text)
+        kept_names, dropped = feed_guard.filter_domains(
+            ["bad.example", "Good.Example.", "example", "www.good.example", "x.good.example", "notgood.example"],
+            frozenset({"www.good.example"}))
+        self.assertEqual(dropped, ["good.example", "example", "www.good.example"])
+        self.assertEqual(kept_names, ["bad.example", "x.good.example", "notgood.example"])
+
+
+class TestMergedList(unittest.TestCase):
+    def test_same_result_as_a_sorted_set(self) -> None:
+        import random
+        import feed_guard  # noqa: E402
+        import update_feeds  # noqa: E402
+
+        rng = random.Random(7)
+        with tempfile.TemporaryDirectory() as tmp:
+            for case in range(40):
+                feeds = [["".join(rng.choices("ab-.1/:", k=rng.randint(1, 4))) for _ in range(rng.randint(0, 40))]
+                         for _ in range(rng.randint(0, 5))]
+                merged = update_feeds.MergedList(Path(tmp), f"c{case}")
+                for entries in feeds:
+                    merged.extend(entries)
+                out = Path(tmp) / "out"
+                want = sorted({e for entries in feeds for e in entries})
+                self.assertEqual((bool(merged), merged.write(out)), (bool(want), len(want)))
+                self.assertEqual(out.read_text(), "\n".join(want) + "\n")
+            cache = feed_guard.FeedCache(tmp)
+            for entries in ([], ["a"], [f"h{i}.example" for i in range(500)],
+                            ['],"kind":"x","count":7,"fetched_at":1}']):
+                cache.store("f", entries, "domain_list")
+                with patch.object(cache, "load", side_effect=AssertionError):
+                    self.assertEqual(cache.count("f"), len(entries))
+            (Path(tmp) / "f.json").write_text('{"count": 3, "entries": ["a", "b", "c"]}')
+            self.assertEqual((cache.count("f"), cache.count("none")), (3, 0))
+
+
+class TestOneUpdateAtATime(unittest.TestCase):
+    def test_a_second_update_ends_at_once(self) -> None:
+        import contextlib
+        import io
+        import update_feeds  # noqa: E402
+
+        with tempfile.TemporaryDirectory() as tmp:
+            args = ["--staging-root", f"{tmp}/s", "--feeds-dir", f"{tmp}/f", "--rollback"]
+            out = io.StringIO()
+            left = Path(tmp) / "s" / "karamazov-stage-old"
+            left.mkdir(parents=True)
+            (left / "list.txt").write_text("x")
+            with contextlib.redirect_stdout(out), update_feeds._only_one(Path(tmp) / "s") as alone:
+                self.assertTrue(alone)
+                self.assertEqual(update_feeds.main(args), 1)
+                self.assertTrue(left.is_dir())
+            self.assertIn("Another feed update is running", out.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                update_feeds.main(args)
+            self.assertEqual(json.loads(out.getvalue()), {"ok": False, "restored": []})
+            self.assertFalse(left.exists())
+
+
+class TestSmallPython(unittest.TestCase):
+    def test_host_names_work_without_unicodedata(self) -> None:
+        """OpenWrt's python3-light has no unicodedata, and with it no idna codec."""
+        code = (
+            "import sys; sys.modules['unicodedata'] = None\n"
+            "import socket, ssl\n"
+            "try:\n    socket.getaddrinfo('localhost', 443); sys.exit('the codec is there')\nexcept LookupError:\n    pass\n"
+            "sys.path.insert(0, sys.argv[1]); import update_feeds\n"
+            "assert update_feeds.default_dns_resolver('localhost')\n"
+            "ssl.create_default_context().wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname='feeds.example')\n"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", code, str(SCRIPTS_DIR)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

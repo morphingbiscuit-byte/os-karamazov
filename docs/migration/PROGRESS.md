@@ -337,7 +337,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 
 ## Quiet botnets and fewer repeated notices (2.1.0)
 
-- 773 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- 780 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - Simulated: 65 of 65 attacks at home (seeds 11 to 13, 61, 62), 48 of 52 slower and quieter ones (seeds 61 to 64), 32 of 32 in a company
   of 200 devices (seeds 205, 206) and 31 of 31 in 13 months with 60 devices (seeds 301, 302), as with 2.0.0. The last run gave 974 and
   1,115 false notices instead of 1,160 and 1,395. No ordinary traffic qualified for a block.
@@ -354,6 +354,8 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - OpenWrt 23.05.6 (x86-64 image in QEMU, packages built with the official SDK): the upgrade from 2.0.0 keeps the settings, also without
   `python3-decimal`. Learning, detection, a block after a second kind of evidence, refusal of own addresses, the false alarm and real
   attack buttons, stop and start were tried.
+- Feed update there with 59,308 addresses and 125,157 domains from a local server: ran out of memory before, afterwards every
+  update finished; with the final code the lowest free memory was 30 MB.
 - `tests/freebsd_install.sh` installs the package on FreeBSD 15.0 and 15.1, installs it again over the files of a version that ran as
   root, and removes it. OPNsense's own programs are stand-ins there.
 - Not verified: a physical router, an OPNsense appliance, a real company network.

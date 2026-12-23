@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 from typing import Any, Iterable
@@ -68,11 +69,12 @@ def load_guard_domains(path: Path = GUARD_DOMAINS_FILE) -> frozenset[str]:
 
 def filter_domains(domains: Iterable[str], guard: frozenset[str]) -> tuple[list[str], list[str]]:
     """Drop entries equal to a guarded name or a parent of one (blocking it would block the guard)."""
+    protected = {".".join(labels[i:]) for labels in (g.split(".") for g in guard) for i in range(len(labels))}
     kept: list[str] = []
     dropped: list[str] = []
     for d in domains:
-        name = d.lower().rstrip(".")
-        if name in guard or any(g.endswith("." + name) for g in guard):
+        name = d if d.islower() and d[-1] != "." else d.lower().rstrip(".")
+        if name in protected:
             dropped.append(name)
         else:
             kept.append(name)
@@ -96,6 +98,10 @@ def stale_limit_sec(feed: dict[str, Any]) -> float:
     return max(DEFAULT_STALE_SEC, 4 * hours * 3600)
 
 
+# How store() ends a file. A list entry cannot look like this: its quotes would be escaped.
+_CACHE_END_RE = re.compile(rb'\],"kind":"[a-z0-9_]*","count":([0-9]{1,9}),"fetched_at":[0-9.e+]+\}\Z')
+
+
 class FeedCache:
     """Last good parsed entries per feed, one JSON file each, root-readable only."""
 
@@ -116,6 +122,19 @@ class FeedCache:
         if not all(isinstance(e, str) for e in data["entries"]):
             return None
         return data
+
+    def count(self, feed_id: str) -> int:
+        """How many entries the kept copy has, without reading all of them where possible."""
+        try:
+            with open(self._path(feed_id), "rb") as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 128))
+                end = _CACHE_END_RE.search(fh.read())
+        except OSError:
+            return 0
+        if end:
+            return int(end.group(1))
+        data = self.load(feed_id)
+        return int(data.get("count", 0)) if data else 0
 
     def fresh(self, feed: dict[str, Any], now: float | None = None) -> dict[str, Any] | None:
         data = self.load(str(feed.get("id", "")))
