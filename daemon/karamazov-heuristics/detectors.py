@@ -16,7 +16,7 @@ import re
 import time
 from typing import Any, Callable, Sequence
 
-from flow_rules import FlowRules
+from flow_rules import FlowRules, plain_ping
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
@@ -25,7 +25,7 @@ LOGGER = logging.getLogger("karamazov-heuristics.detectors")
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Printable ASCII without the characters the patterns below look for. Only "javascript:" can still be in it.
-_HARMLESS_RE = re.compile(r"[ !#-&(-;?-\[\]-~]*")
+_HARMLESS_RE = re.compile(r"""[^\x00-\x1f"'<=>\\\x7f-\U0010ffff]*""")
 _XSS_CHAR_RE = re.compile(r'[<>"\'\\]')
 _EVENT_HANDLER_RE = re.compile(r"(?i)\b(on[a-z]+)\s*=")
 _JS_URI_RE = re.compile(r"(?i)javascript\s*:")
@@ -252,6 +252,19 @@ def _parse_timestamp(raw_ts: Any) -> float:
         except ValueError:
             pass
     return time.time()
+
+
+def _started(raw: Any, ts: float, age: int) -> float:
+    """When a connection began. Suricata writes the record 15 seconds to ten minutes after the end, when it has
+    forgotten the connection, so the time of the record and the age do not tell."""
+    if raw:
+        try:
+            start = _parse_timestamp(raw) if isinstance(raw, float) else datetime.fromisoformat(raw).timestamp()
+            if start <= ts:
+                return start
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return ts - age
 
 
 def _parse_port(raw_port: Any) -> int:
@@ -651,6 +664,12 @@ class HeuristicDetectors:
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
         f["age"] = _parse_int(flow_obj.get("age"))
+        f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
+        # Suricata decapsulates GRE, VXLAN, Teredo and IP-in-IP and reports the inner addresses, which a sender outside
+        # can choose. It marks such packet-derived events with pkt_src; flow records carry no mark. Findings from a
+        # tunnel never block by themselves and never confirm another finding, because the source may be forged.
+        pkt_src = str(get("pkt_src") or "")
+        f["tunnelled"] = "tunnel" in pkt_src or "encapsulation" in pkt_src
         if not _DETAIL_KEYS.isdisjoint(event):
             self._extract_details(event, f)
         return f
@@ -715,6 +734,8 @@ class HeuristicDetectors:
         weight = self.group_weights.get(_DETECTOR_TO_GROUP.get(detector, ""))
         if weight is not None:
             score = _clamp_score(round(score * weight))
+        if f.get("tunnelled") and "tunnelled" not in evidence:
+            evidence = {**evidence, "tunnelled": True}
         return Finding(
             detector=detector,
             mitre_id=mitre_id,
@@ -736,7 +757,8 @@ class HeuristicDetectors:
         """Beacons, uploads, scans, logins, lateral movement and DNS volume, judged against what is usual here."""
         return [
             self._mk_finding(
-                f, r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
+                {**f, **r["of"]} if "of" in r else f,  # it is about a connection whose record came before this one
+                r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
             for r in (*self.flow_rules.observe(f), *self.stealth_rules.observe(f))
             if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
         ]
@@ -1338,6 +1360,8 @@ class HeuristicDetectors:
 
     def _detect_adaptive(self, f: dict[str, Any]) -> list[Finding]:
         """Alerts of the per-device model; one may be about another device than this event's."""
+        if plain_ping(f) and not self.flow_rules.is_inside(f["dst_ip"]) and self.flow_rules.pinged_before(f):
+            return []
         try:
             alerts = self.adaptive.observe(f)
             if not alerts:

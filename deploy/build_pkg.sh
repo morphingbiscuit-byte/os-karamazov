@@ -232,13 +232,20 @@ else
       ndpi_probe() {
         # shellcheck disable=SC2086
         printf '#include <ndpi_api.h>\nint main(void){%s return 0;}\n' "$1" \
-          | "${CC_BIN}" ${NDPI_INC} -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0
+          | "${CC_BIN}" -D_DEFAULT_SOURCE -Werror=implicit-function-declaration ${NDPI_INC} -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0
       }
       NDPI_LICENSE_ARG="$(ndpi_probe '(void)ndpi_init_detection_module(0, NDPI_LICENSE_NOT_FOR_PROFIT_LGPL);')"
       NDPI_FLOW_SPLIT="$(ndpi_probe '(void)sizeof(((struct ndpi_flow_struct *)0)->core.risk);')"
-      echo "nDPI API: licence argument ${NDPI_LICENSE_ARG}, split flow struct ${NDPI_FLOW_SPLIT}"
+      # How nDPI takes the allocator that limits its memory: one call for all functions (5.0), a call for each (4.x).
+      NDPI_ALLOC=0
+      if [[ "$(ndpi_probe 'ndpi_set_memory_alloction_functions(0,0,0,0,0,0,0,0);')" == "1" ]]; then
+        NDPI_ALLOC=2
+      elif [[ "$(ndpi_probe 'set_ndpi_malloc(0); set_ndpi_free(0); set_ndpi_flow_malloc(0); set_ndpi_flow_free(0);')" == "1" ]]; then
+        NDPI_ALLOC=1
+      fi
+      echo "nDPI API: licence argument ${NDPI_LICENSE_ARG}, split flow struct ${NDPI_FLOW_SPLIT}, allocator ${NDPI_ALLOC}"
       # _DEFAULT_SOURCE: nDPI's headers use u_int8_t..u_int64_t, hidden by glibc/musl under -std=c11.
-      EXTRA_DPID_CFLAGS="-D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=${NDPI_LICENSE_ARG} -DKARAMAZOV_NDPI_FLOW_SPLIT=${NDPI_FLOW_SPLIT} ${NDPI_INC}"
+      EXTRA_DPID_CFLAGS="-D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=${NDPI_LICENSE_ARG} -DKARAMAZOV_NDPI_FLOW_SPLIT=${NDPI_FLOW_SPLIT} -DKARAMAZOV_NDPI_ALLOC=${NDPI_ALLOC} ${NDPI_INC}"
       NDPI_LIBS=""
       if command -v pkg-config >/dev/null 2>&1; then
         NDPI_LIBS="$(pkg-config --libs libndpi 2>/dev/null || true)"
@@ -332,7 +339,7 @@ fi
 cp "${REPO_ROOT}/daemon/karamazov-avd/quarantine.py" "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/quarantine.py"
 chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/quarantine.py"
 if [[ "${WITH_AV}" == "1" ]]; then
-for mod in clamd_client.py file_heuristics.py icap_server.py scanner.py; do
+for mod in clamd_client.py file_heuristics.py icap_server.py scan_load.py scanner.py; do
   cp "${REPO_ROOT}/daemon/karamazov-avd/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/${mod}"

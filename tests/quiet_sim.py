@@ -32,7 +32,10 @@ HELD_OUT_LOOKALIKES = {
     "service_camera_clips": (48, ("camera",)),
 }
 ATTACKS, LOOKALIKES = {**TUNED, **HELD_OUT}, {**TUNED_LOOKALIKES, **HELD_OUT_LOOKALIKES}
-FAMILIES = {**ATTACKS, **LOOKALIKES}
+# Only run when named with --only, so the mix behind the figures published for 2.1 stays as it was.
+LATER_ATTACKS = {"irregular_calls": (48, ANY), "irregular_work": (48, ANY)}
+LATER_LOOKALIKES = {"nonstop_program": (48, ("laptop", "phone", "tv", "server")), "waking_program": (48, ("laptop", "phone", "tv", "server"))}
+FAMILIES = {**ATTACKS, **LOOKALIKES, **LATER_ATTACKS, **LATER_LOOKALIKES}
 MAX_HOURS = max(h for h, _ in FAMILIES.values())
 LOGIN_PORTS = (22, 23, 445, 3389, 5900)
 
@@ -278,3 +281,33 @@ class QuietCase(Case):
         a_day = self._p(a_day=self._log(5, 150))
         pool = self._service("cloud", "upload")
         return [self._to(t, r.choice(pool), up=self._log(5e5, 2e7), down=self._log(1e3, 1e4), age=15) for t in self._calls(DAY / a_day, 2)]
+
+    # Since 2.2 -----------------------------------------------------------------------------------------
+
+    def _irregular_calls(self):
+        """Looks for orders at a service in use, at wholly irregular times."""
+        r = self.rng
+        every, addresses = self._p(every=self._log(120, 3 * HOUR), addresses=r.randrange(1, 4))
+        pool = self._service()[:addresses]
+        return [self._to(t, r.choice(pool)) for t in self._calls(every, 2)]
+
+    def _irregular_work(self):
+        """The same, but some of the connections carry work of any size."""
+        r = self.rng
+        every, busy = self._p(every=self._log(120, HOUR), busy=r.uniform(.05, .3))
+        dst = r.choice(self._service())
+        return [self._to(t, dst, up=self._log(500, 1e6), down=self._log(500, 1e6)) if r.random() < busy else self._to(t, dst)
+                for t in self._calls(every, 2)]
+
+    def _nonstop_program(self):
+        """A new harmless program that asks its service day and night, in the same way each time."""
+        r = self.rng
+        every, jitter = self._p(every=self._log(300, 2 * HOUR), jitter=r.choice((.3, 1, 2)))
+        pool = self._service()
+        return [self._to(t, r.choice(pool)) for t in self._calls(every, jitter)]
+
+    def _waking_program(self):
+        """The same, but only while its owner is awake."""
+        every = self._p(every=self._log(120, HOUR))
+        dst = self.rng.choice(self._service())
+        return [self._to(t, dst) for t in self._calls(every, 2) if self._awake(t)]

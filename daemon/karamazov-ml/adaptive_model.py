@@ -31,12 +31,14 @@ import ipaddress
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import secrets
+import stat
 import time
 from typing import Any, Callable
 
-from live_model import _atomic_write_text
+from live_model import _atomic_write_text, open_plain
 
 LOGGER = logging.getLogger("karamazov-ml")
 
@@ -788,12 +790,12 @@ class AdaptiveModel:
 def adaptive_status(model_dir: Path) -> dict[str, Any]:
     """What the saved state says about itself, for the health page and the router's status command."""
     try:
-        with open(Path(model_dir) / STATE_FILE, encoding="utf-8") as fh:
-            head = fh.read(4096)  # save() puts the status first; the rest can be megabytes
+        with open_plain(Path(model_dir) / STATE_FILE) as fh:
+            head = fh.read(4096).decode("utf-8", "ignore")  # save() puts the status first; the rest can be megabytes
         mark = '"status":'
         status, _ = json.JSONDecoder().raw_decode(head, head.index(mark) + len(mark))
         return {**status, "saved_at": int(status["saved_at"]), "phase": str(status["phase"])}
     except FileNotFoundError:
         return {"phase": "starting"}
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError) as exc:
         return {"phase": "unreadable", "note": type(exc).__name__}

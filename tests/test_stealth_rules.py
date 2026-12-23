@@ -5,6 +5,7 @@ Offline tests: no sockets, no services, no attack traffic. Public addresses are 
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 from pathlib import Path
 import random
@@ -166,6 +167,84 @@ class TestStealthRules(unittest.TestCase):
         self.assertNotIn("knock_back", server.see(flow(t, NAS, BAD, 80, pkts_in=0, down=0), flow(t + 5, BAD, NAS, 53), flow(t + 9, BAD, NAS, 25)))
         self.assertNotIn("knock_back", knock(9, app_proto="bittorrent"))
 
+    def test_a_ping_to_a_new_address_and_then_a_connection_to_it(self) -> None:
+        def ping(wait=12, port=4444, size=84, dst=BAD, **kw):
+            p = Pair()
+            return p.see(flow(p.t, dst, port=0, proto="ICMP", up=size, down=size, pkts_in=1), flow(p.t + wait, dst, port=port, **kw))
+        self.assertIn("ping_first", ping())
+        self.assertIn("ping_first", ping(3612, age=3600))
+        self.assertNotIn("ping_first", ping(300))
+        self.assertNotIn("ping_first", ping(proto="UDP"))
+        self.assertNotIn("ping_first", ping(dst=USUAL))
+        self.assertNotIn("ping_first", ping(port=443))  # used by every device here
+
+    def test_pings_that_watch_a_line_are_no_beacon(self) -> None:
+        def pings(size):
+            p = Pair()
+            found = set()
+            for i in range(1, 400):
+                f = flow(p.t + i * 300, port=0, proto="ICMP", up=size, down=size, pkts_in=1)
+                found |= {x["evidence"]["behaviour"] for x in p.rules.observe(f) + p.stealth.observe(f)}
+            return found
+        self.assertEqual(pings(84), set())
+        self.assertIn("beacon", pings(900))  # carries something
+
+    def test_a_lookup_that_wakes_a_device_which_is_no_name_server(self) -> None:
+        def ask(p, ts, **kw):
+            return flow(ts, NAS, PC, 53, up=90, proto="UDP", **{"down": 0, "pkts_in": 0, **kw})
+        def wake(*before, wait=5, port=4444, **kw):
+            p = Pair()
+            p.t += 7200
+            return during(p, 1, *(f(p) for f in before), ask(p, p.t), flow(p.t + wait, BAD, NAS, port, **kw))
+        self.assertIn("lookup_wake", wake())
+        self.assertIn("lookup_wake", wake(port=53))
+        self.assertIn("lookup_wake", wake(port=53, proto="UDP"))
+        self.assertNotIn("lookup_wake", wake(wait=60))
+        self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 900, down=200, pkts_in=1)))  # it is a name server
+        self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 90)))  # someone keeps asking
+        self.assertNotIn("lookup_wake", (p := Pair()).see(ask(p, p.t), flow(p.t + 5, USUAL, NAS)))
+
+    def test_records_in_the_order_in_which_suricata_writes_them(self) -> None:
+        """Records of real connections between network namespaces, by Suricata 7.0.3 with its default time limits: twice a name
+        lookup, a ping and an unanswered packet, each followed by a connection, first of 2 seconds and then of 90. Their
+        records come after those of the short connections, and by the time of the record a long one seems to begin too early."""
+        path = REPO_ROOT / "tests" / "data" / "suricata-flow-order.jsonl"
+        records = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        found = []
+        middle = sorted(r["flow"]["start"] for r in records)[len(records) // 2]
+        for part in (records, [r for r in records if r["flow"]["start"] > middle]):
+            d = HeuristicDetectors()
+            seconds = datetime.fromisoformat(records[0]["flow"]["start"]).timestamp() - 5 * DAY
+            for i in range(5 * 96):  # five ordinary days
+                for src in ("10.9.2.9", "10.9.1.5", "10.9.1.6"):
+                    d.process_event({"event_type": "flow", "timestamp": seconds + i * 900 - 1000, "src_ip": src, "dest_ip": USUAL, "dest_port": 443,
+                                     "proto": "TCP", "flow": {"pkts_toclient": 6, "bytes_toserver": 500, "bytes_toclient": 2000, "age": 0}})
+            found.append({(f.evidence["behaviour"], f.src_ip, f.dst_ip, f.dst_port) for r in part for f in d.process_event(r)})
+        first, long_only = found
+        self.assertLessEqual({("lookup_wake", "10.9.2.9", BAD, 4444), ("ping_first", "10.9.2.9", "203.0.113.67", 4445),
+                              ("knock_back", "10.9.2.9", BAD, 4446), ("knock_back", "10.9.2.9", BAD, 4452)}, first)
+        self.assertLessEqual({("lookup_wake", "10.9.2.9", BAD, 4450), ("knock_back", "10.9.2.9", BAD, 4452)}, long_only)
+
+    def test_what_woke_a_device_is_recorded_after_its_call(self) -> None:
+        def late(before, after, wait=5):
+            p = Pair()
+            p.t += 7200
+            call = {**flow(p.t + 20, BAD, NAS, **{"port": 4444, **after}), "begun": p.t + wait}
+            return p.see(call, {**flow(p.t + 31, **before), "begun": p.t})
+        asked = {"dst": NAS, "src": PC, "port": 53, "proto": "UDP", "pkts_in": 0, "down": 0}
+        knock = {"dst": NAS, "src": BAD, "port": 80, "pkts_in": 0, "down": 0}
+        ping = {"dst": BAD, "src": NAS, "port": 0, "proto": "ICMP", "up": 84, "down": 84, "pkts_in": 1}
+        for name, before, limit in (("lookup_wake", asked, 10), ("knock_back", knock, 60), ("ping_first", ping, 60)):
+            self.assertIn(name, late(before, {}))
+            self.assertNotIn(name, late(before, {}, wait=limit), "too late")
+            self.assertNotIn(name, late(before, {}, wait=-1), "the call came first")
+        self.assertNotIn("knock_back", late(knock, {"app_proto": "bittorrent"}))
+        held = {"dst": NAS, "src": BAD, "port": 80}  # the first connection stays open while the second is in use
+        self.assertIn("connect_back", late(held, {}))
+        self.assertNotIn("connect_back", late(held, {}, wait=-1))
+        self.assertNotIn("connect_back", late(held, {"port": 80}))
+        self.assertNotIn("lookup_wake", late({**asked, "pkts_in": 1, "down": 90}, {}), "a name server")
+
     def test_upload_over_many_addresses_or_many_hours(self) -> None:
         self.p.busy()
         t = self.p.t
@@ -201,10 +280,12 @@ class TestStealthRules(unittest.TestCase):
         self.assertEqual(ask("slow.co.uk", 40, start=self.p.t + 2 * DAY), {"dns_volume"})
 
     def test_new_ways_into_local_devices_count_against_the_devices_own_days(self) -> None:
-        def reach(p, n):
-            return during(p, 20, *(flow(p.t + i * 3 * HOUR, f"10.9.0.{50 + i}", PC, 22) for i in range(n)))
+        def reach(p, n, port=22):
+            return during(p, 20, *(flow(p.t + i * 3 * HOUR, f"10.9.0.{50 + i}", PC, port) for i in range(n)))
         self.assertNotIn("new_admin", reach(morning(), 3))
-        self.assertIn("new_admin", reach(morning(), 5))
+        for port in (22, 2323, 7547, 8291, 37215):
+            self.assertIn("new_admin", reach(morning(), 5, port), port)
+        self.assertNotIn("new_admin", reach(morning(), 5, 8080))
         admin = morning()  # someone who looks after other devices meets some every day
         for day in range(4):
             during(admin, 24, *(flow(admin.t + i * HOUR, f"10.9.{day + 1}.{i}", PC, 22) for i in range(3)))
@@ -280,6 +361,27 @@ class TestStealthRules(unittest.TestCase):
         self.assertNotIn("service_calls", calls(p))
         # The usual address of these tests is called evenly by all devices since the first day.
         self.assertNotIn("service_calls", calls(morning(), dst=USUAL))
+
+        def calls_of(p, src=PC, hours=30, asleep=None, up=lambda: 700):
+            rng, t, out = random.Random(12), p.t, []
+            while (t := t + rng.choice((200, 1200, 6000)) * rng.uniform(.5, 1.5)) < p.t + hours * HOUR:
+                if asleep is None or not asleep <= (t - p.t) / HOUR < asleep + 7:
+                    out.append(flow(t, cloud, src, up=up() + rng.randrange(20)))
+            return out
+
+        def irregular(p, src=PC, hours=30, **kw):
+            return during(p, hours, *calls_of(p, src, hours, **kw))
+        self.assertIn("service_calls", irregular(used()))
+        self.assertNotIn("service_calls", irregular(used(), hours=20))
+        self.assertNotIn("service_calls", irregular(used(), hours=40, asleep=12))  # a program that rests when its owner does
+        rng = random.Random(13)
+        self.assertNotIn("service_calls", irregular(used(), up=lambda: rng.lognormvariate(8, 2)))
+        p = used()
+        irregular(p, CAM)
+        self.assertNotIn("service_calls", irregular(p))
+        p = used()  # a new program, started on two devices within two hours
+        later = [flow(f["ts"] + 2 * HOUR, cloud, CAM, up=700) for f in calls_of(p)]
+        self.assertNotIn("service_calls", during(p, 32, *calls_of(p), *later))
 
     def test_much_more_sent_to_services_in_use(self) -> None:
         def send(p, total, src=PC):

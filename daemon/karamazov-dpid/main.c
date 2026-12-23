@@ -103,6 +103,8 @@ static void handle_signal(int sig) {
 #ifdef HAVE_PCAP
     if (g_pcap != NULL) {
         pcap_breakloop(g_pcap); /* without this a quiet interface never notices the stop */
+    } else {
+        _exit(0); /* still loading, or already done: there is nothing to save */
     }
 #endif
 }
@@ -474,6 +476,7 @@ int main(int argc, char **argv) {
 #ifdef HAVE_PCAP
     char pcap_err[PCAP_ERRBUF_SIZE];
     pcap_t *pcap = NULL;
+    size_t flow_memory_limit = 0u;
 #endif
 
     for (int i = 1; i < argc; i++) {
@@ -526,6 +529,9 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
     flow_table_set_free_cb(ft, dpi_engine_free_flow);
+#ifdef HAVE_PCAP
+    flow_memory_limit = dpi_engine_flow_memory_limit((uint64_t)sysconf(_SC_PHYS_PAGES) * (uint64_t)sysconf(_SC_PAGESIZE));
+#endif
 
     /*
      * Privilege-separated startup order (FreeBSD 14 Capsicum):
@@ -657,6 +663,8 @@ int main(int argc, char **argv) {
                     }
                 } else {
                     dpi_engine_forget_flow(flow);
+                }
+                while (dpi_engine_flow_memory(eng) > flow_memory_limit && flow_table_evict_oldest(ft)) {
                 }
             } else {
                 stats.packets_dropped++;

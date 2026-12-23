@@ -272,6 +272,37 @@ class TestFlowRules(unittest.TestCase):
                 found = [x["evidence"] for f in seen for x in r.observe(f)]
                 self.assertTrue(any(e["behaviour"] == name and e.get("known_attack") and e["learning"] for e in found))
 
+    def test_a_flood_in_one_connection(self) -> None:
+        flood = {"port": 27015, "proto": "UDP", "up": 60_000_000, "down": 0, "pkts_in": 0, "age": 30}
+        r = rules()
+        t = learned(r) + 3600
+        found = r.observe(flow(t, dst=BAD, **flood))
+        self.assertEqual(names(found), {"flood"})
+        self.assertNotIn("known_attack", found[0]["evidence"])
+        for title, kw in {"answered": {"pkts_in": 900, "down": 50_000}, "slow": {"age": 3000}, "small": {"up": 400_000, "age": 1}}.items():
+            with self.subTest(title):
+                self.assertNotIn("flood", names(r.observe(flow(t + 60, dst=BAD, **{**flood, **kw}))))
+        for group in ("239.1.2.3", "ff0e::1"):
+            self.assertEqual(r.observe(flow(t + 90, dst=group, **flood)), [])
+        r = rules()  # a camera that has always sent its picture blindly to a server
+        first = r.observe(flow(1000, dst=BAD, **flood))
+        self.assertTrue(first[0]["evidence"]["learning"])
+        self.assertNotIn("flood", names(r.observe(flow(learned(r) + 60, dst=BAD, **flood))))
+
+    def test_data_sent_in_pings(self) -> None:
+        def ping(t, count, size, age):
+            return flow(t, dst=BAD, port=0, proto="ICMP", up=count * size, down=count * size, pkts_in=count, age=age)
+
+        for title, records, told in (
+                ("large pings", [(5_000, 1400, 60)], True), ("small pings", [(2_000, 84, 20)] * 6, True),
+                ("one a second for ten hours", [(36_000, 84, 36_000)], False), ("the same, largest packets", [(36_000, 1500, 36_000)], False),
+                ("a check with large packets", [(500, 1500, 500)], False)):
+            with self.subTest(title):
+                r = rules()
+                t = learned(r) + 3600
+                found = [x for i, record in enumerate(records) for x in r.observe(ping(t + i * 30, *record))]
+                self.assertEqual("upload" in names(found), told)
+
     def test_many_local_devices_in_a_few_minutes(self) -> None:
         r = rules()
         found = [r.observe(flow(1000 + i * 8, dst=f"10.9.0.{i + 20}", port=445)) for i in range(40)]
@@ -338,6 +369,44 @@ class TestFlowRules(unittest.TestCase):
     def test_calling_an_address_that_never_answers(self) -> None:
         seen = [flow(self.t + i * 60, dst=BAD, port=50, down=0, pkts_in=0) for i in range(70)]
         self.assertEqual(self.see(*seen), {"calls_dead_address"})
+
+    def test_unanswered_calls_during_an_outage_are_one_story(self) -> None:
+        def sweep(start: float, src: str) -> list[dict]:
+            return [x for i in range(12) for x in self.r.observe(
+                flow(start + i, src=src, dst=f"2001:db8:{int(start):x}::{i:x}", pkts_in=0, down=0, age=0))]
+
+        def usual(start: float, **kw) -> None:
+            for src, dst in zip((PC, NAS, TV), servers, strict=True):
+                self.r.observe(flow(start, src=src, dst=dst, age=0, **kw))
+
+        servers = [WEB, "198.51.100.8", "198.51.100.9"]
+        usual(self.t)
+        self.wait(self.t, 49)
+        self.t += 49 * 3600
+        usual(self.t)
+        down = {"pkts_in": 0, "down": 0}
+        self.assertNotIn("offline", sweep(self.t + 10, PC)[-1]["evidence"], "one device that scans")
+        usual(self.t + 600, **down)
+        found = sweep(self.t + 610, NAS)
+        self.assertTrue(found and all(x["evidence"]["widespread"] and x["evidence"]["offline"] for x in found))
+        usual(self.t + 700)
+        found = sweep(self.t + 710, NAS)
+        self.assertEqual((len(found), any("offline" in x["evidence"] for x in found)), (5, False), "the line is back, counting starts again")
+        self.r.observe(flow(self.t + 5000, **down, age=0))
+        self.r.observe(flow(self.t + 5001, src=NAS, dst=servers[1], **down, age=0))
+        self.assertFalse(any("offline" in x["evidence"] for x in sweep(self.t + 5010, TV)), "two devices are no outage")
+
+    def test_web_pages_do_not_push_out_the_local_devices_one_administers(self) -> None:
+        local = [flow(self.t + i, dst=f"10.9.0.{30 + i}", port=5985) for i in range(8)]
+        self.assertIn("lateral_movement", self.see(*local))
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in (None, Path(tmp) / "a.json"):
+                r = self.r if path is None else rules(state_path=path)
+                for i in range(1200):
+                    r.observe(flow(self.r.t + 40, dst=f"2001:db8:9::{i:x}"))
+                self.assertEqual(names(x for f in local for x in r.observe({**f, "ts": r.t + 9000})), set())
+                self.r.state_path = Path(tmp) / "a.json"
+                self.r.save(_atomic_write_text)
 
     def test_lateral_movement_and_repeated_login(self) -> None:
         self.assertEqual(self.see(*(flow(self.t + i, dst=f"10.9.0.{20 + i}", port=445) for i in range(3))), set())
@@ -654,9 +723,24 @@ class TestIncidents(unittest.TestCase):
         self.assertIn("many devices", both(Incidents(), widespread=True))
 
     def test_decoy_blocks_the_one_who_touched_it_and_nobody_else(self) -> None:
-        f = finding("deception_canary", "", src=BAD, dst=NAS)
-        self.assertEqual(self.i.judge(f, BAD, True).hold, "")
+        i = Incidents(is_own=lambda ip: ip == PC)
+        self.assertEqual(i.judge(finding("deception_canary", "", src=PC, dst=NAS), PC).hold, "")
         self.assertTrue(self.i.judge(finding("deception_canary", ""), BAD).hold)
+
+    def test_a_tunnelled_packet_cannot_get_an_address_blocked(self) -> None:
+        # Suricata reads the inner source of a tunnel, which a sender outside can forge. A decoy touch does not block,
+        self.assertTrue(Incidents().judge(finding("deception_canary", "", src=BAD, dst=NAS, tunnelled=True), BAD, True).hold)
+        # and a tunnelled severe alert is not the second kind of evidence that confirms another finding.
+        i = Incidents()
+        i.judge(finding("c2_beacon", "beacon", src=PC, dst=BAD))
+        self.assertTrue(i.judge(finding("ids_alert", "", src=PC, dst=BAD, tunnelled=True), BAD).hold)
+        i.judge(finding("ids_alert", "", src=PC, dst=BAD))  # the same from a plain packet does confirm
+        self.assertEqual(i.judge(finding("c2_beacon", "beacon", src=PC, dst=BAD), BAD).hold, "")
+
+    def test_an_outside_decoy_touch_needs_a_second_kind(self) -> None:
+        for ev in ({}, {"canary_hit": True}):  # one forged packet is enough for a touch
+            i = Incidents()
+            self.assertTrue(i.judge(finding("deception_canary", "", src=BAD, dst=NAS, **ev), BAD, True).hold)
 
     def test_evidence_of_the_day_before_does_not_count(self) -> None:
         self.i.judge(finding())
@@ -835,6 +919,15 @@ class TestEngine(unittest.TestCase):
         check = protected_addresses({"dns_resolver_ip": "10.9.0.1"}, conf)
         self.assertEqual([check(x) for x in ("192.0.2.53", "10.9.0.1", "fe80::1", BAD, "", "x")],
                          [True, True, True, False, False, False])
+
+    def test_a_tunnelled_canary_flow_is_marked(self) -> None:
+        det = self.engine.detectors
+        out = det.process_event({**self.event(NOW, dst=NAS, dest_port=31337), "pkt_src": "gre tunnel"})
+        canary = [f for f in out if f.detector == "deception_canary"]
+        self.assertTrue(canary and canary[0].evidence.get("tunnelled") is True)
+        out = det.process_event(self.event(NOW, dst=NAS, dest_port=31337))
+        canary = [f for f in out if f.detector == "deception_canary"]
+        self.assertTrue(canary and "tunnelled" not in canary[0].evidence)
 
     def test_a_decoy_port_on_the_internet_is_not_a_decoy(self) -> None:
         det = self.engine.detectors

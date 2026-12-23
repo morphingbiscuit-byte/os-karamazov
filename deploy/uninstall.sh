@@ -61,8 +61,10 @@ configctl filter reload >/dev/null 2>&1 || true
 if [ "${PURGE}" -eq 1 ]; then
   note "Purging data and the _karamazov account"
   rm -rf -- /var/db/karamazov /var/spool/karamazov /var/run/karamazov
-  pw user show _karamazov >/dev/null 2>&1 && pw userdel _karamazov
-  pw group show _karamazov >/dev/null 2>&1 && pw groupdel _karamazov
+  for account in _karamazov _karamazov_feed; do
+    if pw user show "${account}" >/dev/null 2>&1; then pw userdel "${account}"; fi
+    if pw group show "${account}" >/dev/null 2>&1; then pw groupdel "${account}"; fi
+  done
 fi
 
 echo "os-karamazov removed."

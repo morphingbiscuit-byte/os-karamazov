@@ -27,9 +27,11 @@ NDPI_LICENSE_ARG ?= $(shell printf '\043include <ndpi_api.h>\nint main(void){(vo
 NDPI_FLOW_SPLIT ?= $(shell printf '\043include <ndpi_api.h>\nint main(void){return (int)sizeof(((struct ndpi_flow_struct *)0)->core.risk);}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
 # nDPI 4.2, which Ubuntu 24.04 ships and the CI test uses, has no input information argument yet.
 NDPI_INPUT_INFO ?= $(shell printf '\043include <ndpi_api.h>\nint main(void){(void)ndpi_detection_process_packet(0,0,0,0,0,0);return 0;}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -D_DEFAULT_SOURCE -x c -fsyntax-only - >/dev/null 2>&1 && echo 1 || echo 0)
+# How nDPI is given an allocator that counts: 2 = one call for all functions (5.0), 1 = a call for each (before), 0 = not.
+NDPI_ALLOC ?= $(shell if printf '\043include <ndpi_api.h>\nint main(void){ndpi_set_memory_alloction_functions(0,0,0,0,0,0,0,0);return 0;}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -D_DEFAULT_SOURCE -Werror=implicit-function-declaration -x c -fsyntax-only - >/dev/null 2>&1; then echo 2; elif printf '\043include <ndpi_api.h>\nint main(void){set_ndpi_malloc(0);set_ndpi_free(0);set_ndpi_flow_malloc(0);set_ndpi_flow_free(0);return 0;}\n' | $(CC) $(NDPI_INC) $(CPPFLAGS) -D_DEFAULT_SOURCE -Werror=implicit-function-declaration -x c -fsyntax-only - >/dev/null 2>&1; then echo 1; else echo 0; fi)
 # nDPI's headers use the BSD types u_int8_t..u_int64_t, which musl (OpenWrt) and glibc hide
 # under -std=c11 unless _DEFAULT_SOURCE is set. FreeBSD always has them.
-NDPI_FLAGS := -D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=$(NDPI_LICENSE_ARG) -DKARAMAZOV_NDPI_FLOW_SPLIT=$(NDPI_FLOW_SPLIT) -DKARAMAZOV_NDPI_INPUT_INFO=$(NDPI_INPUT_INFO) $(NDPI_INC)
+NDPI_FLAGS := -D_DEFAULT_SOURCE -DHAVE_NDPI -DHAVE_PCAP -DKARAMAZOV_NDPI_LICENSE_ARG=$(NDPI_LICENSE_ARG) -DKARAMAZOV_NDPI_FLOW_SPLIT=$(NDPI_FLOW_SPLIT) -DKARAMAZOV_NDPI_INPUT_INFO=$(NDPI_INPUT_INFO) -DKARAMAZOV_NDPI_ALLOC=$(NDPI_ALLOC) $(NDPI_INC)
 ALL_CFLAGS += $(NDPI_FLAGS)
 LDLIBS += -lndpi -lpcap
 endif

@@ -96,6 +96,9 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
                                        uint64_t now_ms,
                                        int *is_new);
 
+/* Remove the least-recently-used entry and count it as an eviction. Returns 0 if the table is empty. */
+int flow_table_evict_oldest(flow_table_t *ft);
+
 /*
  * Evict all active entries whose (now_ms - last_seen_ms) > idle_ms.
  * Performs ZERO heap allocations. Walks from LRU tail in O(swept) time
@@ -108,7 +111,7 @@ size_t flow_table_sweep_idle(flow_table_t *ft,
 /* Return current number of active flows in the table. */
 size_t flow_table_count(const flow_table_t *ft);
 
-/* Return cumulative number of capacity-driven LRU evictions. */
+/* Return cumulative number of entries that had to go for lack of room. */
 uint64_t flow_table_evictions(const flow_table_t *ft);
 
 #endif /* KARAMAZOV_DPID_FLOW_TABLE_H */
