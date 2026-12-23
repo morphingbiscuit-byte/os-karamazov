@@ -620,16 +620,51 @@ static int may_contradict(const name_flow_t *f, const name_slot_t *s, uint32_t s
     return f->slot >= MORE_READ || was_pushed_out(f, s, seq) ? NAME_UNREADABLE : NAME_NOTHING;
 }
 
+/* Whether a segment lies far from the message that is being read, or from where one is expected. */
+static int is_far(const name_flow_t *f, uint32_t seq) {
+    return seq - f->start + NAME_BYTES >= 2u * NAME_BYTES;
+}
+
+/* What a segment says by itself. */
+static int by_itself(const uint8_t *p, uint32_t n, uint8_t flags, char name[256]) {
+    int found = n == 0u ? SCAN_NO : scan(p, n, name);
+    if (found == SCAN_NAME && (flags & URG) == 0u) { return NAME_FOUND; }
+    return found == SCAN_NO || found == SCAN_NAMELESS ? NAME_NOTHING : NAME_UNREADABLE;
+}
+
+/* A segment that changes nothing, because it is far from where the connection is. */
+static int apart(const name_flow_t *f, uint32_t seq, const uint8_t *p, uint32_t n, uint8_t flags, int reading, char name[256]) {
+    int found = by_itself(p, n, flags, name);
+    if (found == NAME_NOTHING && n != 0u && may_contradict(f, NULL, seq) == NAME_UNREADABLE) { return NAME_UNREADABLE; }
+    return found == NAME_NOTHING && reading ? NAME_READING : found;
+}
+
 static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tcp, uint32_t len, uint32_t head, char name[256]) {
     uint32_t seq = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) | ((uint32_t)tcp[6] << 8) | tcp[7];
     const uint8_t *p = tcp + head;
     uint32_t n = len - head;
     name_slot_t *s = slot_of(reader, f);
-    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, pushed_out, mixed = 0, found;
+    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, pushed_out, mixed = 0, rest, found;
     int32_t off;
 
+    if ((tcp[13] & SYN) != 0u) { seq++; }
+    /* Far from the message that is being read, or from where one is expected, a server ignores a segment (RFC 5961,
+     * RFC 9293). It says nothing about the message, but may belong to another connection. */
+    if (is_far(f, seq) && ((tcp[13] & SYN) != 0u || n == 0u) && (f->state == FLOW_FIRST || (reading && s != NULL))) {
+        return apart(f, seq, p, n, tcp[13], reading, name);
+    }
+    if (is_far(f, seq) && n != 0u && seq - f->start < (1u << 31) && reading && s != NULL && ++s->waits < NAME_WAITS) {
+        if (seq - f->start < NAME_NEXT_START && s->gap == 0u) { s->gap = 1u; } /* the server may have more of it than was seen here */
+        return apart(f, seq, p, n, tcp[13], 1, name);
+    }
+    if (is_far(f, seq) && n != 0u && (f->start - seq > (1u << 31) || n <= f->start - seq)) {
+        if (f->state == FLOW_FIRST && f->len < NAME_WAITS) { /* there is no message yet, so len counts how many were passed over */
+            f->len++;
+            return apart(f, seq, p, n, tcp[13], 0, name);
+        }
+        if ((tcp[13] & URG) != 0u && f->start - seq <= (1u << 31) && reading && s != NULL) { return apart(f, seq, p, n, tcp[13], 1, name); }
+    }
     if ((tcp[13] & SYN) != 0u) {
-        seq++;
         if (f->state == FLOW_NEW || f->state == FLOW_ENDED || f->start != seq) {
             /* Another connection, or a packet that only we are meant to believe. So what was read is not forgotten. After
              * the end, systems count the number of the next one up from the last (RFC 6528, RFC 9293), and what still comes
@@ -642,14 +677,16 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
             }
         }
     }
-    if ((tcp[13] & (URG | SYN)) == URG && !(f->state == FLOW_PLAIN && (n == 0u || scan(p, n, name) == SCAN_NO))) {
+    /* What still comes for a connection that has ended, until the ports are used again. */
+    rest = f->state == FLOW_ENDED && (tcp[13] & SYN) == 0u && seq - f->start + NAME_BYTES < NAME_NEXT_START;
+    if ((tcp[13] & (URG | SYN)) == URG && !rest && !(f->state == FLOW_PLAIN && (n == 0u || scan(p, n, name) == SCAN_NO))) {
         return give_up(f, s, seq, n); /* the server may take a byte out of what follows */
     }
     if (n == 0u) { return NAME_NOTHING; }
     if (cut) { return give_up(f, s, seq, n); }
     if (f->state == FLOW_NEW) { go_to(f, FLOW_FIRST, seq, 0u); }
     off = (int32_t)(seq - f->start);
-    if ((f->state == FLOW_ENDED && off >= (int32_t)f->len) || (f->state == FLOW_FIRST && (off >= (int32_t)NAME_BYTES || off < -(int32_t)NAME_BYTES))) {
+    if ((f->state == FLOW_ENDED && !rest && off >= (int32_t)f->len) || (f->state == FLOW_FIRST && is_far(f, seq))) {
         f->state = FLOW_ODD;
     }
     pushed_out = was_pushed_out(f, s, seq);
@@ -693,6 +730,10 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         seq += old;
         off = 0;
     }
+    if (rest) {
+        found = by_itself(p, n, tcp[13], name);
+        return found == NAME_NOTHING && (f->slot >= MORE_READ || (f->slot >= ONE_READ && s == NULL)) ? NAME_UNREADABLE : found;
+    }
     if (reading) {
         uint32_t before = s != NULL ? s->len : 0u;
         found = s != NULL ? next_part(f, s, seq, p, n, name) : give_up(f, NULL, seq, n);
@@ -707,7 +748,7 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     if ((f->state == FLOW_PLAIN || f->state == FLOW_ENDED) && !forward && (found == SCAN_MORE || found == SCAN_SURE)) { found = SCAN_BAD; } /* was something else before */
     if ((found == SCAN_MORE || found == SCAN_SURE) &&
         (mixed || (off == 0 && !first && !forward && may_contradict(f, s, seq) == NAME_UNREADABLE))) { found = SCAN_BAD; }
-    if (pushed_out && f->state == FLOW_ODD && found == SCAN_NO) { return give_up(f, NULL, seq, n); }
+    if (pushed_out && (f->state == FLOW_ODD || f->slot >= TWO_STARTS) && found == SCAN_NO) { return give_up(f, NULL, seq, n); }
     if (off > 0 && !forward && (found == SCAN_NO || found == SCAN_MORE)) { /* not from the beginning */
         if (pushed_out || f->state == FLOW_PLAIN || f->state == FLOW_ENDED || off >= (int32_t)NAME_BYTES) { return may_contradict(f, s, seq); }
         f->state = FLOW_READING;
@@ -725,6 +766,7 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         return found;
     }
     go_to(f, found == SCAN_NO ? FLOW_PLAIN : FLOW_NAMED, seq, n);
+    if (mixed && found == SCAN_NO) { go_to(f, FLOW_PLAIN, s->start, s->len); } /* all of it has been read */
     return found == SCAN_NAME ? NAME_FOUND : NAME_NOTHING;
 }
 
@@ -740,6 +782,13 @@ int read_name(name_reader_t *reader, name_flow_t *f, const uint8_t *tcp, uint32_
     result = read_segment(reader, f, tcp, len, head, name);
     if ((tcp[13] & FIN_OR_RST) != 0u && f->state >= FLOW_FIRST && f->state != FLOW_CUT) { /* the ports may be used again */
         const name_slot_t *s = slot_of(reader, f);
+        uint32_t seq = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) | ((uint32_t)tcp[6] << 8) | tcp[7];
+        if (f->state == FLOW_FIRST && is_far(f, seq)) { return result; }
+        if (f->state >= FLOW_READING && s != NULL) {
+            /* Servers end a connection only at the byte that they wait for (RFC 5961). Elsewhere it may go on. */
+            uint32_t at = seq + ((tcp[13] & SYN) != 0u) + (len - head) - f->start;
+            if (at != s->len) { return at < NAME_NEXT_START && (f->state == FLOW_SURE || s->gap != 0u) ? NAME_UNREADABLE : result; }
+        }
         if (f->state == FLOW_READING && s != NULL && s->gap == 0u) {
             f->state = FLOW_CUT;
         } else {

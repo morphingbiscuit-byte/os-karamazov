@@ -904,6 +904,28 @@ static void test_names_over_several_segments(void) {
         CHECK(strcmp(name_seen(eng, ft, port, next + (uint32_t)(first % end), 0x18u, hello + first % end, first < end ? end - first : end, &res), "blocked.example") == 0);
         reset_after = 0;
     }
+    /* The client goes on for a while after that reset, because it came too late. The next connection is read all the same. */
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint32_t next = 100u + i * (1u << 24), end = (uint32_t)sizeof(hello) - 1u;
+        (void)name_seen(eng, ft, 53u, next - 1u, 2u, "", 0u, &res);
+        (void)name_seen(eng, ft, 53u, next, 0x18u, hello, 60u, &res);
+        reset_after = 1;
+        CHECK(strcmp(name_seen(eng, ft, 53u, next + 60u, 0x18u, hello + 60u, end - 60u, &res), "blocked.example") == 0);
+        reset_after = 0;
+        (void)name_seen(eng, ft, 53u, next + end, 0x18u, "\x14\x03\x03\x00\x01\x01", 6u, &res);
+    }
+    /* One made-up packet that the server ignores, because it is far from what it waits for, before the first part or between the two. */
+    for (uint32_t i = 0u; i < 24u; i++) {
+        static const uint8_t flags[] = { 2u, 4u, 0x11u, 0x18u };
+        static const uint32_t places[] = { 1u << 21, 1u << 31, 0u - (1u << 21) };
+        uint32_t end = (uint32_t)sizeof(hello) - 1u;
+        port++;
+        (void)name_seen(eng, ft, port, 99u, 2u, "", 0u, &res);
+        if (i < 12u) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, 60u, &res); }
+        (void)name_seen(eng, ft, port, 100u + places[i % 12u / 4u], flags[i % 4u], "\x00\x01", flags[i % 4u] == 0x18u ? 2u : 0u, &res);
+        if (i >= 12u) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, 60u, &res); }
+        CHECK(strcmp(name_seen(eng, ft, port, 160u, 0x18u, hello + 60u, end - 60u, &res), "blocked.example") == 0);
+    }
     /* What follows the name need not be a port. */
     static const char *const hosts[][2] = { { "blocked.example:80:80", "blocked.example" }, { "blocked.example:x", "blocked.example" },
         { "blocked.example.:80", "blocked.example" }, { "name:80:80", "name" }, { "2001:db8::1", "2001:db8::1" }, { "[2001:db8::1]:80", "[2001:db8::1]:80" } };
