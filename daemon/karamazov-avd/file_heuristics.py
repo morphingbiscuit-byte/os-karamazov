@@ -93,6 +93,8 @@ _ARCHIVE_TYPES = frozenset({"zip", "gzip", "bzip2", "xz", "tar"})
 _PDF_ACTION_RE = re.compile(
     rb"/(?:JavaScript|Launch|OpenAction|EmbeddedFile|RichMedia)(?![A-Za-z0-9_])|/(?:JS|AA)(?=\s{0,8}(?:\(|<|\d{1,8}\s))"
 )
+_PDF_LAUNCH_RE = re.compile(rb"/(?:Launch|RichMedia)(?![A-Za-z0-9_])")
+_PDF_SCRIPT_RE = re.compile(rb"/JavaScript(?![A-Za-z0-9_])|/JS(?=\s{0,8}(?:\(|<|\d{1,8}\s))")
 _PDF_ACTION_NAMES = frozenset({b"/JavaScript", b"/JS", b"/Launch", b"/OpenAction", b"/AA", b"/EmbeddedFile", b"/RichMedia"})
 
 _PS_INVOKE_RE = re.compile(rb"(?i)\bInvoke-Expression\b")
@@ -334,6 +336,13 @@ def _pdf_actions(data: bytes) -> int:
         if found >= 16:
             break
     return found
+
+
+def _pdf_runs(data: bytes) -> bool:
+    """Whether a document starts a program or runs a script. Forms check their fields with scripts, and nearly every
+    document says at which page it opens: neither counts."""
+    names = _PDF_HEX_RE.sub(lambda h: bytes((int(h.group(1), 16),)), data)
+    return _PDF_LAUNCH_RE.search(names) is not None or b"/AcroForm" not in names and _PDF_SCRIPT_RE.search(names) is not None
 
 
 class Member(NamedTuple):
@@ -954,6 +963,8 @@ def analyze_bytes(
         score += min(85, 55 + (macro_hits - 1) * 10)
     if pdf_action_hits > 0:
         reasons.append(f"pdf_active_actions:{pdf_action_hits}")
+        if _pdf_runs(buf):
+            reasons.append("pdf_runs_something")
         score += 30 + min(25, (pdf_action_hits - 1) * 15)
     if script_hits > 0:
         reasons.append(f"obfuscated_script:{script_hits}")
