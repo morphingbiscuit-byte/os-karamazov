@@ -109,8 +109,11 @@ const MORE_READ: u8 = 0x80;
 const TWO_STARTS: u8 = 0xC0;
 
 const WAITS: u8 = 16;
+const NEXT_START: u32 = 1 << 20;
 const FIN_OR_RST: u8 = 0x05;
 const SYN: u8 = 0x02;
+const URG: u8 = 0x20;
+const METHOD_MAX: usize = 32;
 
 #[allow(clippy::large_enum_variant)]
 enum Scan {
@@ -245,7 +248,7 @@ fn scan_tls(p: &[u8]) -> Scan {
         let ([_, _, _, _, _, body @ ..], Some(size)) = (rest, be16(rest, 3)) else {
             break;
         };
-        if size == 0 || size > 16640 {
+        if size > 16640 {
             broken = true;
             break;
         }
@@ -263,13 +266,13 @@ fn scan_tls(p: &[u8]) -> Scan {
     if have == 0 {
         return early;
     }
-    if hello[0] != 1 || (have > 1 && hello[1] != 0) || (have > 4 && hello[4] != 3) {
+    if hello[0] != 1 || (have > 1 && hello[1] > 3) || (have > 4 && hello[4] < 3) {
         return Scan::No;
     }
     if have <= 5 {
         return early;
     }
-    let total = 4 + (usize::from(hello[2]) << 8 | usize::from(hello[3]));
+    let total = 4 + (usize::from(hello[1]) << 16 | usize::from(hello[2]) << 8 | usize::from(hello[3]));
     match hello_name(hello.get(..have.min(total)).unwrap_or(&[]), total) {
         Scan::More if broken => Scan::Bad,
         Scan::More => Scan::Sure,
@@ -287,50 +290,121 @@ fn blank(b: &u8) -> bool {
     matches!(b, b' ' | b'\t')
 }
 
-fn scan_http(p: &[u8]) -> Scan {
-    const METHODS: [&[u8]; 7] = [
-        b"GET ",
-        b"POST ",
-        b"PUT ",
-        b"HEAD ",
-        b"DELETE ",
-        b"OPTIONS ",
-        b"PATCH ",
-    ];
-    let Some(method) = METHODS.iter().find(|m| m.iter().zip(p).all(|(a, b)| a == b)) else {
-        return Scan::No;
+/// After the method of a request.
+enum Target<'a> {
+    No,
+    More,
+    /// A path.
+    Path,
+    /// What follows "http://" or CONNECT, and counts instead of the Host header (RFC 9112, section 3.2.2).
+    Address(&'a [u8]),
+    /// The same with another scheme. Servers differ in which of the two they go by.
+    Other(&'a [u8]),
+}
+
+fn request_target<'a>(method: &[u8], rest: &'a [u8]) -> Target<'a> {
+    let Some(from) = rest.iter().position(|b| *b != b' ') else {
+        return Target::More;
     };
-    if p.len() < method.len() {
-        return Scan::More;
+    let target = rest.get(from..).unwrap_or(&[]);
+    if method == b"CONNECT" {
+        return Target::Address(target);
     }
-    let (mut rest, mut first) = (p, true);
+    match target.first() {
+        Some(b'/' | b'*') => return Target::Path,
+        Some(b) if b.is_ascii_alphabetic() => {}
+        _ => return Target::No,
+    }
+    let scheme = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.');
+    let Some(size) = target.iter().position(|b| !scheme(b)) else {
+        return Target::More;
+    };
+    let after = target.get(size..).unwrap_or(&[]);
+    if let Some(address) = after.strip_prefix(b"://") {
+        if target
+            .get(..size)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"http"))
+        {
+            Target::Address(address)
+        } else {
+            Target::Other(address)
+        }
+    } else if b"://".starts_with(after) {
+        Target::More
+    } else {
+        Target::No
+    }
+}
+
+fn address_name(address: &[u8]) -> Scan {
+    let end = address
+        .iter()
+        .position(|b| *b <= b' ' || matches!(b, b'/' | b'?' | b'#'));
+    let host = address.get(..end.unwrap_or(address.len())).unwrap_or(&[]);
+    let user = host.iter().rposition(|b| *b == b'@').map_or(0, |at| at + 1);
+    take_name(host.get(user..).unwrap_or(&[]))
+}
+
+/// Servers skip empty lines before a request and take methods that they do not know, so both count as a request here.
+fn scan_http(p: &[u8]) -> Scan {
+    let Some(from) = p.iter().position(|b| !matches!(b, b'\r' | b'\n')) else {
+        return Scan::More;
+    };
+    let mut rest = p.get(from..).unwrap_or(&[]);
+    // RFC 9110, section 5.6.2: token
+    let letters = |b: &u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(b);
+    let size = rest.iter().position(|b| !letters(b)).unwrap_or(rest.len());
+    if size > METHOD_MAX {
+        return Scan::No;
+    }
+    let (method, after) = (rest.get(..size).unwrap_or(&[]), rest.get(size..).unwrap_or(&[]));
+    match after.first() {
+        None => return Scan::More,
+        Some(b' ') if size > 0 => {}
+        _ => return Scan::No,
+    }
+    let target = request_target(method, after);
+    match target {
+        Target::No => return Scan::No,
+        Target::More => return Scan::More,
+        _ => {}
+    }
+    let (mut first, mut named) = (true, None);
     while let Some(size) = rest.iter().position(|b| *b == b'\n') {
         let line = rest.get(..size).unwrap_or(&[]);
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         rest = rest.get(size + 1..).unwrap_or(&[]);
         if first {
             first = false;
-            let target = line.get(method.len()..).unwrap_or(&[]);
-            if !target.windows(8).any(|w| w == b" HTTP/1.") {
+            if !line.windows(6).any(|w| w == b" HTTP/") {
                 return Scan::No;
             }
-            // A full address in the request line counts instead of the Host header (RFC 9112, section 3.2.2).
-            if let Some(address) = after_letters(target, b"http://") {
-                let end = address
-                    .iter()
-                    .position(|b| *b <= b' ' || matches!(b, b'/' | b'?' | b'#'));
-                let host = address.get(..end.unwrap_or(address.len())).unwrap_or(&[]);
-                let user = host.iter().rposition(|b| *b == b'@').map_or(0, |at| at + 1);
-                return take_name(host.get(user..).unwrap_or(&[]));
+            match target {
+                Target::Address(address) => return address_name(address),
+                Target::Other(address) => match address_name(address) {
+                    Scan::Name(name) => named = Some(name),
+                    found => return found,
+                },
+                _ => {}
             }
         } else if line.is_empty() {
-            return Scan::Nameless;
+            return named.map_or(Scan::Nameless, Scan::Name);
         } else if let Some(value) = after_letters(line, b"host:") {
             let Some(from) = value.iter().position(|b| !blank(b)) else {
-                return Scan::Nameless;
+                // Some servers go on in the next line if it begins with a blank.
+                return match rest.first() {
+                    None => Scan::Sure,
+                    Some(b) if named.is_some() || blank(b) => Scan::Bad,
+                    _ => Scan::Nameless,
+                };
             };
             let to = value.iter().rposition(|b| !blank(b)).map_or(0, |at| at + 1);
-            return take_name(value.get(from..to).unwrap_or(&[]));
+            let value = value.get(from..to).unwrap_or(&[]);
+            return match named {
+                Some(name) if name.as_bytes().eq_ignore_ascii_case(value) => Scan::Name(name),
+                Some(_) => Scan::Bad,
+                None => take_name(value),
+            };
         }
     }
     Scan::Sure
@@ -398,15 +472,26 @@ impl NameFlow {
         self.len = len as u16; // a segment is shorter than 65536 bytes
     }
 
+    /// Whether a SYN after the end begins a real connection on the same ports. Systems count its number up from the last
+    /// one (RFC 6528, RFC 9293), and what still comes for the last one is then told apart by its distance.
+    fn used_again(&self, seq: u32) -> bool {
+        self.state == ENDED && (NEXT_START..1 << 31).contains(&seq.wrapping_sub(self.start))
+    }
+
     fn give_up(&mut self, seq: u32, len: usize) -> Reading {
         self.go_to(PLAIN, seq, len);
         Reading::Unreadable
     }
 
+    /// Whether a segment may lie in the message that was read last, whose place has been given to another connection.
+    fn was_pushed_out(&self, kept: bool, seq: u32) -> bool {
+        let steps = self.mark.wrapping_sub((seq >> 8) as u16);
+        self.slot >= ONE_READ && !kept && usize::from(steps) <= NAME_BYTES >> 8
+    }
+
     /// A segment from behind that is no message: whether it may belong to one that was read, with other bytes.
     fn may_contradict(&self, kept: bool, seq: u32) -> bool {
-        let steps = self.mark.wrapping_sub((seq >> 8) as u16);
-        self.slot >= MORE_READ || (self.slot >= ONE_READ && !kept && usize::from(steps) <= NAME_BYTES >> 8)
+        self.slot >= MORE_READ || self.was_pushed_out(kept, seq)
     }
 }
 
@@ -489,12 +574,18 @@ impl NameReader {
             if matches!(f.state, NEW | ENDED) || f.start != seq {
                 // Another connection, or a packet that only we are meant to believe.
                 // So what was read is not forgotten.
-                f.go_to(if f.state == NEW { FIRST } else { ODD }, seq, 0);
+                let next = f.state == NEW || f.used_again(seq);
+                f.go_to(if next { FIRST } else { ODD }, seq, 0);
                 if reading || cut {
                     self.free(f);
                     return Reading::Unreadable;
                 }
             }
+        }
+        let nothing = || p.is_empty() || matches!(scan(p), Scan::No);
+        if flags & (URG | SYN) == URG && !(f.state == PLAIN && nothing()) {
+            self.free(f);
+            return f.give_up(seq, p.len()); // the server may take a byte out of what follows
         }
         if p.is_empty() {
             return Reading::Nothing;
@@ -511,16 +602,26 @@ impl NameReader {
         if (f.state == ENDED && off >= i32::from(f.len)) || (f.state == FIRST && !near.contains(&off)) {
             f.state = ODD;
         }
+        let kept = self.owned(f).is_some();
+        let pushed_out = f.was_pushed_out(kept, seq);
         if f.state == ODD {
+            if (ONE_READ..TWO_STARTS).contains(&f.slot) && self.owned(f).is_none() {
+                // What was read before can no longer be compared.
+                return match scan(p) {
+                    Scan::Name(name) => Reading::Found(name),
+                    _ => {
+                        f.slot |= TWO_STARTS;
+                        f.give_up(seq, p.len())
+                    }
+                };
+            }
             f.slot |= TWO_STARTS;
             f.start = seq;
             off = 0;
         }
 
-        let mut kept = false;
         if let Some(s) = self.owned(f).filter(|_| !reading) {
             // The message that was read last.
-            kept = true;
             let at = seq.wrapping_sub(s.start) as i32;
             let (skip, from) = if at < 0 {
                 (at.unsigned_abs(), 0)
@@ -559,6 +660,7 @@ impl NameReader {
             off = 0;
         }
         let at = off as usize; // not below zero from here on
+        let mut mixed = false; // bytes that came out of order would be forgotten with a new message
         if reading {
             let Some(s) = self.owned(f) else {
                 return f.give_up(seq, p.len());
@@ -568,6 +670,7 @@ impl NameReader {
             if !matches!(result, Reading::Nothing) || f.state != PLAIN || at != usize::from(before) {
                 return result;
             }
+            mixed = self.owned(f).is_some_and(|s| s.gap != 0);
             f.len = before; // what came before this segment was no message, but this may begin one
         }
 
@@ -578,9 +681,15 @@ impl NameReader {
         if matches!(f.state, PLAIN | ENDED) && !forward && found.unfinished() {
             found = Scan::Bad; // was something else before
         }
+        if found.unfinished() && (mixed || (at == 0 && !first && !forward && f.may_contradict(kept, seq))) {
+            found = Scan::Bad;
+        }
+        if pushed_out && f.state == ODD && matches!(found, Scan::No) {
+            return f.give_up(seq, p.len());
+        }
         if at > 0 && !forward && matches!(found, Scan::No | Scan::More) {
             // Not from the beginning.
-            if !matches!(f.state, PLAIN | ENDED) && at < NAME_BYTES {
+            if !pushed_out && !matches!(f.state, PLAIN | ENDED) && at < NAME_BYTES {
                 f.state = READING;
                 return self.open(f, at, p);
             }
@@ -591,13 +700,18 @@ impl NameReader {
             };
         }
         match found {
+            Scan::No if !first && !forward && f.may_contradict(kept, seq) => Reading::Unreadable,
             Scan::Bad => f.give_up(seq, p.len()),
             Scan::More | Scan::Sure if p.len() >= NAME_BYTES || f.slot >= TWO_STARTS => {
                 f.give_up(seq, p.len())
             }
             Scan::More | Scan::Sure => {
                 f.go_to(found.reading(), seq, p.len());
-                self.open(f, 0, p)
+                self.open(f, 0, p);
+                if let Some(s) = self.owned(f).filter(|_| !first && !forward) {
+                    s.gap = s.gap.max(1); // more of it may have passed already, so its end is no harmless one
+                }
+                Reading::Going
             }
             Scan::No => {
                 f.go_to(PLAIN, seq, p.len());
@@ -836,11 +950,186 @@ mod tests {
         }
     }
 
+    /// Other connections begin messages until every slot is theirs.
+    fn others_take_the_slots(reader: &mut NameReader) {
+        for i in 0..NAME_SLOTS {
+            let mut tcp = std::vec![0; 20];
+            (tcp[4], tcp[12]) = (i as u8, 0x50);
+            tcp.extend(&record(&hello(NAME))[..50]);
+            assert_eq!(reader.read(&mut NameFlow::default(), &tcp), Reading::Going);
+        }
+    }
+
+    #[test]
+    fn a_connection_on_the_same_ports_is_read_like_a_first_one() {
+        for message in [record(&hello(NAME)), request(NAME)] {
+            for (gap, whole) in [(1 << 20, false), (1 << 21, false), (3000, true), (1 << 31, true)] {
+                let mut line = Line::parts(&message, &[(0, 30), (30, message.len())]);
+                line.send((u32::MAX - 19).wrapping_add(message.len() as u32), 0x11, &[]);
+                let start = (u32::MAX - 19).wrapping_add(gap);
+                line.send(start.wrapping_sub(1), SYN, &[]);
+                line.send(start, 0x18, &message[..40]);
+                line.send(start.wrapping_add(40), 0x18, &message[40..]);
+                let expected = if whole {
+                    (std::vec![NAME], 1)
+                } else {
+                    (std::vec![NAME, NAME], 0)
+                };
+                assert_eq!(line.result(), expected, "{gap}");
+            }
+        }
+    }
+
+    /// nginx 1.24, Apache 2.4 or OpenSSL 3.0 goes by the name `blocked.example` in each of these.
+    #[test]
+    fn what_servers_take_is_read() {
+        let host = "HTTP/1.1\r\nHost: blocked.example\r\n\r\n";
+        let mut messages: Vec<Vec<u8>> = [
+            "\r\nGET / ",
+            "\n\r\n\r\nGET / ",
+            "PROPFIND / ",
+            "get / ",
+            "X-ANY.1! / ",
+            "GET  /  ",
+        ]
+        .iter()
+        .map(|start| [start.as_bytes(), host.as_bytes()].concat())
+        .collect();
+        for line in [
+            "GET / HTTP/2.0\r\nHost: blocked.example",
+            "GET  http://blocked.example/ HTTP/1.1\r\nHost: harmless.example",
+            "GET HTTP://blocked.example HTTP/1.1\r\nHost: harmless.example",
+            "GET https://blocked.example/ HTTP/1.1\r\nHost: Blocked.example",
+            "GET ftp://blocked.example/ HTTP/1.1",
+            "CONNECT blocked.example HTTP/1.1\r\nHost: harmless.example",
+        ] {
+            messages.push([line.as_bytes(), b"\r\n\r\n"].concat());
+        }
+        let whole = hello(NAME);
+        let empty = record(&[]);
+        messages.push([&empty, &empty, &record(&whole)[..]].concat());
+        messages.push([&record(&whole[..1]), &empty, &record(&whole[1..])[..]].concat());
+        let mut version = whole.clone();
+        version[4] = 0x7f;
+        messages.push(record(&version));
+        let mut long = [&whole[..], &std::vec![0; 70_000]].concat();
+        let size = (long.len() - 4) as u32;
+        long[1..4].copy_from_slice(&size.to_be_bytes()[1..]);
+        messages.push(record(&long[..3000]));
+        for message in &messages {
+            let n = message.len();
+            for cut in 1..n.min(200) {
+                let mut line = Line::parts(message, &[(0, cut), (cut, n)]);
+                line.names.iter_mut().for_each(|name| name.make_ascii_lowercase());
+                assert_eq!(
+                    line.result(),
+                    (std::vec![NAME], 0),
+                    "{cut} {}",
+                    message.escape_ascii()
+                );
+            }
+        }
+        // Servers differ in which name counts.
+        for text in [
+            "GET https://blocked.example/ HTTP/1.1\r\nHost: harmless.example\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost:\r\n blocked.example\r\n\r\n",
+        ] {
+            assert_eq!(
+                Line::parts(text.as_bytes(), &[(0, text.len())]).unreadable,
+                1,
+                "{text}"
+            );
+        }
+        for text in [
+            "EHLO a.example\r\n",
+            "SSH-2.0-x\r\n",
+            "INVITE sip:a@b.example SIP/2.0\r\n",
+            "word word,",
+        ] {
+            assert!(matches!(scan(text.as_bytes()), Scan::No), "{text}");
+        }
+    }
+
+    /// A server takes the urgent byte out of the text, so the name it reads is another one.
+    #[test]
+    fn urgent_data_makes_the_name_unreadable() {
+        for real in [request(b"bloXcked.example"), record(&hello(b"bloXcked.example"))] {
+            let mut line = Line::new();
+            line.send(u32::MAX - 19, 0x18 | URG, &real);
+            assert_eq!(line.result(), (std::vec![], 1));
+            let mut line = Line::new();
+            line.send(u32::MAX - 19, 0x10 | URG, &[]);
+            line.at(0, &real);
+            assert_eq!(line.unreadable, 1);
+        }
+        let mut line = Line::new();
+        line.at(0, b"\xff\xfd\x03 login\r\n");
+        line.send(u32::MAX - 9, 0x18 | URG, b"\xff\xf2");
+        assert_eq!(line.result(), (std::vec![], 0));
+    }
+
+    /// The place of a made-up message goes to other connections before the real one is complete.
+    #[test]
+    fn a_name_is_not_lost_with_its_place() {
+        let real = b"GET http://blocked.example/ HTTP/1.1\r\n\r\n";
+        let other = record(&hello(b"harmless.example"));
+        let mut line = Line::new();
+        line.at(0, &real[..10]);
+        line.at(10, &other);
+        for i in 0..NAME_SLOTS as u32 {
+            let mut flow = NameFlow::default();
+            let mut tcp = [0; 21];
+            (tcp[4], tcp[12], tcp[20]) = (i as u8, 0x50, b'G');
+            assert_eq!(line.reader.read(&mut flow, &tcp), Reading::Going);
+        }
+        line.at(14, &real[14..30]);
+        line.at(10, &real[10..14]);
+        line.at(30, &real[30..]);
+        assert!(line.unreadable > 0);
+    }
+
+    /// The rest of the real message came while a made-up whole one stood in its place, and then the connection ends.
+    #[test]
+    fn a_shorter_beginning_at_the_same_place_does_not_end_unseen() {
+        let real = request(NAME);
+        let mut line = Line::new();
+        line.send(u32::MAX - 19, 4, &record(&hello(b"harmless.example")));
+        line.at(4, &real[4..]);
+        line.at(0, b"GET / HTTP/1.1\r\nHost: harmless.example\r\n\r\n");
+        line.at(0, &real[..4]);
+        line.send(u32::MAX - 19 + 10, 0x11, &[]);
+        assert!(line.unreadable > 0);
+    }
+
+    /// A piece from the middle begins with letters, as a request does, after something made up spoiled what was there.
+    #[test]
+    fn a_piece_that_looks_like_a_beginning_does_not_forget_the_rest() {
+        let real = b"\r\nPOST https://blocked.example/ HTTP/1.1\r\nHost: harmless.example\r\n\r\n";
+        let mut line = Line::new();
+        line.at(0, &real[..8]);
+        line.at(10, &[7; 21]);
+        line.at(8, &real[8..10]);
+        line.at(15, &real[15..35]);
+        line.at(35, &real[35..]);
+        line.at(10, &real[10..15]);
+        assert!(line.unreadable > 0);
+
+        let real = b"\r\nPROPFIND https://blocked.example/ HTTP/1.1\r\nHost: harmless.example\r\n\r\n";
+        let mut line = Line::new();
+        line.at(0, &real[..10]);
+        line.at(10, &real[10..19]);
+        line.at(19, b"GET / HTTP/1.1\r\nHost: harmless.example\r\n\r\n");
+        others_take_the_slots(&mut line.reader);
+        line.at(19, &real[19..30]);
+        line.at(30, &real[30..]);
+        assert!(line.unreadable > 0);
+    }
+
     /// Every byte that the server takes is sent, in any order and with anything made up in between. The name must
     /// have been found, or the connection must count as unreadable or as not read completely.
     #[test]
     fn nothing_made_up_hides_a_name() {
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64 + std::env::var("SEED").map_or(0, |n| n.parse().unwrap());
         let mut roll = move |n: usize| {
             x ^= x << 13;
             x ^= x >> 7;
@@ -875,14 +1164,22 @@ mod tests {
             let mut line = Line::new();
             let mut log = Vec::new();
             while !parts.is_empty() {
+                if roll(12) == 0 {
+                    others_take_the_slots(&mut line.reader);
+                    log.push((0, 0, 0, 10));
+                }
                 if roll(2) == 0 {
                     let (from, to) = parts.swap_remove(roll(parts.len()));
                     log.push((from, 0x18, to - from, 9));
                     line.at(from, &real[from..to]);
                     continue;
                 }
-                let place = [0, roll(120), roll(120), 5000, 1 << 30, usize::MAX - 50][roll(6)];
+                let place = [0, roll(120), roll(120), 5000, 1 << 30, usize::MAX - 50, 1 << 21][roll(7)];
                 let flags = [0x18, 0x18, 0x11, 4, 0x19, SYN][roll(6)];
+                if flags == SYN && roll(2) == 0 {
+                    line.at(roll(120), &[]);
+                    line.send(5, 0x11, &[]);
+                }
                 let kind = roll(6);
                 let fake = match kind {
                     0 => &[][..],
@@ -941,12 +1238,7 @@ mod tests {
     fn a_connection_whose_slot_was_taken_is_unreadable() {
         let message = record(&hello(NAME));
         let mut line = Line::parts(&message, &[(0, 50)]);
-        for i in 0..NAME_SLOTS {
-            let mut tcp = std::vec![0; 20];
-            (tcp[4], tcp[12]) = (i as u8, 0x50);
-            tcp.extend(&message[..50]);
-            assert_eq!(line.reader.read(&mut NameFlow::default(), &tcp), Reading::Going);
-        }
+        others_take_the_slots(&mut line.reader);
         line.at(50, &message[50..]);
         assert_eq!(line.result(), (std::vec![], 1));
     }

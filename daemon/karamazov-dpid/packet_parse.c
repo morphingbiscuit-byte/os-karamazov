@@ -1,6 +1,7 @@
 #include "packet_parse.h"
 
 #include <string.h>
+#include <strings.h>
 
 #define ETH_HDR_LEN 14u
 #define VLAN_TAG_LEN 4u
@@ -319,6 +320,7 @@ int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) 
 /* ENDED: after a FIN or RST. CUT: the same, after what may have been the first letters of a message. ODD: a second
  * beginning, which may be made up. */
 enum { FLOW_NEW, FLOW_ENDED, FLOW_FIRST, FLOW_ODD, FLOW_PLAIN, FLOW_NAMED, FLOW_CUT, FLOW_READING = NAME_STATE_READING, FLOW_SURE };
+_Static_assert(FLOW_FIRST == 2 && FLOW_ODD == 3 && FLOW_CUT == NAME_STATE_CUT, "NAME_STATE_ in packet_parse.h");
 /* In name_flow_t.slot, the higher the stricter: a message of several segments has been read, and another one after it,
  * and there was a second beginning, after which only a whole message in one segment says something. */
 #define ONE_READ 0x40u
@@ -328,8 +330,11 @@ enum { FLOW_NEW, FLOW_ENDED, FLOW_FIRST, FLOW_ODD, FLOW_PLAIN, FLOW_NAMED, FLOW_
 enum { SCAN_NO, SCAN_MORE, SCAN_SURE, SCAN_NAMELESS, SCAN_NAME, SCAN_BAD };
 
 #define NAME_WAITS 16u
+#define NEXT_START (1u << 20)
+#define METHOD_MAX 32u
 #define FIN_OR_RST 0x05u
 #define SYN 0x02u
+#define URG 0x20u
 
 static int take_name(const uint8_t *p, uint32_t n, char name[256]) {
     if (n == 0u || n > 255u || memchr(p, 0, n) != NULL) {
@@ -395,7 +400,7 @@ static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
         if (p[at] != 0x16u || (n - at > 1u && p[at + 1u] != 3u)) { broken = 1; break; }
         if (n - at < 5u) { break; }
         size = read_be16(p + at + 3u);
-        if (size == 0u || size > 16640u) { broken = 1; break; }
+        if (size > 16640u) { broken = 1; break; }
         at += 5u;
         part = size < n - at ? size : n - at;
         if (part > NAME_BYTES - have) { part = NAME_BYTES - have; }
@@ -405,10 +410,10 @@ static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
         at += part;
     }
     if (have == 0u) { return broken ? SCAN_NO : SCAN_MORE; }
-    if (hello[0] != 1u || (have > 1u && hello[1] != 0u) || (have > 4u && hello[4] != 3u)) { return SCAN_NO; }
+    if (hello[0] != 1u || (have > 1u && hello[1] > 3u) || (have > 4u && hello[4] < 3u)) { return SCAN_NO; }
     sure = have > 5u;
     if (!sure) { return broken ? SCAN_NO : SCAN_MORE; }
-    total = 4u + (((uint32_t)hello[2] << 8) | hello[3]);
+    total = 4u + (((uint32_t)hello[1] << 16) | ((uint32_t)hello[2] << 8) | hello[3]);
     found = hello_name(hello, have < total ? have : total, total, name);
     if (found == SCAN_MORE) { return broken ? SCAN_BAD : SCAN_SURE; }
     return found;
@@ -421,18 +426,52 @@ static int same_letters(const uint8_t *p, uint32_t n, const char *lower) {
     return 1;
 }
 
-static int scan_http(const uint8_t *p, uint32_t n, char name[256]) {
-    static const char *const methods[] = { "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH " };
-    uint32_t method = 0u, pos = 0u;
+static int is_letter(uint8_t c) {
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+}
 
-    for (uint32_t i = 0u; i < sizeof(methods) / sizeof(methods[0]) && method == 0u; i++) {
-        uint32_t size = (uint32_t)strlen(methods[i]);
-        if (memcmp(p, methods[i], n < size ? n : size) == 0) {
-            if (n < size) { return SCAN_MORE; }
-            method = size;
-        }
+/* RFC 9110, section 5.6.2: token */
+static int in_method(uint8_t c) {
+    return is_letter(c) || (c >= '0' && c <= '9') || (c != 0u && strchr("!#$%&'*+-.^_`|~", c) != NULL);
+}
+
+/* Where the name in a request line begins, if it is a full address ("http://name/", or "name:443" after CONNECT), or 0.
+ * at: the first byte after the method. SCAN_SURE if this is a request. */
+static int request_target(const uint8_t *p, uint32_t n, uint32_t at, int connect, uint32_t *name_at) {
+    uint32_t i = at;
+
+    while (i < n && p[i] == ' ') { i++; }
+    if (i == n) { return SCAN_MORE; }
+    if (connect) {
+        *name_at = i;
+        return SCAN_SURE;
     }
-    if (method == 0u) { return SCAN_NO; }
+    if (p[i] == '/' || p[i] == '*') { return SCAN_SURE; }
+    if (!is_letter(p[i])) { return SCAN_NO; }
+    while (i < n && (is_letter(p[i]) || (p[i] >= '0' && p[i] <= '9') || p[i] == '+' || p[i] == '-' || p[i] == '.')) { i++; }
+    for (uint32_t k = 0u; k < 3u; k++, i++) {
+        if (i == n) { return SCAN_MORE; }
+        if (p[i] != (uint8_t)"://"[k]) { return SCAN_NO; }
+    }
+    *name_at = i;
+    return SCAN_SURE;
+}
+
+/* Servers skip empty lines before a request and take methods that they do not know, so both count as a request here. */
+static int scan_http(const uint8_t *p, uint32_t n, char name[256]) {
+    uint32_t method = 0u, target, address = 0u, pos;
+    int first = 1, named = 0, connect, found;
+
+    while (method < n && (p[method] == '\r' || p[method] == '\n')) { method++; }
+    target = method;
+    while (target < n && target - method <= METHOD_MAX && in_method(p[target])) { target++; }
+    if (target - method > METHOD_MAX) { return SCAN_NO; }
+    if (target == n) { return SCAN_MORE; }
+    if (target == method || p[target] != ' ') { return SCAN_NO; }
+    connect = target - method == 7u && memcmp(p + method, "CONNECT", 7u) == 0;
+    found = request_target(p, n, target, connect, &address);
+    if (found != SCAN_SURE) { return found; }
+    pos = method;
     while (pos < n) {
         const uint8_t *line = p + pos, *nl = memchr(line, '\n', n - pos);
         uint32_t size;
@@ -440,25 +479,34 @@ static int scan_http(const uint8_t *p, uint32_t n, char name[256]) {
         size = (uint32_t)(nl - line);
         pos += size + 1u;
         if (size > 0u && line[size - 1u] == '\r') { size--; }
-        if (line == p) {
-            uint32_t v = method + 7u, end;
+        if (first) {
+            uint32_t stop = method + size, v = address, end;
             int version = 0;
-            for (uint32_t i = method; i + 8u <= size && !version; i++) { version = memcmp(p + i, " HTTP/1.", 8u) == 0; }
+            first = 0;
+            for (uint32_t i = target; i + 6u <= stop && !version; i++) { version = memcmp(p + i, " HTTP/", 6u) == 0; }
             if (!version) { return SCAN_NO; }
-            /* A full address in the request line counts instead of the Host header (RFC 9112, section 3.2.2). */
-            if (same_letters(p + method, size - method, "http://")) {
-                for (end = v; end < size && p[end] > ' ' && p[end] != '/' && p[end] != '?' && p[end] != '#'; end++) {
+            if (address != 0u) {
+                for (end = v; end < stop && p[end] > ' ' && p[end] != '/' && p[end] != '?' && p[end] != '#'; end++) {
                     if (p[end] == '@') { v = end + 1u; }
                 }
-                return take_name(p + v, end - v, name);
+                found = take_name(p + v, end - v, name);
+                /* A full address counts instead of the Host header (RFC 9112, section 3.2.2). With other schemes than
+                 * http, servers differ in which of the two they go by. */
+                if (found != SCAN_NAME || connect || (address - target >= 8u && same_letters(p + address - 8u, 8u, " http://"))) { return found; }
+                named = 1;
             }
         } else if (size == 0u) {
-            return SCAN_NAMELESS;
+            return named ? SCAN_NAME : SCAN_NAMELESS;
         } else if (same_letters(line, size, "host:")) {
             uint32_t v = 5u;
             while (v < size && (line[v] == ' ' || line[v] == '\t')) { v++; }
             while (size > v && (line[size - 1u] == ' ' || line[size - 1u] == '\t')) { size--; }
-            return v == size ? SCAN_NAMELESS : take_name(line + v, size - v, name);
+            if (v == size) { /* some servers go on in the next line if it begins with a blank */
+                if (pos == n) { return SCAN_SURE; }
+                return named || p[pos] == ' ' || p[pos] == '\t' ? SCAN_BAD : SCAN_NAMELESS;
+            }
+            if (named) { return strlen(name) == size - v && strncasecmp(name, (const char *)line + v, size - v) == 0 ? SCAN_NAME : SCAN_BAD; }
+            return take_name(line + v, size - v, name);
         }
     }
     return SCAN_SURE;
@@ -563,10 +611,14 @@ static int next_part(name_flow_t *f, name_slot_t *s, uint32_t seq, const uint8_t
     return found == SCAN_NAME ? NAME_FOUND : NAME_NOTHING;
 }
 
+/* Whether a segment may lie in the message that was read last, whose place has been given to another connection. */
+static int was_pushed_out(const name_flow_t *f, const name_slot_t *s, uint32_t seq) {
+    return f->slot >= ONE_READ && s == NULL && (uint16_t)(f->mark - (uint16_t)(seq >> 8)) <= NAME_BYTES >> 8;
+}
+
 /* A segment from behind that is no message: whether it may belong to one that was read, with other bytes. */
 static int may_contradict(const name_flow_t *f, const name_slot_t *s, uint32_t seq) {
-    if (f->slot >= MORE_READ) { return NAME_UNREADABLE; }
-    return f->slot >= ONE_READ && s == NULL && (uint16_t)(f->mark - (uint16_t)(seq >> 8)) <= NAME_BYTES >> 8 ? NAME_UNREADABLE : NAME_NOTHING;
+    return f->slot >= MORE_READ || was_pushed_out(f, s, seq) ? NAME_UNREADABLE : NAME_NOTHING;
 }
 
 static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tcp, uint32_t len, uint32_t head, char name[256]) {
@@ -574,19 +626,26 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     const uint8_t *p = tcp + head;
     uint32_t n = len - head;
     name_slot_t *s = slot_of(reader, f);
-    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, found;
+    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, pushed_out, mixed = 0, found;
     int32_t off;
 
     if ((tcp[13] & SYN) != 0u) {
         seq++;
         if (f->state == FLOW_NEW || f->state == FLOW_ENDED || f->start != seq) {
-            /* Another connection, or a packet that only we are meant to believe. So what was read is not forgotten. */
-            go_to(f, f->state == FLOW_NEW ? FLOW_FIRST : FLOW_ODD, seq, 0u);
+            /* Another connection, or a packet that only we are meant to believe. So what was read is not forgotten. After
+             * the end, systems count the number of the next one up from the last (RFC 6528, RFC 9293), and what still comes
+             * for the last one is then told apart by its distance. */
+            uint32_t up = seq - f->start;
+            int next = f->state == FLOW_NEW || (f->state == FLOW_ENDED && up >= NEXT_START && up < (1u << 31));
+            go_to(f, next ? FLOW_FIRST : FLOW_ODD, seq, 0u);
             if (reading || cut) {
                 if (s != NULL) { s->used = 0u; }
                 return NAME_UNREADABLE;
             }
         }
+    }
+    if ((tcp[13] & (URG | SYN)) == URG && !(f->state == FLOW_PLAIN && (n == 0u || scan(p, n, name) == SCAN_NO))) {
+        return give_up(f, s, seq, n); /* the server may take a byte out of what follows */
     }
     if (n == 0u) { return NAME_NOTHING; }
     if (cut) { return give_up(f, s, seq, n); }
@@ -595,7 +654,13 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     if ((f->state == FLOW_ENDED && off >= (int32_t)f->len) || (f->state == FLOW_FIRST && (off >= (int32_t)NAME_BYTES || off < -(int32_t)NAME_BYTES))) {
         f->state = FLOW_ODD;
     }
+    pushed_out = was_pushed_out(f, s, seq);
     if (f->state == FLOW_ODD) {
+        if (f->slot >= ONE_READ && f->slot < TWO_STARTS && s == NULL) { /* what was read before can no longer be compared */
+            if (scan(p, n, name) == SCAN_NAME) { return NAME_FOUND; }
+            f->slot |= TWO_STARTS;
+            return give_up(f, NULL, seq, n);
+        }
         f->slot |= TWO_STARTS;
         f->start = seq;
         off = 0;
@@ -634,6 +699,7 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         uint32_t before = s != NULL ? s->len : 0u;
         found = s != NULL ? next_part(f, s, seq, p, n, name) : give_up(f, NULL, seq, n);
         if (found != NAME_NOTHING || f->state != FLOW_PLAIN || (uint32_t)off != before) { return found; }
+        mixed = (s = slot_of(reader, f)) != NULL && s->gap != 0u; /* bytes that came out of order would be forgotten with a new message */
         f->len = (uint16_t)before; /* what came before this segment was no message, but this may begin one */
     }
 
@@ -641,17 +707,24 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     forward = !first && (uint32_t)off >= f->len;
     found = first && off > 0 ? SCAN_NO : scan(p, n, name); /* a message after a gap at the very beginning may be made up */
     if ((f->state == FLOW_PLAIN || f->state == FLOW_ENDED) && !forward && (found == SCAN_MORE || found == SCAN_SURE)) { found = SCAN_BAD; } /* was something else before */
+    if ((found == SCAN_MORE || found == SCAN_SURE) &&
+        (mixed || (off == 0 && !first && !forward && may_contradict(f, s, seq) == NAME_UNREADABLE))) { found = SCAN_BAD; }
+    if (pushed_out && f->state == FLOW_ODD && found == SCAN_NO) { return give_up(f, NULL, seq, n); }
     if (off > 0 && !forward && (found == SCAN_NO || found == SCAN_MORE)) { /* not from the beginning */
-        if (f->state == FLOW_PLAIN || f->state == FLOW_ENDED || off >= (int32_t)NAME_BYTES) { return may_contradict(f, s, seq); }
+        if (pushed_out || f->state == FLOW_PLAIN || f->state == FLOW_ENDED || off >= (int32_t)NAME_BYTES) { return may_contradict(f, s, seq); }
         f->state = FLOW_READING;
         return open_slot(reader, f, (uint32_t)off, p, n);
     }
+    if (found == SCAN_NO && !first && !forward && may_contradict(f, s, seq) == NAME_UNREADABLE) { return NAME_UNREADABLE; }
     if (found == SCAN_BAD || ((n >= NAME_BYTES || f->slot >= TWO_STARTS) && (found == SCAN_MORE || found == SCAN_SURE))) {
         return give_up(f, NULL, seq, n);
     }
     if (found == SCAN_MORE || found == SCAN_SURE) {
         go_to(f, found == SCAN_SURE ? FLOW_SURE : FLOW_READING, seq, n);
-        return open_slot(reader, f, 0u, p, n);
+        found = open_slot(reader, f, 0u, p, n);
+        s = slot_of(reader, f);
+        if (!first && !forward && s != NULL && s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+        return found;
     }
     go_to(f, found == SCAN_NO ? FLOW_PLAIN : FLOW_NAMED, seq, n);
     return found == SCAN_NAME ? NAME_FOUND : NAME_NOTHING;

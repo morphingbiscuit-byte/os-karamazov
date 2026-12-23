@@ -283,7 +283,7 @@ static policy_action_t receive(const frame_t *f, int *local_ban) {
     if (parse_l2_l3_l4(exact, f->n, &k) == 0) {
         flow = flow_table_get_or_insert(table, &k.key, now_ms, &fresh);
         flow->packets++;
-        if ((policy_needs_inspection(flow) || dpi_engine_begins_again(flow, &k, exact)) && dpi_engine_inspect(engine, flow, &k, exact, now_ms, &res) == 0) {
+        if ((policy_needs_inspection(flow) || dpi_engine_begins_again(engine, flow, &k, exact)) && dpi_engine_inspect(engine, flow, &k, exact, now_ms, &res) == 0) {
             act = policy_match(&rules, &res, &rule);
             flow->action = (uint8_t)act;
             (void)policy_should_report(flow, act, now_ms);

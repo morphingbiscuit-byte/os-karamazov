@@ -828,7 +828,7 @@ static const char *name_seen(dpi_engine_t *eng, flow_table_t *ft, uint16_t port,
     if (parse_l2_l3_l4(frame, (uint32_t)(54u + len), &pkt) != 0) { return "not read"; }
     flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
     flow->packets++;
-    if (policy_needs_inspection(flow) || dpi_engine_begins_again(flow, &pkt, frame)) {
+    if (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame)) {
         CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1000u, res) == 0);
     }
     return res->sni;
@@ -878,6 +878,26 @@ static void test_names_over_several_segments(void) {
     CHECK(strcmp(name_seen(eng, ft, port, 177u, 0x18u, "\x17\x03\x03\x00\x01x", 6u, &res), "") == 0 && res.app_name[0] == '\0');
     CHECK(strcmp(name_seen(eng, ft, port, 100u, 0x18u, other, sizeof(other) - 1u, &res), "harmless.example") == 0 ||
           strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0);
+    /* The same ports again after a long connection, in both orders. */
+    for (int turned = 0; turned < 2; turned++) {
+        uint32_t next = 100u + (1u << 24);
+        size_t first = turned ? 60u : 0u, second = turned ? 0u : 60u, end = sizeof(hello) - 1u;
+        port++;
+        (void)name_seen(eng, ft, port, 99u, 2u, "", 0u, &res);
+        for (uint32_t i = 0u; i < 100u; i++) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, end, &res); }
+        (void)name_seen(eng, ft, port, 100u + (uint32_t)end, 0x11u, "", 0u, &res);
+        (void)name_seen(eng, ft, port, next - 1u, 2u, "", 0u, &res);
+        (void)name_seen(eng, ft, port, next + (uint32_t)first, 0x18u, hello + first, turned ? end - 60u : 60u, &res);
+        CHECK(strcmp(name_seen(eng, ft, port, next + (uint32_t)second, 0x18u, hello + second, turned ? 60u : end - 60u, &res), "blocked.example") == 0);
+    }
+    /* What follows the name need not be a port. */
+    static const char *const hosts[][2] = { { "blocked.example:80:80", "blocked.example" }, { "blocked.example:x", "blocked.example" },
+        { "blocked.example.:80", "blocked.example" }, { "name:80:80", "name" }, { "2001:db8::1", "2001:db8::1" }, { "[2001:db8::1]:80", "[2001:db8::1]:80" } };
+    for (size_t i = 0u; i < sizeof(hosts) / sizeof(hosts[0]); i++) {
+        char text[128];
+        int size = snprintf(text, sizeof(text), "GET / HTTP/1.1\r\nHost: %s\r\n\r\n", hosts[i][0]);
+        CHECK(strcmp(name_seen(eng, ft, ++port, 100u, 0x18u, text, (size_t)size, &res), hosts[i][1]) == 0);
+    }
     flow_table_destroy(ft);
     dpi_engine_destroy(eng);
 }
