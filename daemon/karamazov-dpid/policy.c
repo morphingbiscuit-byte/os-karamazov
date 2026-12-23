@@ -431,8 +431,8 @@ const uint8_t *policy_ban_address(const flow_table_t *ft, flow_entry_t *flow, co
     if (outside == NULL || ours == NULL || ours->peer_state != PEER_CONFIRMED) {
         return NULL;
     }
-    /* Made up for a connection that is open: its sender does not know our side's number either. */
-    if (outside == pkt->src_ip && tcp_number(pkt, frame, 8u) - ours->peer_ack >= (1u << 20)) {
+    /* Made up for a connection that is open: its sender does not know our side's number either, and guesses it once in 65,536 times. */
+    if (outside == pkt->src_ip && tcp_number(pkt, frame, 8u) - ours->peer_ack >= (1u << 16)) {
         ours->peer_state = PEER_DOUBTED;
         return NULL;
     }
