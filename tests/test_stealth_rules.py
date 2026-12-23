@@ -191,12 +191,13 @@ class TestStealthRules(unittest.TestCase):
     def test_a_lookup_that_wakes_a_device_which_is_no_name_server(self) -> None:
         def ask(p, ts, **kw):
             return flow(ts, NAS, PC, 53, up=90, proto="UDP", **{"down": 0, "pkts_in": 0, **kw})
-        def wake(*before, wait=5, port=4444):
+        def wake(*before, wait=5, port=4444, **kw):
             p = Pair()
             p.t += 7200
-            return during(p, 1, *(f(p) for f in before), ask(p, p.t), flow(p.t + wait, BAD, NAS, port))
+            return during(p, 1, *(f(p) for f in before), ask(p, p.t), flow(p.t + wait, BAD, NAS, port, **kw))
         self.assertIn("lookup_wake", wake())
         self.assertIn("lookup_wake", wake(port=53))
+        self.assertIn("lookup_wake", wake(port=53, proto="UDP"))
         self.assertNotIn("lookup_wake", wake(wait=60))
         self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 900, down=200, pkts_in=1)))  # it is a name server
         self.assertNotIn("lookup_wake", wake(lambda p: ask(p, p.t - 90)))  # someone keeps asking
