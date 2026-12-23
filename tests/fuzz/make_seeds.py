@@ -24,16 +24,6 @@ def udp(payload, sport=40000, dport=53):
     return struct.pack("!HHHH", sport, dport, 8 + len(payload), 0) + payload
 
 
-LINK = {"null": 1, "ppp": 2, "raw": 3, "pppoe": 4, "sll": 5, "sll2": 6}  # fuzz_dpid.c: 0 is Ethernet
-
-# A QUIC connection to blocked.example: a ClientHello in two protected packets, as in tests/test_policy.c.
-QUIC = [bytes.fromhex(text) for text in (
-    "c20000000108080706050403020103010203004041e4603552b6105afa81c0c7746db13efe656a74f7cf6c9905531269e1cc"
-    "c00b75c44faa704fcfaf4364e788b6a167283dbfb0accf6a6b0ccc0fa6ddebc3a39e73d8",
-    "c60000000108080706050403020103010203004038ccc9f0b1dfb53f92a59402d6c95f89bd7a998d672dfa039813a2c4857f"
-    "72f0961c6b2de6621ff1278393f4272e9ad1a1addfff9334abaa14")]
-
-
 def eth(kind, payload, tags=()):
     out = b"\x02\0\0\0\0\1\x02\0\0\0\0\2"
     for tag in tags:
@@ -66,14 +56,6 @@ def frames():
     yield "ip6hip", [eth(0x86DD, ip6(6, tcp(b"", flags=2))), eth(0x86DD, ip6(6, tcp(hello(b"v6.example")[:40]))),
                      eth(0x86DD, ip6(6, tcp(b""), ext=bytes([6, 0]) + b"\0" * 6, first=139))]
     yield "esp", [eth(0x86DD, ip6(50, b"z" * 40)), eth(0x0800, ip4(51, b"z" * 40))]
-    for kind, head in (("null", b"\2\0\0\0"), ("ppp", b"\xff\3\0\x21"), ("raw", b""), ("pppoe", b"\x11\0\0\7\0\x50\0\x21"),
-                       ("sll", b"\0\0\0\1\0\6" + b"\0" * 8 + b"\x08\0"), ("sll2", b"\x08\0" + b"\0" * 18)):
-        yield kind, [(LINK[kind], head + ip4(6, tcp(http, dport=80)))]
-    yield "ethpppoe", [eth(0x8864, b"\x11\0\0\7\0\x50\0\x21" + ip4(6, tcp(http, dport=80)))]
-    yield "quicname", [eth(0x0800, ip4(17, udp(part, dport=443)), tags=(7,)) for part in QUIC]
-    yield "quic6", [eth(0x86DD, ip6(17, udp(part, dport=443)), tags=(7,)) for part in QUIC]
-    yield "both", [eth(0x0800, ip4(17, udp(dns))), eth(0x0800, ip4(17, udp(dns))[:12] + bytes([198, 51, 100, 7, 192, 0, 2, 10]) +
-                                                       udp(dns, sport=53, dport=40000))]
     yield "many", [eth(0x0800, ip4(17, udp(dns, sport=1000 + n))) for n in range(12)]
 
 
@@ -98,8 +80,7 @@ def main(folder):
     for name, items in frames():
         with open(os.path.join(folder, name), "wb") as fh:
             for item in items:
-                link, item = item if isinstance(item, tuple) else (0, item)
-                fh.write(struct.pack("!HB", link << 13 | len(item), 3) + item)
+                fh.write(struct.pack("!HB", len(item), 3) + item)
 
 
 if __name__ == "__main__":

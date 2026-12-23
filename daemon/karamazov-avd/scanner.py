@@ -4,10 +4,9 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import hashlib
 import ipaddress
-import itertools
 import json
 import logging
 import math
@@ -23,10 +22,8 @@ import sys
 from typing import Any, Callable, Iterable
 
 from clamd_client import ClamAVClient
-from file_heuristics import Unpacked, analyze_bytes, member_hashes, unpack
-from file_contents import load_text_codings
+from file_heuristics import analyze_bytes, unpack
 from quarantine import QuarantineVault
-from scan_load import ScanProcesses
 
 try:
     import tlsh as _tlsh_ext  # type: ignore[import-not-found]
@@ -48,8 +45,6 @@ DEFAULT_MAX_SCAN_BYTES = 25 * 1024 * 1024
 DEFAULT_TLSH_THRESHOLD = 35
 DEFAULT_YARA_TIMEOUT_SEC = 5
 MAX_YARA_TIMEOUT_SEC = 5  # Security invariant: the YARA stage never runs longer than 5 s
-MAX_YARA_TOTAL_SEC = 10  # for a file and all files in it
-SCAN_TIMEOUT_SEC = 40.0  # a scan process that takes longer has failed
 MAX_CLAMD_TIMEOUT_SEC = 10  # Security invariant: the ClamAV stage never runs longer than 10 s
 DEFAULT_BLOCK_SCORE = 75
 MIN_BLOCK_SCORE = 60
@@ -268,52 +263,14 @@ class PipelineScanner:
         self.max_scan_bytes = max(1, min(DEFAULT_MAX_SCAN_BYTES, int(max_scan_bytes)))
         self.yara_timeout_sec = max(1, min(MAX_YARA_TIMEOUT_SEC, int(yara_timeout_sec)))
         self.block_score = max(MIN_BLOCK_SCORE, min(MAX_BLOCK_SCORE, int(block_score)))
-        self._yara_path = Path(yara_rules_path) if yara_rules_path is not None else None
-        self._yara_mark = self._mark_of(self._yara_path)
         self._compiled_yara = self._load_yara_rules(yara_rules_path)
-
-    @staticmethod
-    def _mark_of(path: Path | None) -> tuple[int, int, int] | None:
-        try:
-            st = path.stat() if path is not None else None
-        except OSError:
-            return None
-        return (st.st_ino, st.st_size, st.st_mtime_ns) if st is not None else None
-
-    def prepare(self) -> None:
-        """In the process that makes the scan processes, which are too locked down to read any of this themselves."""
-        self.refresh_lists()
-        self._hash_next_check = float("inf")
-        if self.ml_gbdt_scorer is not None:
-            self.ml_gbdt_scorer([0.0] * 16)  # reads the model again if it was replaced
-        load_text_codings()
-
-    def clamd_connections(self, count: int = 1) -> list[socket.socket]:
-        """For a scan in a process of its own."""
-        out: list[socket.socket] = []
-        try:
-            while self.clamd_client is not None and len(out) < count:
-                out.append(self.clamd_client.connect())
-        except OSError as exc:
-            LOGGER.warning("clamd cannot be reached: %s", exc)
-        return out
-
-    def refresh_lists(self) -> None:
-        """Take up hash lists and YARA rules that a feed update has replaced."""
-        self.refresh_hash_files()
-        mark = self._mark_of(self._yara_path)
-        if mark is not None and mark != self._yara_mark:
-            rules = self._load_yara_rules(self._yara_path)
-            self._yara_mark = mark
-            if rules is not None:  # rules that cannot be read do not replace good ones
-                self._compiled_yara = rules
 
     def _load_yara_rules(self, rules_path: str | Path | None) -> Any:
         if rules_path is None or _yara_ext is None:
             return None
         path = Path(rules_path)
         if not path.is_file():
-            LOGGER.warning("YARA rules file not found, waiting for it: %s", path)
+            LOGGER.warning("YARA rules file not found: %s", path)
             return None
         try:
             _yara_ext.set_config(
@@ -328,8 +285,7 @@ class PipelineScanner:
             LOGGER.error("Failed to load YARA rules %s: %s", path, exc)
             return None
 
-    def _run_yara(self, data: bytes, ends: float | None = None) -> list[str]:
-        """Names of the rules that match. ends: when all YARA work for this file has to be over."""
+    def _run_yara(self, data: bytes) -> list[str]:
         matches: list[str] = []
         if _EICAR_BYTES in data:
             matches.append("Karamazov_EICAR_Test_File")
@@ -339,31 +295,14 @@ class PipelineScanner:
                 if name and name not in matches:
                     matches.append(str(name))
         if self._compiled_yara is not None:
-            left = self.yara_timeout_sec if ends is None else math.ceil(ends - time.monotonic())
-            if left <= 0:
-                raise TimeoutError("no time left for YARA")
-            for hit in self._compiled_yara.match(data=data, timeout=min(left, self.yara_timeout_sec)):
-                rule_name = getattr(hit, "rule", str(hit))
-                if rule_name not in matches:
-                    matches.append(rule_name)
-        return matches
-
-    def _all_yara(self, buf: bytes, unpacked: Unpacked, details: dict[str, Any]) -> list[str]:
-        """The rules look at the start of a file, so each file in an archive gets its own turn, and so does what was
-        packed inside a document."""
-        matches: list[str] = []
-        ends = time.monotonic() + MAX_YARA_TOTAL_SEC
-        parts = itertools.chain((buf, unpacked.reading.text), *((m.data, m.reading.text) for m in unpacked.members))
-        for part in parts:
-            if not part:
-                continue
             try:
-                matches += [name for name in self._run_yara(part, ends) if name not in matches]
-            except Exception as exc:  # noqa: BLE001 - one part that takes too long does not excuse the others
+                yara_hits = self._compiled_yara.match(data=data, timeout=self.yara_timeout_sec)
+                for hit in yara_hits:
+                    rule_name = getattr(hit, "rule", str(hit))
+                    if rule_name not in matches:
+                        matches.append(rule_name)
+            except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("YARA scan error: %s", exc)
-                details["yara_error"] = str(exc)[:200]
-                if time.monotonic() >= ends:
-                    break
         return matches
 
     def refresh_hash_files(self) -> None:
@@ -378,11 +317,11 @@ class PipelineScanner:
             self._hash_sets[source] = _load_hash_file(path) if mtime is not None else frozenset()
 
     def _hash_source(self, sha256_hex: str) -> str | None:
-        if self._hash_files or self._yara_path is not None:
+        if self._hash_files:
             now = time.monotonic()
             if now >= self._hash_next_check:
                 self._hash_next_check = now + self._hash_recheck_sec
-                self.refresh_lists()
+                self.refresh_hash_files()
         if sha256_hex in self.sha256_cache:
             return "cache"
         for source in ("custom", "feed"):
@@ -459,14 +398,6 @@ class PipelineScanner:
 
         # Stage 3: Deep static heuristics + optional karamazov-ml GBDT fusion.
         unpacked = unpack(buf)
-        if unpacked.members and (self.sha256_cache or any(self._hash_sets.values())):
-            for digest in member_hashes(buf, unpacked):
-                hash_source = self._hash_source(digest)
-                if hash_source is not None:
-                    prefix = "Custom.SHA256" if hash_source == "custom" else "SHA256"
-                    return ScanVerdict(malicious=True, stage="sha256", signature=f"{prefix}.{digest[:12]}", score=100,
-                                       sha256=sha256_hex, tlsh=tlsh_hash,
-                                       details={"size_bytes": len(buf), "hash_list": hash_source, "inside": digest})
         report = analyze_bytes(buf, filename=filename, declared_mime=declared_mime, unpacked=unpacked)
         features = list(report.features_16)
         features[15] = tlsh_suspicious_prox
@@ -524,7 +455,9 @@ class PipelineScanner:
             )
 
         # Stage 4: YARA behavioral and family scanner.
-        yara_matches = self._all_yara(buf, unpacked, details)
+        yara_matches = self._run_yara(buf)
+        for member in unpacked.members:  # the rules look at the start of a file, so each file in an archive gets its own turn
+            yara_matches += [name for name in self._run_yara(member.data) if name not in yara_matches]
         if yara_matches:
             details["yara_matches"] = yara_matches
             return ScanVerdict(
@@ -721,10 +654,8 @@ class FilestoreWatcher:
         ban_ttl: int = DEFAULT_BAN_TTL_SEC,
         allow_internal_ban: bool = False,
         remover: Callable[[dict[str, Any]], Any] | None = None,
-        processes: ScanProcesses | None = None,  # made with scan_apart()
     ) -> None:
         self.filestore_dir = Path(filestore_dir)
-        self.processes = processes
         # On OPNsense the store belongs to root and is read-only here. The enforcer deletes on request.
         self.remover = remover
         self._kept: dict[Path, tuple[int, int]] = {}  # done, but not deleted yet: inode and change time
@@ -906,7 +837,12 @@ class FilestoreWatcher:
             src_ip = meta.get("src_ip", "")
             dst_ip = meta.get("dst_ip", "")
 
-            verdict = self._scan(data, filename, declared_mime)
+            verdict = self.scanner.scan_bytes(
+                data,
+                filename=filename,
+                declared_mime=declared_mime,
+            )
+
             if verdict.malicious:
                 if self.quarantine is not None:
                     try:
@@ -927,23 +863,6 @@ class FilestoreWatcher:
             return verdict
         finally:
             self._remove((file_path, meta_path, *records))
-
-    def _scan(self, data: bytes, filename: str, declared_mime: str) -> ScanVerdict:
-        if self.processes is None:
-            return self.scanner.scan_bytes(data, filename=filename, declared_mime=declared_mime)
-        clamd = self.scanner.clamd_connections()
-        try:
-            answer, _ = self.processes.run({"filename": filename, "mime": declared_mime}, data, SCAN_TIMEOUT_SEC, clamd)
-            return ScanVerdict(**answer)
-        except (OSError, EOFError, ValueError, TypeError) as exc:
-            sha256 = hashlib.sha256(data).hexdigest()
-            LOGGER.error("The scan of %s did not finish: %s", sha256, exc or type(exc).__name__)
-            if not self.processes.alive():  # the watchdog starts this service again
-                raise SystemExit("No more scans can be started") from exc
-            return ScanVerdict(False, "scan_failed", "", 0, sha256, "", {"size_bytes": len(data)})
-        finally:
-            for conn in clamd:
-                conn.close()
 
     def _act_on(self, verdict: ScanVerdict, src_ip: str, dst_ip: str) -> None:
         """Report a harmful file, and block if the mode allows it."""
@@ -1041,10 +960,6 @@ class FilestoreWatcher:
         if _unlink_all(old) and self.remover is not None:
             self.remover({"action": "drop_unfinished"})
 
-    def close(self) -> None:
-        if self.processes is not None:
-            self.processes.close()
-
     def watch(
         self,
         stop_event: threading.Event | None = None,
@@ -1057,17 +972,6 @@ class FilestoreWatcher:
                 stop_event.wait(poll_interval)
             else:
                 time.sleep(poll_interval)
-
-
-def scan_apart(scanner: PipelineScanner) -> ScanProcesses:
-    """Processes for the watcher. To be made before anything else that opens files."""
-
-    def work(info: dict[str, Any], body: bytearray, clamd: list[socket.socket]) -> tuple[Any, bytes]:
-        if clamd and scanner.clamd_client is not None:
-            scanner.clamd_client.ready = clamd
-        return asdict(scanner.scan_bytes(bytes(body), filename=info["filename"], declared_mime=info["mime"])), b""
-
-    return ScanProcesses(work, scanner.prepare)
 
 
 DEFAULT_AVD_CONFIG = Path("/usr/local/etc/karamazov/avd.json")
@@ -1145,7 +1049,9 @@ def build_scanner_from_config(cfg: dict[str, Any]) -> PipelineScanner:
     clamd_timeout = float(_cfg_int(cfg, "clamd_timeout_sec", MAX_CLAMD_TIMEOUT_SEC, 1, MAX_CLAMD_TIMEOUT_SEC))
     yara_path: str | None = None
     if cfg.get("yara_enabled", True):
-        yara_path = str(cfg.get("yara_compiled_path", "/var/db/karamazov/feeds/karamazov-compiled.yarc"))
+        candidate_yarc = Path(str(cfg.get("yara_compiled_path", "/var/db/karamazov/feeds/karamazov-compiled.yarc")))
+        if candidate_yarc.is_file():
+            yara_path = str(candidate_yarc)
 
     clamd_client: ClamAVClient | None = None
     if cfg.get("clamav_enabled", True):
@@ -1206,12 +1112,10 @@ def main(argv: list[str] | None = None) -> int:
         max_scan_bytes=max_scan_bytes,
         ban_ttl=_cfg_int(cfg, "ban_ttl", DEFAULT_BAN_TTL_SEC, 60, 86400),
         allow_internal_ban=cfg.get("allow_internal_ban", False) is True,
-        processes=scan_apart(scanner),
     )
 
     if args.once:
         watcher.scan_once()
-        watcher.close()
         return 0
 
     stop_event = threading.Event()
@@ -1221,10 +1125,7 @@ def main(argv: list[str] | None = None) -> int:
 
     signal.signal(signal.SIGINT, _handle_sig)
     signal.signal(signal.SIGTERM, _handle_sig)
-    try:
-        watcher.watch(stop_event=stop_event)
-    finally:
-        watcher.close()
+    watcher.watch(stop_event=stop_event)
     return 0
 
 

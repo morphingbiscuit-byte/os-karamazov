@@ -951,8 +951,6 @@ class HeuristicEngine:
             if self.db is None:
                 continue
             action = str(decision.get("action", "alert"))
-            if action == "disabled":
-                continue  # the admin does not want to hear about this zone
             # Only ban decisions carry an outcome worth counting; alerts and monitor-mode
             # decisions are not block attempts.
             attempted = action.startswith("kill_ban")

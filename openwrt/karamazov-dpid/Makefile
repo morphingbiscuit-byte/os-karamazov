@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=karamazov-dpid
-PKG_VERSION:=2.5.0
+PKG_VERSION:=2.4.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=BSD-2-Clause
@@ -27,7 +27,7 @@ define Package/karamazov-dpid
 endef
 
 define Package/karamazov-dpid/description
-  Classifies applications with nDPI on the interfaces you choose, reads TLS server names
+  Classifies applications with nDPI on one interface, reads TLS server names
   and (with nDPI 5) JA4 fingerprints, applies /etc/karamazov/dpi-policy.conf
   and sends what it finds to the Karamazov engine. Turn it on with
   "uci set karamazov.main.dpi=1". Best on 512 MB+ multi-core routers.

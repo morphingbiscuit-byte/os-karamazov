@@ -39,7 +39,4 @@ jobs:
             ls -l dist || true
             timeout -k 10 200 sh tests/freebsd_install.sh --throwaway-machine || rc=1
             timeout -k 10 300 sh tests/freebsd_services.sh --throwaway-machine || rc=1
-            LIBRARY_PATH=/usr/local/lib timeout -k 10 200 gmake -C daemon/karamazov-dpid karamazov-dpid HAVE_NDPI=1 | tail -2 || rc=1
-            kldload if_epair || true
-            timeout -k 10 200 /usr/local/bin/python3 -B tests/capture_live.py daemon/karamazov-dpid/karamazov-dpid || rc=1
             exit $rc

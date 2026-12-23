@@ -10,10 +10,8 @@ import contextlib
 import importlib.util
 import io
 import json
-import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -40,62 +38,25 @@ class TestNoDefaultInterface(unittest.TestCase):
     def test_template_maps_logical_name_to_device(self) -> None:
         text = TEMPLATE.read_text(encoding="utf-8")
         iface_line = next(line for line in text.splitlines() if line.startswith("iface="))
-        self.assertIn("helpers.physical_interface(ifn)", iface_line)
+        self.assertIn("helpers.physical_interface(OPNsense.Karamazov.zones.dpiInterface)", iface_line)
         self.assertNotRegex(iface_line, r"default\('[a-z]+[0-9]+'\)")
 
     def test_rc_script_has_no_default_and_refuses_empty(self) -> None:
         text = RC_SCRIPT.read_text(encoding="utf-8")
         self.assertIn(': ${karamazov_dpid_iface:=""}', text)
         prestart = text.split("karamazov_dpid_prestart()", 1)[1]
-        self.assertRegex(prestart, r'if \[ -z "\$\{_dpid_args\}" \]; then')
+        self.assertRegex(prestart, r'if \[ -z "\$\{karamazov_dpid_iface\}" \]; then')
         self.assertIn("return 1", prestart.split("\n    fi\n", 1)[0])
 
     def test_daemon_requires_dash_i(self) -> None:
         src = DPID_MAIN.read_text(encoding="utf-8")
         self.assertNotIn("KARAMAZOV_DEFAULT_IFACE", src)
-        self.assertIn("int interfaces = 0;", src)
-        self.assertIn("if (interfaces == 0) {", src)
+        self.assertIn("const char *iface = NULL;", src)
+        self.assertRegex(src, r"if \(iface == NULL \|\| iface\[0\] == '\\0'\)")
 
     def test_no_hypervisor_nic_names_left(self) -> None:
         for path in (TEMPLATE, RC_SCRIPT, DPID_MAIN):
             self.assertIsNone(re.search(r"\bvtnet[0-9]\b", path.read_text(encoding="utf-8")), path)
-
-
-class TestSeveralInterfaces(unittest.TestCase):
-    def _rc_arguments(self, conf: str) -> str:
-        """What the rc.d script makes of dpid.conf: its part between load_rc_config and pidfile, run by sh."""
-        text = RC_SCRIPT.read_text(encoding="utf-8")
-        part = text.split("load_rc_config $name\n", 1)[1].split("\npidfile=", 1)[0]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "dpid.conf"
-            path.write_text(conf, encoding="utf-8")
-            run = subprocess.run(["sh", "-c", part + '\nprintf "%s" "$_dpid_args"'], cwd=REPO_ROOT, text=True, check=True,
-                                 capture_output=True, env={"PATH": os.environ["PATH"], "name": "karamazov_dpid",
-                                                           "karamazov_dpid_conf": str(path)})
-        return run.stdout
-
-    def test_rc_script_passes_each_interface(self) -> None:
-        self.assertEqual(self._rc_arguments("iface=igb1\n"), " -i igb1")  # as written by earlier versions
-        self.assertEqual(self._rc_arguments("iface=igb1 vlan0.20  wg0 \npolicy=/x\n"), " -i igb1 -i vlan0.20 -i wg0")
-        self.assertEqual(self._rc_arguments("iface=\n"), "")
-        self.assertEqual(self._rc_arguments("iface=-u a;id $(id) * igb1\n"), " -i igb1")
-
-    def test_template_lists_every_chosen_interface(self) -> None:
-        import jinja2
-        from test_zone_templates import FakeHelpers
-
-        def render(value: str | None) -> str:
-            zones = {} if value is None else {"dpiInterface": value}
-            cfg = {"interfaces": {"lan": {"if": "igb1"}, "opt1": {"if": "vlan0.20"}},
-                   "OPNsense": {"Karamazov": {"general": {}, "zones": zones}}}
-            out = jinja2.Template(TEMPLATE.read_text(encoding="utf-8")).render(**cfg, helpers=FakeHelpers(cfg))
-            return next(line for line in out.splitlines() if line.startswith("iface="))
-
-        self.assertEqual(render("lan"), "iface=igb1")  # a setting made with an earlier version
-        self.assertEqual(render("lan,opt1"), "iface=igb1 vlan0.20")
-        self.assertEqual(render(""), "iface=")
-        self.assertEqual(render(None), "iface=")
-        self.assertIn("\npolicy=", TEMPLATE.read_text(encoding="utf-8"))
 
 
 class TestStartAllSkipsUnconfiguredDpid(unittest.TestCase):

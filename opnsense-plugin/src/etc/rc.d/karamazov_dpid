@@ -20,7 +20,7 @@ load_rc_config $name
 : ${karamazov_dpid_runas:="_karamazov"}
 
 if [ -r "${karamazov_dpid_conf}" ]; then
-    _cfg_iface=$(awk -F= '/^iface=/{print $2; exit}' "${karamazov_dpid_conf}" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')
+    _cfg_iface=$(awk -F= '/^iface=/{print $2; exit}' "${karamazov_dpid_conf}" | tr -d '[:space:]')
     if [ -n "${_cfg_iface}" ]; then
         karamazov_dpid_iface="${_cfg_iface}"
     fi
@@ -30,29 +30,18 @@ if [ -r "${karamazov_dpid_conf}" ]; then
     fi
 fi
 
-# One or more device names, separated by spaces.
-_dpid_args=""
-set -f
-for _if in ${karamazov_dpid_iface}; do
-    case "${_if}" in
-        -*|*[!A-Za-z0-9_.:-]*) echo "${name}: ignoring '${_if}': not an interface name" >&2 ;;
-        *) _dpid_args="${_dpid_args} -i ${_if}" ;;
-    esac
-done
-set +f
-
 pidfile="/var/run/karamazov/karamazov_dpid.pid"
 procname="/usr/local/sbin/karamazov-dpid"
 command="/usr/sbin/daemon"
-command_args="-f -p ${pidfile} -t ${name} -T ${name} ${procname}${_dpid_args} -p ${karamazov_dpid_policy} -r /var/run/karamazov -u ${karamazov_dpid_runas}"
+command_args="-f -p ${pidfile} -t ${name} -T ${name} ${procname} -i ${karamazov_dpid_iface} -p ${karamazov_dpid_policy} -r /var/run/karamazov -u ${karamazov_dpid_runas}"
 
 extra_commands="status"
 start_precmd="karamazov_dpid_prestart"
 
 karamazov_dpid_prestart()
 {
-    if [ -z "${_dpid_args}" ]; then
-        echo "${name}: no capture interface configured; set the DPI interfaces in Services > Karamazov > Inspection" >&2
+    if [ -z "${karamazov_dpid_iface}" ]; then
+        echo "${name}: no capture interface configured; set the DPI interface in Services > Karamazov > Inspection" >&2
         return 1
     fi
     # Root-owned and sticky: a service user can add files here, but not swap one of root's for a link.

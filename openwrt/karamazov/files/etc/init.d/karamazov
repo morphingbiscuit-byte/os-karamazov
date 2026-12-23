@@ -117,7 +117,7 @@ confine() {
 }
 
 start_service() {
-	local enabled flow dns dpi dpi_ifs dpi_args i hours
+	local enabled flow dns dpi dpi_if hours
 	config_load karamazov
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != 1 ]; then
@@ -129,6 +129,7 @@ start_service() {
 	config_get_bool flow main flow_events 1
 	config_get_bool dns main dns_events 0
 	config_get_bool dpi main dpi 0
+	config_get dpi_if main dpi_interface br-lan
 	config_get hours main feeds_interval_hours 12
 	case "$hours" in ''|*[!0-9]*) hours=12 ;; esac
 	[ "$hours" -lt 1 ] && hours=1
@@ -201,23 +202,13 @@ start_service() {
 	fi
 
 	if [ "$dpi" = 1 ]; then
-		# Names that render has checked, one on each line.
-		dpi_ifs="$(cat "$RUN_ETC/dpi-interfaces" 2>/dev/null)"
-		dpi_args=""
-		for i in $dpi_ifs; do
-			dpi_args="$dpi_args -i $i"
-		done
-		if [ -z "$dpi_ifs" ]; then
-			log "dpi is on but no interface is chosen"
-		elif [ -x /usr/sbin/karamazov-dpid ]; then
+		if [ -x /usr/sbin/karamazov-dpid ]; then
 			# Opens the capture as root, then drops to the karamazov user and filters its own
 			# system calls (sandbox_linux.c).
 			procd_open_instance dpid
-			procd_set_param command /usr/sbin/karamazov-dpid $dpi_args -u "$SVC_USER" -p /etc/karamazov/dpi-policy.conf \
+			procd_set_param command /usr/sbin/karamazov-dpid -i "$dpi_if" -u "$SVC_USER" -p /etc/karamazov/dpi-policy.conf \
 				-e /var/run/karamazov/enforcer.sock -t /var/run/karamazov/dpi.sock
 			procd_set_param file /etc/karamazov/dpi-policy.conf
-			# On a reload, also start again if one of them was made anew (PPPoE, VPN).
-			procd_set_param netdev $dpi_ifs
 			procd_set_param no_new_privs 1
 			procd_set_param nice "$NICE"
 			procd_set_param respawn 3600 15 0

@@ -54,14 +54,12 @@ class TestScanShortcuts(unittest.TestCase):
     def test_words_looked_for_first_are_in_every_match(self) -> None:
         samples = (b"Invoke-Expression x", b"y.DownloadString(z)", b"DownloadString' (", b"[Convert]::FromBase64String (x)",
                    b"eval( base64_decode ( x", b"new ActiveXObject x", b"WScript.Shell x", b"eval(atob (x", b"powershell IEX x",
-                   b"abcdefgh IEX x", b"Runtime.getRuntime().exec (request.getParameter (x", b"new  ProcessBuilder(request.getParameter(x",
-                   b"<?php eval(gzinflate(x", b"<?php system($_GET[1])", b"<% eval(Request (x", b"powershell -enc " + b"A" * 80,
-                   b"x -w hidden y")
+                   b"abcdefgh IEX x", b"Runtime.getRuntime().exec (request.getParameter (x", b"new  ProcessBuilder(request.getParameter(x")
         seen = set()
         for sample in samples:
             for text in (sample, sample.upper(), sample.lower(), b"\xff\n" + sample + b"\xff"):
                 for pattern in file_heuristics._NEEDS:
-                    found = pattern.search(text.lower()) is not None
+                    found = pattern.search(text) is not None
                     self.assertEqual(file_heuristics._Text(text).has(pattern), found, (pattern.pattern, text))
                     if found:
                         seen.add(pattern)
@@ -200,7 +198,7 @@ class TestDamagedTar(unittest.TestCase):
         for kind in (b"0", b"Z"):
             # As in a Python without the fix for this.
             with self.subTest(kind=kind), mock.patch.object(tarfile.TarInfo, "_block", lambda _self, n: (n + 511) // 512 * 512):
-                self.assertLessEqual(len(unpack(first + header(kind, -512) + b"\0" * 1024).members), file_heuristics.MAX_MEMBERS)
+                self.assertLessEqual(len(unpack(first + header(kind, -512) + b"\0" * 1024).members), 32)
 
 
 class TestOwnSuricataRules(unittest.TestCase):

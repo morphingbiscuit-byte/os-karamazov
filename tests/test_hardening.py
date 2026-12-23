@@ -46,17 +46,6 @@ def _zip_with_impossible_version() -> bytes:
 
 
 class _AlwaysMalicious:
-    clamd_client = None
-
-    def prepare(self) -> None:
-        pass
-
-    def refresh_lists(self) -> None:
-        pass
-
-    def clamd_connections(self) -> list[object]:
-        return []
-
     def scan_bytes(self, _data: bytes, **_kw: object) -> avscanner.ScanVerdict:
         return avscanner.ScanVerdict(malicious=True, stage="clamav", signature="Test", score=100,
                                      sha256="cd" * 32, tlsh="", details={})

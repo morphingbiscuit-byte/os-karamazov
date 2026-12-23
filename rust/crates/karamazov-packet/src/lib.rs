@@ -1,5 +1,5 @@
-//! Reads the headers of a captured frame: Ethernet or what other interfaces have in its place, up to two VLAN tags,
-//! PPPoE, IPv4 or IPv6 with up to eight extension headers, and TCP, UDP, ICMP or ICMPv6.
+//! Reads the headers of a captured frame: Ethernet with up to two VLAN tags, IPv4 or IPv6 with up to
+//! eight extension headers, and TCP, UDP, ICMP or ICMPv6.
 //!
 //! The same rules as `daemon/karamazov-dpid/packet_parse.c`, which `tests/fuzz/fuzz_parity.c` compares with
 //! this crate. There is no `unsafe` code, no allocation and no dependency. A frame that ends too early, lies about
@@ -7,9 +7,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-mod initial;
 pub mod names;
-pub mod quic;
 
 pub const MAX_VLAN_DEPTH: usize = 2;
 pub const MAX_IPV6_EXT_DEPTH: usize = 8;
@@ -49,8 +47,6 @@ struct Network<'a> {
     ip: &'a [u8],
     proto: u8,
     upper: usize,
-    /// The first of several fragments.
-    cut: bool,
 }
 
 fn ipv4<'a>(data: &'a [u8], out: &mut Packet) -> Option<Network<'a>> {
@@ -61,8 +57,7 @@ fn ipv4<'a>(data: &'a [u8], out: &mut Packet) -> Option<Network<'a>> {
     if first >> 4 != 4 || header < 20 || header > ip.len() {
         return None;
     }
-    let place = be16(ip, 6)?;
-    if place & 0x1fff != 0 {
+    if be16(ip, 6)? & 0x1fff != 0 {
         return None; // only the first fragment carries the TCP or UDP header
     }
     out.ip_version = 4;
@@ -73,7 +68,6 @@ fn ipv4<'a>(data: &'a [u8], out: &mut Packet) -> Option<Network<'a>> {
         ip,
         proto: *ip.get(9)?,
         upper: header,
-        cut: place & 0x2000 != 0,
     })
 }
 
@@ -87,7 +81,7 @@ fn ipv6<'a>(data: &'a [u8], out: &mut Packet) -> Option<Network<'a>> {
     out.l3_len = total;
     out.src_ip = address::<16>(ip, 8)?;
     out.dst_ip = address::<16>(ip, 24)?;
-    let (mut proto, mut at, mut depth, mut cut) = (*ip.get(6)?, 40, 0, false);
+    let (mut proto, mut at, mut depth) = (*ip.get(6)?, 40, 0);
     // Hop-by-hop, routing, fragment, destination options, mobility, HIP and Shim6 headers.
     while matches!(proto, 0 | 43 | 44 | 60 | 135 | 139 | 140) {
         depth += 1;
@@ -96,11 +90,9 @@ fn ipv6<'a>(data: &'a [u8], out: &mut Packet) -> Option<Network<'a>> {
         }
         let head = ip.get(at..at + 8)?;
         let len = if proto == 44 {
-            let place = be16(head, 2)?;
-            if place & 0xfff8 != 0 {
+            if be16(head, 2)? & 0xfff8 != 0 {
                 return None; // not the first fragment
             }
-            cut = place & 1 != 0;
             8
         } else {
             (usize::from(head[1]) + 1) * 8
@@ -111,73 +103,19 @@ fn ipv6<'a>(data: &'a [u8], out: &mut Packet) -> Option<Network<'a>> {
         proto = head[0];
         at += len;
     }
-    Some(Network {
-        ip,
-        proto,
-        upper: at,
-        cut,
-    })
-}
-
-const IPV4: u16 = 0x0800;
-const IPV6: u16 = 0x86dd;
-
-/// The EtherType for a PPP protocol, 0 for one that is not read.
-fn of_ppp(proto: u16) -> u16 {
-    match proto {
-        0x0021 => IPV4,
-        0x0057 => IPV6,
-        _ => 0,
-    }
-}
-
-/// Where the packet begins and its EtherType. `link`: `KARAMAZOV_LINK_` in `packet_parse.h`.
-fn link_header(link: i32, frame: &[u8]) -> Option<(usize, u16)> {
-    let at = match link {
-        0 | 108 => 4, // four bytes whose order and numbers differ between systems
-        1 => 14,
-        9 if frame.starts_with(&[0xff, 0x03]) => 4,
-        9 => 2,
-        12 | 14 | 101 => 0,
-        51 => 8,
-        113 => 16,
-        276 => 20,
-        _ => return None,
-    };
-    let first = *frame.get(at)?;
-    let ethertype = match link {
-        1 | 113 => be16(frame, at - 2)?,
-        276 => be16(frame, 0)?,
-        9 | 51 => of_ppp(be16(frame, at - 2)?),
-        _ => match first >> 4 {
-            4 => IPV4,
-            6 => IPV6,
-            _ => 0,
-        },
-    };
-    Some((at, ethertype))
-}
-
-/// Whether frames of this kind of interface can be read.
-pub fn knows_link(link: i32) -> bool {
-    link_header(link, &[0; 24]).is_some()
-}
-
-/// Read one frame that was captured on Ethernet.
-pub fn parse(frame: &[u8]) -> Option<Packet> {
-    parse_link(1, frame)
+    Some(Network { ip, proto, upper: at })
 }
 
 /// Read one captured frame.
-pub fn parse_link(link: i32, frame: &[u8]) -> Option<Packet> {
+pub fn parse(frame: &[u8]) -> Option<Packet> {
     if frame.len() > usize::from(u16::MAX) {
         return None;
     }
-    let (mut l3, ethertype) = link_header(link, frame)?;
     let mut out = Packet {
-        ethertype,
+        ethertype: be16(frame, 12)?,
         ..Packet::default()
     };
+    let mut l3 = 14;
     let mut tags = 0;
     while matches!(out.ethertype, 0x8100 | 0x88a8) {
         if tags == MAX_VLAN_DEPTH {
@@ -188,18 +126,10 @@ pub fn parse_link(link: i32, frame: &[u8]) -> Option<Packet> {
         l3 += 4;
         tags += 1;
     }
-    if out.ethertype == 0x8864 {
-        // PPPoE: version, type, code, session, length; then the PPP protocol.
-        if frame.get(l3..l3 + 2)? != [0x11, 0] {
-            return None;
-        }
-        out.ethertype = of_ppp(be16(frame, l3 + 6)?);
-        l3 += 8;
-    }
     let data = frame.get(l3..)?;
     let net = match out.ethertype {
-        IPV4 => ipv4(data, &mut out)?,
-        IPV6 => ipv6(data, &mut out)?,
+        0x0800 => ipv4(data, &mut out)?,
+        0x86dd => ipv6(data, &mut out)?,
         _ => return None,
     };
     let l4 = net.ip.get(net.upper..)?;
@@ -212,7 +142,6 @@ pub fn parse_link(link: i32, frame: &[u8]) -> Option<Packet> {
             out.tcp_flags = *l4.get(13)?;
             (header, l4.len())
         }
-        17 if net.cut => (8, usize::from(be16(l4, 4)?).min(l4.len())),
         17 => (8, usize::from(be16(l4, 4)?)),
         1 | 58 => (4, l4.len()),
         _ => (0, l4.len()),

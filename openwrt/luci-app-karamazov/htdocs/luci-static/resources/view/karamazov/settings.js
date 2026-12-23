@@ -53,13 +53,7 @@ return view.extend({
 		o = s.taboption('watch', form.Flag, 'dpi', _('Deep packet inspection'),
 			_('Needs the karamazov-dpid package. Uses more CPU; best on routers with 512 MB of RAM or more.'));
 
-		o = s.taboption('watch', widgets.DeviceSelect, 'dpi_interface', _('Inspect on'),
-			_('One or more network adapters, 16 at most. Choose those of your own networks, such as br-lan and the one for guests: on the internet side every device looks like the router. Do not choose a bridge together with its ports, or connections are reported twice. This choice is for packet inspection only: connections, DNS questions and block lists always cover every network. Use Zones below to treat a network differently.'));
-		o.multiple = true;
-		o.rmempty = false;
-		o.validate = function(section_id, value) {
-			return L.toArray(value).length > 16 ? _('Choose 16 at most') : true;
-		};
+		o = s.taboption('watch', widgets.DeviceSelect, 'dpi_interface', _('Inspect on'));
 		o.depends('dpi', '1');
 		o.noaliases = true;
 		o.default = 'br-lan';
@@ -128,29 +122,18 @@ return view.extend({
 		o.datatype = 'hostname';
 
 		s = m.section(form.GridSection, 'zone', _('Zones'),
-			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else. Choose the interfaces, or type networks, or both. A zone can block only while the mode at the top is Enforce. Off hides what is found about devices of that zone and blocks nothing because of it. The threat lists and your own block lists still apply to every network.'));
+			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else.'));
 		s.anonymous = true;
 		s.addremove = true;
 		s.nodescriptions = true;
 
 		o = s.option(form.Value, 'name', _('Name'));
-		o.validate = function(section_id, value) {
-			return /^[A-Za-z][A-Za-z0-9_]{0,15}$/.test(value) ? true :
-				_('Use 1 to 16 letters, digits or underscores, starting with a letter');
-		};
+		o.datatype = 'and(uciname,maxlength(32))';
 		o.rmempty = false;
 
 		o = s.option(form.ListValue, 'mode', _('Mode'));
-		o.value('disabled', _('Off'));
 		o.value('monitor', _('Monitor'));
 		o.value('enforce', _('Enforce'));
-		o.default = 'monitor';
-		o.textvalue = function(section_id) {
-			return { disabled: _('Off'), enforce: _('Enforce') }[this.cfgvalue(section_id)] || _('Monitor');
-		};
-
-		o = s.option(widgets.NetworkSelect, 'interface', _('Interfaces'));
-		o.multiple = true;
 
 		o = s.option(form.DynamicList, 'network', _('Networks'));
 		o.datatype = 'cidr';

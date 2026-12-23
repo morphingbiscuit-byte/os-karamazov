@@ -15,7 +15,6 @@ import ipaddress
 import json
 import os
 import pwd
-import re
 import stat
 import sys
 import time
@@ -103,14 +102,6 @@ def _load_service_json(path: Path) -> dict[str, Any]:
 
 def _count(value: Any) -> int:
     return value if type(value) is int and value > 0 else 0
-
-
-def _capture_states(stats: dict[str, Any]) -> list[tuple[str, str, int, int]]:
-    """(name, state, packets, dropped) of each interface that karamazov-dpid reports."""
-    rows = stats.get("interfaces")
-    return [(r["name"], str(r.get("state")), _count(r.get("packets")), _count(r.get("dropped")))
-            for r in (rows if isinstance(rows, list) else [])[:16]
-            if isinstance(r, dict) and re.fullmatch(r"[A-Za-z0-9_.:-]{1,31}", str(r.get("name")))]
 
 
 def _age(path: Path, now: float) -> float | None:
@@ -374,7 +365,7 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
             stats = _load_service_json(p["dpi_stats"])
             if not iface:
                 rep.add("dpi", "Application detection", "warn", "No interface is chosen, so it stays idle.",
-                        "Inspection: pick the DPI interfaces.")
+                        "Inspection: pick the DPI interface.")
             elif stats_age is None or stats_age > DPI_HEARTBEAT_STALE_SEC:
                 rep.add("dpi", "Application detection", "warn",
                         f"Set to watch {iface}, but karamazov-dpid is not reporting (no recent heartbeat).",
@@ -387,22 +378,12 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
                 packets = _count(stats.get("packets_total"))
                 dropped = _count(stats.get("kernel_dropped"))
                 share = dropped / float(packets + dropped) if packets + dropped else 0.0
-                states = _capture_states(stats)
-                iface = ", ".join(n for n, state, _p, _d in states if state == "watching") or iface.replace(" ", ", ")
-                absent = [n for n, state, _p, _d in states if state == "missing"]
-                strange = [n for n, state, _p, _d in states if state == "unreadable"]
-                worst = max(states, key=lambda r: r[3], default=("", "", 0, 0))
-                if absent or strange:
-                    rep.add("dpi", "Application detection", "warn",
-                            f"Watching {iface}, but not " + ", ".join(
-                                [f"{n} (not there or down)" for n in absent] + [f"{n} (a kind it cannot read)" for n in strange]) + ".",
-                            "Bring the interface up and choose Apply on the Dashboard, or take it off the list on the Inspection page.")
-                elif share > DPI_DROP_WARN_SHARE:
+                if share > DPI_DROP_WARN_SHARE:
                     rep.add("dpi", "Application detection", "warn",
                             f"Watching {iface}, but {share:.1%} of packets were dropped before inspection "
-                            f"({dropped} of {packets + dropped}{', most on ' + worst[0] if len(states) > 1 else ''}).",
-                            "The firewall is too busy for full inspection: take the busiest interface off the list on the "
-                            "Inspection page.")
+                            f"({dropped} of {packets + dropped}).",
+                            "The firewall is too busy for full inspection on this interface: narrow the zones that "
+                            "use application detection, or move it to a less busy interface.")
                 else:
                     rep.add("dpi", "Application detection", "ok", f"Watching {iface}; {packets} packets seen.")
 

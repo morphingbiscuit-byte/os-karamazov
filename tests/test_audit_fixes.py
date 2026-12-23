@@ -208,12 +208,6 @@ class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
         self.assertEqual(out["blocked_actions"], 3)
         self.assertEqual(out["failed_blocks"], 1)
 
-    def test_nothing_is_stored_for_a_zone_that_is_off(self) -> None:
-        engine = HeuristicEngine(detectors=_Detectors(2), db=self.db,
-                                 responder=_Responder([{"action": "disabled"}, {"action": "alert", "enforced": False}]))
-        engine.process_event({})
-        self.assertEqual(self._summary()["total_findings"], 1)
-
     def test_summary_is_cached_until_the_table_changes(self) -> None:
         self.db.insert_finding(_finding(), action="drop_rst")
         first = self._summary()

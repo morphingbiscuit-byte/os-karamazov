@@ -122,10 +122,10 @@ class ProxyScannerLimits(unittest.TestCase):
         self.assertEqual((server._memory.used, server._busy.used, server._scans.used), (0, 0, 0))
         self.assertFalse(server._memory._by)
 
-    def test_large_scans_do_not_hold_up_a_small_page(self) -> None:
+    def test_a_large_scan_does_not_hold_up_a_small_page(self) -> None:
         server = self.server(scans_at_once=1)
         big = request(random.Random(1).randbytes(12 << 20), client=HEAVY)
-        thread = threading.Thread(target=lambda: [ask(server.server_port, *big) for _ in range(5)])
+        thread = threading.Thread(target=ask, args=(server.server_port, *big))
         thread.start()
         time.sleep(0.3)
         waits = []

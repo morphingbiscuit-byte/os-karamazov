@@ -243,34 +243,6 @@ the same number for every kind. They contain
 no real malware, so this does not show how many real samples are found. A web shell in a larger file that first copies its input to a
 variable, and a program that is only packed, are now at most suspicious here and are left to ClamAV and the downloaded rules.
 
-### Content hidden by a format
-
-Real documents keep macros, scripts and embedded files packed. `tests/sparring/formats.py` generates harmless stand-ins with the same
-structure (compressed macro source, PDF object streams, RTF objects, disc images, shortcuts, web pages that carry a file) and ordinary
-files of the same formats. The rules and the stand-ins have the same author, so this shows which formats are read, not how much real
-malware is found. Without ClamAV and downloaded rules, 2.4 and 2.5:
-
-| Cases 0 to 3,799 (0 to 1,499 were used to correct the rules) | 2.4 | 2.5 |
-| --- | --- | --- |
-| Stand-ins blocked | 195 of 2,265 | 2,265 of 2,265 |
-| Ordinary files blocked | 0 of 1,535 | 0 of 1,535 |
-
-The same scanner run over the files of 124 other published packages (npm, PyPI, Ubuntu, Go and Maven, 71,231 files with 2.8 GB). Group A
-was used to correct the rules. Group B was not:
-
-| Harmless files | 2.4 | 2.5 |
-| --- | --- | --- |
-| Group A blocked | 13 of 53,300 | 12 of 53,300 |
-| Group B blocked | 4 of 17,931 | 4 of 17,931 |
-| Speed, group A | 8.1 MB/s | 16.6 MB/s |
-| Speed, group B | 8.0 MB/s | 15.7 MB/s |
-
-Of the 16 files blocked in 2.5, eight are archives that unpack to more than a hundred times their size or documents that contain
-themselves, most of them test files for that. Four are libraries of Wine that carry the Windows calls that loaders use, three are macro
-or script sources that start programs, and one is a PDF with a script that starts by itself. The two versions differ in seven files:
-2.5 no longer blocks four files of one script library, and blocks three more test documents that contain themselves. Speed is per
-processor core, with four at work, on one test machine.
-
 ## Performance
 
 - Time per event is measured inside the engine, without the cost of making the traffic. The processor and the number

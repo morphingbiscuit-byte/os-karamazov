@@ -75,9 +75,8 @@ class ClamAVClient:
         self.max_bytes = int(max_bytes)
         self.timeout = float(timeout)
         self.chunk_size = int(chunk_size)
-        self.ready: list[socket.socket] | None = None  # connections made by someone else, for one scan each
 
-    def connect(self) -> socket.socket:
+    def _open_connection(self) -> socket.socket:
         if self.tcp_host:
             return socket.create_connection((self.tcp_host, self.tcp_port), timeout=self.timeout)
         af_unix = getattr(socket, "AF_UNIX", None)
@@ -113,12 +112,7 @@ class ClamAVClient:
     def scan_stream(self, chunks: Iterable[bytes]) -> ClamResult:
         """Stream chunks to clamd via zINSTREAM while enforcing max_bytes."""
         try:
-            if self.ready is None:
-                sock = self.connect()
-            elif self.ready:
-                sock = self.ready.pop()
-            else:
-                raise OSError("no connection to clamd")
+            sock = self._open_connection()
         except OSError as exc:
             return ClamResult(clean=False, signature="", error=f"connect_failed: {exc}")
 

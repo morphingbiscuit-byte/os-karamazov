@@ -226,30 +226,6 @@ print(clean[:200], harmful[:400])
 assert clean.startswith(b"ICAP/1.0 204") and b" 403 Forbidden" in harmful
 PY
 then ok "large downloads are scanned in processes of their own"; else bad "large downloads are scanned in processes of their own"; cat "${work}/job"; fi
-if /usr/local/bin/python3 - >"${work}/job" 2>&1 <<'PY'
-import ctypes, os, socket, sys
-sys.path.insert(0, "/usr/local/libexec/karamazov/karamazov-avd")
-from scan_load import ScanProcesses
-libc = ctypes.CDLL(None, use_errno=True)
-def refused(what):
-    try:
-        what()
-    except OSError:
-        return True
-    return False
-def work(_info, _body, _clamd):
-    mode = ctypes.c_uint(0)
-    libc.cap_getmode(ctypes.byref(mode))
-    return [mode.value, refused(lambda: os.open("/etc/hosts", os.O_RDONLY)), refused(socket.socket), refused(lambda: os.kill(os.getppid(), 0))], b""
-apart = ScanProcesses(work, lambda: None)
-answer = apart.run({}, b"", 20)[0]
-apart.close()
-print(answer)
-assert answer == [1, True, True, True]
-PY
-then ok "a scan runs in capability mode"; else bad "a scan runs in capability mode"; cat "${work}/job"; fi
-avd="$(cat "${run}/karamazov_avd.pid")"
-check "the file scanner has one keeper process" [ "$(pgrep -P "${avd}" | wc -w)" -eq 1 ]
 icap="$(cat "${run}/karamazov_icapd.pid")"
 keeper="$(pgrep -P "${icap}")"
 check "the web filter has one keeper process" [ "$(echo "${keeper}" | wc -w)" -eq 1 ]

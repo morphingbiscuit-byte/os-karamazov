@@ -46,8 +46,7 @@ static int arrived(int fd, int ms, int *resets) {
 int main(void) {
     static const size_t fixed[] = { 0u, 2u, 3u, 6u, 7u, 9u, 32u, 33u };
     uint8_t pkt[KARAMAZOV_RST_IPV4_TCP_LEN];
-    uint8_t quic_pkt[KARAMAZOV_RST_IPV4_QUIC_LEN];
-    size_t len = 0u, quic_len = 0u;
+    size_t len = 0u;
 #ifdef __FreeBSD__
     int in = -1; /* FreeBSD hands no TCP to raw sockets: tests/freebsd_rst.sh looks with tcpdump */
     int out = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
@@ -72,26 +71,6 @@ int main(void) {
         pkt[fixed[i]] ^= 0x02u;
     }
 
-    {
-        static const size_t fixed_quic[] = { 0u, 2u, 3u, 6u, 7u, 9u, 24u, 25u, 29u, 30u, 31u, 32u };
-        uint8_t quic[QUIC_CLOSE_BYTES] = { 0xC3u, 0u, 0u, 0u, 1u }, end[KARAMAZOV_RST_MAX_LEN];
-        uint8_t src[4] = { 192u, 0u, 2u, 1u }, dst[4] = { 127u, 0u, 0u, 1u };
-        check("the end of a QUIC connection can be built",
-              rst_build_quic(4u, src, dst, 443u, 50000u, quic, end, sizeof(end), &quic_len) == 0);
-        memcpy(quic_pkt, end, sizeof(quic_pkt));
-        check("it is accepted", rst_helper_accepts(quic_pkt, quic_len));
-        check("a shorter one is refused", !rst_helper_accepts(quic_pkt, quic_len - 1u));
-        for (size_t i = 0u; i < sizeof(fixed_quic) / sizeof(fixed_quic[0]); i++) {
-            quic_pkt[fixed_quic[i]] ^= 0x02u;
-            check("another kind of UDP packet is refused", !rst_helper_accepts(quic_pkt, quic_len));
-            quic_pkt[fixed_quic[i]] ^= 0x02u;
-        }
-        quic_pkt[28] ^= 0x20u;
-        check("a Handshake packet is refused", !rst_helper_accepts(quic_pkt, quic_len));
-        memcpy(quic_pkt + 28, "\xd3\x6b\x33\x43\xcf", 5u);
-        check("version 2 is accepted", rst_helper_accepts(quic_pkt, quic_len));
-    }
-
     check("no raw socket, no helper", rst_helper_start(-1) == -1);
     pipe_fd = rst_helper_start(dup(out));
     check("the helper starts", pipe_fd >= 0);
@@ -111,7 +90,6 @@ int main(void) {
     check("a SYN is not handed over", rst_helper_send(pipe_fd, pkt, len) == -1);
     check("a SYN can be forced into the pipe", write(pipe_fd, pkt, len) == (ssize_t)len);
     pkt[33] = 0x14u;
-    check("the end of a QUIC connection is handed over", rst_helper_send(pipe_fd, quic_pkt, quic_len) == 0);
     check("a reset is handed over", rst_helper_send(pipe_fd, pkt, len) == 0);
     if (in >= 0) {
         int resets = 0;

@@ -42,11 +42,13 @@ typedef struct name_flow {
  */
 typedef struct flow_entry {
     _Alignas(64) flow_key_t key;
-    struct flow_entry *peer; /* the other direction of the same connection, if it is in the table */
+    uint32_t peer_ack;   /* policy_watch_peer(). From our side: what the outside address must acknowledge */
+    uint8_t peer_state;  /* PEER_ in policy.h */
     uint64_t last_seen_ms;
     uint64_t packets;
     uint64_t bytes;
-    void *ndpi_flow; /* one for both directions: NULL here if the peer has it */
+    void *ndpi_flow;
+    uint64_t risk_flags;
     uint64_t reported_ms;   /* when this flow was last reported */
     uint32_t hash_slot;
     int32_t lru_prev;
@@ -61,11 +63,6 @@ typedef struct flow_entry {
 } flow_entry_t;
 
 typedef struct flow_table flow_table_t;
-
-/* 5 is nDPI's number for DNS, used by the portable engine too. nDPI 5 and later has it as the application. */
-static inline int flow_is_dns(const flow_entry_t *flow) {
-    return flow->master_proto == 5u || flow->app_proto == 5u;
-}
 
 /*
  * Normalize a flow_key_t in-place so either direction of a flow produces
@@ -85,7 +82,6 @@ flow_table_t *flow_table_create(size_t capacity);
 /*
  * Register an optional callback invoked for non-NULL entry->ndpi_flow
  * pointers whenever an entry is evicted, swept idle, or destroyed.
- * If the other direction is still in the table, it takes the pointer over instead.
  */
 void flow_table_set_free_cb(flow_table_t *ft, void (*free_flow_cb)(void *));
 
@@ -111,6 +107,9 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
                                        const flow_key_t *key,
                                        uint64_t now_ms,
                                        int *is_new);
+
+/* Look up an existing flow and leave it as it is. NULL if there is none. */
+flow_entry_t *flow_table_find(const flow_table_t *ft, const flow_key_t *key);
 
 /* Remove the least-recently-used entry and count it as an eviction. Returns 0 if the table is empty. */
 int flow_table_evict_oldest(flow_table_t *ft);

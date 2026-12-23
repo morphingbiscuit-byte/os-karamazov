@@ -42,9 +42,8 @@ RUST_PARSER ?= $(wildcard rust-parser.a)
 ifneq ($(RUST_PARSER),)
 CORE_SRCS := $(filter-out packet_parse.c,$(CORE_SRCS))
 LDLIBS += $(RUST_PARSER)
-ALL_CFLAGS += -DKARAMAZOV_QUIC
 endif
-DAEMON_SRCS := $(CORE_SRCS) rst_helper.c sandbox_linux.c capture.c main.c
+DAEMON_SRCS := $(CORE_SRCS) rst_helper.c sandbox_linux.c main.c
 DAEMON_OBJS := $(DAEMON_SRCS:.c=.o)
 
 TARGET := karamazov-dpid
@@ -64,7 +63,7 @@ $(TARGET): $(DAEMON_OBJS)
 
 test:
 	@mkdir -p $(BUILD_DIR)
-	$(CC) $(WARN_CFLAGS) $(if $(RUST_PARSER),-DKARAMAZOV_QUIC) -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
+	$(CC) $(WARN_CFLAGS) -O2 -fsanitize=address,undefined -fno-omit-frame-pointer \
 		-I. $(if $(filter 1,$(HAVE_NDPI)),-DHAVE_NDPI $(NDPI_INC),) \
 		$(TEST_SRC) $(CORE_SRCS) $(RUST_PARSER) \
 		$(if $(filter 1,$(HAVE_NDPI)),-lndpi -lpcap,) -lm -o $(TEST_BIN)

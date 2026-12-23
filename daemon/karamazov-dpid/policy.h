@@ -56,26 +56,38 @@ policy_action_t policy_match(const policy_set_t *ps,
 
 /* A matched flow is reported at once, when its action changes, and then once per interval. */
 #define KARAMAZOV_REPORT_AGAIN_MS 60000ULL
-/* Packets of both directions after which nothing new is to be expected: nDPI stops at 32, and encrypted connections show
- * nothing after the handshake. */
+/* Encrypted flows show nothing new after the handshake. */
 #define KARAMAZOV_INSPECT_PACKETS 64ULL
 
 /* 1 if this result should be reported now; records that it was. */
 int policy_should_report(flow_entry_t *flow, policy_action_t act, uint64_t now_ms);
 
-/* 0 once the packets of a connection can be skipped: no rule matches it, or it is an encrypted one and needs no reset or ban.
- * dpi_engine_begins_again() still finds the packets that may bring another server name. */
+/* 0 once an encrypted flow is identified and needs no reset or ban, so its packets can be skipped. */
 int policy_needs_inspection(const flow_entry_t *flow);
 
 /* 1 if a reset should be sent for this packet. Never for a reset: the capture sees our own. */
 int policy_should_reset(const parsed_packet_t *pkt, policy_action_t act);
 
 /*
+ * Whether the outside address of a TCP connection is really the one that talks. Anyone can send a single packet with a
+ * made-up source and a listed name. Only who receives our side's answers can acknowledge the random number in them.
+ */
+#define PEER_UNKNOWN 0u
+#define PEER_ASKED 1u     /* our side sent its number */
+#define PEER_CONFIRMED 2u /* it was acknowledged */
+#define PEER_DOUBTED 3u   /* a listed name came in a packet that does not fit this connection */
+#define PEER_ANSWERS 4u   /* the other direction: one of the next packets has to acknowledge it */
+
+/* Call it for every packet, before policy_ban_address(). Each direction of a connection is a flow of its own. */
+void policy_watch_peer(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+
+/*
  * The address a ban rule is about: the one outside address of the packet, or the server's side
  * when both are public. Returns 16 bytes inside *pkt, or NULL when there is no clear answer
- * (both addresses are local, or neither side looks like the server).
+ * (both addresses are local, or neither side looks like the server) or the address is not confirmed:
+ * always for UDP, where a name comes in the first packet, and for a TCP connection whose beginning was not seen.
  */
-const uint8_t *policy_ban_address(const parsed_packet_t *pkt);
+const uint8_t *policy_ban_address(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
 
 /* Return lowercase string representation of a policy_action_t. */
 const char *policy_action_name(policy_action_t act);

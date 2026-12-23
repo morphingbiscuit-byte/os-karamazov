@@ -79,14 +79,6 @@ class Karamazov extends BaseModel
             }
         }
 
-        // karamazov-dpid reads 16 interfaces at most (CAPTURE_MAX in capture.h).
-        if (count(array_filter(explode(',', (string)$this->zones->dpiInterface))) > 16) {
-            $messages->appendMessage(new Message(
-                gettext('Pick 16 interfaces at most for application detection.'),
-                'zones.dpiInterface'
-            ));
-        }
-
         // ICAP decryption needs at least one zone that opted in; there is no implicit default zone.
         if ((string)$this->inspection->enableIcap === '1' && $icapZoneCount === 0) {
             $messages->appendMessage(new Message(

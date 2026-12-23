@@ -94,7 +94,7 @@
         <zones>
             <dpiInterface type="InterfaceField">
                 <Required>N</Required>
-                <Multiple>Y</Multiple>
+                <Multiple>N</Multiple>
                 <Default></Default>
             </dpiInterface>
             <!-- Mode for traffic on interfaces that are in no zone (shown as UNZONED). -->

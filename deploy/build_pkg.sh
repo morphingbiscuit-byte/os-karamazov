@@ -260,7 +260,6 @@ else
     PARSER="${DPID_DIR}/packet_parse.c"
     if [[ -f "${DPID_DIR}/rust-parser.a" ]]; then
       PARSER="${DPID_DIR}/rust-parser.a"
-      EXTRA_DPID_CFLAGS="${EXTRA_DPID_CFLAGS} -DKARAMAZOV_QUIC"
     fi
     echo "Packet parser: ${PARSER##*/}"
 
@@ -275,7 +274,6 @@ else
       "${DPID_DIR}/rst_inject.c" \
       "${DPID_DIR}/rst_helper.c" \
       "${DPID_DIR}/sandbox_linux.c" \
-      "${DPID_DIR}/capture.c" \
       "${DPID_DIR}/main.c" \
       "${PARSER}" \
       -pie -Wl,-z,relro,-z,now ${EXTRA_DPID_LIBS} \
@@ -343,7 +341,7 @@ fi
 cp "${REPO_ROOT}/daemon/karamazov-avd/quarantine.py" "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/quarantine.py"
 chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/quarantine.py"
 if [[ "${WITH_AV}" == "1" ]]; then
-for mod in clamd_client.py file_contents.py file_heuristics.py icap_server.py scan_load.py scanner.py; do
+for mod in clamd_client.py file_heuristics.py icap_server.py scan_load.py scanner.py; do
   cp "${REPO_ROOT}/daemon/karamazov-avd/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-avd/${mod}"

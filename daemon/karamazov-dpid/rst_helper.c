@@ -25,19 +25,12 @@
 #endif
 
 int rst_helper_accepts(const uint8_t *pkt, size_t len) {
-    static const uint8_t version1[5] = { 0xC0u, 0u, 0u, 0u, 1u }, version2[5] = { 0xD0u, 0x6Bu, 0x33u, 0x43u, 0xCFu };
-
-    if (pkt == NULL || (len != KARAMAZOV_RST_IPV4_TCP_LEN && len != KARAMAZOV_RST_IPV4_QUIC_LEN) ||
-        pkt[0] != 0x45u || pkt[2] != 0u || pkt[3] != len ||
-        pkt[6] != 0x40u || pkt[7] != 0u) { /* do not fragment, offset 0 */
-        return 0;
-    }
-    if (len == KARAMAZOV_RST_IPV4_TCP_LEN) {
-        return pkt[9] == 6u && pkt[32] == 0x50u && pkt[33] == 0x14u; /* no TCP options; RST and ACK only */
-    }
-    return pkt[9] == 17u && pkt[24] == 0u && pkt[25] == len - 20u &&
-           (((pkt[28] & 0xF0u) == version1[0] && memcmp(pkt + 29u, version1 + 1u, 4u) == 0) ||
-            ((pkt[28] & 0xF0u) == version2[0] && memcmp(pkt + 29u, version2 + 1u, 4u) == 0));
+    return pkt != NULL && len == KARAMAZOV_RST_IPV4_TCP_LEN &&
+           pkt[0] == 0x45u &&
+           pkt[2] == 0u && pkt[3] == KARAMAZOV_RST_IPV4_TCP_LEN &&
+           pkt[6] == 0x40u && pkt[7] == 0u && /* do not fragment, offset 0 */
+           pkt[9] == 6u &&
+           pkt[32] == 0x50u && pkt[33] == 0x14u; /* no TCP options; RST and ACK only */
 }
 
 /* Keep only the two descriptors this process needs, as 0 and 1. */
@@ -76,16 +69,11 @@ static int keep_only(int pipe_fd, int raw_fd) {
 }
 
 static void serve(void) {
-    uint8_t pkt[KARAMAZOV_RST_IPV4_QUIC_LEN];
+    uint8_t pkt[KARAMAZOV_RST_IPV4_TCP_LEN];
     size_t have = 0u;
 
     for (;;) {
-        size_t want = have < 4u ? 4u : pkt[3]; /* the length in the packet */
-        ssize_t n;
-        if (want != 4u && want != KARAMAZOV_RST_IPV4_TCP_LEN && want != KARAMAZOV_RST_IPV4_QUIC_LEN) {
-            return; /* not from rst_helper_send() */
-        }
-        n = read(0, pkt + have, want - have);
+        ssize_t n = read(0, pkt + have, sizeof(pkt) - have);
         if (n < 0 && errno == EINTR) {
             continue;
         }
@@ -93,16 +81,16 @@ static void serve(void) {
             return; /* the daemon is gone */
         }
         have += (size_t)n;
-        if (have < want || have == 4u) {
+        if (have < sizeof(pkt)) {
             continue;
         }
         have = 0u;
-        if (rst_helper_accepts(pkt, want)) {
+        if (rst_helper_accepts(pkt, sizeof(pkt))) {
             struct sockaddr_in sin;
             memset(&sin, 0, sizeof(sin));
             sin.sin_family = AF_INET;
             memcpy(&sin.sin_addr, pkt + 16u, 4u);
-            (void)sendto(1, pkt, want, 0, (struct sockaddr *)&sin, sizeof(sin));
+            (void)sendto(1, pkt, sizeof(pkt), 0, (struct sockaddr *)&sin, sizeof(sin));
         }
     }
 }

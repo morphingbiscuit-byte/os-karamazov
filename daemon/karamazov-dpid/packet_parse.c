@@ -16,10 +16,6 @@
 #define ETHERTYPE_IPV6 0x86DDu
 #define ETHERTYPE_VLAN_8021Q 0x8100u
 #define ETHERTYPE_VLAN_8021AD 0x88A8u
-#define ETHERTYPE_PPPOE 0x8864u
-
-#define PPP_IPV4 0x0021u
-#define PPP_IPV6 0x0057u
 
 #define PROTO_HOPOPT 0u
 #define PROTO_ICMP 1u
@@ -37,14 +33,6 @@
 
 static uint16_t read_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static uint16_t ppp_ethertype(uint16_t proto) {
-    return proto == PPP_IPV4 ? ETHERTYPE_IPV4 : proto == PPP_IPV6 ? ETHERTYPE_IPV6 : 0u;
-}
-
-static uint16_t raw_ip_ethertype(uint8_t first) {
-    return (first >> 4) == 4u ? ETHERTYPE_IPV4 : (first >> 4) == 6u ? ETHERTYPE_IPV6 : 0u;
 }
 
 static int is_ipv6_ext_hdr(uint8_t next_hdr) {
@@ -68,8 +56,7 @@ static int parse_ipv4(const uint8_t *frame,
                       parsed_packet_t *out,
                       uint32_t *l4_offset_out,
                       uint32_t *l3_end_out,
-                      uint8_t *l4_proto_out,
-                      int *cut) {
+                      uint8_t *l4_proto_out) {
     uint8_t ver_ihl;
     uint8_t version;
     uint8_t ihl;
@@ -103,7 +90,6 @@ static int parse_ipv4(const uint8_t *frame,
         return -1;
     }
 
-    *cut = (frame[offset + 6u] & 0x20u) != 0u; /* more fragments follow */
     out->ip_version = 4u;
     out->l3_len = total_len;
     memcpy(out->src_ip, frame + offset + 12u, 4u);
@@ -121,8 +107,7 @@ static int parse_ipv6(const uint8_t *frame,
                       parsed_packet_t *out,
                       uint32_t *l4_offset_out,
                       uint32_t *l3_end_out,
-                      uint8_t *l4_proto_out,
-                      int *cut) {
+                      uint8_t *l4_proto_out) {
     uint8_t version;
     uint16_t payload_len;
     uint32_t total_len;
@@ -168,7 +153,6 @@ static int parse_ipv6(const uint8_t *frame,
             if ((read_be16(frame + cursor + 2u) & 0xFFF8u) != 0u) {
                 return -1; /* not the first fragment */
             }
-            *cut = (frame[cursor + 3u] & 1u) != 0u;
             next_hdr = frame[cursor];
             cursor += IPV6_FRAG_HDR_LEN;
         } else {
@@ -203,7 +187,6 @@ static int parse_l4(const uint8_t *frame,
                     uint32_t l4_offset,
                     uint32_t l3_end,
                     uint8_t l4_proto,
-                    int cut,
                     parsed_packet_t *out) {
     uint32_t l4_avail;
 
@@ -243,11 +226,8 @@ static int parse_l4(const uint8_t *frame,
             return -1;
         }
         udp_len = read_be16(frame + l4_offset + 4u);
-        if (udp_len < UDP_HDR_LEN || (cut == 0 && (uint32_t)udp_len > l4_avail)) {
+        if (udp_len < UDP_HDR_LEN || (uint32_t)udp_len > l4_avail) {
             return -1;
-        }
-        if ((uint32_t)udp_len > l4_avail) { /* the rest is in the next fragments */
-            udp_len = (uint16_t)l4_avail;
         }
 
         out->src_port = read_be16(frame + l4_offset);
@@ -274,82 +254,19 @@ static int parse_l4(const uint8_t *frame,
 }
 
 int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) {
-    return parse_frame(KARAMAZOV_LINK_ETHERNET, frame, caplen, out);
-}
-
-/* Where the packet begins and its EtherType, which is 0 for a type of PPP packet that is not read. */
-static int parse_link(int link, const uint8_t *frame, uint32_t caplen, uint32_t *offset, uint16_t *ethertype) {
-    switch (link) {
-    case KARAMAZOV_LINK_ETHERNET:
-        *offset = ETH_HDR_LEN;
-        break;
-    case KARAMAZOV_LINK_LINUX_SLL:
-        *offset = 16u;
-        break;
-    case KARAMAZOV_LINK_LINUX_SLL2:
-        *offset = 20u;
-        break;
-    case KARAMAZOV_LINK_NULL:
-    case KARAMAZOV_LINK_LOOP: /* four bytes whose order and numbers differ between systems */
-        *offset = 4u;
-        break;
-    case KARAMAZOV_LINK_PPP: /* with or without address and control */
-        *offset = caplen >= 2u && frame[0] == 0xFFu && frame[1] == 0x03u ? 4u : 2u;
-        break;
-    case KARAMAZOV_LINK_PPP_ETHER:
-        *offset = 8u;
-        break;
-    case KARAMAZOV_LINK_RAW:
-    case KARAMAZOV_LINK_RAW_OPENBSD:
-    case KARAMAZOV_LINK_RAW_FILE:
-        *offset = 0u;
-        break;
-    default:
-        return -1;
-    }
-    if (caplen <= *offset) {
-        return -1;
-    }
-    switch (link) {
-    case KARAMAZOV_LINK_ETHERNET:
-    case KARAMAZOV_LINK_LINUX_SLL:
-        *ethertype = read_be16(frame + *offset - 2u);
-        break;
-    case KARAMAZOV_LINK_LINUX_SLL2:
-        *ethertype = read_be16(frame);
-        break;
-    case KARAMAZOV_LINK_PPP:
-    case KARAMAZOV_LINK_PPP_ETHER:
-        *ethertype = ppp_ethertype(read_be16(frame + *offset - 2u));
-        break;
-    default:
-        *ethertype = raw_ip_ethertype(frame[*offset]);
-        break;
-    }
-    return 0;
-}
-
-int parse_knows_link(int link) {
-    static const uint8_t some[24] = { 0 };
-    uint32_t offset;
+    uint32_t offset = ETH_HDR_LEN;
     uint16_t ethertype;
-    return parse_link(link, some, sizeof(some), &offset, &ethertype) == 0;
-}
-
-int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) {
-    uint32_t offset = 0u;
-    uint16_t ethertype = 0u;
-    int cut = 0;
     uint8_t vlan_depth = 0u;
     uint32_t l4_offset = 0u;
     uint32_t l3_end = 0u;
     uint8_t l4_proto = 0u;
 
-    if (frame == NULL || out == NULL || caplen > 65535u || parse_link(link, frame, caplen, &offset, &ethertype) != 0) {
+    if (frame == NULL || out == NULL || caplen < ETH_HDR_LEN || caplen > 65535u) {
         return -1;
     }
 
     memset(out, 0, sizeof(*out));
+    ethertype = read_be16(frame + 12u);
 
     while (ethertype == ETHERTYPE_VLAN_8021Q || ethertype == ETHERTYPE_VLAN_8021AD) {
         uint16_t tci;
@@ -368,30 +285,22 @@ int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t
         vlan_depth++;
     }
 
-    if (ethertype == ETHERTYPE_PPPOE) { /* version, type, code, session, length; then the PPP protocol */
-        if (offset + 8u > caplen || frame[offset] != 0x11u || frame[offset + 1u] != 0u) {
-            return -1;
-        }
-        ethertype = ppp_ethertype(read_be16(frame + offset + 6u));
-        offset += 8u;
-    }
-
     out->ethertype = ethertype;
     out->l3_offset = (uint16_t)offset;
 
     if (ethertype == ETHERTYPE_IPV4) {
-        if (parse_ipv4(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto, &cut) != 0) {
+        if (parse_ipv4(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto) != 0) {
             return -1;
         }
     } else if (ethertype == ETHERTYPE_IPV6) {
-        if (parse_ipv6(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto, &cut) != 0) {
+        if (parse_ipv6(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto) != 0) {
             return -1;
         }
     } else {
         return -1;
     }
 
-    if (parse_l4(frame, l4_offset, l3_end, l4_proto, cut, out) != 0) {
+    if (parse_l4(frame, l4_offset, l3_end, l4_proto, out) != 0) {
         return -1;
     }
 
@@ -711,16 +620,51 @@ static int may_contradict(const name_flow_t *f, const name_slot_t *s, uint32_t s
     return f->slot >= MORE_READ || was_pushed_out(f, s, seq) ? NAME_UNREADABLE : NAME_NOTHING;
 }
 
+/* Whether a segment lies far from the message that is being read, or from where one is expected. */
+static int is_far(const name_flow_t *f, uint32_t seq) {
+    return seq - f->start + NAME_BYTES >= 2u * NAME_BYTES;
+}
+
+/* What a segment says by itself. */
+static int by_itself(const uint8_t *p, uint32_t n, uint8_t flags, char name[256]) {
+    int found = n == 0u ? SCAN_NO : scan(p, n, name);
+    if (found == SCAN_NAME && (flags & URG) == 0u) { return NAME_FOUND; }
+    return found == SCAN_NO || found == SCAN_NAMELESS ? NAME_NOTHING : NAME_UNREADABLE;
+}
+
+/* A segment that changes nothing, because it is far from where the connection is. */
+static int apart(const name_flow_t *f, uint32_t seq, const uint8_t *p, uint32_t n, uint8_t flags, int reading, char name[256]) {
+    int found = by_itself(p, n, flags, name);
+    if (found == NAME_NOTHING && n != 0u && may_contradict(f, NULL, seq) == NAME_UNREADABLE) { return NAME_UNREADABLE; }
+    return found == NAME_NOTHING && reading ? NAME_READING : found;
+}
+
 static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tcp, uint32_t len, uint32_t head, char name[256]) {
     uint32_t seq = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) | ((uint32_t)tcp[6] << 8) | tcp[7];
     const uint8_t *p = tcp + head;
     uint32_t n = len - head;
     name_slot_t *s = slot_of(reader, f);
-    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, pushed_out, mixed = 0, found;
+    int reading = f->state >= FLOW_READING, cut = f->state == FLOW_CUT, first, forward, pushed_out, mixed = 0, rest, found;
     int32_t off;
 
+    if ((tcp[13] & SYN) != 0u) { seq++; }
+    /* Far from the message that is being read, or from where one is expected, a server ignores a segment (RFC 5961,
+     * RFC 9293). It says nothing about the message, but may belong to another connection. */
+    if (is_far(f, seq) && ((tcp[13] & SYN) != 0u || n == 0u) && (f->state == FLOW_FIRST || (reading && s != NULL))) {
+        return apart(f, seq, p, n, tcp[13], reading, name);
+    }
+    if (is_far(f, seq) && n != 0u && seq - f->start < (1u << 31) && reading && s != NULL && ++s->waits < NAME_WAITS) {
+        if (seq - f->start < NAME_NEXT_START && s->gap == 0u) { s->gap = 1u; } /* the server may have more of it than was seen here */
+        return apart(f, seq, p, n, tcp[13], 1, name);
+    }
+    if (is_far(f, seq) && n != 0u && (f->start - seq > (1u << 31) || n <= f->start - seq)) {
+        if (f->state == FLOW_FIRST && f->len < NAME_WAITS) { /* there is no message yet, so len counts how many were passed over */
+            f->len++;
+            return apart(f, seq, p, n, tcp[13], 0, name);
+        }
+        if ((tcp[13] & URG) != 0u && f->start - seq <= (1u << 31) && reading && s != NULL) { return apart(f, seq, p, n, tcp[13], 1, name); }
+    }
     if ((tcp[13] & SYN) != 0u) {
-        seq++;
         if (f->state == FLOW_NEW || f->state == FLOW_ENDED || f->start != seq) {
             /* Another connection, or a packet that only we are meant to believe. So what was read is not forgotten. After
              * the end, systems count the number of the next one up from the last (RFC 6528, RFC 9293), and what still comes
@@ -733,14 +677,16 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
             }
         }
     }
-    if ((tcp[13] & (URG | SYN)) == URG && !(f->state == FLOW_PLAIN && (n == 0u || scan(p, n, name) == SCAN_NO))) {
+    /* What still comes for a connection that has ended, until the ports are used again. */
+    rest = f->state == FLOW_ENDED && (tcp[13] & SYN) == 0u && seq - f->start + NAME_BYTES < NAME_NEXT_START;
+    if ((tcp[13] & (URG | SYN)) == URG && !rest && !(f->state == FLOW_PLAIN && (n == 0u || scan(p, n, name) == SCAN_NO))) {
         return give_up(f, s, seq, n); /* the server may take a byte out of what follows */
     }
     if (n == 0u) { return NAME_NOTHING; }
     if (cut) { return give_up(f, s, seq, n); }
     if (f->state == FLOW_NEW) { go_to(f, FLOW_FIRST, seq, 0u); }
     off = (int32_t)(seq - f->start);
-    if ((f->state == FLOW_ENDED && off >= (int32_t)f->len) || (f->state == FLOW_FIRST && (off >= (int32_t)NAME_BYTES || off < -(int32_t)NAME_BYTES))) {
+    if ((f->state == FLOW_ENDED && !rest && off >= (int32_t)f->len) || (f->state == FLOW_FIRST && is_far(f, seq))) {
         f->state = FLOW_ODD;
     }
     pushed_out = was_pushed_out(f, s, seq);
@@ -784,6 +730,10 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         seq += old;
         off = 0;
     }
+    if (rest) {
+        found = by_itself(p, n, tcp[13], name);
+        return found == NAME_NOTHING && (f->slot >= MORE_READ || (f->slot >= ONE_READ && s == NULL)) ? NAME_UNREADABLE : found;
+    }
     if (reading) {
         uint32_t before = s != NULL ? s->len : 0u;
         found = s != NULL ? next_part(f, s, seq, p, n, name) : give_up(f, NULL, seq, n);
@@ -798,7 +748,7 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
     if ((f->state == FLOW_PLAIN || f->state == FLOW_ENDED) && !forward && (found == SCAN_MORE || found == SCAN_SURE)) { found = SCAN_BAD; } /* was something else before */
     if ((found == SCAN_MORE || found == SCAN_SURE) &&
         (mixed || (off == 0 && !first && !forward && may_contradict(f, s, seq) == NAME_UNREADABLE))) { found = SCAN_BAD; }
-    if (pushed_out && f->state == FLOW_ODD && found == SCAN_NO) { return give_up(f, NULL, seq, n); }
+    if (pushed_out && (f->state == FLOW_ODD || f->slot >= TWO_STARTS) && found == SCAN_NO) { return give_up(f, NULL, seq, n); }
     if (off > 0 && !forward && (found == SCAN_NO || found == SCAN_MORE)) { /* not from the beginning */
         if (pushed_out || f->state == FLOW_PLAIN || f->state == FLOW_ENDED || off >= (int32_t)NAME_BYTES) { return may_contradict(f, s, seq); }
         f->state = FLOW_READING;
@@ -816,6 +766,7 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         return found;
     }
     go_to(f, found == SCAN_NO ? FLOW_PLAIN : FLOW_NAMED, seq, n);
+    if (mixed && found == SCAN_NO) { go_to(f, FLOW_PLAIN, s->start, s->len); } /* all of it has been read */
     return found == SCAN_NAME ? NAME_FOUND : NAME_NOTHING;
 }
 
@@ -831,6 +782,13 @@ int read_name(name_reader_t *reader, name_flow_t *f, const uint8_t *tcp, uint32_
     result = read_segment(reader, f, tcp, len, head, name);
     if ((tcp[13] & FIN_OR_RST) != 0u && f->state >= FLOW_FIRST && f->state != FLOW_CUT) { /* the ports may be used again */
         const name_slot_t *s = slot_of(reader, f);
+        uint32_t seq = ((uint32_t)tcp[4] << 24) | ((uint32_t)tcp[5] << 16) | ((uint32_t)tcp[6] << 8) | tcp[7];
+        if (f->state == FLOW_FIRST && is_far(f, seq)) { return result; }
+        if (f->state >= FLOW_READING && s != NULL) {
+            /* Servers end a connection only at the byte that they wait for (RFC 5961). Elsewhere it may go on. */
+            uint32_t at = seq + ((tcp[13] & SYN) != 0u) + (len - head) - f->start;
+            if (at != s->len) { return at < NAME_NEXT_START && (f->state == FLOW_SURE || s->gap != 0u) ? NAME_UNREADABLE : result; }
+        }
         if (f->state == FLOW_READING && s != NULL && s->gap == 0u) {
             f->state = FLOW_CUT;
         } else {

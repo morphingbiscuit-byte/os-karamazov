@@ -5,9 +5,9 @@
     </field>
     <field>
         <id>karamazov.zones.dpiInterface</id>
-        <label>DPI capture interfaces</label>
-        <type>select_multiple</type>
-        <help>The interfaces application detection (DPI) captures on, 16 at most. Pick your inside networks, such as LAN and guests: on WAN every device looks like the firewall itself. Do not pick a VLAN together with its parent, or a bridge together with its members: connections would be reported twice. Until you pick one, DPI stays off. This choice is for application detection only. Block lists apply on every interface, and Suricata has its own list under Intrusion Detection.</help>
+        <label>DPI capture interface</label>
+        <type>dropdown</type>
+        <help>The interface application detection (DPI) captures on. Pick the one that carries the traffic you care about, such as a VLAN trunk or your LAN. Until you pick one, DPI stays off.</help>
     </field>
     <field>
         <id>karamazov.zones.defaultMode</id>

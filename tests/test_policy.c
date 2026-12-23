@@ -156,13 +156,8 @@ static void test_flow_table_evict_oldest(void) {
 }
 
 static void test_flow_memory_limit(void) {
-    /* allocated once and taken off */
-#ifdef KARAMAZOV_QUIC
-    const size_t names = sizeof(name_reader_t) + sizeof(quic_reader_t);
-#else
-    const size_t names = sizeof(name_reader_t);
-#endif
-    CHECK(names < 450u * 1024u);
+    const size_t names = sizeof(name_reader_t); /* allocated once and taken off */
+    CHECK(names < 300u * 1024u);
     CHECK(dpi_engine_flow_memory_limit(64ULL << 20) + names == 8u << 20);
     CHECK(dpi_engine_flow_memory_limit(256ULL << 20) + names == 16u << 20);
     CHECK(dpi_engine_flow_memory_limit(16ULL << 30) + names == 64u << 20);
@@ -909,6 +904,28 @@ static void test_names_over_several_segments(void) {
         CHECK(strcmp(name_seen(eng, ft, port, next + (uint32_t)(first % end), 0x18u, hello + first % end, first < end ? end - first : end, &res), "blocked.example") == 0);
         reset_after = 0;
     }
+    /* The client goes on for a while after that reset, because it came too late. The next connection is read all the same. */
+    for (uint32_t i = 0u; i < 4u; i++) {
+        uint32_t next = 100u + i * (1u << 24), end = (uint32_t)sizeof(hello) - 1u;
+        (void)name_seen(eng, ft, 53u, next - 1u, 2u, "", 0u, &res);
+        (void)name_seen(eng, ft, 53u, next, 0x18u, hello, 60u, &res);
+        reset_after = 1;
+        CHECK(strcmp(name_seen(eng, ft, 53u, next + 60u, 0x18u, hello + 60u, end - 60u, &res), "blocked.example") == 0);
+        reset_after = 0;
+        (void)name_seen(eng, ft, 53u, next + end, 0x18u, "\x14\x03\x03\x00\x01\x01", 6u, &res);
+    }
+    /* One made-up packet that the server ignores, because it is far from what it waits for, before the first part or between the two. */
+    for (uint32_t i = 0u; i < 24u; i++) {
+        static const uint8_t flags[] = { 2u, 4u, 0x11u, 0x18u };
+        static const uint32_t places[] = { 1u << 21, 1u << 31, 0u - (1u << 21) };
+        uint32_t end = (uint32_t)sizeof(hello) - 1u;
+        port++;
+        (void)name_seen(eng, ft, port, 99u, 2u, "", 0u, &res);
+        if (i < 12u) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, 60u, &res); }
+        (void)name_seen(eng, ft, port, 100u + places[i % 12u / 4u], flags[i % 4u], "\x00\x01", flags[i % 4u] == 0x18u ? 2u : 0u, &res);
+        if (i >= 12u) { (void)name_seen(eng, ft, port, 100u, 0x18u, hello, 60u, &res); }
+        CHECK(strcmp(name_seen(eng, ft, port, 160u, 0x18u, hello + 60u, end - 60u, &res), "blocked.example") == 0);
+    }
     /* What follows the name need not be a port. */
     static const char *const hosts[][2] = { { "blocked.example:80:80", "blocked.example" }, { "blocked.example:x", "blocked.example" },
         { "blocked.example.:80", "blocked.example" }, { "name:80:80", "name" }, { "2001:db8::1", "2001:db8::1" }, { "[2001:db8::1]:80", "[2001:db8::1]:80" } };
@@ -1192,31 +1209,105 @@ static void set_addresses(parsed_packet_t *pkt, int family, const char *src, uin
     pkt->dst_port = dport;
     CHECK(inet_pton(family, src, pkt->src_ip) == 1);
     CHECK(inet_pton(family, dst, pkt->dst_ip) == 1);
+    memcpy(pkt->key.src_ip, pkt->src_ip, 16u);
+    memcpy(pkt->key.dst_ip, pkt->dst_ip, 16u);
+    pkt->key.src_port = sport;
+    pkt->key.dst_port = dport;
+    pkt->key.ip_version = pkt->ip_version;
+    pkt->key.proto = 6u;
+}
+
+static const uint8_t *tcp_packet(flow_table_t *ft, parsed_packet_t *pkt, uint8_t flags, uint32_t seq, uint32_t ack) {
+    static uint8_t frame[64];
+    flow_entry_t *flow;
+
+    memset(frame, 0, sizeof(frame));
+    pkt->l4_offset = 34u;
+    pkt->tcp_flags = flags;
+    for (uint32_t i = 0u; i < 4u; i++) {
+        frame[38u + i] = (uint8_t)(seq >> (24u - 8u * i));
+        frame[42u + i] = (uint8_t)(ack >> (24u - 8u * i));
+    }
+    flow = flow_table_get_or_insert(ft, &pkt->key, 1u, NULL);
+    policy_watch_peer(ft, flow, pkt, frame);
+    return policy_ban_address(ft, flow, pkt, frame);
+}
+
+/* Whom a ban rule means in a whole connection from a to b: 1 for a, 2 for b, 0 for nobody. */
+static int bans(int family, const char *a, uint16_t aport, const char *b, uint16_t bport) {
+    parsed_packet_t there, back;
+    flow_table_t *ft = flow_table_create(64u);
+    const uint8_t *one, *two;
+
+    CHECK(ft != NULL);
+    if (ft == NULL) { return 0; }
+    set_addresses(&there, family, a, aport, b, bport);
+    set_addresses(&back, family, b, bport, a, aport);
+    CHECK(tcp_packet(ft, &there, 0x02u, 0xFFFFFFFFu, 0u) == NULL);
+    (void)tcp_packet(ft, &back, 0x12u, 5000u, 0u); /* its acknowledgement: the other side's number + 1 */
+    one = tcp_packet(ft, &there, 0x18u, 0u, 5001u);
+    two = tcp_packet(ft, &back, 0x18u, 5001u, 100u);
+    flow_table_destroy(ft);
+    CHECK((one == NULL) == (two == NULL));
+    if (one == NULL) {
+        return 0;
+    }
+    CHECK((one == there.dst_ip) == (two == back.src_ip));
+    return one == there.src_ip ? 1 : 2;
+}
+
+static void test_ban_address(void) {
+    parsed_packet_t in, out;
+    flow_table_t *ft = flow_table_create(64u);
+
+    /* The outside address, whichever side began. */
+    CHECK(bans(AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u) == 2);
+    CHECK(bans(AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 443u) == 1);
+    /* Devices with public IPv6 addresses: the server's side, never the device. */
+    CHECK(bans(AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 443u) == 2);
+    CHECK(bans(AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 51413u) == 0);
+    /* Local traffic and shared provider addresses are nobody to ban. */
+    CHECK(bans(AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u) == 0);
+    CHECK(bans(AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u) == 0);
+    CHECK(bans(AF_INET6, "fd00::5", 50000u, "fe80::1", 443u) == 0);
+
+    /* Packets with a made-up source: whoever sent them never saw our side's number. */
+    set_addresses(&in, AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 80u);
+    set_addresses(&out, AF_INET, "192.168.1.5", 80u, "203.0.113.9", 50000u);
+    CHECK(ft != NULL);
+    if (ft == NULL) { return; }
+    CHECK(tcp_packet(ft, &in, 0x18u, 1u, 1u) == NULL); /* one packet with a name, no connection */
+    CHECK(tcp_packet(ft, &out, 0x04u, 1u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x02u, 7u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9000u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9002u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x08u, 8u, 9001u) == NULL); /* no ACK flag: the number means nothing */
+    CHECK(tcp_packet(ft, &in, 0x14u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == NULL); /* sent again */
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == in.src_ip);
+    CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == out.dst_ip); /* and a late copy changes nothing */
+    CHECK(tcp_packet(ft, &in, 0x18u, 9u, 9001u + (1u << 19)) == in.src_ip);
+    /* One in an open connection: no ban from there on, and a new connection counts again. */
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 0x77777777u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x18u, 9001u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x02u, 7u, 0u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x12u, 12000u, 8u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 12001u) == in.src_ip);
+
+    /* UDP: the name comes in the first packet (QUIC, DNS). */
+    in.l4_proto = out.l4_proto = 17u;
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 12001u) == NULL);
+    CHECK(tcp_packet(ft, &out, 0x18u, 8u, 12001u) == NULL);
+    flow_table_destroy(ft);
 }
 
 static void test_flow_actions(void) {
-    parsed_packet_t pkt;
+    parsed_packet_t pkt = { .l4_proto = 6u };
     flow_entry_t flow;
-
-    /* Ban the outside address, whichever way the packet goes. */
-    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "203.0.113.9", 443u);
-    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
-    set_addresses(&pkt, AF_INET, "203.0.113.9", 443u, "192.168.1.5", 50000u);
-    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
-    /* Devices with public IPv6 addresses: the server's side, never the device. */
-    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 443u);
-    CHECK(policy_ban_address(&pkt) == pkt.dst_ip);
-    set_addresses(&pkt, AF_INET6, "2001:db8:2::9", 443u, "2001:db8:1::5", 50000u);
-    CHECK(policy_ban_address(&pkt) == pkt.src_ip);
-    set_addresses(&pkt, AF_INET6, "2001:db8:1::5", 50000u, "2001:db8:2::9", 51413u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    /* Local traffic and shared provider addresses are nobody to ban. */
-    set_addresses(&pkt, AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u);
-    CHECK(policy_ban_address(&pkt) == NULL);
-    set_addresses(&pkt, AF_INET6, "fd00::5", 50000u, "fe80::1", 443u);
-    CHECK(policy_ban_address(&pkt) == NULL);
 
     /* One report per flow and action, then one a minute. */
     memset(&flow, 0, sizeof(flow));
@@ -1246,31 +1337,8 @@ static void test_flow_actions(void) {
     flow.action = (uint8_t)KARAMAZOV_ACT_DROP_RST;
     CHECK(policy_needs_inspection(&flow) == 1);
     flow.action = 0u;
-    /* Anything else that no rule is about, too. dpi_engine_begins_again() finds later requests with another name. */
-    flow.master_proto = 7u;
-    CHECK(policy_needs_inspection(&flow) == 0);
-    flow.action = (uint8_t)KARAMAZOV_ACT_ALERT; /* what nDPI learns later may matter */
+    flow.master_proto = 7u; /* HTTP can name another host in every request */
     CHECK(policy_needs_inspection(&flow) == 1);
-    flow.action = 0u;
-    flow.master_proto = 5u; /* every request of a DNS connection has another name */
-    CHECK(policy_needs_inspection(&flow) == 1);
-
-    /* Both directions count together, and a rule that one of them met holds for the other. */
-    {
-        flow_entry_t peer;
-        memset(&peer, 0, sizeof(peer));
-        memset(&flow, 0, sizeof(flow));
-        flow.peer = &peer;
-        peer.peer = &flow;
-        flow.packets = 1u;
-        peer.packets = KARAMAZOV_INSPECT_PACKETS - 1u;
-        CHECK(policy_needs_inspection(&flow) == 1);
-        peer.packets++;
-        CHECK(policy_needs_inspection(&flow) == 0);
-        CHECK(policy_needs_inspection(&peer) == 0);
-        peer.action = (uint8_t)KARAMAZOV_ACT_DROP_RST;
-        CHECK(policy_needs_inspection(&flow) == 1);
-    }
 }
 
 static void test_packet_parse_fragments(void) {
@@ -1349,7 +1417,11 @@ static void test_random_frames_through_the_chain(void) {
             parsed++;
             CHECK(flow != NULL);
             (void)dpi_engine_inspect(eng, flow, &pkt, frame, (uint64_t)round, &res);
-            (void)policy_ban_address(&pkt);
+            {
+                flow_entry_t any = { .peer_state = (uint8_t)(round % 5) };
+                policy_watch_peer(ft, &any, &pkt, frame);
+                (void)policy_ban_address(ft, &any, &pkt, frame);
+            }
         }
         free(frame);
     }
@@ -1358,169 +1430,7 @@ static void test_random_frames_through_the_chain(void) {
     dpi_engine_destroy(eng);
 }
 
-/* Frames of every kind of interface: the same packet, whatever is before it. */
-static void test_link_types(void) {
-    static const uint8_t ppp[] = { 0xFFu, 3u, 0u, 0x21u }, ppp_short[] = { 0u, 0x21u }, loop[] = { 0u, 0u, 0u, 2u };
-    static const uint8_t ethernet[] = { 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x08, 0x00 };
-    static const uint8_t pppoe[] = { 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 0x88, 0x64, 0x11, 0, 0, 9, 0, 46, 0, 0x21 };
-    static const uint8_t cooked[] = { 0, 0, 0, 1, 0, 6, 2, 0, 0, 0, 0, 1, 0, 0, 0x08, 0x00 };
-    static const uint8_t cooked2[] = { 0x08, 0x00, 0, 0, 0, 0, 0, 3, 0, 1, 0, 6, 2, 0, 0, 0, 0, 1, 0, 0 };
-    const uint32_t family = 2u;
-    const struct { int link; const void *head; uint32_t len; } kinds[] = {
-        { KARAMAZOV_LINK_ETHERNET, ethernet, sizeof(ethernet) }, { KARAMAZOV_LINK_ETHERNET, pppoe, sizeof(pppoe) },
-        { 0, &family, 4u }, { 9, ppp, sizeof(ppp) }, { 9, ppp_short, sizeof(ppp_short) }, { 12, "", 0u }, { 14, "", 0u },
-        { 101, "", 0u }, { 51, pppoe + 14, 8u }, { 108, loop, sizeof(loop) }, { 113, cooked, sizeof(cooked) },
-        { 276, cooked2, sizeof(cooked2) } };
-    uint8_t whole[128], frame[128];
-    parsed_packet_t want, got;
-    size_t n = build_vlan_ipv4_tcp_frame(whole, 0u, 5u, 44u, 5u, 40000u, 443u, 0x18u, (const uint8_t *)"abcd", 4u);
-
-    CHECK(parse_l2_l3_l4(whole, (uint32_t)n, &want) == 0);
-    for (size_t i = 0u; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
-        uint32_t len = kinds[i].len + 44u;
-        CHECK(parse_knows_link(kinds[i].link) == 1);
-        memcpy(frame, kinds[i].head, kinds[i].len);
-        memcpy(frame + kinds[i].len, whole + 18u, 44u);
-        CHECK(parse_frame(kinds[i].link, frame, len, &got) == 0);
-        CHECK(memcmp(&got.key, &want.key, sizeof(got.key)) == 0);
-        CHECK(got.payload_len == 4u && memcmp(frame + got.payload_offset, "abcd", 4u) == 0);
-        for (uint32_t cut = 0u; cut < kinds[i].len + 40u; cut++) {
-            CHECK(parse_frame(kinds[i].link, frame, cut, &got) == -1);
-        }
-    }
-    CHECK(parse_knows_link(105) == 0); /* 802.11 */
-    CHECK(parse_frame(105, frame, 100u, &got) == -1);
-}
-
-/* Two directions of a connection know each other and share what nDPI keeps, whichever goes first. */
-static void test_flow_table_peers(void) {
-    for (int first = 0; first < 2; first++) {
-        flow_table_t *ft = flow_table_create(3u);
-        flow_key_t there = make_ipv4_key(1u, 0u), back = there, other = make_ipv4_key(2u, 0u), third = make_ipv4_key(3u, 0u);
-        flow_entry_t *a, *b;
-        void *kept;
-        int is_new;
-
-        memcpy(back.src_ip, there.dst_ip, 16u);
-        memcpy(back.dst_ip, there.src_ip, 16u);
-        back.src_port = there.dst_port;
-        back.dst_port = there.src_port;
-        CHECK(ft != NULL);
-        g_free_cb_calls = 0u;
-        flow_table_set_free_cb(ft, test_free_cb);
-        a = flow_table_get_or_insert(ft, first ? &back : &there, 1u, &is_new);
-        CHECK(a->peer == NULL);
-        CHECK(flow_table_get_or_insert(ft, &other, 2u, &is_new)->peer == NULL);
-        b = flow_table_get_or_insert(ft, first ? &there : &back, 3u, &is_new);
-        CHECK(a->peer == b && b->peer == a);
-        a->ndpi_flow = kept = malloc(1u);
-        (void)flow_table_get_or_insert(ft, &third, 4u, &is_new); /* pushes a out */
-        CHECK(b->peer == NULL && b->ndpi_flow == kept && g_free_cb_calls == 0u);
-        CHECK(flow_table_sweep_idle(ft, 100u, 10u) == 3u);
-        CHECK(g_free_cb_calls == 1u);
-        flow_table_destroy(ft);
-        CHECK(g_free_cb_calls == 1u);
-    }
-}
-
-/* Checksums over the pseudo header, for packets that end a connection. */
-static void test_end_of_connection_packets(void) {
-    uint8_t src[16] = { 0x20, 1, 0xd, 0xb8, 1 }, dst[16] = { 0x20, 1, 0xd, 0xb8, 2 }, quic[QUIC_CLOSE_BYTES], pkt[KARAMAZOV_RST_MAX_LEN];
-
-    memset(quic, 0xA7, sizeof(quic));
-    for (int v6 = 0; v6 < 2; v6++) {
-        uint8_t version = v6 ? 6u : 4u;
-        size_t head = v6 ? 40u : 20u, len = 0u;
-        for (int udp = 0; udp < 2; udp++) {
-            size_t l4 = udp ? 8u + QUIC_CLOSE_BYTES : 20u;
-            uint32_t sum = (udp ? 17u : 6u) + (uint32_t)l4;
-            for (size_t cap = 0u; cap < head + l4; cap++) {
-                CHECK((udp ? rst_build_quic(version, src, dst, 443u, 50000u, quic, pkt, cap, &len)
-                           : rst_build_tcp(version, src, dst, 443u, 50000u, 1u, 2u, pkt, cap, &len)) == -1);
-            }
-            CHECK((udp ? rst_build_quic(version, src, dst, 443u, 50000u, quic, pkt, sizeof(pkt), &len)
-                       : rst_build_tcp(version, src, dst, 443u, 50000u, 1u, 2u, pkt, sizeof(pkt), &len)) == 0);
-            CHECK(len == head + l4 && pkt[0] == (v6 ? 0x60u : 0x45u));
-            CHECK(memcmp(pkt + (v6 ? 8 : 12), src, v6 ? 16u : 4u) == 0 && memcmp(pkt + (v6 ? 24 : 16), dst, v6 ? 16u : 4u) == 0);
-            for (size_t i = v6 ? 8u : 12u; i < head; i += 2u) {
-                sum += ((uint32_t)pkt[i] << 8) | pkt[i + 1u];
-            }
-            CHECK(verify_checksum_sum(pkt + head, l4, sum) == 0u);
-        }
-    }
-}
-
-#ifdef KARAMAZOV_QUIC
-/* A QUIC connection to blocked.example whose ClientHello comes in two packets: name, action, and the packets that end it. */
-static void test_quic_name_and_end(void) {
-    static const uint8_t one[] = {
-        0xc2, 0x00, 0x00, 0x00, 0x01, 0x08, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x03, 0x01, 0x02, 0x03, 0x00, 0x40,
-        0x41, 0xe4, 0x60, 0x35, 0x52, 0xb6, 0x10, 0x5a, 0xfa, 0x81, 0xc0, 0xc7, 0x74, 0x6d, 0xb1, 0x3e, 0xfe, 0x65, 0x6a, 0x74,
-        0xf7, 0xcf, 0x6c, 0x99, 0x05, 0x53, 0x12, 0x69, 0xe1, 0xcc, 0xc0, 0x0b, 0x75, 0xc4, 0x4f, 0xaa, 0x70, 0x4f, 0xcf, 0xaf,
-        0x43, 0x64, 0xe7, 0x88, 0xb6, 0xa1, 0x67, 0x28, 0x3d, 0xbf, 0xb0, 0xac, 0xcf, 0x6a, 0x6b, 0x0c, 0xcc, 0x0f, 0xa6, 0xdd,
-        0xeb, 0xc3, 0xa3, 0x9e, 0x73, 0xd8
-    };
-    static const uint8_t two[] = {
-        0xc6, 0x00, 0x00, 0x00, 0x01, 0x08, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x03, 0x01, 0x02, 0x03, 0x00, 0x40,
-        0x38, 0xcc, 0xc9, 0xf0, 0xb1, 0xdf, 0xb5, 0x3f, 0x92, 0xa5, 0x94, 0x02, 0xd6, 0xc9, 0x5f, 0x89, 0xbd, 0x7a, 0x99, 0x8d,
-        0x67, 0x2d, 0xfa, 0x03, 0x98, 0x13, 0xa2, 0xc4, 0x85, 0x7f, 0x72, 0xf0, 0x96, 0x1c, 0x6b, 0x2d, 0xe6, 0x62, 0x1f, 0xf1,
-        0x27, 0x83, 0x93, 0xf4, 0x27, 0x2e, 0x9a, 0xd1, 0xa1, 0xad, 0xdf, 0xff, 0x93, 0x34, 0xab, 0xaa, 0x14
-    };
-    static const uint8_t pc[16] = { 192, 0, 2, 10 }, server[16] = { 198, 51, 100, 7 };
-    dpi_engine_t *eng = dpi_engine_create();
-    flow_table_t *ft = flow_table_create(16u);
-    uint8_t frame[28u + 512u], quic[QUIC_CLOSE_BYTES];
-    parsed_packet_t pkt;
-    dpi_result_t res;
-    flow_entry_t *flow = NULL;
-    size_t len;
-    int is_new;
-
-    CHECK(eng != NULL && ft != NULL);
-    flow_table_set_free_cb(ft, dpi_engine_free_flow);
-    for (int i = 0; i < 2; i++) {
-        const uint8_t *data = i ? two : one;
-        size_t size = i ? sizeof(two) : sizeof(one);
-        memset(frame, 0, 28u);
-        frame[0] = 0x45u;
-        write_be16(frame + 2u, (uint16_t)(28u + size));
-        frame[9] = 17u;
-        memcpy(frame + 12u, pc, 4u);
-        memcpy(frame + 16u, server, 4u);
-        write_be16(frame + 20u, 50000u);
-        write_be16(frame + 22u, 443u);
-        write_be16(frame + 24u, (uint16_t)(8u + size));
-        memcpy(frame + 28u, data, size);
-        CHECK(parse_frame(101, frame, (uint32_t)(28u + size), &pkt) == 0);
-        flow = flow_table_get_or_insert(ft, &pkt.key, 1u, &is_new);
-        CHECK(dpi_engine_begins_again(eng, flow, &pkt, frame) == 1);
-        CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1u, &res) == 0);
-        CHECK(strcmp(res.app_name, "QUIC") == 0 && res.quic_begins == 1u);
-        CHECK(strcmp(res.sni, i ? "blocked.example" : "") == 0);
-    }
-    for (int to_server = 0; to_server < 2; to_server++) {
-        CHECK(dpi_engine_quic_close(eng, flow, to_server, quic) == 0);
-        CHECK((quic[0] & 0xF0u) == 0xC0u && quic[4] == 1u && quic[5] == (to_server ? 8u : 3u));
-        CHECK(rst_build_quic(4u, to_server ? pc : server, to_server ? server : pc, 1u, 2u, quic, frame, sizeof(frame), &len) == 0);
-        CHECK(len == KARAMAZOV_RST_IPV4_QUIC_LEN);
-    }
-    /* Our own packet, which the capture shows us too, is not answered with another one. */
-    CHECK(rst_build_quic(4u, pc, server, 50000u, 443u, quic, frame, sizeof(frame), &len) == 0);
-    CHECK(parse_frame(101, frame, (uint32_t)len, &pkt) == 0);
-    flow = flow_table_get_or_insert(ft, &pkt.key, 1u, &is_new);
-    CHECK(is_new == 0 && dpi_engine_inspect(eng, flow, &pkt, frame, 1u, &res) == 0 && res.quic_begins == 0u);
-    flow_table_destroy(ft);
-    dpi_engine_destroy(eng);
-}
-#endif
-
 int main(void) {
-#ifdef KARAMAZOV_QUIC
-    test_quic_name_and_end();
-#endif
-    test_link_types();
-    test_flow_table_peers();
-    test_end_of_connection_packets();
     test_flow_table_capacity_and_lru_eviction();
     test_flow_table_evict_oldest();
     test_flow_memory_limit();
@@ -1536,6 +1446,7 @@ int main(void) {
     test_policy_load_and_match();
     test_rst_build_and_enforcer_json();
     test_ipc_link_repairs_itself();
+    test_ban_address();
     test_flow_actions();
     test_packet_parse_fragments();
     test_random_frames_through_the_chain();
