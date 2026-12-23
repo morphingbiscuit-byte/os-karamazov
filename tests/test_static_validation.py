@@ -2187,7 +2187,7 @@ class TestTask11PackagingAndDocs(unittest.TestCase):
             "SHA256SUMS",
             "--no-same-owner",
             "pw groupadd _karamazov",
-            "cp -Rn",
+            "[ ! -e \"/var/db/karamazov/feeds/${seed##*/}\" ]",
             "template reload OPNsense/Karamazov",
             "karamazovctl.py validate",
             "TelemetryDB",

@@ -216,7 +216,10 @@ else
 fi
 
 echo "== stop and start again"
-check "the watchdog restarts within ten seconds" timeout 10 service karamazov_watchdog restart
+# Not with timeout(1): it waits for everything the command started, so for the new watchdog too.
+begin="$(date +%s)"
+service karamazov_watchdog restart
+check "the watchdog restarts within ten seconds" [ "$(($(date +%s) - begin))" -le 10 ]
 for s in watchdog icapd avd heuristics; do
   check "karamazov_${s} stops" service "karamazov_${s}" stop
 done
