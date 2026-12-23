@@ -76,7 +76,7 @@ def _read_cache(path: Path, generation: list[int]) -> dict[str, Any] | None:
 
 
 def _write_cache(path: Path, generation: list[int], counts: dict[str, Any]) -> None:
-    # Runs as root in a folder that a service user can write to: never follow a planted link.
+    # On OpenWrt this runs as root in a folder that a service user can write to: never follow a planted link.
     tmp = ""
     try:
         fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
@@ -462,6 +462,10 @@ def main(argv: list[str] | None = None) -> int:
     p_fd.add_argument("--feeds-dir", default=str(DEFAULT_FEEDS_DIR))
 
     args = parser.parse_args(argv)
+
+    from drop_root import drop_root  # noqa: PLC0415 - OpenWrt uses the functions above, not this entry point
+
+    drop_root()
 
     if args.command == "summary":
         print(json.dumps(query_summary(Path(args.db), Path(args.feeds_dir)), sort_keys=True))

@@ -10,15 +10,19 @@ name=karamazov_watchdog
 rcvar=karamazov_watchdog_enable
 
 load_rc_config $name
+. /usr/local/libexec/karamazov/service-user.sh
 
 : ${karamazov_watchdog_enable:="NO"}
 : ${karamazov_watchdog_python:="/usr/local/bin/python3"}
 : ${karamazov_watchdog_script:="/usr/local/opnsense/scripts/OPNsense/Karamazov/self_test.py"}
+# Never call this ${name}_user: rc.subr would then run daemon(8) itself as this user, and it could not
+# write its pidfile.
+: ${karamazov_watchdog_runas:="_karamazov"}
 
 pidfile="/var/run/karamazov/karamazov_watchdog.pid"
 procname="${karamazov_watchdog_python}"
 command="/usr/sbin/daemon"
-command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_watchdog_python} ${karamazov_watchdog_script} --watch"
+command_args="-f -p ${pidfile} -u ${karamazov_watchdog_runas} -t ${name} -T ${name} ${karamazov_watchdog_python} ${karamazov_watchdog_script} --watch"
 
 extra_commands="status"
 start_precmd="karamazov_watchdog_prestart"
@@ -30,9 +34,16 @@ karamazov_watchdog_prestart()
     if pw usershow _karamazov >/dev/null 2>&1; then
         chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
     fi
-    if [ -L "${pidfile}" ]; then
-        rm -f "${pidfile}"
-    fi
+    # daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens
+    # an existing one, and in the sticky folder nobody else can replace it.
+    rm -f "${pidfile}"
+    (set -C; : > "${pidfile}") || return 1
+    # The watchdog always runs and starts last. It also hands over what services that are switched off
+    # wrote as root, so that nothing is left to hand over later.
+    for _service in karamazov_heuristics karamazov_avd karamazov_icapd; do
+        karamazov_service_user ${_service} || return 1
+    done
+    karamazov_models || return 1
 }
 
 run_rc_command "$1"

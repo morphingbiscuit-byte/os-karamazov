@@ -22,7 +22,8 @@ from flow_rules import FlowRules  # noqa: E402
 from flow_sim import FlowSim  # noqa: E402
 from incidents import SOURCES, Incidents  # noqa: E402
 from stealth_rules import StealthRules  # noqa: E402
-from zero_day_sim import FAMILIES, Case  # noqa: E402
+from quiet_sim import QuietCase  # noqa: E402
+from zero_day_sim import Case  # noqa: E402
 
 CAM, PC, NAS, BAD, USUAL = "10.9.0.7", "10.9.0.5", "10.9.0.9", "203.0.113.66", "198.51.100.7"
 HOUR, DAY = 3600.0, 86400.0
@@ -75,6 +76,20 @@ class Pair:
 
 def ordinary(p, hours, src=PC):
     return [flow(p.t + i * 900, USUAL, src) for i in range(int(hours * 4))]
+
+
+def morning(**kw):
+    """Two hours into a day, so that what a test does within a day is counted as one."""
+    p = Pair(**kw)
+    during(p, 2)
+    return p
+
+
+def during(p, hours, *flows):
+    """These flows among the ordinary ones of all devices, without which the clock of the rules stands still."""
+    got = p.see(*flows, *(f for src in (CAM, PC, NAS) for f in ordinary(p, hours, src)))
+    p.t += hours * HOUR
+    return got
 
 
 class TestStealthRules(unittest.TestCase):
@@ -130,6 +145,27 @@ class TestStealthRules(unittest.TestCase):
         self.assertNotIn("connect_back", self.p.see(flow(t + 60, NAS, "203.0.113.67", 443), flow(t + 90, "203.0.113.67", NAS, 443)))
         self.assertNotIn("connect_back", self.p.see(flow(t + 99, NAS, "203.0.113.68", 80, pkts_in=0, down=0), flow(t + 120, "203.0.113.68", NAS, 4444)))
 
+    def test_connection_to_an_address_whose_packet_was_not_answered(self) -> None:
+        def knock(wait, to=NAS, port=4444, by=("TCP", 80), **kw):
+            p = Pair()
+            return p.see(flow(p.t, to, BAD, by[1], pkts_in=0, down=0, proto=by[0]), flow(p.t + wait, BAD, NAS, port, **kw))
+        self.assertIn("knock_back", knock(9))
+        self.assertIn("knock_back", knock(1809, age=1800))  # told when the connection has ended
+        self.assertIn("knock_back", knock(9, by=("UDP", 69)))
+        self.assertNotIn("knock_back", knock(9, by=("UDP", 6881)))
+        self.assertNotIn("knock_back", knock(9, by=("ICMP", 0)))
+        self.assertNotIn("knock_back", knock(600))
+        self.assertNotIn("knock_back", knock(9, to=PC))
+        self.assertIn("knock_back", knock(9, port=25))
+        self.assertIn("knock_back", knock(9, port=53))
+        self.assertNotIn("knock_back", knock(9, port=53, proto="UDP"))
+        server = Pair()
+        server.see(flow(server.t, "203.0.113.80", NAS, 25), flow(server.t, BAD, NAS, 53))  # its mail partner, its name server
+        during(server, 30)
+        t = server.t
+        self.assertNotIn("knock_back", server.see(flow(t, NAS, BAD, 80, pkts_in=0, down=0), flow(t + 5, BAD, NAS, 53), flow(t + 9, BAD, NAS, 25)))
+        self.assertNotIn("knock_back", knock(9, app_proto="bittorrent"))
+
     def test_upload_over_many_addresses_or_many_hours(self) -> None:
         self.p.busy()
         t = self.p.t
@@ -163,6 +199,132 @@ class TestStealthRules(unittest.TestCase):
         self.assertEqual(ask("few.test", 12), set())
         self.assertEqual(ask("slow.test", 40), {"dns_volume"})
         self.assertEqual(ask("slow.co.uk", 40, start=self.p.t + 2 * DAY), {"dns_volume"})
+
+    def test_new_ways_into_local_devices_count_against_the_devices_own_days(self) -> None:
+        def reach(p, n):
+            return during(p, 20, *(flow(p.t + i * 3 * HOUR, f"10.9.0.{50 + i}", PC, 22) for i in range(n)))
+        self.assertNotIn("new_admin", reach(morning(), 3))
+        self.assertIn("new_admin", reach(morning(), 5))
+        admin = morning()  # someone who looks after other devices meets some every day
+        for day in range(4):
+            during(admin, 24, *(flow(admin.t + i * HOUR, f"10.9.{day + 1}.{i}", PC, 22) for i in range(3)))
+        self.assertNotIn("new_admin", reach(admin, 5))
+
+    def test_passwords_tried_slowly(self) -> None:
+        def logins(p, n=40, up=1800, down=2400, dst=NAS):
+            return during(p, 20, *(flow(p.t + i * 1500, dst, PC, 22, up=up, down=down, age=2) for i in range(n)))
+        self.assertIn("slow_logins", logins(morning()))
+        self.assertNotIn("slow_logins", logins(morning(), up=90_000, down=400_000))  # real sessions
+        self.assertNotIn("slow_logins", logins(morning(), dst=USUAL))
+        habit = morning()  # a program that copies files like this every day
+        for _ in range(8):
+            logins(habit)
+            during(habit, 4)
+        self.assertNotIn("slow_logins", logins(habit, 47))
+
+    def test_slow_calls_for_a_server_that_is_gone(self) -> None:
+        def calls(gaps, hosts=2):
+            p = morning()
+            t, out = p.t, []
+            for i, gap in enumerate(gaps):
+                t += gap
+                out.append(flow(t, f"203.0.113.{80 + i % hosts}", port=8443, pkts_in=0, down=0))
+            return during(p, 20, *out)
+        even = [2400 + i % 3 * 60 for i in range(14)]
+        self.assertIn("calls_dead_address", calls(even))
+        self.assertNotIn("calls_dead_address", calls(even[:10]))
+        self.assertNotIn("calls_dead_address", calls(even, hosts=9))
+        rng = random.Random(8)
+        self.assertNotIn("calls_dead_address", calls([rng.expovariate(1 / 2400) + 60 for _ in range(14)]))
+
+    def test_ports_of_one_device_tried_over_a_day(self) -> None:
+        def tries(n, **kw):
+            p = morning()
+            return during(p, 20, *(flow(p.t + 60 + i * 7000, NAS, PC, 8000 + i, **kw) for i in range(n)))
+        self.assertIn("port_scan", tries(9, pkts_in=0, down=0))
+        self.assertNotIn("port_scan", tries(7, pkts_in=0, down=0))
+        self.assertNotIn("port_scan", tries(9))
+
+    def test_mail_sent_directly_to_many_servers(self) -> None:
+        def mail(p, n, start=0):
+            return during(p, 24, *(flow(p.t + i * 2 * HOUR, f"2001:db8:25::{start:x}:{i:x}", port=25) for i in range(n)))
+        self.assertIn("mail_burst", mail(morning(), 8))
+        self.assertNotIn("mail_burst", mail(morning(), 5))
+        server = morning()  # it has sent mail for days, only never to so many
+        for start in range(1, 4):
+            mail(server, 3, start)
+        self.assertNotIn("mail_burst", mail(server, 8, 77))
+
+    def test_new_even_calls_to_a_service_in_use(self) -> None:
+        cloud = "198.51.100.9"
+
+        def used():  # every device uses it, at no fixed times
+            p, rng = morning(), random.Random(9)
+            during(p, 48, *(flow(p.t + rng.uniform(0, 47 * HOUR), cloud, src, up=rng.lognormvariate(8, 1.5))
+                            for src in (CAM, PC, NAS) for _ in range(30)))
+            return p
+
+        def calls(p, src=PC, n=24, gap=lambda i: 1200 + i % 5 * 20, up=lambda i: 700 + i % 4 * 9, dst=cloud):
+            t, out = p.t, []
+            for i in range(n):
+                t += gap(i)
+                out.append(flow(t, dst, src, up=up(i)))
+            return during(p, 20, *out)
+        rng = random.Random(10)
+        self.assertIn("service_calls", calls(used()))
+        self.assertNotIn("service_calls", calls(used(), n=12))
+        self.assertNotIn("service_calls", calls(used(), gap=lambda i: rng.expovariate(1 / 1200) + 5))
+        self.assertNotIn("service_calls", calls(used(), up=lambda i: rng.lognormvariate(8, 2)))
+        p = used()  # a program that another device runs too
+        calls(p, CAM)
+        self.assertNotIn("service_calls", calls(p))
+        # The usual address of these tests is called evenly by all devices since the first day.
+        self.assertNotIn("service_calls", calls(morning(), dst=USUAL))
+
+    def test_much_more_sent_to_services_in_use(self) -> None:
+        def send(p, total, src=PC):
+            got = during(p, 4, *(flow(p.t + i * 600, USUAL, src, up=total // 10, down=9000) for i in range(10)))
+            during(p, 20)
+            return got
+        self.assertIn("service_upload", send(morning(), 900_000_000))
+        self.assertNotIn("service_upload", send(morning(), 300_000_000))
+        copy = morning()  # a copy every day
+        for _ in range(8):
+            send(copy, 800_000_000)
+        self.assertNotIn("service_upload", send(copy, 2_000_000_000))
+        office = morning()  # where another device sends as much on some days
+        office.see(*(flow(office.t + i, USUAL, f"10.9.1.{i}") for i in range(60)))
+        send(office, 4_000_000_000, NAS)
+        self.assertNotIn("service_upload", send(office, 900_000_000))
+        self.assertIn("service_upload", send(office, 9_000_000_000))
+
+    def test_the_new_counts_survive_a_restart_and_the_state_of_2_0_loads(self) -> None:
+        def logins(p, n):
+            return during(p, 5, *(flow(p.t + i * 900 + 60, NAS, PC, 22, up=1800, down=2400, age=2) for i in range(n)))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "stealth-rules.json"
+            p = morning(folder=Path(tmp))
+            self.assertEqual(logins(p, 15), set())
+            p.save()
+            regulars = dict(p.stealth.regulars)
+            with self.assertNoLogs("karamazov-heuristics.stealth_rules", "WARNING"):
+                p.start()
+            self.assertTrue(regulars)
+            self.assertEqual(regulars.keys(), p.stealth.regulars.keys())
+            self.assertIn("slow_logins", logins(p, 15))
+            p.save()
+            st = json.loads(path.read_text())
+            del st["regulars"], st["regulars_from"]
+            for device in st["devices"]:
+                del device[5]
+                del device[3]["admin"]
+                device[4] = [day[:3] for day in device[4]]
+            path.write_text(json.dumps(st))
+            with self.assertNoLogs("karamazov-heuristics.stealth_rules", "WARNING"):
+                p.start()
+            self.assertEqual(len(p.stealth.devices), 3)
+            self.assertEqual(logins(p, 20) | logins(p, 20), set())  # the busiest day is not known yet
+            self.assertIn("new_out", p.see(*(flow(p.t + i, f"2001:db8:7::{i:x}", PC) for i in range(5))))
 
     def test_nothing_is_reported_while_the_network_is_learned(self) -> None:
         p = Pair(days=0.5)
@@ -199,7 +361,8 @@ class TestStealthRules(unittest.TestCase):
         s = self.p.stealth
         self.assertIn(self.p.rules._id(PC), s.devices)
         self.assertLessEqual(len(s.devices), 3)
-        for table in (s.users, s.callers, s.zones, s.spreads, *(t for w in s.devices.values() for t in (w.contacts, w.pools, w.zones))):
+        for table in (s.users, s.callers, s.zones, s.spreads, *(t for w in s.devices.values() for t in (w.contacts, w.pools, w.zones, w.dead, w.habits, w.ports)),
+                      s.regulars):
             self.assertLessEqual(len(table), table.cap)
         self.assertLessEqual(max(len(v) for w in s.devices.values() for v in w.today.values()), 256)
 
@@ -241,8 +404,8 @@ class TestTogether(unittest.TestCase):
 
     def test_the_simulated_cases_are_repeatable_and_use_documentation_addresses(self) -> None:
         sim = FlowSim(seed=1)
-        for family in FAMILIES:
-            one, again, other = (Case(sim, family, n) for n in (0, 0, 1))
+        for kind, family in ((k, name) for k in (Case, QuietCase) for name in k.FAMILIES):
+            one, again, other = (kind(sim, family, n) for n in (0, 0, 1))
             events = one.events()
             self.assertEqual(events, again.events(), family)
             self.assertNotEqual(one.params, other.params, family)

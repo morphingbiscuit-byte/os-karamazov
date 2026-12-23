@@ -2,6 +2,66 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.1.0
+
+No setting has to be changed for the upgrade.
+
+- **Fewer repeated notices.** What many devices do on the same day (more connections than usual, many unanswered ones) is told for
+  the first three devices and again when the 8th, 16th, 32nd and 64th follows. A regular contact, or a transfer that does not grow,
+  with a neighbouring address of one already told gives no second notice. Repeated logins inside your network are always told.
+  Everything stays in the list of findings. On the public recording of a university network (CTU-13, 67 hours) the three days gave
+  80, 103 and 70 notices instead of 71, 219 and 96, and the infected computer was reported at the same hour (31). The rules were
+  adjusted with this recording, so other networks may gain less. In 13 simulated months of a company with 60 devices, all
+  31 attacks were reported as before, with 974 and 1,115 false notices instead of 1,160 and 1,395 (seeds 301 and 302). Part of that
+  gain comes from the way the simulator gives services neighbouring IPv6 addresses.
+- **Quiet botnets are recognised more often:** slow password guessing, slow port scans, calls for a control server that is gone,
+  direct mail to many servers, new regular calls or very large uploads to a service that is already in use, and a connection back
+  after an unanswered packet from outside. These rules only report. In simulation 90.5% of 600 quiet attacks were reported (73.2%
+  with 2.0.0), and 70.0% of 200 cases from attack families that were not used for tuning (49.0%). Harmless look-alikes were reported
+  more often as well (56.7% instead of 45.0%), mostly a first large upload to a cloud service.
+- **Less processor time and memory.** The behaviour engine executes about 17 to 21% fewer instructions for each connection of a
+  simulated company or office and needs 49 MB instead of 60 MB with 69 devices, 89 MB instead of 116 MB with 211. The packet inspector takes about 0.2 instead of
+  1.2 microseconds for a packet of an unencrypted download. The OpenWrt package no longer needs `python3-decimal`.
+- **Fewer rights on OPNsense.** The behaviour engine, the file scanner, the ICAP server and the watchdog no longer run as root
+  but as the user `_karamazov`. The jobs of the web UI give up root before they open the findings, the models or the quarantine.
+  The learned state, the database and the quarantine are handed over at the first start. The enforcer and
+  the packet inspector still run as root, because they change the firewall and capture packets. This was tested on FreeBSD 15.0 and
+  15.1, on the latter together with Suricata 8.0.9, not on an OPNsense appliance.
+- Fixed on OPNsense: **the file scanner blocked ordinary files**: Windows programs with filler bytes that older compilers leave between
+  functions, tools packed with UPX, a few core files of WordPress, PDF forms with scripts and small archives that pack very well. A
+  match now needs several signs together. In published packages that were not used to correct the rules, blocked files fell from 10
+  to 1 of 746 Windows programs, from 4 to 0 of 6,075 PHP files and from 3 to 0 of 484 PDF files. The same number of generated
+  harmless stand-ins for bad files is blocked, which says little about real malware. The price: a program that is only packed, and a
+  web shell in a larger file that first copies its input to a variable, are at most called suspicious and are left to ClamAV and
+  the downloaded rules.
+- Fixed on OPNsense: with a Python that lacks the fix for CVE-2025-8194, a damaged tar file could keep the file scanner busy without
+  end. It now reads at most 4,096 entries of an archive.
+- Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
+- Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
+  archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
+  find out. Fifteen original OpenWrt 23.05.6 images, whole, cut in half and cut to three quarters, are no longer blocked.
+- Fixed on OpenWrt: **no threat feed was downloaded** unless `python3-codecs` happened to be installed ("unknown encoding: idna").
+  The package now works without it. After the upgrade, look for the number of active feeds in the status.
+- Updating feeds needs far less memory. On an emulated OpenWrt router with 256 MB, lists of 59,308 addresses and 125,157 domains made
+  the system run out of memory, which stopped the update. Now at least 30 MB stayed free, with app detection running. The lists are
+  merged in files, the firewall takes them in parts once the updater has ended, and only one update runs at a time. On OpenWrt a list
+  of more than about 8,000 addresses is therefore incomplete for a few seconds while it is replaced; connections to its
+  addresses that were opened meanwhile are closed afterwards.
+- Fixed on OPNsense: `deploy/install.sh` stopped halfway when an earlier version was already installed, because `cp -n` reports a
+  file that it skips as an error on FreeBSD. It now finishes, and `uninstall.sh` also removes its switches in `/etc/rc.conf.d`.
+- Fixed on OPNsense: the watchdog could take up to a minute to stop. Apply gives up on a service after 15 seconds, so it could
+  end early, without the watchdog and without your new lists. The watchdog now stops at once, and a slow service is only reported.
+- Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
+  Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
+
+Known limits: those of 2.0.0 below. In addition, one device that keeps contacting neighbours of an address it was reported for
+gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
+While three other devices already cause many notices, an attack of a few hours that only the device model sees may appear in the list
+without a notice (146 instead of 149 of 184 simulated attacks were told).
+The rule about a connection back after an unanswered packet needs the records of connections in the order in which they began.
+Suricata writes them when they time out, so with real records the rule usually stays silent. The simulated figures above, which come
+from records in perfect order, are therefore too good for this kind of attack.
+
 ## New in 2.0.0
 
 This version brings together the work since 1.5.0. The sections for 1.5.1 and 1.5.2 below hold the details of those steps.

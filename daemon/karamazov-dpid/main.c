@@ -215,6 +215,7 @@ static void sanitize_json_field(const char *src, char *dst, size_t dst_cap) {
 static void emit_telemetry_json(ipc_link_t *telemetry,
                                 uint64_t now_ms,
                                 const parsed_packet_t *pkt,
+                                const uint8_t *frame,
                                 const dpi_result_t *res,
                                 policy_action_t act,
                                 int rule_id) {
@@ -227,7 +228,7 @@ static void emit_telemetry_json(ipc_link_t *telemetry,
     char line[1024];
     int n;
 
-    if (telemetry == NULL || pkt == NULL || res == NULL) {
+    if (telemetry == NULL || pkt == NULL || frame == NULL || res == NULL) {
         return;
     }
 
@@ -246,7 +247,8 @@ static void emit_telemetry_json(ipc_link_t *telemetry,
                  "\"rule_id\":%d}\n",
                  res->vlan_id, pkt->l4_proto, src_ip, pkt->src_port,
                  dst_ip, pkt->dst_port, safe_app, safe_cat,
-                 safe_sni, safe_ja4, res->risk_score, res->payload_entropy,
+                 safe_sni, safe_ja4, res->risk_score,
+                 (double)karamazov_shannon_entropy(frame + pkt->payload_offset, pkt->payload_len),
                  policy_action_name(act), rule_id);
     if (n > 0 && (size_t)n < sizeof(line)) {
         (void)ipc_link_send(telemetry, line, now_ms);
@@ -632,7 +634,7 @@ int main(int argc, char **argv) {
                         report = policy_should_report(flow, act, now_ms);
                         if (report) {
                             stats.alerts_total++;
-                            emit_telemetry_json(&telemetry, now_ms, &pkt, &res, act, rule_id);
+                            emit_telemetry_json(&telemetry, now_ms, &pkt, frame, &res, act, rule_id);
                         }
                         if (policy_should_reset(&pkt, act)) {
                             send_dual_tcp_rst(raw_fd, &pkt, frame, &stats);
@@ -653,6 +655,8 @@ int main(int argc, char **argv) {
                             }
                         }
                     }
+                } else {
+                    dpi_engine_forget_flow(flow);
                 }
             } else {
                 stats.packets_dropped++;

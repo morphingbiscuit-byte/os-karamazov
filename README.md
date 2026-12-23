@@ -118,10 +118,10 @@ These figures compare versions. They do not predict what you will see on your ne
 | Simulated attacks on a home network of about 20 devices, random seeds not used for tuning | 65 of 65 reported |
 | Slower and quieter versions of the same simulated attacks | 48 of 52 reported |
 | Notices on an ordinary simulated day at home | 0 to 5 |
-| The same on a simulated company network of 200 devices | 32 of 32 attacks reported, 3 to 5 notices on an ordinary day |
-| A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, 3 to 4 false notices a day, no ordinary traffic qualified for a block |
+| The same on a simulated company network of 200 devices | 32 of 32 attacks reported, 2 to 5 notices on an ordinary day |
+| A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, 2 to 3 false notices a day, no ordinary traffic qualified for a block |
 | First day after a simulated change of internet provider | 2 to 7 notices at home, 5 to 8 in the company of 200 |
-| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours, when it began to scan. Nothing qualified for a block. About 70, 220 and 100 notices on the three days. |
+| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours, when it began to scan. Nothing qualified for a block. 80, 103 and 70 notices on the three days. |
 
 The recording is noisy because it covers a whole public address range with peer-to-peer programs and scans. The [release notes](docs/migration/RELEASE_NOTES.md) list all figures, and [`tests/bench_rules_and_model.py`](tests/bench_rules_and_model.py) repeats the simulated ones.
 
@@ -335,7 +335,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.0.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.1.0.tar.gz   # on the firewall
 ```
 
 | Option | Effect |

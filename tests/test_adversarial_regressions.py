@@ -325,6 +325,13 @@ namespace {
     $commentHideBypass = "rule s_hide {\n  strings:\n    \$s = \"/*\"\n  condition:\n    filesize < 1024 and \$s\n}\nimport \"cuckoo\"\nrule r2 {\n  strings:\n    \$a = \"abcd\"\n  condition:\n    \$a\n}\n";
     if (!empty(YaraValidator::validate($commentHideBypass)['ok'])) { fwrite(STDERR, "String /* bypass not caught\n"); exit(3); }
 
+    // Bypass 1b: include opens other files while the rules are compiled as root; as text in a string it is fine
+    $plain = "rule p {\n  strings:\n    \$a = \"include \\\"x\\\"\"\n  condition:\n    \$a\n}\n";
+    if (empty(YaraValidator::validate($plain)['ok'])) { fwrite(STDERR, "include in a string FP\n"); exit(9); }
+    foreach (["include \"/etc/passwd\"\n", "include/* x */\"/etc/passwd\"\n"] as $inc) {
+        if (!empty(YaraValidator::validate($inc . $plain)['ok'])) { fwrite(STDERR, "include not caught\n"); exit(10); }
+    }
+
     // Bypass 2: Nested quantifier and overlapping alternation ReDoS patterns
     foreach ([
         "rule redos1 {\n  strings:\n    \$r = /(a+)+/\n  condition:\n    filesize < 1024 and \$r\n}\n",

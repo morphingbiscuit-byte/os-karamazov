@@ -8,8 +8,9 @@ the port where that matters, and a few rounded sizes or intervals.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 DAY = 86400.0
 FACTOR = 0.4               # share of the usual evidence that is enough when something behaves like a known attack
@@ -27,6 +28,18 @@ WITH_PORT = frozenset({"lasting_contact", "calls_dead_address", "host_sweep", "r
 
 def shape(*numbers: float) -> list[float]:
     return [round(math.log2(max(1.0, n)), 2) for n in numbers]
+
+
+def median(ordered: Sequence[float]) -> float:
+    """The middle of sorted values. The statistics module would load fractions and decimal, about 1 MB, for this."""
+    half = len(ordered) // 2
+    return ordered[half] if len(ordered) % 2 else (ordered[half - 1] + ordered[half]) / 2
+
+
+def with_devices(state: dict[str, Any], devices: Iterable[list[Any]]) -> str:
+    """The state as JSON, with "devices" last. They are written one at a time, which needs much less memory."""
+    encode = json.JSONEncoder(separators=(",", ":")).encode
+    return encode({**state, "devices": []})[:-2] + ",".join(map(encode, devices)) + "]}"
 
 
 class AttackMemory:

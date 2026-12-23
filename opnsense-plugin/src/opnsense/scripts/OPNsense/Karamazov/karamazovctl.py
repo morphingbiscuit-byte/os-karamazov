@@ -55,6 +55,7 @@ from custom_lists import (  # noqa: E402
     build_custom_lists,
 )
 import dns_blocklist  # noqa: E402
+from drop_root import drop_root  # noqa: E402
 import false_alarms  # noqa: E402
 from update_feeds import (  # noqa: E402
     FeedValidationError,
@@ -68,6 +69,11 @@ DEFAULT_DPI_POLICY_PATH = DEFAULT_CONFIG_DIR / "dpi-policy.conf"
 DEFAULT_CUSTOM_YARA_PATH = DEFAULT_CONFIG_DIR / "custom.yar"
 DEFAULT_SNAPSHOTS_DIR = Path("/var/db/karamazov/snapshots")
 DEFAULT_MODEL_DIR = Path("/var/db/karamazov/models")
+# These open the database, the marks, the models or the quarantine, which belong to the service user.
+SERVICE_USER_COMMANDS = frozenset({
+    "false-alarm", "confirm-attack", "silenced", "unsilence", "ml-rollback",
+    "quarantine-list", "quarantine-delete", "quarantine-purge",
+})
 DEFAULT_RUN_DIR = Path("/var/run/karamazov")
 DEFAULT_RC_CONF_DIR = Path("/etc/rc.conf.d")
 DEFAULT_DPID_CONF = DEFAULT_CONFIG_DIR / "dpid.conf"
@@ -694,14 +700,19 @@ def _manage_local_clamav(rc_conf_dir: Path, enabled: bool) -> list[dict[str, Any
 def _service_cmd(action: str, service_name: str) -> dict[str, Any]:
     if action not in ("start", "stop", "restart", "status"):
         raise ValueError(f"Unsupported service action: {action}")
-    proc = subprocess.run(
-        ["/usr/sbin/service", service_name, action],
-        shell=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["/usr/sbin/service", service_name, action],
+            shell=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        # One slow service must not keep the other services and lists from being applied.
+        return {"service": service_name, "action": action, "returncode": 124, "stdout": "",
+                "stderr": f"service {service_name} {action} took longer than 30 seconds"}
     return {
         "service": service_name,
         "action": action,
@@ -916,6 +927,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    settings: dict[str, Any] = {}
+    if args.command in SERVICE_USER_COMMANDS:
+        if args.command == "false-alarm":
+            settings = _load_cfg_or_none(Path(args.config)) or {}
+        drop_root()
+
     if args.command in ("start", "stop", "restart", "status"):
         try:
             targets = _resolve_services(args.service)
@@ -1122,9 +1139,8 @@ def main(argv: list[str] | None = None) -> int:
         res = false_alarms.mark(Path(args.db), int(raw_id), args.set == "yes", model_dir=Path(args.model_dir))
         if res.get("ok") and args.set == "yes":
             # A new mark may tip a zone over the false-alarm limit: check now, not at the next cycle.
-            cfg_data = _load_cfg_or_none(Path(args.config)) or {}
             try:
-                res["rollback_check"] = false_alarms.evaluate(cfg_data, db_path=Path(args.db),
+                res["rollback_check"] = false_alarms.evaluate(settings, db_path=Path(args.db),
                                                               model_dir=Path(args.model_dir))
             except (OSError, ValueError) as exc:
                 res["rollback_check"] = {"checked": False, "reason": str(exc)}

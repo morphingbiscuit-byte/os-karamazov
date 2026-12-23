@@ -10,15 +10,19 @@ name=karamazov_avd
 rcvar=karamazov_avd_enable
 
 load_rc_config $name
+. /usr/local/libexec/karamazov/service-user.sh
 
 : ${karamazov_avd_enable:="NO"}
 : ${karamazov_avd_python:="/usr/local/bin/python3"}
 : ${karamazov_avd_script:="/usr/local/libexec/karamazov/karamazov-avd/scanner.py"}
+# Never call this ${name}_user: rc.subr would then run daemon(8) itself as this user, and it could not
+# write its pidfile.
+: ${karamazov_avd_runas:="_karamazov"}
 
 pidfile="/var/run/karamazov/karamazov_avd.pid"
 procname="${karamazov_avd_python}"
 command="/usr/sbin/daemon"
-command_args="-f -p ${pidfile} -t ${name} -T ${name} ${karamazov_avd_python} ${karamazov_avd_script}"
+command_args="-f -p ${pidfile} -u ${karamazov_avd_runas} -t ${name} -T ${name} ${karamazov_avd_python} ${karamazov_avd_script}"
 
 extra_commands="status"
 start_precmd="karamazov_avd_prestart"
@@ -30,14 +34,11 @@ karamazov_avd_prestart()
     if pw usershow _karamazov >/dev/null 2>&1; then
         chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
     fi
-    if [ -L "${pidfile}" ]; then
-        rm -f "${pidfile}"
-    fi
-    install -d -m 0750 /var/spool/karamazov/filestore
-    install -d -m 0700 /var/db/karamazov/quarantine
-    if pw usershow _karamazov >/dev/null 2>&1; then
-        chown -h _karamazov:_karamazov /var/db/karamazov/quarantine /var/spool/karamazov/filestore
-    fi
+    # daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens
+    # an existing one, and in the sticky folder nobody else can replace it.
+    rm -f "${pidfile}"
+    (set -C; : > "${pidfile}") || return 1
+    karamazov_service_user ${name} && karamazov_filestore && karamazov_clamav || return 1
 }
 
 run_rc_command "$1"

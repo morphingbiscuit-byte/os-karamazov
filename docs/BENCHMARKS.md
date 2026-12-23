@@ -12,6 +12,7 @@ versions on the same traffic. They do not predict how many notices a real networ
 | What changes over a long time? | `tests/bench_year.py SEED DEVICES` | 13 months in one stream, with a restart each month |
 | Can hostile traffic make the engine slow, large or blind? | `tests/bench_worst.py` | 11 scenarios, each on an engine that has learned two ordinary days |
 | Are attacks reported that no rule or list names? | `tests/bench_zero_day.py --networks SEEDS --attacks N` | Generated attacks of 22 families, each different, and harmless look-alikes. Eight families are held out of the tuning |
+| Are quiet bots reported, also behind a service in use? | `tests/bench_zero_day.py --quiet --held-out --networks SEEDS --attacks N` | Bots active for two days among ordinary traffic, 20 families, and 10 harmless look-alikes. Five and four families are held out |
 | Can a packet crash the packet inspection? | `tests/fuzz/run.sh SECONDS` | Generated packets and policy files, with memory and undefined behaviour checks |
 
 ## Rules for a measurement
@@ -50,6 +51,61 @@ activity follows the working day and week, as in published recordings of enterpr
 Limits of the simulator: the people who wrote the rules also wrote it. It has no packet contents, no VPN between
 sites and no adversary who adapts to the engine. Only 60 devices were used for the full 13 months.
 
+## Quiet bots
+
+Simulated on 2026-12-22 with `tests/bench_zero_day.py --quiet --held-out --networks 211,212,213,214 --attacks 200 --lookalikes 50`,
+home networks of 20 devices each, none used to choose limits. "Before" is the 2.0.0 candidate as a whole, "after" adds the rules
+for quiet behaviour. Each bot is active for up to two days.
+
+| Cases | Before | After |
+| --- | --- | --- |
+| 600 attacks of the 15 families used for tuning | 73.2% | 90.5% |
+| 200 attacks of the 5 families held out | 49.0% | 70.0% |
+| Of all, regular calls or bursts of calls to a service already in use | 7.5% of 80 | 85.0% of 80 |
+| Of all, uploads or relayed traffic there | 8.8% of 80 | 17.5% of 80 |
+| 120 harmless look-alikes of the 6 families used for tuning (should be low) | 45.0% | 56.7% |
+| 80 harmless look-alikes of the 4 families held out (should be low) | 20.0% | 23.8% |
+| Notices on ordinary traffic, networks 221 to 228, 480 device days | 46 | 48 |
+
+No notice could have led to blocking. Most of the additional look-alikes are a first large upload to a cloud store, which looks the
+same as stolen data. An earlier limit of 50 MB a day reported more uploads (31 of 60 instead of 9 of 40 in the family `service_upload`),
+but also 51 instead of 39 notices on ordinary traffic of networks 1 to 8; with 500 MB there were 41.
+
+In the simulated company with 60 devices over 28 days there were 106 false notices before and after on seed 1, and 80 and 82 on
+seed 2. In capture 44 of the public CTU-13 recordings, days one and two after the learning day gave 38 and 23 notices instead of
+37 and 21. The recording was also used to narrow the rule for unanswered packets, so for that rule it is not an independent test.
+
+Not seen: traffic hidden in ordinary use of a service with irregular times and sizes, a single long connection to a new
+address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
+
+## Ordinary files
+
+A file rule that blocks ordinary software does harm of its own, so the file scanner (without ClamAV and without downloaded rules) was
+run over the files of published Ubuntu 24.04 packages, Python wheels for Windows and npm packages. The files were only read. Groups 1
+and 2 showed the faults and were used to correct the rules. Group 3 was collected afterwards and was not used for that.
+
+| Blocked files | Before | After |
+| --- | --- | --- |
+| Groups 1 and 2: Windows programs and libraries | 94 of 3,862 | 4 of 3,862 |
+| Groups 1 and 2: the same kind, packed with UPX for this test | 24 of 24 | 0 of 24 |
+| Groups 1 and 2: PHP files | 53 of 16,059 | 0 of 16,059 |
+| Groups 1 and 2: PDF files | 34 of 5,065 | 4 of 5,065 |
+| Group 3: Windows programs and libraries | 10 of 746 | 1 of 746 |
+| Group 3: the same kind, packed with UPX for this test | 62 of 62 | 0 of 62 |
+| Group 3: PHP files (`.php`) | 4 of 6,075 | 0 of 6,075 |
+| Group 3: PDF files | 3 of 484 | 0 of 484 |
+| Group 3: other files | 4 of 29,991 | 1 of 29,991 |
+
+What had blocked them was one common property each: filler bytes between functions, the end of a function name (`WP_Filesystem(` ends
+like `system(`), the letters `/JS` that turn up by chance in packed data, a script in a PDF form, or a small file that packs well.
+The one program still blocked is an analysis library that contains the names of the calls it looks for. The other file is a script
+of less than 4 KB that runs a command from a variable.
+
+Of the generated stand-ins for bad files (`tests/sparring/files.py`), 120,098 of 140,017 were blocked before and after,
+the same number for every kind. They contain
+no real malware, so this does not show how many real samples are found. A web shell in a larger file that first copies its input to a
+variable, and a program that is only packed, are now at most suspicious here and are left to ClamAV and the downloaded rules.
+
 ## Performance
 
 - Time per event is measured inside the engine, without the cost of making the traffic. The processor and the number
@@ -82,6 +138,29 @@ sum of three runs:
 | --- | --- | --- |
 | 50 connections/s for 34 s, UDP timeout lowered to 5 s | 3,230 of 5,100 | 0 |
 | 20 connections/s for 30 s, standard UDP timeout of 60 s | 794 of 1,800 | 0 |
+
+Work per connection, memory and packet inspection, measured on 2026-12-22 on an x86-64 server. The traffic is
+**simulated** and "before" is 2.0.0 during development; no router was measured. Both versions got the same recorded
+events and the same key, and gave the same findings and the same state files, byte for byte, on all 1,661,078 events.
+Instructions were counted with Valgrind, because times on this shared machine vary by up to a third.
+
+| Simulated network | Instructions per event | | Memory of the engine after the whole recording | |
+| --- | --- | --- | --- | --- |
+| | before | after | before | after |
+| Company, 69 devices | 452,000 | 356,000 (-21%) | 60 MB | 49 MB |
+| Office, 211 devices | 427,000 | 353,000 (-17%) | 116 MB | 89 MB |
+| Home, 22 devices | 770,000 | 534,000 (-31%) | 33 MB | 28 MB |
+| Attacks mixed in | 964,000 | 654,000 (-32%) | | |
+
+The packet inspector, with nDPI 4.2 and packets of 1,500 bytes, took about 1.2 microseconds per packet of a download
+that is not encrypted before, and about 0.2 after. It no longer measures the randomness of every packet, a figure that
+only goes into reports. For 10,000 encrypted connections it keeps 19 instead of 46 MB, because nDPI's part of a
+connection is released once no more of its packets are inspected. The verdicts on 1.2 million generated packets were
+the same.
+
+Copying only the start of each packet was measured too and not adopted. Moving 3 GB over the loopback interface took
+as much processor time with 256 captured bytes per packet as with whole packets, and rules on server names would miss
+names in later parts of a request.
 
 ## Where to drop listed addresses
 

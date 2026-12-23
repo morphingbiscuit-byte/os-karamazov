@@ -85,7 +85,7 @@ class ZoneMap:
             prefixes.extend((net, zone.name) for net in zone.networks)
         # Longest prefix first, so a /24 inside a /16 wins.
         self._prefixes = sorted(prefixes, key=lambda p: p[0].prefixlen, reverse=True)
-        self._zone_of = lru_cache(maxsize=8192)(self._find_zone)  # the same few hosts repeat on every flow
+        self._zone_of = lru_cache(maxsize=4096)(self._find_zone)  # the same few hosts repeat on every flow
 
     @classmethod
     def from_config(cls, cfg: dict[str, Any]) -> "ZoneMap":
@@ -154,18 +154,17 @@ class ZoneMap:
 
     def resolve(self, event: dict[str, Any]) -> str:
         """Source zone: explicit tag, then capture interface, then source subnet, else UNZONED."""
-        explicit = normalize_zone_name(event.get("vlan_zone"))
-        if explicit:
+        if "vlan_zone" in event and (explicit := normalize_zone_name(event["vlan_zone"])):
             return explicit
         return (
-            self.zone_for_device(event.get("in_iface"))
+            (self._by_device and self.zone_for_device(event.get("in_iface")))
             or self.zone_for_ip(event.get("src_ip"))
             or UNZONED
         )
 
     def resolve_dst(self, event: dict[str, Any]) -> str:
         """Destination zone by explicit tag or destination subnet; "" when outside every zone."""
-        explicit = normalize_zone_name(event.get("dst_vlan_zone") or event.get("dst_zone"))
-        if explicit:
-            return explicit
+        if explicit := event.get("dst_vlan_zone") or event.get("dst_zone"):
+            if explicit := normalize_zone_name(explicit):
+                return explicit
         return self.zone_for_ip(event.get("dst_ip") or event.get("dest_ip"))

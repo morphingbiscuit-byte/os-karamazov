@@ -26,7 +26,9 @@ from bench_rules_and_model import ZONES, real
 from detectors import HeuristicDetectors
 from flow_sim import GATEWAY, FlowSim
 from incidents import Incidents
-from zero_day_sim import ATTACKS, HELD_OUT, HELD_OUT_LOOKALIKES, LOOKALIKES, MAX_HOURS, TUNED, TUNED_LOOKALIKES, Case
+import quiet_sim
+import zero_day_sim
+from zero_day_sim import Case
 
 LEARN_HOURS = 96
 FLOWS_PER_HOUR = 600
@@ -97,7 +99,7 @@ def interval(k, n, z=1.96):
 
 
 def main():
-    global SIM, DET, INC, OLD, ORDINARY
+    global SIM, DET, INC, OLD, ORDINARY, Case
     ap = argparse.ArgumentParser()
     ap.add_argument("--networks", default="1", help="seeds, such as 1,2 or 101-110")
     ap.add_argument("--attacks", type=int, default=140, help="attack cases per network")
@@ -106,12 +108,16 @@ def main():
     ap.add_argument("--only", default="", help="families, comma separated")
     ap.add_argument("--text", action="store_true", help="print a table instead of JSON")
     ap.add_argument("--out", help="write one JSON line per case to this file")
+    ap.add_argument("--quiet", action="store_true", help="the bots of quiet_sim.py instead")
     args = ap.parse_args()
+    sim = quiet_sim if args.quiet else zero_day_sim
+    if args.quiet:
+        Case = quiet_sim.QuietCase
     a, _, b = args.networks.partition("-")
     seeds = list(range(int(a), int(b) + 1)) if b else [int(s) for s in args.networks.split(",")]
-    attacks, alike = (ATTACKS, LOOKALIKES) if args.held_out else (TUNED, TUNED_LOOKALIKES)
+    attacks, alike = (sim.ATTACKS, sim.LOOKALIKES) if args.held_out else (sim.TUNED, sim.TUNED_LOOKALIKES)
     if args.only:
-        attacks, alike = ([f for f in args.only.split(",") if f in table] for table in (ATTACKS, LOOKALIKES))
+        attacks, alike = ([f for f in args.only.split(",") if f in table] for table in (sim.ATTACKS, sim.LOOKALIKES))
     rows, ordinary, began = [], [], time.time()
     for seed in seeds:
         SIM = FlowSim(seed=seed)
@@ -122,7 +128,7 @@ def main():
         feed(SIM.benign(LEARN_HOURS, flows_per_hour=FLOWS_PER_HOUR))
         began_at = SIM.t
         ORDINARY = collections.defaultdict(list)
-        for ev, _ in SIM.benign(MAX_HOURS, flows_per_hour=FLOWS_PER_HOUR):
+        for ev, _ in SIM.benign(sim.MAX_HOURS, flows_per_hour=FLOWS_PER_HOUR):
             ORDINARY[ev["src_ip"]].append(ev)
         SIM.t = began_at
         tasks = [(f, i) for table, count in ((attacks, args.attacks), (alike, args.lookalikes)) if table
@@ -138,13 +144,13 @@ def main():
         with open(args.out, "w") as fh:
             fh.writelines(json.dumps(r) + "\n" for r in rows)
     assert len({r["id"] for r in rows}) == len(rows), "two cases are alike"
-    days = len(ordinary) * MAX_HOURS / 24
+    days = len(ordinary) * sim.MAX_HOURS / 24
     report = {"cases": len(rows), "ordinary_device_days": days,
               "ordinary_notices_per_device_day": [round(sum(x[i] for x in ordinary) / days, 4) for i in (0, 1)],
               "new_notices_on_ordinary_traffic": collections.Counter(b for x in ordinary for b in x[2]),
               "could_block": sum(r["blocks"] for r in rows)}
-    for name, table in (("attacks", TUNED), ("held_out_attacks", HELD_OUT), ("lookalikes", TUNED_LOOKALIKES),
-                        ("held_out_lookalikes", HELD_OUT_LOOKALIKES)):
+    for name, table in (("attacks", sim.TUNED), ("held_out_attacks", sim.HELD_OUT), ("lookalikes", sim.TUNED_LOOKALIKES),
+                        ("held_out_lookalikes", sim.HELD_OUT_LOOKALIKES)):
         part = [r for r in rows if r["family"] in table]
         if part:
             k = [sum(r[w] for r in part) for w in ("before", "now")]

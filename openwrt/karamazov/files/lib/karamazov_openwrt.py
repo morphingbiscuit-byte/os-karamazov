@@ -36,7 +36,7 @@ DB_PATH = Path("/var/db/karamazov/karamazov.db")
 FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 
 Runner = Callable[[list[str]], str]
 
@@ -574,7 +574,8 @@ def cmd_confirm_attack(finding_id: int, value: bool) -> dict[str, Any]:
     return _import("false_alarms").confirm(DB_PATH, finding_id, value, model_dir=MODEL_DIR)
 
 
-def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run) -> dict[str, Any]:
+def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
+                     reload: Callable[..., dict[str, Any]] = enforcer_call) -> dict[str, Any]:
     script = LIB_DIR / "scripts" / "update_feeds.py"
     argv = [sys.executable, str(script),
             "--manifest", str(LIB_DIR / "scripts" / "feeds_manifest.json"),
@@ -583,12 +584,19 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run) -> dict[str, 
             "--protected-nets", str(RUN_ETC / "protected-nets.conf"), "--custom-yara", "",
             "--config", str(RUN_ETC / "karamazov.json"),
             "--firewall", "nft", "--targets", OPENWRT_FEED_TARGETS,
-            "--ca-bundle", "/etc/ssl/certs/ca-certificates.crt", "--dns-backend", "dnsmasq"]
+            "--ca-bundle", "/etc/ssl/certs/ca-certificates.crt", "--dns-backend", "dnsmasq", "--leave-table"]
     proc = run_cmd(argv, capture_output=True, text=True, timeout=1800, check=False)
     try:
-        return json.loads((proc.stdout or "").strip().splitlines()[-1])
+        res = json.loads((proc.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
         return {"ok": False, "error": (proc.stderr or "")[-500:]}
+    if res.get("ok"):
+        # Only now that the updater has given its memory back: both together, with nft, ran a router
+        # with 256 MB out of memory.
+        loaded = reload({"action": "reload_feed_table"}, timeout=150.0)
+        if not loaded.get("ok"):
+            res["firewall_error"] = str(loaded.get("error") or loaded.get("status") or "")[:200]
+    return res
 
 
 def cmd_learn() -> dict[str, Any]:

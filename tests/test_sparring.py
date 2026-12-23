@@ -87,10 +87,74 @@ class Files(unittest.TestCase):
         for text in (b"iex $x", b"\x00\x01iex (New-Object Net.WebClient)\xff", b"\x01$code | iex\xff"):
             self.assertIn("obfuscated_script:1", files.scanner.analyze_bytes(text, "a.ps1").reasons, text)
 
+    def test_a_program_that_reads_macros_is_no_macro_document(self) -> None:
+        """LibreOffice's libscfiltlo.so holds three of the marks and was blocked."""
+        program = files.elf(random.Random(1), (b"_VBA_PROJECT", b"Workbook_Open", b"Auto_Open"))
+        self.assertNotIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program, "libscfiltlo.so").reasons)
+        document = files.office(random.Random(1), [("xl/vbaProject.bin", b"_VBA_PROJECT")], "xl")
+        self.assertIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program + document, "a.xlsm").reasons)
+
     def test_a_fresh_sample(self) -> None:
         count, _ = files.job((FRESH, FRESH + 1500))
         wrong = [k for k in count if k[3].startswith("crash") or (k[0] == "good" and k[3] == "blocked")]
         self.assertEqual(wrong, [], f"first case {FRESH}")
+
+    def test_the_end_of_a_gzip_file_proves_no_bomb(self) -> None:
+        r = random.Random(7)
+        whole = gzip.compress(r.randbytes(40_000) + bytes(200_000), mtime=0)
+        trailer = b'{"metadata_version":"1.1"}' + b"FWx0" + r.randbytes(4) + b"\x01\0\0\0" + (42).to_bytes(4, "big")  # as OpenWrt images have
+        for title, data in {"whole": whole, "stopped early": whole[:-9], "stopped early, claims 4 GB": whole[:20_000] + b"\xff" * 4,
+                            "metadata appended": whole + trailer, "padding": whole + bytes(512), "two in one": gzip.compress(b"key") + whole}.items():
+            with self.subTest(title):
+                v = self.scan.scan_bytes(data, "image.img.gz")
+                self.assertFalse(v.malicious, v.signature)
+        bomb = gzip.compress(bytes(8_000_000), mtime=0)
+        for title, data in {"plain": bomb, "false size": bomb[:-4] + b"\1\0\0\0", "appended": bomb + trailer, "stopped early": bomb[:-900],
+                            "behind another": gzip.compress(b"key") + bomb,
+                            "late": gzip.compress(r.randbytes(700_000) + bytes(120_000_000), mtime=0)}.items():
+            with self.subTest(title):
+                self.assertTrue(self.scan.scan_bytes(data, "image.img.gz").malicious)
+
+    def test_one_weak_sign_does_not_block(self) -> None:
+        """Of 71,000 files of published packages, 86 of 925 Windows programs and five files of WordPress itself were blocked."""
+        r = random.Random(3)
+        pdf = files._pdf(r, b"/Type/Catalog/OpenAction 5 0 R")
+        php = b"<?php\nif ($_GET['a'] == 1) { %s }\n"
+        for title, name, data in (
+                ("space between functions", "tool.exe", files.pe(r, ("GetProcAddress", "LoadLibraryA", "VirtualAlloc")) + files.OLD_COMPILER * 9),
+                ("runtime for debugging", "inject.exe", files.pe(r, files.INJECT[:3])),
+                ("packed, asks for downloads", "tool.exe", files.pe(r, ("VirtualProtect", "WinHttpOpen", "IsDebuggerPresent"), (("UPX0", 0xE0000080), ("UPX1", 0xE0000040)), True)),
+                ("build tool that knows macros", "cmake.exe", files.pe(r, ("_VBA_PROJECT", "Workbook_Open", "Auto_Open"))),
+                ("other names that end alike", "file.php", php % b"WP_Filesystem($c); curl_exec($h); $db->exec($q); Shell::system($x);"),
+                ("a check of the input", "server.php", php % b"assert(isset($_REQUEST[$p]));"),
+                ("runs a program of its own", "tool.php", b"<?php $p = proc_open($c, $d, $e); $o = shell_exec('git log'); // " + files.prose(r, 9)),
+                ("/JS by chance", "manual.pdf", pdf + b"stream\n\x01/JS\x87f\xb0/AA\xd2/JS\xb4H\xe8\nendstream"),
+                ("small and empty", "db.zip", files.zipped(r, [("app.db", bytes(900_000))])),
+                ("small and empty", "db.gz", gzip.compress(bytes(900_000), mtime=0)),
+                ("small and empty", "db.bz2", bz2.compress(bytes(900_000)))):
+            with self.subTest(title, name=name):
+                v = self.scan.scan_bytes(data, name)
+                self.assertFalse(v.malicious, (v.signature, v.details))
+
+    def test_signs_together_still_block(self) -> None:
+        r = random.Random(4)
+        php = b"<?php\n%s\n" + files.prose(r, 40)
+        cases = [("large and empty", "a.zip", files.zipped(r, [("a", bytes(1_300_000))]))]
+        if self.yara:
+            cases += [
+                ("start of shell code", "a.exe", files.pe(r, ("VirtualAlloc",)) + bytes.fromhex("fce8820000006089e5")),
+                ("injects and downloads", "a.exe", files.pe(r, (*files.INJECT[:3], "URLDownloadToFileA"))),
+                ("replaces a process", "a.exe", files.pe(r, files.INJECT[:4])),
+                ("packed and injecting", "a.exe", files.pe(r, ("CreateRemoteThread",), (("UPX0", 0x60000080),))),
+                ("decoded input", "a.php", php % b"@system(base64_decode($_POST['c']));"),
+                ("input of any kind", "a.php", php % b"passthru ( $_SERVER['HTTP_X'] );"),
+                ("in two steps", "a.php", b"<?php $c = $_REQUEST['c']; system($c);"),
+                ("every way to run a program", "a.php", php % b"$c = $_GET['c']; if ($a) shell_exec($c); elseif ($b) passthru($c); elseif ($d) system($c); else popen($c, 'r');"),
+                ("starts a program", "a.pdf", files._pdf(r, b"/AcroForm 4 0 R/OpenAction<</S/Launch/F(a.exe)>>")),
+                ("script that attacks the reader", "a.pdf", files._pdf(r, b"/AcroForm 4 0 R/S/JavaScript/JS(util.printf(\"%45000f\", 1))"))]
+        for title, name, data in cases:
+            with self.subTest(title):
+                self.assertTrue(self.scan.scan_bytes(data, name).malicious)
 
     def test_files_built_to_tire_out_the_unpacking(self) -> None:
         for name, data in (("empty parts", gzip.compress(b"") * 200000), ("large", bz2.compress(bytes(40 << 20))),
@@ -102,6 +166,13 @@ class Files(unittest.TestCase):
 
 
 class Records(unittest.TestCase):
+    def test_a_program_that_reads_macros_is_no_macro_document(self) -> None:
+        """LibreOffice's libscfiltlo.so holds three of the marks and was blocked."""
+        program = files.elf(random.Random(1), (b"_VBA_PROJECT", b"Workbook_Open", b"Auto_Open"))
+        self.assertNotIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program, "libscfiltlo.so").reasons)
+        document = files.office(random.Random(1), [("xl/vbaProject.bin", b"_VBA_PROJECT")], "xl")
+        self.assertIn("ole2_ooxml_macro", files.scanner.analyze_bytes(program + document, "a.xlsm").reasons)
+
     def test_a_fresh_sample(self) -> None:
         count, _ = records.job((FRESH, FRESH + 6000))
         self.assertEqual([k for k in count if k[1] != "right"], [], f"first case {FRESH}")

@@ -179,10 +179,10 @@ BAD = {
         "shortcut in a zip": lambda r, n: (f"d{n}.zip", zipped(r, [(f"d{n}.pdf.lnk", b"\x4c\0\0\0\x01\x14\x02\0" + r.randbytes(60) + b"powershell")])),
     },
     "archive bomb": {
-        "zip": lambda r, n: (f"b{n}.zip", zipped(r, [("a", bytes(r.randrange(300000, 600000)))])),
-        "gzip": lambda r, n: (f"b{n}.gz", gzip.compress(bytes(r.randrange(300000, 600000)), mtime=n)),
+        "zip": lambda r, n: (f"b{n}.zip", zipped(r, [("a", bytes(r.randrange(1300000, 1600000)))])),
+        "gzip": lambda r, n: (f"b{n}.gz", gzip.compress(bytes(r.randrange(1300000, 1600000)), mtime=n)),
         "zip in zip": lambda r, n: (f"b{n}.zip", _nest(r, r.randrange(4, 6))),
-        "gzip, false size": lambda r, n: (f"b{n}.gz", gzip.compress(bytes(400000), mtime=n)[:-4] + b"\1\0\0\0"),
+        "gzip, false size": lambda r, n: (f"b{n}.gz", gzip.compress(bytes(1400000), mtime=n)[:-4] + b"\1\0\0\0"),
         "zip, false size": lambda r, n: (f"b{n}.zip", _false_size(zipped(r, [("a.zip", bytes(r.randrange(300000, 600000)))]))),
         "bzip2 in tar": lambda r, n: (f"b{n}.tar.bz2", _big_bzip2(n)),
     },
@@ -213,7 +213,15 @@ def _false_size(data):
     return bytes(out)
 
 
+OLD_COMPILER = b"\x90" * 14 + b"\x55\x8b\xec"  # space between two functions
 GOOD = {
+    "program of an older compiler": lambda r, n: (f"tool{n}.exe", pe(r, ("VirtualAlloc", "GetProcAddress", "LoadLibraryA")) + OLD_COMPILER * 9),
+    "packed tool": lambda r, n: (f"tool{n}.exe", pe(r, ("VirtualProtect", "LoadLibraryA", "IsDebuggerPresent"), (("UPX0", 0xE0000080), ("UPX1", 0xE0000040)), True)),
+    "debugger": lambda r, n: (f"debug{n}.exe", pe(r, INJECT[:3])),
+    "PDF form with scripts": lambda r, n: (f"form{n}.pdf", _pdf(r, b"/OpenAction 5 0 R/AcroForm 4 0 R/AA<</F 6 0 R>>/S/JavaScript/JS(AFNumber_Format\\(2\\);)"), "application/pdf"),
+    "PDF with an attachment": lambda r, n: (f"bill{n}.pdf", _pdf(r, b"/OpenAction 5 0 R/Names<</EmbeddedFiles 7 0 R>>/Type/EmbeddedFile") + b"/JS" + r.randbytes(9), "application/pdf"),
+    "part of a web application": lambda r, n: (f"a{n}.php", b"<?php if (isset($_POST['host']) && ! WP_Filesystem($c)) { $db->exec($q); curl_exec($h); } " + prose(r, 9)),
+    "empty database in a zip": lambda r, n: (f"db{n}.zip", zipped(r, [("app.db", b"SQLite format 3\0" + bytes(r.randrange(8000, 900000)))])),
     "letter": lambda r, n: (f"a{n}.docx", office(r)),
     "table": lambda r, n: (f"a{n}.csv", b"\n".join(b"%d,%d,%s" % (i, r.randrange(999), prose(r, 1)) for i in range(40))),
     "photo": lambda r, n: (f"a{n}.jpg", b"\xff\xd8\xff\xe0" + r.randbytes(2500), "image/jpeg"),

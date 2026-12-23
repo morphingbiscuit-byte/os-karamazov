@@ -15,7 +15,6 @@ import json
 import math
 import os
 import stat
-import statistics
 import tempfile
 import time
 from collections import defaultdict
@@ -48,7 +47,8 @@ MODEL = "ml_adaptive_device"
 SIZES = {"upload": "bytes_out", "port_scan": "unique_dst_ports", "outside_scan": "unique_dst_ports", "host_sweep": "unique_hosts",
          "lateral_movement": "new_targets", "repeated_login": "connections", "dns_volume": "characters",
          "mail_burst": "mail_servers", "login_sweep": "unique_hosts", "spread_upload": "bytes_out",
-         "new_out": "new_addresses", "new_in": "new_addresses", "new_failed": "new_addresses"}
+         "new_out": "new_addresses", "new_in": "new_addresses", "new_failed": "new_addresses",
+         "new_admin": "new_addresses", "slow_logins": "connections", "service_upload": "bytes_out"}
 
 Key = tuple[str, str, str, str]
 
@@ -156,8 +156,9 @@ class Marks:
             devices, days = {m.device for m in marks}, {int(m.ts // DAY) for m in marks}
             if len(devices) >= (DESTINATION_DEVICES if lesson[0] == "destination" else ZONE_DEVICES) and (
                     lesson[0] == "destination" or len(days) >= ZONE_DAYS):
-                sizes = [m.size for m in marks if m.size > 0]
-                self.learned[lesson] = Silence(_id(*lesson), lesson[0], statistics.median(sizes) if sizes else 0.0,
+                sizes = sorted([m.size for m in marks if m.size > 0]) or [0.0]
+                middle = (sizes[(len(sizes) - 1) // 2] + sizes[len(sizes) // 2]) / 2
+                self.learned[lesson] = Silence(_id(*lesson), lesson[0], middle,
                                                min(m.ts for m in marks), last + LEARNED_FOR, marks, lesson)
 
     def get(self, key: Key) -> Mark | None:

@@ -13,7 +13,7 @@ typedef struct dpi_result {
     uint16_t vlan_id;
     uint16_t risk_score;
     uint64_t risk_bitmap;
-    float payload_entropy;
+    float payload_entropy; /* set by the portable engine only; no rule reads it, and it takes longer than nDPI */
     char app_name[48];
     char category[32];
     char sni[256];
@@ -45,6 +45,12 @@ void dpi_engine_destroy(dpi_engine_t *eng);
  * flow_table_destroy_with_cb().
  */
 void dpi_engine_free_flow(void *ndpi_flow);
+
+/*
+ * Release what nDPI keeps for a flow (about 1 KiB, more for TLS) once policy_needs_inspection()
+ * says that no later packet of it is inspected. The entry with its verdict stays in the table.
+ */
+void dpi_engine_forget_flow(flow_entry_t *flow);
 
 /*
  * Inspect a parsed packet within an active flow entry and populate *out.

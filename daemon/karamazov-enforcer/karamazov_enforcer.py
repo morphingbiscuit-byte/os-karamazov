@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 import concurrent.futures
 import ipaddress
 import json
@@ -12,13 +13,15 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Union
+from typing import Any, Callable, Iterable, Iterator, Union
 
 IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
+IPAddress = Union[ipaddress.IPv4Address, ipaddress.IPv6Address]
 CmdRunner = Callable[[list[str]], Any]
 
 # KARAMAZOV_ETC_DIR moves the config directory (OpenWrt keeps it in /etc/karamazov).
@@ -60,7 +63,14 @@ ESCALATION_FACTOR = 4
 MAX_ESCALATION_STEPS = 8
 MAX_OFFENDER_TARGETS = 65536
 
-ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table", "ping"})
+ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table", "ping",
+                             "drop_stored", "drop_unfinished"})
+# Suricata's file store. It belongs to root; the file scanner asks for the removal of what it has scanned.
+FILESTORE_DIR = "/var/spool/karamazov/filestore"
+UNFINISHED_KEEP_SEC = 6 * 3600.0
+MAX_NAMES_PER_REMOVAL = 32
+_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_STORED_SUFFIX_RE = re.compile(r"(?:\.[0-9]{1,20}\.[0-9]{1,20}\.json)?\Z")
 
 TARGET_ALLOWLIST_RE = re.compile(r"^[0-9a-fA-F.:/]{2,49}\Z")
 REASON_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9_.:-]")
@@ -149,6 +159,64 @@ def default_cmd_runner(argv: list[str]) -> subprocess.CompletedProcess[str]:
         timeout=command_timeout(argv),
         check=False,
     )
+
+
+def _open_store(sub: str) -> int:
+    """Open a folder of the file store without following a link at either step."""
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    top = os.open(FILESTORE_DIR, flags)
+    try:
+        return os.open(sub, flags, dir_fd=top)
+    finally:
+        os.close(top)
+
+
+def drop_stored(sha256: Any, names: Any) -> dict[str, Any]:
+    """Delete a stored file ("") or its records (".<seconds>.<id>.json"). Nothing else can be named."""
+    if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+        return {"ok": False, "status": "invalid_name"}
+    if (not isinstance(names, list) or not 0 < len(names) <= MAX_NAMES_PER_REMOVAL
+            or not all(isinstance(n, str) and _STORED_SUFFIX_RE.match(n) for n in names)):
+        return {"ok": False, "status": "invalid_name"}
+    dropped = 0
+    try:
+        folder = _open_store(sha256[:2])
+        try:
+            for name in names:
+                try:
+                    os.unlink(sha256 + name, dir_fd=folder)
+                    dropped += 1
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(folder)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        return {"ok": False, "status": "store_error", "error": str(exc)}
+    return {"ok": True, "status": "dropped", "count": dropped}
+
+
+def drop_unfinished(now: float | None = None) -> dict[str, Any]:
+    """Delete what a crash of Suricata left in the store's tmp/ hours ago."""
+    limit = (time.time() if now is None else now) - UNFINISHED_KEEP_SEC
+    dropped = 0
+    try:
+        folder = _open_store("tmp")
+        try:
+            for name in os.listdir(folder):
+                try:
+                    st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                    if not stat.S_ISDIR(st.st_mode) and st.st_mtime < limit:
+                        os.unlink(name, dir_fd=folder)
+                        dropped += 1
+                except FileNotFoundError:  # Suricata finished it just now
+                    pass
+        finally:
+            os.close(folder)
+    except OSError as exc:
+        return {"ok": False, "status": "store_error", "error": str(exc)}
+    return {"ok": True, "status": "dropped", "count": dropped}
 
 
 def load_protected_nets(
@@ -373,27 +441,54 @@ NFT_SETS = {"ban": ("ban4", "ban6"), "feed": ("feed4", "feed6"), "custom": ("cus
 # memory of an interval set, and nft does not read them back when it bans an address.
 NFT_HOST_SETS = {"feed": ("feedip4", "feedip6")}
 NFT_CHUNK = 1000
+# nft needs about 30 MB for a list of 60000 entries in one transaction, 13 MB in parts of this many
+# chunks. Shorter lists (every list of bans) still change in one step.
+NFT_CHUNKS_PER_PART = 8
 # After a list changes, open connections to at most this many listed addresses are cut.
 MAX_SWEEP_KILLS = 512
+# Nearly every line of a feed is one IPv4 address: this test costs a tenth of ipaddress.
+_IPV4_RE = re.compile(r"(?:(?:25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])(?:\.(?!\Z)|\Z)){4}")
 _STATE_ADDR_RE = re.compile(r"[0-9a-fA-F:.]{3,45}")
 
 
-class NetIndex:
-    """Which of many networks contains an address: one set lookup per prefix length in use."""
+def list_lines(path: str) -> Iterator[str]:
+    """The entries of a list file, one at a time: these files can hold 100000 lines."""
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            text = line.strip()
+            if text and not text.startswith("#"):
+                yield text
 
-    def __init__(self, entries: list[str]) -> None:
-        self._nets: dict[tuple[int, int], set[int]] = {}
-        for raw in entries:
-            try:
-                net = ipaddress.ip_network(raw.strip(), strict=False)
-            except ValueError:
-                continue
-            shift = net.max_prefixlen - net.prefixlen
-            self._nets.setdefault((net.version, shift), set()).add(int(net.network_address) >> shift)
 
-    def __contains__(self, addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-        value = int(addr)
-        return any(ver == addr.version and value >> shift in nets for (ver, shift), nets in self._nets.items())
+def listed_addresses(addresses: Iterable[IPAddress], entries: Iterable[str]) -> set[IPAddress]:
+    """Which of these addresses lie in one of the listed networks.
+
+    Only the addresses are kept in memory, never the list. Entries carry no spaces around them.
+    """
+    by_version: dict[int, dict[int, IPAddress]] = {4: {}, 6: {}}
+    for addr in addresses:
+        by_version[addr.version][int(addr)] = addr
+    values = {version: sorted(known) for version, known in by_version.items()}
+    by_text = {str(addr): addr for addr in by_version[4].values()}
+    found: set[IPAddress] = set()
+    for raw in entries:
+        if raw in by_text:
+            found.add(by_text[raw])
+            continue
+        if "/" not in raw and ":" not in raw:
+            continue  # one IPv4 address that nobody talks to
+        try:
+            net = ipaddress.ip_network(raw.strip(), strict=False)
+        except ValueError:
+            continue
+        known = values[net.version]
+        first = int(net.network_address)
+        last = first + net.num_addresses - 1
+        i = bisect_left(known, first)
+        while i < len(known) and known[i] <= last:
+            found.add(by_version[net.version][known[i]])
+            i += 1
+    return found
 
 
 class NftBackend:
@@ -441,29 +536,46 @@ class NftBackend:
             cmds.append(argv)
         return cmds
 
-    def render_replace(self, kind: str, entries: list[str]) -> str:
-        """nft script that empties both sets of a kind and loads the given entries atomically."""
+    def render_parts(self, kind: str, entries: Iterable[str]) -> Iterator[str]:
+        """nft scripts that empty the sets of a kind and load the given entries, to run in order.
+
+        Up to NFT_CHUNKS_PER_PART chunks fit in the first script, which replaces the list in one
+        step. A longer list is empty for the moment between the first script and the last.
+        """
         v4_set, v6_set = NFT_SETS[kind]
-        v4: list[str] = []
-        v6: list[str] = []
         hosts = NFT_HOST_SETS.get(kind)
-        h4: list[str] = []
-        h6: list[str] = []
+        waiting: dict[str, list[str]] = {name: [] for name in (v4_set, v6_set, *(hosts or ()))}
+        lines = [f"flush set inet {self.table} {name}" for name in waiting]
+        chunks = 0
+
+        def add(name: str) -> None:
+            lines.append(f"add element inet {self.table} {name} {{ {', '.join(waiting[name])} }}")
+            waiting[name].clear()
+
         for raw in entries:
-            try:
-                net = ipaddress.ip_network(raw.strip(), strict=False)
-            except ValueError:
-                continue
-            if hosts and net.prefixlen == net.max_prefixlen:
-                (h4 if net.version == 4 else h6).append(str(net.network_address))
+            if hosts and _IPV4_RE.fullmatch(raw):
+                name, text = hosts[0], raw
             else:
-                (v4 if net.version == 4 else v6).append(str(net))
-        targets = [(v4_set, v4), (v6_set, v6)] + ([(hosts[0], h4), (hosts[1], h6)] if hosts else [])
-        lines = [f"flush set inet {self.table} {set_name}" for set_name, _ in targets]
-        for set_name, nets in targets:
-            for i in range(0, len(nets), NFT_CHUNK):
-                lines.append(f"add element inet {self.table} {set_name} {{ {', '.join(nets[i:i + NFT_CHUNK])} }}")
-        return "\n".join(lines) + "\n"
+                try:
+                    net = ipaddress.ip_network(raw.strip(), strict=False)
+                except ValueError:
+                    continue
+                if hosts and net.prefixlen == net.max_prefixlen:
+                    name, text = hosts[net.version == 6], str(net.network_address)
+                else:
+                    name, text = (v4_set if net.version == 4 else v6_set), str(net)
+            waiting[name].append(text)
+            if len(waiting[name]) >= NFT_CHUNK:
+                add(name)
+                chunks += 1
+                if chunks % NFT_CHUNKS_PER_PART == 0:
+                    yield "\n".join(lines) + "\n"
+                    lines.clear()
+        for name, nets in waiting.items():
+            if nets:
+                add(name)
+        if lines:
+            yield "\n".join(lines) + "\n"
 
     def replace_cmds(self, kind: str, path: str) -> list[list[str]]:
         return [[self.nft_bin, "-f", path]]
@@ -549,26 +661,32 @@ class KaramazovEnforcer:
                 return False, err
         return True, ""
 
+    def _load_nft_script(self, kind: str, script: str) -> tuple[bool, str]:
+        fd, tmp = tempfile.mkstemp(prefix=".nft.", suffix=".nft")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(script)
+            return self._run_all(self._backend.replace_cmds(kind, tmp))
+        finally:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
     def _replace_from_file(self, kind: str, path: str) -> tuple[bool, str]:
         if isinstance(self._backend, NftBackend):
+            entries: Iterable[str] = list_lines(path) if os.path.exists(path) else ()
+            errors: list[str] = []
             try:
-                with open(path, encoding="utf-8") as fh:
-                    entries = [ln for ln in fh.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
-            except FileNotFoundError:
-                entries = []
-            except OSError as exc:
-                return False, str(exc)
-            script = self._backend.render_replace(kind, entries)
-            fd, tmp = tempfile.mkstemp(prefix=".nft.", suffix=".nft")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    fh.write(script)
-                return self._run_all(self._backend.replace_cmds(kind, tmp))
-            finally:
-                try:
-                    os.unlink(tmp)
-                except OSError:
-                    pass
+                for script in self._backend.render_parts(kind, entries):
+                    # After a part that nft refuses, the others still count: more of the list is
+                    # better than less.
+                    ok, err = self._load_nft_script(kind, script)
+                    if not ok:
+                        errors.append(err)
+            except (OSError, UnicodeDecodeError) as exc:
+                errors.append(str(exc))
+            return not errors, "; ".join(errors)[:500]
         return self._run_all(self._backend.replace_cmds(kind, path))
 
     @property
@@ -979,36 +1097,39 @@ class KaramazovEnforcer:
         flow offloading took over on OpenWrt passes no nftables chain. Without this, a connection to
         an address that enters a list would go on until one side closes it.
         """
-        try:
-            with open(path, encoding="utf-8") as fh:
-                listed = NetIndex([ln for ln in fh.read().splitlines() if ln.strip() and not ln.lstrip().startswith("#")])
-        except OSError:
+        if not os.path.isfile(path):
             return 0
-        seen: set[str] = set()
-        cut = 0
+        open_to: dict[str, IPAddress | None] = {}
         for argv in self._backend.list_state_cmds():
             try:
                 out = getattr(self._cmd_runner(argv), "stdout", "") or ""
             except Exception as exc:  # noqa: BLE001
                 LOGGER.info("Open connections not listed (%s): %s", argv[0], exc)
                 continue
-            for token in _STATE_ADDR_RE.findall(out):
+            for match in _STATE_ADDR_RE.finditer(out):
                 # pf writes an IPv4 port as address:port.
+                token = match.group()
                 text = token.split(":")[0] if "." in token else token
-                if text in seen:
+                if text in open_to:
                     continue
-                seen.add(text)
                 try:
-                    addr = ipaddress.ip_address(text)
+                    open_to[text] = ipaddress.ip_address(text)
                 except ValueError:
-                    continue
-                if addr not in listed or self.is_protected_target(ipaddress.ip_network(text)):
-                    continue
-                if cut >= MAX_SWEEP_KILLS:
-                    LOGGER.warning("More than %d listed addresses have open connections; the rest was left", cut)
-                    return cut
-                self._kill_states(ipaddress.ip_network(text))
-                cut += 1
+                    open_to[text] = None
+        try:
+            listed = listed_addresses((a for a in open_to.values() if a is not None), list_lines(path))
+        except (OSError, UnicodeDecodeError):
+            return 0
+        cut = 0
+        for addr in sorted(listed, key=lambda a: (a.version, int(a))):
+            net = ipaddress.ip_network(str(addr))
+            if self.is_protected_target(net):
+                continue
+            if cut >= MAX_SWEEP_KILLS:
+                LOGGER.warning("More than %d listed addresses have open connections; the rest was left", cut)
+                break
+            self._kill_states(net)
+            cut += 1
         if cut:
             LOGGER.info("Closed the open connections of %d newly listed address(es)", cut)
         return cut
@@ -1048,6 +1169,10 @@ class KaramazovEnforcer:
             return self.reload_feed_table()
         if action == "reload_custom_table":
             return self.reload_custom_table()
+        if action == "drop_stored":
+            return drop_stored(cmd.get("sha256"), cmd.get("names"))
+        if action == "drop_unfinished":
+            return drop_unfinished()
         if action == "ping":
             # Read-only liveness check for the setup page: proves the daemon is serving requests.
             with self._lock:

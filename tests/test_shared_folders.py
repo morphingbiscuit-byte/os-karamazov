@@ -24,13 +24,17 @@ for _d in (SRC / "opnsense" / "scripts" / "OPNsense" / "Karamazov", WRT / "lib",
     sys.path.insert(0, str(_d))
 
 import dns_blocklist  # noqa: E402
+import drop_root  # noqa: E402
 import false_alarms  # noqa: E402
 import karamazov_openwrt as kow  # noqa: E402
 import live_model  # noqa: E402
+import karamazovctl  # noqa: E402
 import query_db  # noqa: E402
+import self_test  # noqa: E402
 import train_karamazov_ml as trainer  # noqa: E402
 
 INIT = (WRT / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+SERVICE_USER = SRC / "libexec" / "karamazov" / "service-user.sh"
 SHARED = ("/var/run/karamazov", "/var/db/karamazov", "$STATE/models")
 
 
@@ -115,7 +119,7 @@ class TestModelsStayReadableForTheEngine(unittest.TestCase):
 
 class TestServiceScripts(unittest.TestCase):
     def test_ownership_changes_never_follow_links(self) -> None:
-        files = [p for p in (*WRT.rglob("*"), *(SRC / "etc" / "rc.d").iterdir(), REPO_ROOT / "deploy" / "install.sh")
+        files = [p for p in (*WRT.rglob("*"), *(SRC / "etc" / "rc.d").iterdir(), SERVICE_USER, REPO_ROOT / "deploy" / "install.sh")
                  if p.is_file() and p.suffix != ".py"]
         self.assertGreater(len(files), 8)
         for path in files:
@@ -150,8 +154,143 @@ class TestServiceScripts(unittest.TestCase):
                 self.assertIn("install -d -m 1770 /var/run/karamazov /var/db/karamazov\n", text)
                 self.assertIn("chown -h root:_karamazov /var/run/karamazov /var/db/karamazov\n", text)
                 self.assertNotRegex(text, r"chown -h _karamazov:_karamazov /var/(run|db)/karamazov( |\n)")
-                self.assertIn('[ -L "${pidfile}" ]', text)
+                self.assertIn('    rm -f "${pidfile}"\n    (set -C; : > "${pidfile}") || return 1\n', text)
                 self.assertEqual(subprocess.run(["sh", "-n", str(path)], check=False).returncode, 0)
+
+    def test_a_pidfile_is_never_made_through_a_link(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target, link, hard = (Path(tmp) / n for n in ("target", "link", "hard"))
+            target.write_text("kept", encoding="utf-8")
+            link.symlink_to(target)
+            os.link(target, hard)
+            for path in (link, hard):
+                run = subprocess.run(["sh", "-c", '(set -C; : > "$1") || exit 1', "sh", str(path)],
+                                     check=False, capture_output=True)
+                self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+
+    def test_opnsense_parsers_do_not_run_as_root(self) -> None:
+        for name in ("karamazov_heuristics", "karamazov_avd", "karamazov_icapd", "karamazov_watchdog"):
+            text = (SRC / "etc" / "rc.d" / name).read_text(encoding="utf-8")
+            with self.subTest(service=name):
+                self.assertIn(f': ${{{name}_runas:="_karamazov"}}', text)
+                self.assertIn(f'command_args="-f -p ${{pidfile}} -u ${{{name}_runas}} ', text)
+                self.assertNotIn(f"{name}_user", text)  # rc.subr would start daemon(8) as that user
+                self.assertRegex(text, r"karamazov_service_user \$\{(name|_service)\} (&& |\|\| return 1)")
+        self.assertEqual(subprocess.run(["sh", "-n", str(SERVICE_USER)], check=False).returncode, 0)
+
+    def test_the_service_user_cannot_write_where_suricata_writes_as_root(self) -> None:
+        text = SERVICE_USER.read_text(encoding="utf-8")
+        body = text[text.index("karamazov_filestore()"):text.index("karamazov_suricata_log()")]
+        self.assertNotIn("-o _karamazov", body)
+        self.assertEqual(body.count("install -d -m 0750 -o root -g _karamazov "), 3)
+        self.assertLess(body.index("${_dirs}\n"), body.index("find "))  # take the folders first, then clean them
+
+    def test_nothing_is_handed_over_recursively_or_by_a_hard_link(self) -> None:
+        text = SERVICE_USER.read_text(encoding="utf-8")
+        self.assertNotRegex(text, r"ch(own|mod) -h?R")
+        finds = re.findall(r"^\s*find .*$", text, flags=re.M)
+        clean = [f for f in finds if f.endswith("-delete")]
+        self.assertEqual((len(finds), len(clean)), (5, 1))
+        for line in set(finds) - set(clean):
+            self.assertIn("-type f -links 1", line)
+
+
+class TestJobsGiveUpRoot(unittest.TestCase):
+    """The jobs that configd starts as root, on files that belong to the service user."""
+
+    def setUp(self) -> None:
+        self.calls: list[tuple] = []
+        ids = [1001, 1001]
+        entry = mock.Mock(pw_uid=1001, pw_gid=1001)
+        for name, value in (
+            ("os.geteuid", mock.Mock(side_effect=lambda: ids[0] if self.calls else 0)),
+            ("os.getuid", mock.Mock(return_value=1001)), ("os.getegid", mock.Mock(return_value=1001)),
+            ("os.getgid", mock.Mock(return_value=1001)), ("os.umask", mock.Mock()),
+            ("os.initgroups", lambda *a: self.calls.append(("groups", *a))),
+            ("os.setgid", lambda *a: self.calls.append(("gid", *a))),
+            ("os.setuid", lambda *a: self.calls.append(("uid", *a))),
+            ("pwd.getpwnam", mock.Mock(return_value=entry)),
+        ):
+            patch = mock.patch(name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.entry = entry
+
+    def test_groups_first_and_the_user_last(self) -> None:
+        self.assertTrue(drop_root.drop_root())
+        self.assertEqual(self.calls, [("groups", "_karamazov", 1001), ("gid", 1001), ("uid", 1001)])
+
+    def test_a_failure_stops_the_job(self) -> None:
+        with mock.patch("os.setuid", side_effect=PermissionError), self.assertRaises(PermissionError):
+            drop_root.drop_root()
+        self.calls.clear()
+        with mock.patch("os.getuid", return_value=0), self.assertRaises(PermissionError):
+            drop_root.drop_root()
+        self.entry.pw_uid = 0
+        self.calls.clear()
+        with self.assertRaises(PermissionError):
+            drop_root.drop_root()
+        self.assertEqual(self.calls, [])
+
+    def test_nothing_happens_without_root_or_without_the_user(self) -> None:
+        with mock.patch("os.geteuid", return_value=1001):
+            self.assertFalse(drop_root.drop_root())
+        with mock.patch("pwd.getpwnam", side_effect=KeyError):
+            self.assertFalse(drop_root.drop_root())
+        self.assertEqual(self.calls, [])
+
+    def test_every_job_on_these_files_does_it_first(self) -> None:
+        stop = mock.Mock(side_effect=PermissionError("stop here"))
+        jobs = {"false-alarm": ["--id=1"], "confirm-attack": ["--id=1"], "silenced": [], "unsilence": ["--id=x"], "ml-rollback": [],
+                "quarantine-list": [], "quarantine-delete": ["--sha256=" + "a" * 64], "quarantine-purge": []}
+        self.assertEqual(set(jobs), karamazovctl.SERVICE_USER_COMMANDS)
+        with mock.patch.object(karamazovctl, "drop_root", stop), \
+                mock.patch.object(karamazovctl, "ModelManager") as models, \
+                mock.patch.object(karamazovctl, "QuarantineVault") as vault, \
+                mock.patch("sqlite3.connect") as marks:
+            for name, args in jobs.items():
+                with self.subTest(job=name), self.assertRaises(PermissionError):
+                    karamazovctl.main([name, *args])
+            self.assertEqual((models.mock_calls, vault.mock_calls, marks.mock_calls), ([], [], []))
+        with mock.patch("drop_root.drop_root", stop), mock.patch("sqlite3.connect") as connect:
+            for args in (["summary"], ["events"], ["stream"]):
+                with self.subTest(job=args[0]), self.assertRaises(PermissionError):
+                    query_db.main(args)
+        with mock.patch.object(self_test, "drop_root", stop), mock.patch("sqlite3.connect") as connect2:
+            for args in (["--json"], ["--watch"]):
+                with self.subTest(job="self-test " + args[0]), self.assertRaises(PermissionError):
+                    self_test.main(args)
+        self.assertFalse(connect.called or connect2.called)
+
+    def test_the_watchdog_stops_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import self_test; "
+                    "self_test.drop_root = lambda: False; self_test.run_watchdog_once = lambda **_k: "
+                    "print('cycle', flush=True) or {'consecutive_failures': 0}; self_test.main(['--watch'])")
+            scripts = SRC / "opnsense" / "scripts" / "OPNsense" / "Karamazov"
+            with subprocess.Popen([sys.executable, "-c", code, str(scripts)], cwd=tmp, stdout=subprocess.PIPE) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline(), b"cycle\n")
+                    proc.terminate()
+                    self.assertEqual(proc.wait(timeout=10), 0)
+                finally:
+                    proc.kill()
+
+    def test_a_service_that_hangs_is_reported(self) -> None:
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("service", 30)):
+            res = karamazovctl._service_cmd("restart", "karamazov_watchdog")
+        self.assertEqual(res["returncode"], 124)
+        self.assertIn("karamazov_watchdog", res["stderr"])
+
+    def test_a_file_the_watchdog_may_not_read_is_skipped_not_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "suricata.yaml"
+            conf.write_text("x", encoding="utf-8")
+            with mock.patch.object(Path, "open", side_effect=PermissionError):
+                self.assertTrue(self_test._unreadable(conf))
+            self.assertFalse(self_test._unreadable(conf))
+            self.assertFalse(self_test._unreadable(Path(tmp) / "missing"))
 
 
 class TestWebPageText(unittest.TestCase):

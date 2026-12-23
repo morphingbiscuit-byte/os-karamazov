@@ -139,6 +139,28 @@ class _Table(OrderedDict):
             self.popitem(last=False)
 
 
+class _Known(dict):
+    """The same for the few hundred destinations of one device, in half the memory."""
+
+    __slots__ = ("cap",)
+
+    def __init__(self, cap: int) -> None:
+        super().__init__()
+        self.cap = cap
+
+    def put(self, key: Any, value: Any) -> None:
+        if key not in self and len(self) >= self.cap:
+            del self[next(iter(self))]
+        self[key] = value
+
+    def use(self, key: Any) -> Any:
+        """The value, now the most recently used one, or None."""
+        value = self.pop(key, None)
+        if value is not None:
+            self[key] = value
+        return value
+
+
 class _Window:
     __slots__ = ("id", "n", "ext", "local", "new", "ports", "fail", "sent", "got", "pairs", "rare", "local_fail",
                  "dns", "dns_len", "dns_odd", "admin", "young", "next_check", "solo", "new_ports")
@@ -179,28 +201,30 @@ class _Baseline:
             self.am, self.av, self.due = self.m[:], self.v[:], t + ANCHOR_SEC
         self.n += 1
         a = max(rate, 1 / (self.n + 1))
-        for i in range(N):
-            d = x[i] - self.m[i]
-            if self.n > 20:
-                lim = CLIP_SD * math.sqrt(self.v[i] + VAR_FLOOR)
-                d = max(-lim, min(lim, d))
-            m = self.m[i] + a * d
-            v = (1 - a) * (self.v[i] + a * d * d)
-            if self.am:
-                lim = CLIP_SD * math.sqrt(self.av[i] + VAR_FLOOR)
-                m = max(self.am[i] - lim, min(self.am[i] + lim, m))
-                v = min(v, MAX_VAR_GROWTH * (self.av[i] + VAR_FLOOR))
+        keep, clip, am, av, sqrt = 1 - a, self.n > 20, self.am, self.av, math.sqrt
+        for i, (new, m, v) in enumerate(zip(x, self.m, self.v)):
+            d = new - m
+            if clip:
+                lim = CLIP_SD * sqrt(v + VAR_FLOOR)
+                d = -lim if d < -lim else lim if d > lim else d
+            m = m + a * d
+            v = keep * (v + a * d * d)
+            if am:
+                lim = CLIP_SD * sqrt(av[i] + VAR_FLOOR)
+                m = max(am[i] - lim, min(am[i] + lim, m))
+                v = min(v, MAX_VAR_GROWTH * (av[i] + VAR_FLOOR))
             self.m[i], self.v[i] = m, v
 
 
 class _Host:
-    __slots__ = ("known", "scales", "mute", "ip", "zone", "seen")
+    __slots__ = ("known", "scales", "mute", "ip", "zone", "seen", "slot")
 
     def __init__(self, max_known: int) -> None:
-        self.known = _Table(max_known)
+        self.known = _Known(max_known)
         self.scales = [_Baseline() for _ in WINDOWS]
         self.mute: dict[int, tuple[float, float]] = {}
         self.ip = self.zone = ""
+        self.slot = -1  # the short window its open windows belong to
         self.seen = 0.0
 
 
@@ -266,21 +290,22 @@ class _Scale:
         if len(self.scores) < MIN_SCORED_WINDOWS:
             return
         per_day = max(1.0, self.windows / max(t / 86400, 0.1))
-        self.cutoff = min(_tail_cutoff(self.scores, per_day), MAX_CUTOFF_GROWTH * self.anchor[0])
-        self.reference = sorted(self.scores)[int(SLOW_QUANTILE * len(self.scores))]
+        ordered = sorted(self.scores)
+        self.cutoff = min(_tail_cutoff(ordered, per_day), MAX_CUTOFF_GROWTH * self.anchor[0])
+        self.reference = ordered[int(SLOW_QUANTILE * len(ordered))]
         if len(self.totals) >= MIN_SCORED_WINDOWS:
             # Never so low that a single window passes it: that is what the other cut-off is for.
             low = max(3.0, self.cutoff - self.reference)
-            self.slow_cutoff = min(max(low, _tail_cutoff(self.totals, per_day)), MAX_CUTOFF_GROWTH * self.anchor[1])
+            self.slow_cutoff = min(max(low, _tail_cutoff(sorted(self.totals), per_day)), MAX_CUTOFF_GROWTH * self.anchor[1])
         if t >= max(self.due, 2 * WARMUP_SEC):
             self.anchor, self.due = (self.cutoff, self.slow_cutoff), t + ANCHOR_SEC
 
 
-def _tail_cutoff(values: list[float], per_day: float) -> float:
-    """Level that ordinary windows pass about as often as this test's share of the alert budget."""
-    q = sorted(values)
-    u = q[int(0.97 * len(q))]
-    over = [x - u for x in q if x > u]
+def _tail_cutoff(q: list[float], per_day: float) -> float:
+    """Level that ordinary windows pass about as often as this test's share of the alert budget. q is sorted."""
+    top = int(0.97 * len(q))
+    u = q[top]
+    over = [x - u for x in q[top:] if x > u]
     mean_excess = min(sum(over) / max(1, len(over)), 3.0)
     share = DAILY_ALERT_BUDGET / (2 * len(WINDOWS))
     return u + mean_excess * math.log(max(1.0, 0.03 * per_day / share))
@@ -304,7 +329,7 @@ class AdaptiveModel:
         self._clock, self._wall = clock, wall
         self._extra_local = is_local or (lambda _ip: False)
         # Results repeat for the same few addresses, so parsing and hashing are cached.
-        self._kind = lru_cache(maxsize=8192)(self._classify)
+        self._kind = lru_cache(maxsize=4096)(self._classify)
         self._reset(max_hosts)
         if state_path is not None and state_path.is_file():
             try:
@@ -320,7 +345,7 @@ class AdaptiveModel:
     def _reset(self, max_hosts: int) -> None:
         self.t = 0.0
         self.salt = secrets.token_bytes(16)
-        self._id = lru_cache(maxsize=16384)(self._hash)
+        self._id = lru_cache(maxsize=4096)(self._hash)
         self.hosts: _Table = _Table(max_hosts)
         self.ports: _Table = _Table(2048)
         self.port_total = 0
@@ -331,6 +356,7 @@ class AdaptiveModel:
         self.counts = {"events": 0, "stale": 0, "ignored_hosts": 0, "alerts": 0, "folded": 0, "muted": 0,
                        "errors": 0}
         self.next_sweep = 0.0
+        self.swept = -1  # the short window of the last sweep
         self.note = ""
 
     # Input ------------------------------------------------------------------------------------
@@ -378,15 +404,21 @@ class AdaptiveModel:
         alerts: list[dict[str, Any]] = []
         if self.t >= self.next_sweep:
             self.next_sweep = self.t + SWEEP_SEC
-            for h in list(self.hosts.values()):
-                self._roll(h, alerts, reopen=False)
+            slot = int(self.t // WINDOWS[0])
+            if slot != self.swept:  # every window ends together with a short one
+                for h in list(self.hosts.values()):
+                    self._roll(h, alerts, reopen=False)
+                self.swept = slot
         if self._kind(f["src_ip"]) != 1:
             return alerts
         host = self._host(f["src_ip"], f["vlan_zone"])
         if host is None:
             return alerts
         self.counts["events"] += 1
-        self._roll(host, alerts, reopen=True)
+        slot = int(self.t // WINDOWS[0])
+        if host.slot != slot:
+            self._roll(host, alerts, reopen=True)
+            host.slot = slot
         if kind == "dns":
             if f.get("dns_type") not in ("answer", "response") and f["dns_query"]:
                 odd = f["dns_rrtype"] not in PLAIN_RRTYPES
@@ -408,7 +440,7 @@ class AdaptiveModel:
         fail = replies is not None and (replies == 0 or (f["proto"] == "TCP" and replies <= 1 and got < 100))
         t, me, key, first = self.t, self._id(host.ip), self._id(dst), host.scales[0].w
 
-        k = host.known.get(key)
+        k = host.known.use(key)
         new = k is None
         if new:
             owner = self.owners.get(key)
@@ -421,7 +453,6 @@ class AdaptiveModel:
             k = [t, 0, -1, 0, t, 0.0, 0.0, 0, owner is None or owner == me, 0.0, 0.0]
             host.known.put(key, k)
         else:
-            host.known.move_to_end(key)
             gap = t - k[LAST]
             k[LAST] = t
             if gap > 2:
@@ -453,7 +484,8 @@ class AdaptiveModel:
                     self.ports[name] = (n + 1) // 2
                 self.port_total = sum(self.ports.values())
         k[AGE] += f.get("age") or 0
-        k[RARITY] = max(k[RARITY], min(1.0, rare / 4))
+        if rare:
+            k[RARITY] = max(k[RARITY], min(1.0, rare / 4))
 
         young = not local and t - k[FIRST] < YOUNG_SEC
         # When the usual name or time server is slow, every device asks again and again. That is no attack.
@@ -469,26 +501,29 @@ class AdaptiveModel:
             w.new += new
             w.rare += rare
             w.solo += new and k[SOLO] and not local
-            seen = w.local if local else w.ext
-            if len(seen) < MAX_NEW_DSTS * 2:
-                seen.add(dst)
             if local:
                 w.local_fail += fail
-                if port in ADMIN_PORTS and len(w.admin) < MAX_NEW_DSTS:
+            ports, count = w.ports.get(dst), 0 if upkeep else w.pairs.get(pair, 0)
+            if count and ports is not None and port in ports:  # seen in this window: only the count changes
+                w.pairs[pair] = count + 1
+            else:
+                seen = w.local if local else w.ext
+                if len(seen) < MAX_NEW_DSTS * 2:
+                    seen.add(dst)
+                if local and port in ADMIN_PORTS and len(w.admin) < MAX_NEW_DSTS:
                     w.admin.add(pair)
-            ports = w.ports.get(dst)
-            if ports is None:
-                if len(w.ports) >= MAX_PORT_DSTS:
-                    # Keep the addresses with the most ports: drop one that has shown a single port.
-                    single = next((d for d, p in w.ports.items() if len(p) == 1), None)
-                    if single is not None:
-                        del w.ports[single]
-                if len(w.ports) < MAX_PORT_DSTS:
-                    ports = w.ports[dst] = set()
-            if ports is not None and len(ports) < MAX_PORTS_PER_DST:
-                ports.add(port)
-            if not upkeep and (pair in w.pairs or len(w.pairs) < MAX_PAIRS):
-                w.pairs[pair] = w.pairs.get(pair, 0) + 1
+                if ports is None:
+                    if len(w.ports) >= MAX_PORT_DSTS:
+                        # Keep the addresses with the most ports: drop one that has shown a single port.
+                        single = next((d for d, p in w.ports.items() if len(p) == 1), None)
+                        if single is not None:
+                            del w.ports[single]
+                    if len(w.ports) < MAX_PORT_DSTS:
+                        ports = w.ports[dst] = set()
+                if ports is not None and len(ports) < MAX_PORTS_PER_DST:
+                    ports.add(port)
+                if not upkeep and (count or len(w.pairs) < MAX_PAIRS):
+                    w.pairs[pair] = count + 1
             if young and (dst in w.young or len(w.young) < MAX_YOUNG):
                 w.young[dst] = k
             # Do not wait for the window to end when a lot is happening. Only the short window: the extra
@@ -536,13 +571,15 @@ class AdaptiveModel:
         x = self._summary(w)
         net = scale.base
         r = b.n / (b.n + PRIOR_WINDOWS)
-        z = []
-        for i in range(N):
-            m = r * b.m[i] + (1 - r) * net.m[i]
-            v = r * b.v[i] + (1 - r) * (net.v[i] + (net.m[i] - m) ** 2)
-            z.append((x[i] - m) / math.sqrt(v + VAR_FLOOR))
+        rest, z = 1 - r, []
+        for new, own_m, own_v, net_m, net_v in zip(x, b.m, b.v, net.m, net.v):
+            m = r * own_m + rest * net_m
+            v = r * own_v + rest * (net_v + (net_m - m) ** 2)
+            z.append((new - m) / math.sqrt(v + VAR_FLOOR))
         best: dict[int, tuple[float, int]] = {}
         for i, (tail, zi) in enumerate(zip(scale.tails, z)):
+            if zi <= 0:  # no evidence
+                continue
             e, fam = tail.evidence(zi), FEATURES[i][1]
             if e > best.get(fam, (0.0, 0))[0]:
                 best[fam] = (e, i)
@@ -680,12 +717,15 @@ class AdaptiveModel:
                 "totals": [num(v) for v in s.totals[-SAVED_HISTORY:]], "seen": s.windows,
                 "cutoffs": [finite(s.cutoff), finite(s.slow_cutoff), finite(s.reference), *map(finite, s.anchor)], "due": s.due,
             } for s in self.scales],
-            "hosts": [[key, round(h.seen, 1), [base(b) for b in h.scales],
-                       [[fam, round(u, 1), d] for fam, (u, d) in h.mute.items()],
-                       [[d, *(round(v, 1) if isinstance(v, float) else v for v in k)] for d, k in h.known.items()]]
-                      for key, h in self.hosts.items()],
+            "hosts": [],
         }
-        _atomic_write_text(self.state_path, json.dumps(state, separators=(",", ":"), allow_nan=False))
+        # One device at a time: the lists of all of them together would take about 12 MB for 200 devices.
+        encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
+        hosts = ",".join([encode([
+            key, round(h.seen, 1), [base(b) for b in h.scales], [[fam, round(u, 1), d] for fam, (u, d) in h.mute.items()],
+            [[d, *[round(v, 1) if isinstance(v, float) else v for v in k]] for d, k in h.known.items()]])
+            for key, h in self.hosts.items()])
+        _atomic_write_text(self.state_path, encode(state)[:-2] + hosts + "]}")
 
     def _load(self, path: Path) -> None:
         if path.stat().st_size > MAX_STATE_BYTES:
@@ -713,7 +753,7 @@ class AdaptiveModel:
         self.salt = bytes.fromhex(st["salt"])
         if len(self.salt) != 16 or self.t < 0:
             raise ValueError("bad header")
-        self._id = lru_cache(maxsize=16384)(self._hash)
+        self._id = lru_cache(maxsize=4096)(self._hash)
         self.port_total = int(st["port_total"])
         for key, n in st["ports"]:
             self.ports.put(str(key), max(1, int(n)))

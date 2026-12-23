@@ -503,6 +503,94 @@ class TestIncidents(unittest.TestCase):
         later = [self.i.judge(finding(ts=NOW + DAY + s, src=f"10.9.0.{n}", since_start=True, widespread=True)) for s in (0, 9) for n in range(2)]
         self.assertEqual([v.news for v in (shared, *later)], ["", "incident", "incident", "repeat", "repeat"])
 
+    def test_a_regular_contact_with_neighbouring_addresses_is_told_once(self) -> None:
+        def news(i: Incidents, *a: str, **kw: object) -> str:
+            return i.judge(finding(*a, **kw)).news
+
+        for a, b, far in (("198.51.100.1", "198.51.100.200", "203.0.113.1"), ("2001:db8:1:2::1", "2001:db8:1:2::ffff", "2001:db8:1:3::1")):
+            i = Incidents()
+            self.assertEqual(news(i, dst=a), "incident")
+            self.assertEqual(news(i, dst=b, ts=NOW + 2 * DAY), "")
+            self.assertEqual(news(i, dst=far, ts=NOW + 4 * DAY), "incident")
+            self.assertEqual(news(i, dst=b[:-1] + "1", ts=NOW + 12 * DAY), "incident")  # over a week later
+        i = Incidents()
+        self.assertEqual([news(i, src=f"10.9.0.{n}", dst=f"198.51.100.{n + 1}") for n in range(5)], ["incident"] * 3 + [""] * 2)
+        self.assertEqual(news(i, "exfil_asymmetry", "upload", src="10.9.0.9", dst="198.51.100.77"), "incident")
+        self.assertEqual(news(i, src="10.9.0.10", dst="198.51.100.78", known_attack=True), "incident")
+        i.use_attacks([finding(dst="198.51.100.80")])
+        self.assertEqual(news(i, src="10.9.0.11", dst="198.51.100.80"), "incident")
+
+    def test_transfers_to_neighbouring_addresses_are_told_again_for_others_and_when_they_grow(self) -> None:
+        def news(n: int, src: str, level: float) -> str:
+            return self.i.judge(finding("ml_adaptive_device", "transfer", dst=f"198.51.100.{n}", ts=NOW + n * DAY, src=src, level=level)).news
+
+        self.assertEqual([news(1, PC, 5.0), news(2, PC, 6.0), news(3, "10.9.0.7", 5.0), news(5, PC, 8.0), news(7, PC, 8.0)],
+                         ["incident", "", "incident", "incident", ""])
+
+    def test_a_quiet_contact_does_not_hide_what_comes_next(self) -> None:
+        def news(n: int, dst: str, hours: float, *a: str) -> str:
+            return self.i.judge(finding(*a, src=f"10.9.0.{n}", dst=dst, ts=NOW + hours * 3600)).news
+
+        for n in range(3):
+            news(n, f"198.51.100.{n + 1}", n)
+        self.assertEqual(news(9, "198.51.100.77", 4), "")
+        self.assertEqual(news(9, "203.0.113.5", 5), "incident", "the first notice about this device must not be used up")
+
+    def test_an_outbreak_is_told_again_as_it_grows(self) -> None:
+        told = [n for n in range(1, 41) if self.i.judge(finding(src=f"10.9.0.{n}", ts=NOW + n)).news]
+        self.assertEqual(told, [1, 2, 3, 8, 16, 32])
+
+    def test_the_neighbours_of_a_confirmed_attacker_are_never_quiet(self) -> None:
+        self.assertEqual(self.i.judge(finding(dst="198.51.100.1")).news, "incident")
+        self.i.use_attacks([finding(dst="198.51.100.1")])
+        self.assertEqual(self.i.judge(finding(dst="198.51.100.2", ts=NOW + 2 * DAY)).news, "incident")
+
+    def test_a_habit_that_many_devices_change_on_one_day_is_told_as_it_spreads(self) -> None:
+        def news(n: int, ts: float = NOW, behaviour: str = "unanswered", **kw: object) -> str:
+            f = finding("ml_adaptive_device", behaviour, dst="", src=f"10.9.0.{n}", ts=ts)
+            f.dst_port = int(str(kw.get("port", 0)))
+            return self.i.judge(f).news
+
+        self.assertEqual([n for n in range(1, 20) if news(n)], [1, 2, 3, 8, 16])
+        self.assertEqual(news(30, NOW + 1.1 * DAY), "incident")  # another day
+        self.assertEqual([n for n in range(40, 50) if news(n, NOW + 5 * DAY, "repeated_login", port=80)], [40, 41, 42, 47])
+        self.assertEqual(len([n for n in range(50, 60) if news(n, NOW + 9 * DAY, "repeated_login", port=22)]), 10)
+
+    def test_three_noisy_devices_do_not_hide_the_others_for_good(self) -> None:
+        def habit(n: int, hour: float, behaviour: str = "unanswered", dst: str = "", port: int = 0, **ev: object) -> Finding:
+            f = finding("ml_adaptive_device", behaviour, dst=dst, src=f"10.9.0.{n}", ts=NOW + hour * 3600, **ev)
+            f.dst_port = port
+            return f
+
+        told = {}
+        for hour in range(72):
+            for n in (1, 2, 3, *((9,) if hour >= 30 else ())):
+                if self.i.judge(habit(n, hour)).news not in ("", "repeat"):
+                    told.setdefault(n, []).append(hour)
+        self.assertEqual(told, {1: [0], 2: [0], 3: [0], 9: [30]}, "the day of the first three was over")
+        i = Incidents()
+        for n in (1, 2, 3, 9):
+            quiet = i.judge(habit(n, n))
+        self.assertEqual((quiet.news, i.judge(habit(9, 20)).news), ("", "repeat"))
+        again = Incidents()
+        again.restore([(habit(n, n), n, 1, f"i{n}", False, False, "", NOW + n * 3600) for n in (1, 2, 3, 9)])
+        for x in (i, again):
+            self.assertEqual(x.judge(habit(9, 34)).news, "incident", "it goes on after that day")
+            self.assertEqual(x.judge(habit(9, 35)).news, "repeat")
+
+    def test_guessing_a_password_inside_and_calls_to_an_attacker_are_no_habit(self) -> None:
+        def news(n: int, dst: str, port: int = 443) -> str:
+            f = finding("ml_adaptive_device", "repeated_login", dst=dst, src=f"10.9.0.{n}")
+            f.dst_port = port
+            return self.i.judge(f).news
+
+        self.i.use_attacks([finding(dst="198.51.100.1")])
+        self.assertEqual([news(n, "203.0.113.7") for n in (1, 2, 3, 4)], ["incident"] * 3 + [""])
+        self.assertEqual((news(5, "10.9.0.254", 8080), news(6, "198.51.100.1")), ("incident", "incident"))
+        self.assertEqual(news(7, "10.9.0.254", 53), "")  # asking a name server again and again is no login
+        self.i.is_own = lambda ip: ip == "203.0.113.7"
+        self.assertEqual(news(8, "203.0.113.7", 8080), "incident")
+
     def test_one_kind_of_evidence_never_blocks(self) -> None:
         for f in (finding(), finding("ml_adaptive_device", "transfer"), finding("exfil_asymmetry", "upload"),
                   finding("threat_intel_domain", "", src=NAS, dst="203.0.113.9")):

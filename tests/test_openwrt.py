@@ -130,7 +130,7 @@ class TestNftBackend(unittest.TestCase):
 
     def test_render_replace_splits_families_chunks_and_drops_junk(self) -> None:
         entries = [f"10.{i // 256}.{i % 256}.0/24" for i in range(2500)] + ["2001:db8::/32", "junk", ""]
-        script = self.b.render_replace("feed", entries)
+        script = "".join(self.b.render_parts("feed", entries))
         lines = script.splitlines()
         self.assertEqual(lines[:4], [f"flush set inet karamazov {n}" for n in ("feed4", "feed6", "feedip4", "feedip6")])
         v4_lines = [ln for ln in lines if ln.startswith("add element inet karamazov feed4")]
@@ -139,16 +139,52 @@ class TestNftBackend(unittest.TestCase):
         self.assertNotIn("junk", script)
 
     def test_single_feed_addresses_go_into_the_hash_sets(self) -> None:
-        script = self.b.render_replace("feed", ["198.51.100.7", "198.51.100.8/32", "203.0.113.0/24", "2001:db8::1"])
+        script = "".join(self.b.render_parts(
+            "feed", ["198.51.100.7", "198.51.100.8/32", "203.0.113.0/24", "2001:db8::1"]))
         self.assertIn("add element inet karamazov feedip4 { 198.51.100.7, 198.51.100.8 }\n", script)
         self.assertIn("add element inet karamazov feed4 { 203.0.113.0/24 }\n", script)
         self.assertIn("add element inet karamazov feedip6 { 2001:db8::1 }\n", script)
 
-    def test_net_index(self) -> None:
-        idx = ke.NetIndex(["198.51.100.0/24", "203.0.113.9", "2001:db8::/32", "junk"])
-        for text, want in (("198.51.100.77", True), ("203.0.113.9", True), ("203.0.113.8", False),
-                           ("2001:db8:5::1", True), ("2001:db9::1", False), ("0.0.0.0", False)):
-            self.assertEqual(ipaddress.ip_address(text) in idx, want, text)
+    def test_a_long_list_is_loaded_in_parts_and_a_short_one_in_one_step(self) -> None:
+        hosts = [f"45.{i // 65536}.{i // 256 % 256}.{i % 256}" for i in range(20500)]
+        parts = list(self.b.render_parts("feed", iter(["198.51.100.0/24"] + hosts)))
+        self.assertEqual([p.count("add element") for p in parts], [8, 8, 6])
+        self.assertEqual([p.count("flush set") for p in parts], [4, 0, 0])
+        loaded = [a for p in parts for ln in p.splitlines() if " feedip4 {" in ln
+                  for a in ln.split("{ ")[1].rstrip(" }").split(", ")]
+        self.assertEqual(loaded, hosts)
+        self.assertEqual(len(list(self.b.render_parts("ban", hosts[:7000]))), 1)
+
+    def test_a_refused_part_does_not_stop_the_others(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(argv: list[str]) -> FakeResult:
+            calls.append(list(argv))
+            return FakeResult(returncode=1 if len(calls) == 2 else 0, stderr="no memory")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "list.txt"
+            path.write_text("".join(f"45.{i // 65536}.{i // 256 % 256}.{i % 256}\n" for i in range(20000)))
+            enf = ke.KaramazovEnforcer(protected_nets_path=Path(tmp) / "none", cmd_runner=runner,
+                                       backend=ke.NftBackend())
+            ok, err = enf._replace_from_file("feed", str(path))
+        self.assertEqual((ok, err, len(calls)), (False, "exit 1: no memory", 3))
+
+    def test_the_quick_address_test_agrees_with_ipaddress(self) -> None:
+        for text in ("0.0.0.0", "255.255.255.255", "198.51.100.7", "249.250.199.99", "256.1.1.1", "1.2.3", "1.2.3.4.5",
+                     "01.2.3.4", "1.2.3.4.", ".1.2.3.4", "1..2.3", "1.2.3.4\n", "1.2.3.4 }", "1.2.3.\u0664", "", "1234"):
+            try:
+                valid = str(ipaddress.IPv4Address(text)) == text
+            except ValueError:
+                valid = False
+            self.assertEqual(ke._IPV4_RE.fullmatch(text) is not None, valid, repr(text))
+
+    def test_listed_addresses(self) -> None:
+        want = {"198.51.100.77": True, "203.0.113.9": True, "203.0.113.8": False, "2001:db8:5::1": True,
+                "2001:db9::1": False, "0.0.0.0": False}
+        found = ke.listed_addresses([ipaddress.ip_address(a) for a in want],
+                                    ["198.51.100.0/24", "203.0.113.9", "2001:db8::/32", "junk"])
+        self.assertEqual({str(a) for a in found}, {a for a, listed in want.items() if listed})
 
     def _reload(self, backend: Any, states: str, listed: str) -> tuple[dict, list[list[str]]]:
         calls: list[list[str]] = []
@@ -196,8 +232,8 @@ class TestNftBackend(unittest.TestCase):
                          ke.COMMAND_TIMEOUT_SEC)
 
     def test_render_replace_empty_only_flushes(self) -> None:
-        self.assertEqual(self.b.render_replace("custom", []),
-                         "flush set inet karamazov custom4\nflush set inet karamazov custom6\n")
+        self.assertEqual(list(self.b.render_parts("custom", [])),
+                         ["flush set inet karamazov custom4\nflush set inet karamazov custom6\n"])
 
     def test_bad_table_name_rejected(self) -> None:
         with self.assertRaises(ValueError):
@@ -455,8 +491,20 @@ class TestUciAndRenderers(unittest.TestCase):
             seen.append(argv)
             return FakeResult(stdout='{"ok": true}\n')
 
-        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd), {"ok": True})
+        def reload(payload: dict, timeout: float) -> dict:
+            seen.append([payload["action"]])
+            return {"ok": True}
+
+        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd, reload=reload), {"ok": True})
+        # The enforcer loads the list only once the updater, and its memory, is gone.
+        self.assertEqual(seen[1:], [["reload_feed_table"]])
+        self.assertIn("--leave-table", seen[0])
+        failed = kow.cmd_update_feeds(run_cmd=run_cmd, reload=lambda *_a, **_k: {"ok": False, "error": "x"})
+        self.assertEqual(failed, {"ok": True, "firewall_error": "x"})
         argv = seen[0]
+        seen.clear()
+        kow.cmd_update_feeds(run_cmd=lambda *_a, **_k: FakeResult(stdout='{"ok": false}\n'), reload=reload)
+        self.assertEqual(seen, [])
         self.assertEqual(argv[argv.index("--firewall") + 1], "nft")
         self.assertEqual(argv[argv.index("--dns-backend") + 1], "dnsmasq")
         self.assertEqual(argv[argv.index("--targets") + 1], "pf_blocklist,domain_list")
