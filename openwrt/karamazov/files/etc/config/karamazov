@@ -26,6 +26,9 @@ config karamazov 'main'
 	option long_ban_ttl '86400'
 	# Allow blocking addresses inside your own network (off: only outside addresses).
 	option allow_internal_ban '0'
+	# Also block fast password guessing from the internet, and the target of a very large flood from here,
+	# without a second kind of evidence (off: only report them). It can shut out an innocent address for 15 minutes.
+	option block_behaviour '0'
 
 	# DNS blocking through dnsmasq: off, custom (your list only) or all (your list and feeds).
 	option dns_blocking 'off'

@@ -7,8 +7,6 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub mod names;
-
 pub const MAX_VLAN_DEPTH: usize = 2;
 pub const MAX_IPV6_EXT_DEPTH: usize = 8;
 

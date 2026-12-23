@@ -1,9 +1,0 @@
-name: Branch tests
-on:
-  push:
-    branches: [test/freebsd-check]
-permissions:
-  contents: read
-jobs:
-  tests:
-    uses: ./.github/workflows/tests.yml

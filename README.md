@@ -74,7 +74,7 @@ Every connection goes through the steps in Fig. 2.
 
 ## Built to stay out of your way
 
-Unusual behaviour alone never blocks. An automatic block needs every condition in Fig. 3. There are two exceptions: a domain you listed yourself, and, if you allow blocking your own devices, one of them that touches a decoy.
+Unusual behaviour alone never blocks. An automatic block needs every condition in Fig. 3. There are three exceptions: a domain you listed yourself; if you allow blocking your own devices, one of them that touches a decoy; and on OpenWrt, if you switch it on, fast password guessing from the internet and the target of a very large flood.
 
 <p align="center">
   <img src="docs/figures/evidence.svg" width="560" alt="Logic diagram. An automatic block needs all of these: a threat list, an exact virus match or a severe intrusion rule; another kind of evidence about the same address within 24 hours; an address that is neither protected nor long in use; and Enforce mode.">
@@ -335,7 +335,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.4.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.3.0.tar.gz   # on the firewall
 ```
 
 | Option | Effect |

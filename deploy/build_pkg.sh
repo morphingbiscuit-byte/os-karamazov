@@ -329,7 +329,7 @@ cp "${REPO_ROOT}/daemon/karamazov-enforcer/root_helper.py" "${STAGE_DIR}/usr/loc
 chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/root_helper.py"
 
 if [[ "${WITH_HEUR}" == "1" ]]; then
-for mod in detectors.py engine.py flow_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py; do
+for mod in detectors.py engine.py flow_rules.py login_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py; do
   cp "${REPO_ROOT}/daemon/karamazov-heuristics/${mod}" \
     "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"
   chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-heuristics/${mod}"

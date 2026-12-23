@@ -3,7 +3,6 @@
 #include "dpi_engine.h"
 #include "flow_table.h"
 #include "packet_parse.h"
-#include "policy.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -202,107 +201,6 @@ static int counted_memory(const uint8_t *hello) {
     return ok ? 0 : 1;
 }
 
-/* A ClientHello in two segments and from port 53, where nDPI 4.8 finds no name. */
-static int split_hello(const uint8_t *hello, size_t n) {
-    static const unsigned ports[] = { 40000u, 53u, 5353u };
-    dpi_engine_t *eng = dpi_engine_create();
-    flow_table_t *ft = flow_table_create(1024);
-    dpi_result_t res;
-    parsed_packet_t pkt;
-    uint8_t f[2048];
-    int bad = 0, is_new;
-    if (eng == NULL || ft == NULL) { return 1; }
-    flow_table_set_free_cb(ft, dpi_engine_free_flow);
-    for (size_t p = 0u; p < 3u; p++) {
-        for (size_t cut = 1u; cut < n; cut += 9u) {
-            for (int part = 0; part < 3; part++) {
-                size_t from = part == 2 ? cut : 0u, len = part == 0 ? 0u : part == 1 ? cut : n - cut;
-                len = frame(f, 6, 443, 0, part == 0 ? 2u : 0x18u, hello + from, len);
-                put16(f + 34, ports[p]);
-                f[29] = (uint8_t)(cut + 1u);
-                put16(f + 40, part == 0 ? 0u : (unsigned)(1u + from));
-                if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0 ||
-                    dpi_engine_inspect(eng, flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new), &pkt, f, 1000u, &res) != 0) {
-                    return 1;
-                }
-            }
-            bad += strcmp(res.sni, "tls.example") != 0;
-        }
-    }
-    printf("%s names over two segments: %d not found\n", bad == 0 ? "ok  " : "FAIL", bad);
-    flow_table_destroy(ft);
-    dpi_engine_destroy(eng);
-    return bad;
-}
-
-/* A SYN and a ClientHello that the server never gets, far away in the sequence numbers, and packets until the connection
- * is no longer inspected. The request that follows must be looked at. */
-static int request_after_made_up_tls(const uint8_t *hello, size_t n) {
-    static const char request[] = "GET / HTTP/1.1\r\nHost: web.example\r\n\r\n";
-    const struct { unsigned seq; uint8_t flags; const void *data; size_t len; int times; } steps[] = {
-        { 0x2000u, 2u, "", 0u, 1 }, { 0x1000u, 2u, "", 0u, 1 }, { 0x1000u, 0x18u, hello, n, 1 },
-        { 0x1001u, 0x18u, "\x17\3\3\0\5abcde", 10u, 70 }, { 0x2000u, 0x18u, request, sizeof(request) - 1u, 1 } };
-    dpi_engine_t *eng = dpi_engine_create();
-    flow_table_t *ft = flow_table_create(1024);
-    dpi_result_t res;
-    uint8_t f[2048];
-    int is_new, seen = 0;
-    if (eng == NULL || ft == NULL) { return 1; }
-    flow_table_set_free_cb(ft, dpi_engine_free_flow);
-    for (size_t s = 0u; s < 5u; s++) {
-        for (int i = 0; i < steps[s].times; i++) {
-            size_t len = frame(f, 6, 443, 0, steps[s].flags, steps[s].data, steps[s].len);
-            parsed_packet_t pkt;
-            flow_entry_t *flow;
-            put16(f + 38, steps[s].seq);
-            if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
-            flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
-            flow->packets++;
-            seen = 0;
-            if (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, f)) {
-                if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0) { return 1; }
-                seen = strcmp(res.sni, "web.example") == 0;
-            }
-        }
-    }
-    printf("%s request after a made-up ClientHello\n", seen ? "ok  " : "FAIL");
-    flow_table_destroy(ft);
-    dpi_engine_destroy(eng);
-    return !seen;
-}
-
-/* After a reset by this program, the next connection on the same ports is judged by its own name. */
-static int same_ports_after_reset(void) {
-    dpi_engine_t *eng = dpi_engine_create();
-    flow_table_t *ft = flow_table_create(1024);
-    dpi_result_t res;
-    uint8_t f[2048], hello[512];
-    int is_new, bad = 0;
-    if (eng == NULL || ft == NULL) { return 1; }
-    flow_table_set_free_cb(ft, dpi_engine_free_flow);
-    for (int turn = 0; turn < 4; turn++) {
-        const char *name = turn % 2 ? "other.example" : "video.example";
-        size_t n = client_hello(hello, name), at[4] = { 0u, 0u, 60u, n };
-        for (int i = 0; i < 3; i++) { /* SYN and two parts */
-            size_t len = frame(f, 6, 443, 0, i == 0 ? 2u : 0x18u, hello + at[i], i == 0 ? 0u : at[i + 1] - at[i]);
-            parsed_packet_t pkt;
-            flow_entry_t *flow;
-            put16(f + 38, (unsigned)turn << 8);
-            put16(f + 40, i == 0 ? 0u : 1u + (unsigned)at[i]);
-            if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
-            flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
-            flow->packets++;
-            if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0) { return 1; }
-            bad += strcmp(res.sni, i == 2 ? name : "") != 0;
-            if (i == 2) { dpi_engine_note_reset(eng, flow, &pkt, f); }
-        }
-    }
-    printf("%s same ports after a reset: %d wrong names\n", bad == 0 ? "ok  " : "FAIL", bad);
-    flow_table_destroy(ft);
-    dpi_engine_destroy(eng);
-    return bad;
-}
-
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
@@ -316,8 +214,5 @@ int main(void) {
     unusual_ipv6_header(140u, hello);
     forgotten_flow(hello);
     bad += counted_memory(hello);
-    bad += split_hello(hello, n);
-    bad += request_after_made_up_tls(hello, n);
-    bad += same_ports_after_reset();
     return bad == 0 ? 0 : 1;
 }

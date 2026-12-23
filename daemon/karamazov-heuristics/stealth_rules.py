@@ -19,8 +19,8 @@ from typing import Any, Callable
 
 from attack_memory import median, with_devices
 from flow_rules import (
-    AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, PINGS, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, SmallCapped,
-    _block, begun, plain_ping)
+    AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, SmallCapped, _block,
+    begun, plain_ping)
 
 LOGGER = logging.getLogger("karamazov-heuristics.stealth_rules")
 
@@ -190,8 +190,7 @@ class StealthRules:
                 for table in (watched.contacts, watched.pools, watched.uploads, watched.zones):
                     table.clear()
             self.last = f["ts"]
-        if f["ts"] > self.last:
-            self.last = f["ts"]
+        self.last = max(self.last, f["ts"])
         inside = rules.is_inside(src)
         if f["dns_query"]:
             return self._names(f) if inside and f.get("dns_type") not in ("answer", "response") else []
@@ -202,7 +201,7 @@ class StealthRules:
             return []
         replies = f.get("pkts_in")
         pings = f.get("pkts_out") or 0
-        if replies and pings and f["proto"] in PINGS and inside != rules.is_inside(dst) and (
+        if replies and pings and f["proto"] in ("ICMP", "IPV6-ICMP") and inside != rules.is_inside(dst) and (
                 0 < (f["bytes_out"] + PING_EXTRA) * min(PING_ANSWERS, max(1.0, replies / pings)) + PING_FILL * replies < f["bytes_in"]):
             return [self._ping_answers(f, inside)]
         failed = replies == 0 or (replies == 1 and f["proto"] == "TCP" and f["bytes_in"] < 100)
@@ -242,8 +241,8 @@ class StealthRules:
             for other in self.devices.values():
                 other.today["failed"].clear()
                 other.dead.clear()
-        found = self._flow(f, device, known, self._watched(device), failed)
-        return rules.explain(f, found) if found else found
+        watched = self._watched(device)
+        return rules.explain(f, self._flow(f, device, known, watched, failed))
 
     def _name_server(self, f: dict[str, Any], where: str, device: str) -> list[dict[str, Any]]:
         """Several devices change to the same new name server at once when somebody changed the settings they get from the router."""
@@ -343,21 +342,21 @@ class StealthRules:
                 say("lateral_recon", "T1071.003", 72, "mail_burst", f"This device sent mail directly to {len(watched.mail)} new mail servers "
                     "today and never did so before, as devices that spread spam do", {"mail_servers": len(watched.mail)}, about="25")
 
-        first, start, ping = rules.network.get(where), begun(f), plain_ping(f)
+        first = rules.network.get(where)
         if fresh and not rules.learning and first is not None:
-            if f["proto"] in PINGS:
-                if first == t and ping:
-                    self.pings.put((where, device), start)
-                elif ping:
+            if f["proto"] in ("ICMP", "IPV6-ICMP"):
+                if first == t and plain_ping(f):
+                    self.pings.put((where, device), begun(f))
+                elif plain_ping(f):
                     for call in self.firsts.get(device, ()):
-                        if call[1] == where and 0 <= call[0] - start < KNOCK_SEC and self._seldom(call[2]):
+                        if call[1] == where and 0 <= call[0] - begun(f) < KNOCK_SEC and self._seldom(call[2]):
                             out.append(self._pinged_found(self._earlier(f, call)))
                             break
-            elif self._seldom(f) and 0 <= start - self.pings.get((where, device), math.inf) < KNOCK_SEC:
+            elif self._seldom(f) and 0 <= begun(f) - self.pings.get((where, device), math.inf) < KNOCK_SEC:
                 out.append(self._pinged_found(f))
             if first == t:
                 out += self._woken(f, where, device)
-        if ping:
+        if plain_ping(f):
             return out
         contact = watched.contacts.get(where)
         if contact is None:
@@ -365,13 +364,13 @@ class StealthRules:
             unusual_here = first is not None and first >= LEARN_SEC and t - first < DAY
             # For a settled device an address is news even when others use it.
             if not fresh or rules.learning or not (unusual_here or settled is not None and settled <= SETTLED):
-                self._service(say, device, watched, where, port, up, down, start)
+                self._service(say, device, watched, where, port, up, down, begun(f))
                 return out
-            contact = _Contact(t, start)
+            contact = _Contact(t, begun(f))
         watched.contacts.put(where, contact)
         if t - contact.first > WATCH or rules.network_moved or self._shared(where, device):
             if rules._common(where):  # by now a service in use here
-                self._service(say, device, watched, where, port, up, down, start)
+                self._service(say, device, watched, where, port, up, down, begun(f))
             return out
         # In an office, a provider where several devices find new addresses is a service whose addresses change.
         try:
@@ -389,6 +388,7 @@ class StealthRules:
                 if self._knocked(f, where, device):
                     out.append(self._knocked_found(f))
 
+        start = begun(f)
         visit = not contact.times or start - contact.times[-1] >= VISIT_GAP
         contact.hours |= 1 << max(0, min(int(WATCH // HOUR), int(start // HOUR) - int(contact.begun // HOUR)))
         if visit:
