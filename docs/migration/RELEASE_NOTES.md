@@ -20,6 +20,9 @@ No setting has to be changed for the upgrade. A single interface chosen for pack
 
 - Website names in QUIC (HTTP/3) are read, also when the first message comes in many pieces. Rules that end a connection now work for QUIC while
   the connection begins, and on Linux for IPv6. FreeBSD ends no IPv6 connections. An address is banned only for a TCP connection.
+- Ending a QUIC connection is a race with its handshake. On an emulated router the connection to the listed name was ended in 9 of 9 attempts
+  with a server 20, 60 and 150 ms away, in 1 of 3 at 5 ms, and in none of 5 with a server on the next network. To be sure, block UDP port 443
+  so that browsers use TCP.
 - In nDPI's public test recordings (131,310 packets, nDPI's own lists taken as the truth) the application is recognised for 75.1 percent with
   nDPI 4.8 (OpenWrt; before 72.4) and 97.8 percent with nDPI 6.0 (FreeBSD; before 93.5).
 - Most packets need 5 to 53 percent fewer instructions. Long QUIC connections need 13 percent more with nDPI 6.0, DNS 2 percent more, and the
