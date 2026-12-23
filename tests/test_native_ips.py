@@ -77,7 +77,10 @@ class TestFirewall(unittest.TestCase):
         # A held packet passes when the program is not there.
         self.assertTrue(all(r.endswith(" bypass") for r in re.findall(r"queue num .*", prevent)))
         for text in (detect, prevent):
-            self.assertNotRegex(text, r"\b(drop|reject)\b")
+            # Only a flood of first packets with data is stopped here: the program would not see all of them.
+            stops = [line for line in text.splitlines() if re.search(r"\b(drop|reject)\b", line)]
+            self.assertTrue(all("tcp option fastopen exists drop" in line for line in stops), stops)
+            self.assertEqual(bool(stops), text is prevent)
 
     def test_only_the_beginning_of_a_connection_is_read(self) -> None:
         for extra in (False, True):

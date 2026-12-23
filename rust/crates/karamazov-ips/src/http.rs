@@ -156,6 +156,11 @@ impl Message {
         Event::Head
     }
 
+    /// Whether what comes next is another message.
+    pub fn over(&self) -> bool {
+        self.state == State::Head && (self.head.is_empty() || self.is_done())
+    }
+
     pub fn method(&self) -> &[u8] {
         &self.head[self.method.0..self.method.1]
     }

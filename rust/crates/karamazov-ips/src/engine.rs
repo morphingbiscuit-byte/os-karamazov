@@ -15,6 +15,9 @@ const MAX_HELLO: usize = 16 * 1024;
 /// Data that arrived before the data in front of it.
 const MAX_AHEAD: usize = 24 * 1024;
 const MAX_AHEAD_PARTS: usize = 24;
+/// Bytes marked as urgent that may be on their way.
+const MAX_MARKS: usize = 256;
+const MAX_STARTS: usize = 8;
 /// After so many bytes, a second reading of repeated data ends.
 const MAX_AGAIN: u64 = 64 * 1024;
 /// Protocols between routers, which sign their packets.
@@ -23,6 +26,8 @@ const SIGNED_PORTS: [u16; 3] = [179, 639, 646];
 const GAP_MS: u64 = 1000;
 /// Further away than this from the expected place, data does not belong to what was read.
 const FAR: i32 = 1 << 20;
+/// The first byte of an encrypted connection.
+const TLS: u8 = 22;
 const MAX_PENDING: usize = 24;
 /// Most comparisons for one rule and packet.
 /// Expressions cost the most, and a sender can choose what they cost. So there is a limit for one packet, and one for
@@ -94,6 +99,8 @@ struct Half {
     ahead: Vec<(u32, Vec<u8>)>,
     ahead_since: u64,
     http: Option<Box<Message>>,
+    /// Where the latest messages began.
+    starts: Vec<u64>,
     decided: bool,
     tls: bool,
     pending: Vec<u32>,
@@ -104,16 +111,27 @@ struct Half {
     end: Option<u32>,
     /// A second reading: from a gap that was left open, or of repeated data that is too old to compare.
     again: Option<Box<Half>>,
-    /// In detect: a reading that contains what most receivers throw away.
+    /// In detect: a reading that contains what most receivers throw away, and the latest version of data that differs.
     other: Option<Box<Half>>,
+    /// Data far away from the expected place: most often another connection that uses the same ports.
+    far: Option<Box<Half>>,
+    /// The places that were stopped because they differed from what was read, from the first to the last one.
+    refused: Option<(u32, u32)>,
+    /// The places of bytes marked as urgent that did not come yet, and a reading without such bytes.
+    marks: Vec<u32>,
+    bare: Option<Box<Half>>,
     /// This second reading knows the stream from its beginning.
     whole: bool,
+    /// How much of the stream was over when this reading began.
+    since: u64,
 }
 
 struct Flow {
     halves: [Half; 2],
     proven: bool,
     quiet: bool,
+    /// Where the caller's data began, if it is not read any more because it is encrypted.
+    encrypted: Option<u32>,
     /// Both sides agreed to send clock values, or it is not known. Without that, a receiver ignores them.
     clocks: bool,
     /// Set when the connection was cut: the direction and the place of the first byte that was held back.
@@ -128,12 +146,84 @@ impl Half {
                 .http
                 .as_ref()
                 .map_or(0, |h| h.bytes() + std::mem::size_of::<Message>())
-            + (self.pending.capacity() + self.fired.capacity()) * 4
-            + [&self.again, &self.other]
+            + (self.pending.capacity() + self.fired.capacity() + self.marks.capacity()) * 4
+            + self.starts.capacity() * 8
+            + [&self.again, &self.other, &self.far, &self.bare]
                 .into_iter()
                 .flatten()
                 .map(|a| a.held() + std::mem::size_of::<Half>())
                 .sum::<usize>()
+    }
+
+    /// The same place in the stream and all that was read, without the other readings.
+    fn copy(&self) -> Half {
+        Half {
+            next: self.next,
+            raw: self.raw.clone(),
+            base: self.base,
+            ahead: self.ahead.clone(),
+            ahead_since: self.ahead_since,
+            http: self.http.clone(),
+            starts: self.starts.clone(),
+            decided: self.decided,
+            tls: self.tls,
+            pending: self.pending.clone(),
+            fired: self.fired.clone(),
+            stamp: self.stamp,
+            end: self.end,
+            marks: self.marks.clone(),
+            bare: self.bare.clone(),
+            since: self.base,
+            ..Half::default()
+        }
+    }
+
+    /// Bytes that never came.
+    fn skip(&mut self, gap: u32) {
+        self.base += self.raw.len() as u64 + u64::from(gap);
+        self.raw.clear();
+        if let Some(h) = &mut self.http {
+            h.skip(u64::from(gap));
+        }
+        if let Some(b) = &mut self.bare {
+            b.skip(gap);
+        }
+    }
+
+    /// Whether other data was read for the same place, or waits for it.
+    fn contradicts(&self, p: &Packet) -> bool {
+        let old = self.next.map_or(0, |n| n.wrapping_sub(p.seq) as i32);
+        let old = usize::try_from(old).unwrap_or(0);
+        differs(self, &p.payload[..old.min(p.payload.len())], old) || ahead_differs(self, p)
+    }
+
+    /// Data that differed was stopped. It stays stopped when it comes so late that it cannot be compared any more.
+    fn refuse(&mut self, p: &Packet) {
+        let end = p.seq.wrapping_add(p.payload.len() as u32);
+        let (a, b) = self.refused.unwrap_or((p.seq, end));
+        let first = if p.seq.wrapping_sub(a) as i32 <= 0 {
+            p.seq
+        } else {
+            a
+        };
+        let last = if end.wrapping_sub(b) as i32 >= 0 { end } else { b };
+        self.refused = Some((first, last));
+    }
+
+    fn was_refused(&self, p: &Packet) -> bool {
+        let end = p.seq.wrapping_add(p.payload.len() as u32);
+        self.refused
+            .is_some_and(|(a, b)| end.wrapping_sub(a) as i32 > 0 && b.wrapping_sub(p.seq) as i32 > 0)
+    }
+
+    fn mark(&mut self, place: u32) {
+        let new = self.next.map_or(true, |n| place.wrapping_sub(n) as i32 >= 0);
+        if new && self.marks.len() < MAX_MARKS && !self.marks.contains(&place) {
+            self.marks.push(place);
+        }
+        for a in [&mut self.again, &mut self.other].into_iter().flatten() {
+            a.mark(place);
+        }
     }
 
     fn clear(&mut self) {
@@ -155,6 +245,7 @@ impl Flow {
             halves: [half(client), half(server)],
             proven,
             quiet: false,
+            encrypted: None,
             clocks: true,
             cut: None,
         }
@@ -519,6 +610,7 @@ impl Matcher<'_> {
             raw,
             base,
             http,
+            starts,
             pending,
             fired,
             tls,
@@ -557,6 +649,12 @@ impl Matcher<'_> {
             return quiet;
         };
         while unread.start < unread.end {
+            if message.over() {
+                if starts.len() >= MAX_STARTS {
+                    starts.remove(0);
+                }
+                starts.push(*base + unread.start as u64);
+            }
             let (read, event) = message.read(&raw[unread.clone()]);
             unread.start += read;
             let mut decoded = Vec::new();
@@ -619,10 +717,41 @@ impl Matcher<'_> {
         }
     }
 
+    /// The same for data that begins at `seq`. Bytes marked as urgent are read, and left out in a second reading:
+    /// devices do either.
+    fn placed(&mut self, half: &mut Half, view: &View, data: &[u8], seq: u32) -> bool {
+        if half.bare.is_some() || !half.marks.is_empty() {
+            let mut bare = half.bare.take().unwrap_or_else(|| {
+                Box::new(Half {
+                    marks: Vec::new(),
+                    ahead: Vec::new(),
+                    ..half.copy()
+                })
+            });
+            let mut places: Vec<usize> = Vec::new();
+            half.marks.retain(|m| {
+                let at = m.wrapping_sub(seq) as i32;
+                if (0..data.len() as i32).contains(&at) {
+                    places.push(at as usize);
+                }
+                at >= data.len() as i32
+            });
+            places.sort_unstable();
+            let mut from = 0;
+            for at in places {
+                self.stream(&mut bare, view, &data[from..at]);
+                from = at + 1;
+            }
+            self.stream(&mut bare, view, &data[from..]);
+            half.bare = Some(bare);
+        }
+        self.stream(half, view, data)
+    }
+
     /// Reads what continues the stream at `next`, then what waited behind it. Returns true if nothing more needs to
     /// be read.
     fn in_order(&mut self, half: &mut Half, view: &View, new: &[u8], mut next: u32) -> bool {
-        let mut quiet = !new.is_empty() && self.stream(half, view, new);
+        let mut quiet = !new.is_empty() && self.placed(half, view, new, next);
         next = next.wrapping_add(new.len() as u32);
         while !quiet {
             let Some(i) = half
@@ -634,7 +763,7 @@ impl Matcher<'_> {
             };
             let (seq, part) = half.ahead.swap_remove(i);
             if let Some(more) = part.get(next.wrapping_sub(seq) as usize..) {
-                quiet = self.stream(half, view, more);
+                quiet = self.placed(half, view, more, next);
                 next = next.wrapping_add(more.len() as u32);
             }
         }
@@ -691,9 +820,8 @@ impl Matcher<'_> {
         let old = distance.unsigned_abs() as usize;
         let mut fits = !ahead_differs(&second, p);
         if distance > 0 {
-            let held: usize = second.ahead.iter().map(|a| a.1.len()).sum();
-            if fits && held + p.payload.len() <= MAX_AHEAD && second.ahead.len() < MAX_AHEAD_PARTS {
-                second.ahead.push((p.seq, p.payload.to_vec()));
+            if fits {
+                wait(&mut second.ahead, p.seq, p.payload);
             }
         } else if old as u64 <= second.base + second.raw.len() as u64 || second.whole {
             let (seen, more) = p.payload.split_at(old.min(p.payload.len()));
@@ -715,6 +843,59 @@ impl Matcher<'_> {
         }
         *slot = Some(second);
         fits
+    }
+
+    /// A reading in which the latest version of data counts, not the first one.
+    fn latest(&mut self, slot: &mut Option<Box<Half>>, view: &View, p: &Packet) {
+        let new = |next| {
+            Box::new(Half {
+                next: Some(next),
+                ..Half::default()
+            })
+        };
+        let mut half = slot.take().unwrap_or_else(|| new(p.seq));
+        let mut next = half.next.unwrap_or(p.seq);
+        let mut distance = p.seq.wrapping_sub(next) as i32;
+        if distance.unsigned_abs() > FAR as u32 {
+            half = new(p.seq);
+            (next, distance) = (p.seq, 0);
+        }
+        if ahead_differs(&half, p) {
+            for (seq, part) in &mut half.ahead {
+                let shift = p.seq.wrapping_sub(*seq) as i32;
+                let to = usize::try_from(shift).unwrap_or(0);
+                let from = usize::try_from(-i64::from(shift)).unwrap_or(0);
+                for (a, b) in part.iter_mut().skip(to).zip(p.payload.iter().skip(from)) {
+                    *a = *b;
+                }
+            }
+        }
+        if distance > 0 {
+            wait(&mut half.ahead, p.seq, p.payload);
+        } else {
+            let old = distance.unsigned_abs() as usize;
+            let (seen, more) = p.payload.split_at(old.min(p.payload.len()));
+            if old > half.raw.len() || differs(&half, seen, old) {
+                // Back to this place, with what was read before it.
+                let before = &half.raw[..half.raw.len().saturating_sub(old)];
+                let begins = |s: &&u64| (half.base..=half.base + before.len() as u64).contains(*s);
+                let start = half
+                    .starts
+                    .iter()
+                    .rev()
+                    .find(begins)
+                    .map_or(0, |s| (s - half.base) as usize);
+                let mut second = new(p.seq);
+                second.ahead = std::mem::take(&mut half.ahead);
+                second.end = half.end;
+                self.stream(&mut second, view, &before[start..]);
+                self.in_order(&mut second, view, p.payload, p.seq);
+                half = second;
+            } else if !more.is_empty() {
+                self.in_order(&mut half, view, more, next);
+            }
+        }
+        *slot = Some(half).filter(|h| h.base - h.since <= MAX_AGAIN);
     }
 
     /// Data that cannot be put in its place is still searched by itself.
@@ -911,6 +1092,17 @@ impl Engine {
         if let Some((way, seq)) = flow.cut {
             return Verdict::Reset(if way == reply { seq } else { p.seq });
         }
+        if let Some(start) = flow.encrypted.filter(|_| !reply) {
+            // The receiver may have missed the greeting. What takes its place must not begin differently.
+            let at = start.wrapping_sub(p.seq) as usize;
+            if p.payload.get(at).is_some_and(|&b| b != TLS) {
+                self.counters.conflicts += 1;
+                if prevent {
+                    return Verdict::Drop;
+                }
+                *flow = Flow::new(flow.proven, Some(start), None);
+            }
+        }
         if flow.quiet {
             return Verdict::Pass;
         }
@@ -927,60 +1119,54 @@ impl Engine {
             }
             _ => 0,
         };
-        // As a receiver does it: only what reaches the expected place sets the clock, and never back.
-        if p.stamp.is_some()
-            && behind <= 0
-            && distance <= 0
-            && distance.unsigned_abs() as usize <= p.payload.len()
-        {
+        // As a receiver does it: only what does not come too early sets the clock, and never back. A receiver that did
+        // not acknowledge the data yet takes the clock of a repeat too. If this one did not, data that seems old here
+        // is stopped in prevent, and has a reading of its own in detect.
+        if p.stamp.is_some() && behind <= 0 && (-FAR..=0).contains(&distance) {
             half.stamp = p.stamp;
+        }
+        if let Some(place) = p.urgent {
+            // The firewall clears this mark in prevent.
+            half.mark(p.seq.wrapping_add(place));
         }
         if p.payload.is_empty() && p.flags & FIN == 0 {
             return Verdict::Pass;
         }
         let mut verdict = Verdict::Pass;
         let signed = p.signed && !SIGNED_PORTS.iter().any(|&n| n == p.src.port || n == p.dst.port);
-        if signed || behind > 1 {
-            // Most receivers throw this away, so it must not count as read. In detect it still reaches the device, and
-            // some do read it, so a second reading contains it.
-            self.counters.conflicts += 1;
-            m.alone(&view, p.payload);
-            if !prevent && !p.payload.is_empty() {
-                if half.other.is_none() {
-                    let mut other = half.clone();
-                    other.again = None;
-                    half.other = Some(Box::new(other));
-                }
-                m.again(&mut half.other, &view, &p);
-            }
-            let (tested, left) = (m.tested, m.steps);
-            let found = Found {
-                rules: m.found,
-                app: m.app,
-                host: m.host,
-                target: m.target,
-            };
-            self.spend(tested, left);
-            self.tell(&p, found, proven, now, alerts);
-            return if prevent { Verdict::Drop } else { Verdict::Pass };
-        }
-        if p.flags & FIN != 0 {
+        // Most receivers throw this away, so it must not count as read. In detect it still reaches the device, and some
+        // do read it, so a second reading contains it.
+        let ignored = signed || behind > 1;
+        if p.flags & FIN != 0 && !ignored {
             let end = Some(p.seq.wrapping_add(p.payload.len() as u32));
             half.end = end;
             for a in [&mut half.again, &mut half.other].into_iter().flatten() {
                 a.end = end;
             }
         }
-        if half.other.is_some() && !p.payload.is_empty() {
-            m.again(&mut half.other, &view, &p);
-            half.other = half.other.take().filter(|o| o.base <= MAX_AGAIN);
+        let near = distance.unsigned_abs() <= FAR as u32;
+        if !prevent && near && !p.payload.is_empty() {
+            // With a gap left open, the reading from the gap knows more.
+            let known = half.again.as_deref().filter(|a| a.whole).unwrap_or(half);
+            if half.other.is_none() && (ignored || known.contradicts(&p)) {
+                half.other = Some(Box::new(known.copy()));
+            }
+            if half.other.is_some() {
+                m.latest(&mut half.other, &view, &p);
+            }
         }
-        if p.payload.is_empty() {
+        if ignored {
+            self.counters.conflicts += 1;
+            m.alone(&view, p.payload);
+            if prevent {
+                verdict = Verdict::Drop;
+            }
+        } else if p.payload.is_empty() {
             if distance == 0 {
                 m.finish(half, &view);
             }
-        } else if distance.unsigned_abs() > FAR as u32 {
-            m.alone(&view, p.payload);
+        } else if !near {
+            m.latest(&mut half.far, &view, &p);
         } else if distance > 0 {
             verdict = ahead(
                 half,
@@ -996,12 +1182,14 @@ impl Engine {
         } else {
             let old = distance.unsigned_abs() as usize;
             let (seen, new) = p.payload.split_at(old.min(p.payload.len()));
-            if differs(half, seen, old) || ahead_differs(half, &p) {
+            let late = prevent && old > half.raw.len() && half.was_refused(&p);
+            if late || differs(half, seen, old) || ahead_differs(half, &p) {
                 self.counters.conflicts += 1;
                 m.alone(&view, p.payload);
                 if prevent {
                     // The first version went through, so the second is the one to stop.
                     verdict = Verdict::Drop;
+                    half.refuse(&p);
                 }
             } else {
                 // Too old to compare, or behind a gap that was left open.
@@ -1009,25 +1197,17 @@ impl Engine {
                     self.counters.conflicts += 1;
                     if prevent {
                         verdict = Verdict::Drop;
+                        half.refuse(&p);
                     }
                 }
-                let mut without = Vec::new();
-                let mut read = new;
-                if let Some(at) = p
-                    .urgent
-                    .and_then(|at| at.checked_sub(p.payload.len() - new.len()))
-                {
-                    // The firewall clears this mark in prevent. In detect, both ways to read it are searched.
-                    m.alone(&view, new);
-                    without.extend_from_slice(&new[..at]);
-                    without.extend_from_slice(&new[at + 1..]);
-                    read = &without;
-                }
-                let next = expected.wrapping_add((new.len() - read.len()) as u32);
-                if verdict == Verdict::Pass && !new.is_empty() && m.in_order(half, &view, read, next) {
+                if verdict == Verdict::Pass && !new.is_empty() && m.in_order(half, &view, new, expected) {
                     flow.quiet = true;
+                    if !reply {
+                        let read = half.base as u32 + half.raw.len() as u32;
+                        flow.encrypted = half.next.map(|n| n.wrapping_sub(read));
+                    }
                 }
-                caught_up(half);
+                caught_up(half, &mut m, &view);
             }
         }
         let (tested, left) = (m.tested, m.steps);
@@ -1098,15 +1278,31 @@ impl Engine {
 }
 
 /// Ends a second reading that is not needed any more.
-fn caught_up(half: &mut Half) {
-    let Some(a) = &half.again else { return };
+fn caught_up(half: &mut Half, m: &mut Matcher, view: &View) {
+    let Some(a) = &mut half.again else { return };
     if a.whole && a.ahead.is_empty() {
+        let (Some(end), Some(at)) = (half.next, a.next) else {
+            return;
+        };
+        let missing = end.wrapping_sub(at) as usize;
+        if missing > 0 && missing <= FAR as usize {
+            // More came behind the gap than could wait. The end of it is still there.
+            let there = missing.min(half.raw.len());
+            if there < missing {
+                a.skip((missing - there) as u32);
+            }
+            let from = end.wrapping_sub(there as u32);
+            m.placed(a, view, &half.raw[half.raw.len() - there..], from);
+            a.next = half.next;
+        }
         if a.next == half.next {
             // It read everything, in the right order. The other reading missed the gap.
             if let Some(a) = half.again.take() {
-                let (stamp, other) = (half.stamp, half.other.take());
+                let (stamp, other, far) = (half.stamp, half.other.take(), half.far.take());
+                let refused = half.refused;
                 *half = *a;
-                (half.stamp, half.other) = (stamp, other);
+                (half.stamp, half.other, half.far) = (stamp, other, far);
+                half.refused = refused;
                 half.whole = false;
             }
         } else {
@@ -1115,6 +1311,40 @@ fn caught_up(half: &mut Half) {
     } else if !a.whole && a.base > MAX_AGAIN {
         half.again = None;
     }
+}
+
+/// Keeps data that came too early, joined with what it touches. Returns false if there is no room.
+fn wait(parts: &mut Vec<(u32, Vec<u8>)>, seq: u32, data: &[u8]) -> bool {
+    let held: usize = parts.iter().map(|a| a.1.len()).sum();
+    if held + data.len() > MAX_AHEAD {
+        return false;
+    }
+    let touches = |(start, part): &(u32, Vec<u8>)| {
+        let shift = seq.wrapping_sub(*start) as i32;
+        i64::from(shift) <= part.len() as i64 && i64::from(shift) + data.len() as i64 >= 0
+    };
+    let mut joined = (seq, data.to_vec());
+    let mut found = false;
+    while let Some(i) = parts.iter().position(touches) {
+        found = true;
+        let other = parts.swap_remove(i);
+        let (mut first, second) = if other.0.wrapping_sub(joined.0) as i32 <= 0 {
+            (other, joined)
+        } else {
+            (joined, other)
+        };
+        let known = first
+            .1
+            .len()
+            .saturating_sub(second.0.wrapping_sub(first.0) as usize);
+        first.1.extend_from_slice(second.1.get(known..).unwrap_or(&[]));
+        joined = first;
+    }
+    if !found && parts.len() >= MAX_AHEAD_PARTS {
+        return false;
+    }
+    parts.push(joined);
+    true
 }
 
 /// Data behind a gap: kept until the gap is filled.
@@ -1140,8 +1370,6 @@ fn ahead(
         counters.conflicts += 1;
         return if prevent { Verdict::Drop } else { Verdict::Pass };
     }
-    let held: usize = half.ahead.iter().map(|a| a.1.len()).sum();
-    let full = held + p.payload.len() > MAX_AHEAD || half.ahead.len() >= MAX_AHEAD_PARTS;
     if now.saturating_sub(half.ahead_since) > GAP_MS {
         // The missing part went by unseen, or it never comes: go on behind it.
         counters.gaps += 1;
@@ -1150,8 +1378,7 @@ fn ahead(
         parts.sort_by_key(|(seq, _)| seq.wrapping_sub(expected));
         if half.again.is_none() {
             // If the missing part comes all the same, reading begins again at the gap.
-            let mut second = half.clone();
-            second.other = None;
+            let mut second = half.copy();
             second.ahead = parts.clone();
             second.whole = true;
             half.again = Some(Box::new(second));
@@ -1160,15 +1387,10 @@ fn ahead(
         for (seq, part) in parts {
             let shift = next.wrapping_sub(seq) as i32;
             if shift < 0 {
-                let gap = u64::from(shift.unsigned_abs());
-                half.base += half.raw.len() as u64 + gap;
-                half.raw.clear();
-                if let Some(h) = &mut half.http {
-                    h.skip(gap);
-                }
-                m.stream(half, view, &part);
+                half.skip(shift.unsigned_abs());
+                m.placed(half, view, &part, seq);
             } else if let Some(more) = part.get(shift as usize..) {
-                m.stream(half, view, more);
+                m.placed(half, view, more, next);
             } else {
                 continue;
             }
@@ -1177,11 +1399,10 @@ fn ahead(
         half.next = Some(next);
         return Verdict::Pass;
     }
-    if full {
+    if !wait(&mut half.ahead, p.seq, p.payload) && prevent {
         // The sender repeats it later, as after any loss on the way.
-        return if prevent { Verdict::Drop } else { Verdict::Pass };
+        return Verdict::Drop;
     }
-    half.ahead.push((p.seq, p.payload.to_vec()));
     Verdict::Pass
 }
 

@@ -158,7 +158,7 @@ fn lines(engine: &Engine, alerts: &mut Vec<Alert>, time: f64) -> String {
 mod live {
     use super::{lines, netlink, seconds, sys, Options};
     use karamazov_ips::engine::{Engine, Verdict};
-    use karamazov_ips::packet::into_reset;
+    use karamazov_ips::packet::{intact, into_reset};
     use netlink::Message;
     use std::io::Write;
     use std::os::unix::net::UnixStream;
@@ -294,6 +294,12 @@ mod live {
                     Err(e) => return Err(format!("netlink: {e}")),
                 };
                 netlink::read(&buffer[..n], |message| match message {
+                    // A receiver throws a damaged packet away, so it must not count as read.
+                    Message::Copy { data, .. } if !intact(data, true) => engine.counters.unreadable += 1,
+                    Message::Held { queue, id, data } if !intact(data, false) => {
+                        engine.counters.unreadable += 1;
+                        open[usize::from(queue == answers)] = Some(id);
+                    }
                     Message::Copy { group, data } => {
                         engine.packet(data, group == answers, now, &mut alerts);
                     }

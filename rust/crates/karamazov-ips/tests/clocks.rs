@@ -1,6 +1,6 @@
 //! Clock values and signatures decide what a receiver reads. All data is generated and harmless.
 use karamazov_ips::engine::{Engine, Settings, Verdict};
-use karamazov_ips::packet::{ACK, SYN};
+use karamazov_ips::packet::{intact, into_reset, ACK, SYN};
 use karamazov_ips::rules::{Loaded, Net};
 
 const RULES: &str = include_str!("../../../../openwrt/karamazov-ips/files/ips.rules");
@@ -152,4 +152,60 @@ fn a_new_connection_with_the_same_ports_is_not_stopped() {
         lab.packet(false, 800_000_000 + 5 * i, ACK, &clock(5000 + i), b"hello");
     }
     assert_eq!(lab.dropped, 0);
+}
+
+#[test]
+fn a_damaged_packet_is_known() {
+    // A reset is written with a right checksum, for both versions of IP. The last one has an odd length.
+    let mut v4 = vec![
+        0x45, 0, 0, 44, 0, 0, 0, 0, 64, 6, 0, 0, 203, 0, 113, 5, 192, 168, 1, 10,
+    ];
+    let mut v6 = vec![0x60, 0, 0, 0, 0, 24, 6, 64];
+    v6.extend((0..32).map(|i| i * 7));
+    for p in [&mut v4, &mut v6] {
+        p.extend([
+            0x20,
+            1,
+            0,
+            80,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            5 << 4,
+            ACK,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]);
+        p.extend(b"abcd");
+    }
+    for p in [v4, v6] {
+        assert!(!intact(&p, false) && !intact(&p, true));
+        let good = into_reset(&p, 77).unwrap();
+        assert!(intact(&good, false) && intact(&good, true));
+        for at in good.len() - 20..good.len() {
+            let mut bad = good.clone();
+            bad[at] ^= 4;
+            assert!(!intact(&bad, false), "byte {at}");
+        }
+        for end in 0..good.len() {
+            intact(&good[..end], true);
+        }
+    }
+    // UDP over IPv4 may leave the checksum out.
+    let mut udp = vec![
+        0x45, 0, 0, 31, 0, 0, 0, 0, 64, 17, 0, 0, 203, 0, 113, 5, 192, 168, 1, 10,
+    ];
+    udp.extend([0x20, 1, 0, 53, 0, 11, 0, 0, b'a', b'b', b'c']);
+    assert!(intact(&udp, false));
+    udp[27] = 1;
+    assert!(!intact(&udp, false));
 }

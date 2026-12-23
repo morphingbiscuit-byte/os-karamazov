@@ -27,8 +27,9 @@ pub struct Packet<'a> {
     pub echo: Option<u32>,
     /// Carries a signature option (MD5 or AO). A receiver without a key for it throws the packet away.
     pub signed: bool,
-    /// The place of a byte that most receivers leave out of the data, because it is marked as urgent.
-    pub urgent: Option<usize>,
+    /// The place of a byte that most receivers leave out of the data, because it is marked as urgent. Counted from the
+    /// start of the payload; it can be in a later packet.
+    pub urgent: Option<u32>,
     /// Length of the IP header with its extensions, where the TCP or UDP header begins.
     pub l4: usize,
     pub payload: &'a [u8],
@@ -141,10 +142,10 @@ pub fn parse(data: &[u8]) -> Option<Packet<'_>> {
             }
             let (stamp, echo, signed) = options(seg.get(20..header)?);
             let (flags, payload) = (*seg.get(13)?, seg.get(header..)?);
-            let urgent = usize::from(be16(seg, 18)?);
+            let urgent = u32::from(be16(seg, 18)?).saturating_sub(1);
             Some(Packet {
                 proto: Proto::Tcp,
-                urgent: (flags & URG != 0 && (1..=payload.len()).contains(&urgent)).then(|| urgent - 1),
+                urgent: (flags & URG != 0).then_some(urgent),
                 stamp,
                 echo,
                 signed,
@@ -188,6 +189,28 @@ fn fold(mut total: u32) -> u16 {
         total = (total & 0xffff) + (total >> 16);
     }
     !(total as u16)
+}
+
+/// Whether the checksum of a TCP or UDP packet is right. A receiver throws the packet away if it is not. `unfinished`:
+/// also accept a packet whose checksum the network card is still to complete, as in copies of joined packets.
+pub fn intact(data: &[u8], unfinished: bool) -> bool {
+    let Some(p) = parse(data) else { return true };
+    let v6 = data[0] >> 4 == 6;
+    let (end, addresses, number) = if v6 {
+        let len = 40 + usize::from(u16::from_be_bytes([data[4], data[5]]));
+        (len, &data[8..40], if p.proto == Proto::Tcp { 6 } else { 17 })
+    } else {
+        let len = usize::from(u16::from_be_bytes([data[2], data[3]]));
+        (len, &data[12..20], u32::from(data[9]))
+    };
+    let segment = &data[p.l4..end];
+    let len = segment.len() as u32;
+    let start = sum(addresses, 0) + number + (len >> 16) + (len & 0xffff);
+    let place = if p.proto == Proto::Tcp { 16 } else { 6 };
+    let field = u16::from_be_bytes([segment[place], segment[place + 1]]);
+    (p.proto == Proto::Udp && field == 0 && !v6)
+        || fold(sum(segment, start)) == 0
+        || (unfinished && field == !fold(start))
 }
 
 /// The same packet as a TCP reset without data: whoever receives it closes the connection at once.
