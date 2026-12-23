@@ -99,6 +99,22 @@ class Files(unittest.TestCase):
         wrong = [k for k in count if k[3].startswith("crash") or (k[0] == "good" and k[3] == "blocked")]
         self.assertEqual(wrong, [], f"first case {FRESH}")
 
+    def test_the_end_of_a_gzip_file_proves_no_bomb(self) -> None:
+        r = random.Random(7)
+        whole = gzip.compress(r.randbytes(40_000) + bytes(200_000), mtime=0)
+        trailer = b'{"metadata_version":"1.1"}' + b"FWx0" + r.randbytes(4) + b"\x01\0\0\0" + (42).to_bytes(4, "big")  # as OpenWrt images have
+        for title, data in {"whole": whole, "stopped early": whole[:-9], "stopped early, claims 4 GB": whole[:20_000] + b"\xff" * 4,
+                            "metadata appended": whole + trailer, "padding": whole + bytes(512), "two in one": gzip.compress(b"key") + whole}.items():
+            with self.subTest(title):
+                v = self.scan.scan_bytes(data, "image.img.gz")
+                self.assertFalse(v.malicious, v.signature)
+        bomb = gzip.compress(bytes(8_000_000), mtime=0)
+        for title, data in {"plain": bomb, "false size": bomb[:-4] + b"\1\0\0\0", "appended": bomb + trailer, "stopped early": bomb[:-900],
+                            "behind another": gzip.compress(b"key") + bomb,
+                            "late": gzip.compress(r.randbytes(700_000) + bytes(120_000_000), mtime=0)}.items():
+            with self.subTest(title):
+                self.assertTrue(self.scan.scan_bytes(data, "image.img.gz").malicious)
+
     def test_files_built_to_tire_out_the_unpacking(self) -> None:
         for name, data in (("empty parts", gzip.compress(b"") * 200000), ("large", bz2.compress(bytes(40 << 20))),
                            ("names", b"powershell " * 200000), ("comments", b"<?php " + b"/* " * 300000)):

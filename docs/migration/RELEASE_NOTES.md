@@ -22,16 +22,22 @@ No setting has to be changed for the upgrade.
 - **Less processor time and memory.** The behaviour engine executes about 17 to 21% fewer instructions for each connection of a
   simulated company or office and needs 49 MB instead of 60 MB with 69 devices, 89 MB instead of 116 MB with 211. The packet inspector takes about 0.2 instead of
   1.2 microseconds for a packet of an unencrypted download. The OpenWrt package no longer needs `python3-decimal`.
-- **Fewer rights on OPNsense.** The behaviour engine, the file scanner and the ICAP server no longer run as root but as the user
-  `_karamazov`, as on OpenWrt. The learned state, the database and the quarantine are handed over at the first start. The enforcer and
+- **Fewer rights on OPNsense.** The behaviour engine, the file scanner, the ICAP server and the watchdog no longer run as root
+  but as the user `_karamazov`. The jobs of the web UI give up root before they open the findings, the models or the quarantine.
+  The learned state, the database and the quarantine are handed over at the first start. The enforcer and
   the packet inspector still run as root, because they change the firewall and capture packets. This was tested on FreeBSD 15.0 and
-  15.1, not on an OPNsense appliance. The scanner was tested together with a real Suricata on Linux only.
+  15.1, on the latter together with Suricata 8.0.9, not on an OPNsense appliance.
 - Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
+- Fixed on OPNsense: a gzip file that was downloaded only in part, or that carries extra data at its end, could be blocked as an
+  archive bomb, because its last four bytes were taken for its unpacked size. The scanner now unpacks the file, within a limit, to
+  find out. Fifteen original OpenWrt 23.05.6 images, whole, cut in half and cut to three quarters, are no longer blocked.
 - Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
   Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
 
 Known limits: those of 2.0.0 below. In addition, one device that keeps contacting neighbours of an address it was reported for
 gives one notice as long as this goes on. One connection that stays open all day and one short upload through a messenger are not noticed.
+While three other devices already cause many notices, an attack of a few hours that only the device model sees may appear in the list
+without a notice (146 instead of 149 of 184 simulated attacks were told).
 
 ## New in 2.0.0
 
