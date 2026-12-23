@@ -1,10 +1,14 @@
 #ifndef KARAMAZOV_DPID_RST_INJECT_H
 #define KARAMAZOV_DPID_RST_INJECT_H
 
+#include "packet_parse.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
 #define KARAMAZOV_RST_IPV4_TCP_LEN 40u
+#define KARAMAZOV_RST_IPV4_QUIC_LEN (28u + QUIC_CLOSE_BYTES)
+#define KARAMAZOV_RST_MAX_LEN (48u + QUIC_CLOSE_BYTES)
 
 /*
  * Build a 40-byte raw IPv4 + TCP RST/ACK packet (ihl=5, total_len=40, proto=6)
@@ -24,6 +28,14 @@ int rst_build_ipv4_tcp(uint32_t src_ip_be,
                        uint8_t *buf,
                        size_t buf_cap,
                        size_t *out_len);
+
+/* The same for IPv4 (4) or IPv6 (6), with addresses as they are in a packet: 40 or 60 bytes. */
+int rst_build_tcp(uint8_t ip_version, const uint8_t *src_ip, const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
+                  uint32_t seq_num, uint32_t ack_num, uint8_t *buf, size_t buf_cap, size_t *out_len);
+
+/* An IP and UDP packet around what dpi_engine_quic_close() gives. */
+int rst_build_quic(uint8_t ip_version, const uint8_t *src_ip, const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
+                   const uint8_t quic[QUIC_CLOSE_BYTES], uint8_t *buf, size_t buf_cap, size_t *out_len);
 
 /*
  * Format a single-line JSON ban request for karamazov-enforcer's Unix IPC socket.

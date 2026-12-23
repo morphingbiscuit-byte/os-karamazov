@@ -31,7 +31,9 @@ import scanner as avscanner  # noqa: E402
 from scanner import FilestoreWatcher, PipelineScanner, scan_apart  # noqa: E402
 
 HAS_YARA = avscanner._yara_ext is not None
-NEEDS_YARA = {"router malware"}
+# Found by a YARA rule and by nothing else.
+NEEDS_YARA = {"router malware", "PDF"}
+NEEDS_YARA_TOO = {("disc image", "in a zip")}
 SERVER, CLIENT = "203.0.113.7", "172.16.20.55"
 
 
@@ -144,7 +146,7 @@ class TestVerdicts(unittest.TestCase):
 
     def test_content_that_real_formats_hide_is_found(self) -> None:
         for family, trick, name, data, mime in every(formats.BAD):
-            if HAS_YARA or family not in NEEDS_YARA:
+            if HAS_YARA or (family not in NEEDS_YARA and (family, trick) not in NEEDS_YARA_TOO):
                 with self.subTest(family=family, trick=trick):
                     self.assertTrue(self.scan.scan_bytes(data, name, mime).malicious)
 

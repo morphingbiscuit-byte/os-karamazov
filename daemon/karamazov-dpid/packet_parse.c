@@ -16,6 +16,10 @@
 #define ETHERTYPE_IPV6 0x86DDu
 #define ETHERTYPE_VLAN_8021Q 0x8100u
 #define ETHERTYPE_VLAN_8021AD 0x88A8u
+#define ETHERTYPE_PPPOE 0x8864u
+
+#define PPP_IPV4 0x0021u
+#define PPP_IPV6 0x0057u
 
 #define PROTO_HOPOPT 0u
 #define PROTO_ICMP 1u
@@ -33,6 +37,14 @@
 
 static uint16_t read_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint16_t ppp_ethertype(uint16_t proto) {
+    return proto == PPP_IPV4 ? ETHERTYPE_IPV4 : proto == PPP_IPV6 ? ETHERTYPE_IPV6 : 0u;
+}
+
+static uint16_t raw_ip_ethertype(uint8_t first) {
+    return (first >> 4) == 4u ? ETHERTYPE_IPV4 : (first >> 4) == 6u ? ETHERTYPE_IPV6 : 0u;
 }
 
 static int is_ipv6_ext_hdr(uint8_t next_hdr) {
@@ -56,7 +68,8 @@ static int parse_ipv4(const uint8_t *frame,
                       parsed_packet_t *out,
                       uint32_t *l4_offset_out,
                       uint32_t *l3_end_out,
-                      uint8_t *l4_proto_out) {
+                      uint8_t *l4_proto_out,
+                      int *cut) {
     uint8_t ver_ihl;
     uint8_t version;
     uint8_t ihl;
@@ -90,6 +103,7 @@ static int parse_ipv4(const uint8_t *frame,
         return -1;
     }
 
+    *cut = (frame[offset + 6u] & 0x20u) != 0u; /* more fragments follow */
     out->ip_version = 4u;
     out->l3_len = total_len;
     memcpy(out->src_ip, frame + offset + 12u, 4u);
@@ -107,7 +121,8 @@ static int parse_ipv6(const uint8_t *frame,
                       parsed_packet_t *out,
                       uint32_t *l4_offset_out,
                       uint32_t *l3_end_out,
-                      uint8_t *l4_proto_out) {
+                      uint8_t *l4_proto_out,
+                      int *cut) {
     uint8_t version;
     uint16_t payload_len;
     uint32_t total_len;
@@ -153,6 +168,7 @@ static int parse_ipv6(const uint8_t *frame,
             if ((read_be16(frame + cursor + 2u) & 0xFFF8u) != 0u) {
                 return -1; /* not the first fragment */
             }
+            *cut = (frame[cursor + 3u] & 1u) != 0u;
             next_hdr = frame[cursor];
             cursor += IPV6_FRAG_HDR_LEN;
         } else {
@@ -187,6 +203,7 @@ static int parse_l4(const uint8_t *frame,
                     uint32_t l4_offset,
                     uint32_t l3_end,
                     uint8_t l4_proto,
+                    int cut,
                     parsed_packet_t *out) {
     uint32_t l4_avail;
 
@@ -226,8 +243,11 @@ static int parse_l4(const uint8_t *frame,
             return -1;
         }
         udp_len = read_be16(frame + l4_offset + 4u);
-        if (udp_len < UDP_HDR_LEN || (uint32_t)udp_len > l4_avail) {
+        if (udp_len < UDP_HDR_LEN || (cut == 0 && (uint32_t)udp_len > l4_avail)) {
             return -1;
+        }
+        if ((uint32_t)udp_len > l4_avail) { /* the rest is in the next fragments */
+            udp_len = (uint16_t)l4_avail;
         }
 
         out->src_port = read_be16(frame + l4_offset);
@@ -254,19 +274,82 @@ static int parse_l4(const uint8_t *frame,
 }
 
 int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) {
-    uint32_t offset = ETH_HDR_LEN;
+    return parse_frame(KARAMAZOV_LINK_ETHERNET, frame, caplen, out);
+}
+
+/* Where the packet begins and its EtherType, which is 0 for a type of PPP packet that is not read. */
+static int parse_link(int link, const uint8_t *frame, uint32_t caplen, uint32_t *offset, uint16_t *ethertype) {
+    switch (link) {
+    case KARAMAZOV_LINK_ETHERNET:
+        *offset = ETH_HDR_LEN;
+        break;
+    case KARAMAZOV_LINK_LINUX_SLL:
+        *offset = 16u;
+        break;
+    case KARAMAZOV_LINK_LINUX_SLL2:
+        *offset = 20u;
+        break;
+    case KARAMAZOV_LINK_NULL:
+    case KARAMAZOV_LINK_LOOP: /* four bytes whose order and numbers differ between systems */
+        *offset = 4u;
+        break;
+    case KARAMAZOV_LINK_PPP: /* with or without address and control */
+        *offset = caplen >= 2u && frame[0] == 0xFFu && frame[1] == 0x03u ? 4u : 2u;
+        break;
+    case KARAMAZOV_LINK_PPP_ETHER:
+        *offset = 8u;
+        break;
+    case KARAMAZOV_LINK_RAW:
+    case KARAMAZOV_LINK_RAW_OPENBSD:
+    case KARAMAZOV_LINK_RAW_FILE:
+        *offset = 0u;
+        break;
+    default:
+        return -1;
+    }
+    if (caplen <= *offset) {
+        return -1;
+    }
+    switch (link) {
+    case KARAMAZOV_LINK_ETHERNET:
+    case KARAMAZOV_LINK_LINUX_SLL:
+        *ethertype = read_be16(frame + *offset - 2u);
+        break;
+    case KARAMAZOV_LINK_LINUX_SLL2:
+        *ethertype = read_be16(frame);
+        break;
+    case KARAMAZOV_LINK_PPP:
+    case KARAMAZOV_LINK_PPP_ETHER:
+        *ethertype = ppp_ethertype(read_be16(frame + *offset - 2u));
+        break;
+    default:
+        *ethertype = raw_ip_ethertype(frame[*offset]);
+        break;
+    }
+    return 0;
+}
+
+int parse_knows_link(int link) {
+    static const uint8_t some[24] = { 0 };
+    uint32_t offset;
     uint16_t ethertype;
+    return parse_link(link, some, sizeof(some), &offset, &ethertype) == 0;
+}
+
+int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) {
+    uint32_t offset = 0u;
+    uint16_t ethertype = 0u;
+    int cut = 0;
     uint8_t vlan_depth = 0u;
     uint32_t l4_offset = 0u;
     uint32_t l3_end = 0u;
     uint8_t l4_proto = 0u;
 
-    if (frame == NULL || out == NULL || caplen < ETH_HDR_LEN || caplen > 65535u) {
+    if (frame == NULL || out == NULL || caplen > 65535u || parse_link(link, frame, caplen, &offset, &ethertype) != 0) {
         return -1;
     }
 
     memset(out, 0, sizeof(*out));
-    ethertype = read_be16(frame + 12u);
 
     while (ethertype == ETHERTYPE_VLAN_8021Q || ethertype == ETHERTYPE_VLAN_8021AD) {
         uint16_t tci;
@@ -285,22 +368,30 @@ int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) 
         vlan_depth++;
     }
 
+    if (ethertype == ETHERTYPE_PPPOE) { /* version, type, code, session, length; then the PPP protocol */
+        if (offset + 8u > caplen || frame[offset] != 0x11u || frame[offset + 1u] != 0u) {
+            return -1;
+        }
+        ethertype = ppp_ethertype(read_be16(frame + offset + 6u));
+        offset += 8u;
+    }
+
     out->ethertype = ethertype;
     out->l3_offset = (uint16_t)offset;
 
     if (ethertype == ETHERTYPE_IPV4) {
-        if (parse_ipv4(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto) != 0) {
+        if (parse_ipv4(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto, &cut) != 0) {
             return -1;
         }
     } else if (ethertype == ETHERTYPE_IPV6) {
-        if (parse_ipv6(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto) != 0) {
+        if (parse_ipv6(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto, &cut) != 0) {
             return -1;
         }
     } else {
         return -1;
     }
 
-    if (parse_l4(frame, l4_offset, l3_end, l4_proto, out) != 0) {
+    if (parse_l4(frame, l4_offset, l3_end, l4_proto, cut, out) != 0) {
         return -1;
     }
 

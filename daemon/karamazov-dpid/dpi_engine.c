@@ -240,22 +240,36 @@ static void copy_host(char *dst, size_t dst_cap, const char *src, size_t src_len
     }
 }
 
+/* The entry that has what nDPI keeps for both directions, or would get it. */
+static flow_entry_t *holder(flow_entry_t *flow) {
+    return flow->peer != NULL && flow->peer->ndpi_flow != NULL ? flow->peer : flow;
+}
+
 void dpi_engine_forget_flow(flow_entry_t *flow) {
-    if (flow != NULL && flow->ndpi_flow != NULL) {
-        dpi_engine_free_flow(flow->ndpi_flow);
-        flow->ndpi_flow = NULL;
+    if (flow != NULL && holder(flow)->ndpi_flow != NULL) {
+        dpi_engine_free_flow(holder(flow)->ndpi_flow);
+        holder(flow)->ndpi_flow = NULL;
     }
 }
+
+#ifdef KARAMAZOV_QUIC
+#define KZ_QUIC_BYTES sizeof(quic_reader_t)
+#else
+#define KZ_QUIC_BYTES 0u
+#endif
 
 size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes) {
     const uint64_t least = 8ULL << 20, most = 64ULL << 20;
     uint64_t share = physical_bytes / 16u;
 
-    return (size_t)(share < least ? least : (share > most ? most : share)) - sizeof(name_reader_t);
+    return (size_t)(share < least ? least : (share > most ? most : share)) - sizeof(name_reader_t) - KZ_QUIC_BYTES;
 }
 
 struct dpi_engine {
     name_reader_t names;
+#ifdef KARAMAZOV_QUIC
+    quic_reader_t quic;
+#endif
 #ifdef HAVE_NDPI
     struct ndpi_detection_module_struct *ndpi;
     uint32_t flow_struct_size;
@@ -265,7 +279,7 @@ struct dpi_engine {
 #endif
 };
 
-/* The server name of a TLS or HTTP connection over TCP, also from several segments. */
+/* The server name of a TLS or HTTP connection over TCP, also from several segments, or of a QUIC connection. */
 static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame, dpi_result_t *out) {
     char name[256];
     int found = NAME_NOTHING;
@@ -273,11 +287,17 @@ static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_
     if (pkt->l4_proto == 6u) {
         found = read_name(&eng->names, &flow->name, frame + pkt->l4_offset,
                           (uint32_t)(pkt->payload_offset - pkt->l4_offset) + pkt->payload_len, name);
-        if (found == NAME_FOUND) {
-            copy_host(out->sni, sizeof(out->sni), name, strlen(name));
-        } else if (found == NAME_UNREADABLE) {
-            snprintf(out->sni, sizeof(out->sni), "%s", KARAMAZOV_UNREADABLE_NAME);
-        }
+    }
+#ifdef KARAMAZOV_QUIC
+    if (pkt->l4_proto == 17u) {
+        found = read_quic(&eng->quic, &flow->name, frame + pkt->payload_offset, pkt->payload_len, name);
+        out->quic_begins = found != NAME_NOTHING;
+    }
+#endif
+    if (found == NAME_FOUND) {
+        copy_host(out->sni, sizeof(out->sni), name, strlen(name));
+    } else if (found == NAME_UNREADABLE) {
+        snprintf(out->sni, sizeof(out->sni), "%s", KARAMAZOV_UNREADABLE_NAME);
     }
     return found;
 }
@@ -287,6 +307,18 @@ static int begins_with_tls(const dpi_engine_t *eng, const flow_entry_t *flow, co
     const name_slot_t *s = &eng->names.slot[flow->name.slot % NAME_SLOTS];
     int several = flow->name.ticket != 0u && s->used != 0u && s->ticket == flow->name.ticket && s->start == flow->name.start;
     return (several ? s->data[0] : payload[0]) == 0x16u;
+}
+
+int dpi_engine_quic_close(const dpi_engine_t *eng, const flow_entry_t *flow, int to_server, uint8_t out[QUIC_CLOSE_BYTES]) {
+#ifdef KARAMAZOV_QUIC
+    return quic_close(&eng->quic, &flow->name, to_server, out);
+#else
+    (void)eng;
+    (void)flow;
+    (void)to_server;
+    (void)out;
+    return -1;
+#endif
 }
 
 static uint32_t sequence(const parsed_packet_t *pkt, const uint8_t *frame) {
@@ -309,6 +341,11 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
     const uint8_t *p = frame + pkt->payload_offset;
     uint32_t behind, letters = 0u;
 
+#ifdef KARAMAZOV_QUIC
+    if (pkt->l4_proto == 17u) { /* a new connection on the same ports, or one that is not read to its end */
+        return flow->name.len != 0u || quic_may_begin(p, pkt->payload_len);
+    }
+#endif
     if (pkt->l4_proto != 6u) { return 0; }
     if (flow->name.state < NAME_STATE_CUT && pkt->payload_len == 0u) {
         char name[256];
@@ -432,10 +469,13 @@ int dpi_engine_inspect(dpi_engine_t *eng,
                        uint64_t now_ms,
                        dpi_result_t *out) {
     struct ndpi_flow_struct *nflow;
+    flow_entry_t *keeper;
     ndpi_protocol proto;
     const char *pname;
     const char *cname;
     const char *host;
+    char ndpi_name[sizeof(out->sni)];
+    ndpi_protocol_category_t category;
     uint16_t cli_score = 0u;
     uint16_t srv_score = 0u;
     uint8_t seen_proto = 0u;
@@ -452,9 +492,15 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     if (pkt->l4_proto == 6u && (pkt->tcp_flags & 0x02u) != 0u && NAME_USED_AGAIN(&flow->name, sequence(pkt, frame) + 1u)) {
         dpi_engine_forget_flow(flow);
     }
-    if (flow->ndpi_flow == NULL) {
-        flow->ndpi_flow = counted_calloc(1u, eng->flow_struct_size);
-        if (flow->ndpi_flow == NULL) {
+    /* nDPI reads the first question of a DNS flow only (5 and 6) or a few (4.8), but some resolvers keep their port. */
+    if (pkt->l4_proto == 17u && pkt->payload_len > 2u && (frame[pkt->payload_offset + 2u] & 0x80u) == 0u &&
+        (flow_is_dns(flow) || (flow->peer != NULL && flow_is_dns(flow->peer)))) {
+        dpi_engine_forget_flow(flow);
+    }
+    keeper = holder(flow);
+    if (keeper->ndpi_flow == NULL) {
+        keeper->ndpi_flow = counted_calloc(1u, eng->flow_struct_size);
+        if (keeper->ndpi_flow == NULL) {
             return -1;
         }
 #if KARAMAZOV_NDPI_ALLOC == 0
@@ -462,7 +508,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 #endif
     }
 
-    nflow = (struct ndpi_flow_struct *)flow->ndpi_flow;
+    nflow = (struct ndpi_flow_struct *)keeper->ndpi_flow;
     /* nDPI keeps what it allocated for a TCP flow only while it reads every packet as TCP. It does not skip
      * two IPv6 headers that parse_ipv6() skips (HIP, Shim6), and then forgets that memory. Such a packet
      * is not given to nDPI, which could not look into it anyway. */
@@ -490,13 +536,29 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     /* nDPI goes by the port, or gives up, where the message comes in pieces that it does not join. */
     if (found == NAME_FOUND && out->app_proto == 0u &&
         (out->master_proto == 0u || out->master_proto == NDPI_PROTOCOL_DNS || out->master_proto == NDPI_PROTOCOL_MDNS)) {
-        out->master_proto = begins_with_tls(eng, flow, frame + pkt->payload_offset) ? NDPI_PROTOCOL_TLS : NDPI_PROTOCOL_HTTP;
+        out->master_proto = pkt->l4_proto == 17u                                      ? NDPI_PROTOCOL_QUIC
+                            : begins_with_tls(eng, flow, frame + pkt->payload_offset) ? NDPI_PROTOCOL_TLS
+                                                                                      : NDPI_PROTOCOL_HTTP;
+    }
+    category = proto.category;
+    host = (const char *)KZ_FLOW_CORE(nflow)->host_server_name;
+    copy_host(ndpi_name, sizeof(ndpi_name), host, host != NULL ? KZ_HOST_SCAN_MAX : 0u);
+    if (found == NAME_FOUND && (out->app_proto == 0u || strcasecmp(ndpi_name, out->sni) != 0)) {
+        /* The application of the name that we read, which nDPI has missed. */
+        ndpi_protocol_match_result match;
+        int app;
+        memset(&match, 0, sizeof(match));
+        app = ndpi_match_string_subprotocol(eng->ndpi, out->sni, (u_int)strlen(out->sni), &match);
+        if (app > 0) {
+            out->app_proto = (uint16_t)app;
+            category = match.protocol_category;
+        }
     }
 
     pname = ndpi_get_proto_name(
         eng->ndpi,
         (out->app_proto != 0u) ? out->app_proto : out->master_proto);
-    cname = ndpi_category_get_name(eng->ndpi, proto.category);
+    cname = ndpi_category_get_name(eng->ndpi, category);
 
     copy_sanitized_str(out->app_name, sizeof(out->app_name), pname,
                        pname != NULL ? strlen(pname) : 0u);
@@ -506,10 +568,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     /* nDPI reads the name of the first request only, and with some ports or records only in one segment. What it has
      * while a message is not complete may be cut short. */
     if (found == NAME_NOTHING) {
-        host = (const char *)KZ_FLOW_CORE(nflow)->host_server_name;
-        if (host != NULL && host[0] != '\0') {
-            copy_host(out->sni, sizeof(out->sni), host, KZ_HOST_SCAN_MAX);
-        }
+        memcpy(out->sni, ndpi_name, sizeof(ndpi_name));
     }
 
 #if KARAMAZOV_NDPI_V5
@@ -526,7 +585,6 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 
     flow->master_proto = out->master_proto;
     flow->app_proto = out->app_proto;
-    flow->risk_flags = out->risk_bitmap;
     flow->detection_done = out->detection_done;
 
     return 0;
@@ -686,7 +744,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 
     if (out->detection_done == 0u &&
         pkt->l4_proto == 17u &&
-        (pkt->dst_port == 443u || pkt->src_port == 443u)) {
+        (found != NAME_NOTHING || pkt->dst_port == 443u || pkt->src_port == 443u)) {
         out->master_proto = 188u;
         out->app_proto = 188u;
         snprintf(out->app_name, sizeof(out->app_name), "QUIC");
@@ -712,7 +770,6 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 
     flow->master_proto = out->master_proto;
     flow->app_proto = out->app_proto;
-    flow->risk_flags = out->risk_bitmap;
     flow->detection_done = out->detection_done;
 
     return 0;

@@ -325,7 +325,7 @@
       "auth_header": "x-apikey",
       "max_bytes": 1048576,
       "update_interval_hours": 24,
-      "description": "Optional hash-only VirusTotal lookup for gray-zone heuristic scores",
+      "description": "Reserved: no part of Karamazov asks VirusTotal yet, so turning this on has no effect",
       "license": "See the provider's terms",
       "homepage": ""
     },

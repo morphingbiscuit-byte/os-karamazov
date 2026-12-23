@@ -11,9 +11,9 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 
 - **Service Controls:** `Start All`, `Restart All`, `Stop All`, and `Apply` buttons. Clicking **Apply** runs `karamazovctl.py validate` preflight before regenerating templates and reloading daemons.
 - **Summary KPI Cards:** Total Findings, High Severity (`Score >= 70`), Blocked Actions, and Active Feeds.
-- **Setup check:** read-only list of findings, problems first, each with the fix (Karamazov on/off and mode, zones, protected networks, rule priority, feed age, DNS blocking and Unbound, Suricata events, DPI interface and nDPI, enforcer, the anomaly models, memory). **Check again** re-runs it (`GET /api/karamazov/service/health`).
+- **Setup check:** read-only list of findings, problems first, each with the fix (Karamazov on/off and mode, zones, protected networks, rule priority, feed age, DNS blocking and Unbound, Suricata events, which DPI interfaces are watched and which are missing, nDPI, enforcer, the anomaly models, memory). **Check again** re-runs it (`GET /api/karamazov/service/health`).
 - **Daemon Status Table:** Per-daemon status (`Running`/`Stopped`), PID, and single-service `Start` / `Restart` / `Stop` actions for `karamazov_dpid`, `karamazov_enforcer`, `karamazov_heuristics`, `karamazov_avd`, `karamazov_watchdog`, and `karamazov_icapd`.
-- **Modules (`generalForm`):** switch off application detection (`dpiEnabled`), behaviour checks (`heuristicsEnabled`) or file scanning (`antivirusEnabled`, which also covers web proxy scanning). Switched-off daemons are stopped on Apply, skipped by Start All and hidden from the services list. DPI also stays stopped until a DPI interface is chosen.
+- **Modules (`generalForm`):** switch off application detection (`dpiEnabled`), behaviour checks (`heuristicsEnabled`) or file scanning (`antivirusEnabled`, which also covers web proxy scanning). Switched-off daemons are stopped on Apply, skipped by Start All and hidden from the services list. DPI also stays stopped until at least one DPI interface is chosen.
 - **Zones card:** read-only list of your zones with their mode and interfaces, plus `UNZONED`; **Edit zones** opens the Inspection page.
 - **General Settings (`generalForm`):** Global Enable toggle, Global mode (`monitor` by default; zones set to enforce only block when this is `enforce`), Fail-Safe Bypass, ML Anomaly Threshold (`0-100`), ML Auto-Rollback toggle, and Memory estimate (MiB, default `4096`; a sizing estimate the Setup check and watchdog compare against, not an enforced limit). **Rule priority** (`first` by default) puts Karamazov's blocks ahead of every OPNsense rule; `last` lets your own rules match first. Protected networks are exempt either way. **Block bad domains in DNS** (`off` by default; `custom` = your Rules page domains, `all` = those plus the domain feeds) makes Unbound answer NXDOMAIN for listed domains in Enforce mode; **Most domains to block in DNS** caps the list (default 200,000).
 
@@ -32,7 +32,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Traffic outside every zone** (`defaultMode`, default `monitor`): the mode for traffic that matches no zone, shown as `UNZONED`.
 - `internalIsolationOptIn` (default off, so internal RFC 1918 hosts are never auto-banned).
 - **Protected & Infrastructure Settings (`inspectionForm`):**
-  - `dpiInterface` (the interface `karamazov-dpid` captures on; no default), `divertPort` (default `8000`).
+  - `dpiInterface` (the interfaces `karamazov-dpid` captures on, 16 at most; no default; each further one takes about 8 MB of memory), `divertPort` (default `8000`).
   - `blockQuic`: Force-TCP Web toggle blocking outbound `UDP/443` on the interfaces of your active zones (internet-facing interfaces are skipped).
   - `enableIcap`: send web traffic from zones with web proxy scanning on through Squid to `karamazov-icapd`. Squid's ICAP rules are limited to the static networks of those zones; with none, ICAP stays off.
   - `clamdMode` (`local` Unix socket or `remote` TCP offload with `clamdHost` and `clamdPort`).
@@ -59,7 +59,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 
 ## 7. Active AV, ICAP & Quarantine (`Services -> Karamazov NGFW -> Active AV`)
 
-- **5-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`), CDR-Lite active content blocking, and optional hash-only VirusTotal enrichment (`vtEnabled` + masked `vtApiKey`, never transmitting raw file bytes). Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
+- **5-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`) and CDR-Lite active content blocking. Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
 - **Quarantine Vault Table:** Displays SHA-256, filename, detection stage, heuristic score, timestamp, and file size. Supports **Delete** (single SHA-256 verified entry) and **Purge Vault**. Raw payload downloads are intentionally disabled in both UI and API.
 
 ## 8. Rules & Lists (`Services -> Karamazov NGFW -> Rules & Lists`)

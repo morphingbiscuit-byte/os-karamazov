@@ -369,6 +369,59 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertEqual(cfg["dpi_sock"], "/var/run/karamazov/dpi.sock")
         self.assertLessEqual(cfg["max_db_bytes"], 256 * 1024 * 1024)
 
+    def test_adapters_for_packet_inspection(self) -> None:
+        def chosen(*lines: str) -> list[str]:
+            uci = kow.parse_uci_show("\n".join(("karamazov.main=karamazov", *lines)) + "\n")
+            return kow.dpi_interfaces(kow.main_options(uci))
+
+        self.assertEqual(chosen(), ["br-lan"])
+        # One option, as earlier versions wrote it, keeps its meaning.
+        self.assertEqual(chosen("karamazov.main.dpi_interface='eth1.20'"), ["eth1.20"])
+        self.assertEqual(chosen("karamazov.main.dpi_interface='br-lan' 'pppoe-wan' 'phy0-ap0' 'br-lan'"),
+                         ["br-lan", "pppoe-wan", "phy0-ap0"])
+        self.assertEqual(chosen("karamazov.main.dpi_interface='-u' '$(id)' 'a;b' '*' '../x' 'sixteen-letters-' 'wg0'"), ["wg0"])
+        self.assertEqual(len(kow.device_names([f"eth{i}" for i in range(40)])), 16)
+
+    def test_zone_by_interface(self) -> None:
+        dump = [{"interface": "guest", "l3_device": "br-guest", "device": "br-guest",
+                 "ipv4-address": [{"address": "192.168.9.1", "mask": 24}],
+                 "ipv6-prefix-assignment": [{"address": "2001:db8:9::", "mask": 64}]},
+                {"interface": "wan", "l3_device": "pppoe-wan", "device": "eth1",
+                 "ipv4-address": [{"address": "203.0.113.7", "mask": 24}], "route": [{"target": "0.0.0.0", "mask": 0}]},
+                {"interface": "behind", "l3_device": "eth2", "ipv4-address": [{"address": "192.168.178.2", "mask": 24}],
+                 "route": [{"target": "0.0.0.0", "mask": 0}]},
+                {"interface": "off"}, {"interface": "odd", "ipv4-address": [{"address": "x", "mask": "y"}, None]}]
+        known = kow.interface_networks(dump)
+        self.assertEqual(known["guest"], {"devices": ["br-guest"], "networks": ["192.168.9.0/24", "2001:db8:9::/64"]})
+        self.assertEqual(known["wan"], {"devices": ["pppoe-wan"], "networks": []})  # the provider's network is not yours
+        self.assertEqual(known["behind"]["networks"], ["192.168.178.0/24"])
+        self.assertEqual(known["off"], {"devices": [], "networks": []})
+        uci = kow.parse_uci_show(UCI_SHOW + "karamazov.@zone[0].interface='guest' 'gone'\n")
+        zone = kow.render_heuristics(uci, {**self.facts, "interfaces": known})["zones"][0]
+        self.assertEqual(zone["networks"], ["192.168.2.0/24", "192.168.9.0/24", "2001:db8:9::/64"])
+        self.assertEqual(zone["devices"], ["br-guest"])
+
+    def test_what_packet_inspection_reads_now(self) -> None:
+        opts = {"dpi_interface": ["br-lan", "wg0", "eth9"]}
+        sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-ml"))  # where the package has live_model.py beside it
+        self.addCleanup(sys.path.remove, str(REPO_ROOT / "daemon" / "karamazov-ml"))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dpi-stats.json"
+
+            def states(running: bool = True) -> list[str]:
+                return [r["state"] for r in kow.capture_status(opts, running, path)]
+
+            self.assertEqual(states(), ["starting"] * 3)
+            path.write_text(json.dumps({"interfaces": [
+                {"name": "br-lan", "state": "watching", "packets": 7, "dropped": 2}, {"name": "wg0", "state": "missing"},
+                {"name": "eth9", "state": "<b>", "packets": "x"}, {"name": ["x"]}, 5]}), encoding="utf-8")
+            self.assertEqual(states(), ["watching", "missing", "starting"])
+            self.assertEqual(states(False), ["stopped"] * 3)
+            self.assertEqual(kow.capture_status(opts, True, path)[0], {"name": "br-lan", "state": "watching", "packets": 7, "dropped": 2})
+            for bad in ("[" * 9000, "[]", '{"interfaces": 5}', '{"packets_total": 1}'):
+                path.write_text(bad, encoding="utf-8")
+                self.assertEqual(states(), ["starting"] * 3)
+
     def test_disabled_means_monitor(self) -> None:
         uci = kow.parse_uci_show(UCI_SHOW.replace("enabled='1'", "enabled='0'"))
         self.assertEqual(kow.render_heuristics(uci, self.facts)["mode"], "monitor")
@@ -463,10 +516,11 @@ class TestUciAndRenderers(unittest.TestCase):
             res = kow.cmd_render(run=run, out_dir=out, custom_dir=custom)
             self.assertTrue(res["ok"])
             for name, mode in (("heuristics.json", 0o644), ("karamazov.json", 0o644),
-                               ("protected-nets.conf", 0o644), ("karamazov.nft", 0o600),
+                               ("protected-nets.conf", 0o644), ("karamazov.nft", 0o600), ("dpi-interfaces", 0o644),
                                ("protect-update.nft", 0o600)):
                 self.assertEqual((out / name).stat().st_mode & 0o777, mode, name)
             json.loads((out / "heuristics.json").read_text(encoding="utf-8"))
+            self.assertEqual((out / "dpi-interfaces").read_text(encoding="utf-8"), "br-lan\n")
             self.assertIn("bad.example", (custom / "domains.txt").read_text(encoding="utf-8"))
 
     def test_status_reports_services_and_learning_switch(self) -> None:
@@ -687,6 +741,9 @@ class TestSources(unittest.TestCase):
         self.assertEqual(ev["ndpi_risk_score"], 1000.0)
         self.assertEqual(ev["tls"]["sni"], "x.example")
         self.assertEqual(ev["vlan"], [10])
+        self.assertNotIn("in_iface", ev)
+        seen = sources.normalize_dpid_event({"src_ip": "192.168.1.5", "dst_ip": "203.0.113.9", "in_iface": "wg0"})
+        self.assertEqual(seen["in_iface"], "wg0")  # places it in the zone of that adapter
         self.assertIsNone(sources.normalize_dpid_event({"src_ip": "nope", "dst_ip": "203.0.113.9"}))
         self.assertIsNone(sources.normalize_dpid_event(["not", "a", "dict"]))
 

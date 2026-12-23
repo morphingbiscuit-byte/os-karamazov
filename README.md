@@ -46,7 +46,7 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 | Malware calling home | Spots a device contacting the same server on a regular timer (command-and-control beaconing), once it knows which servers your network normally uses. In Enforce mode it blocks the server only when a threat list, a virus match or a severe intrusion rule points at the same address. |
 | Data smuggled out | Flags data hidden in DNS lookups, random-looking generated domain names and unusually large uploads. |
 | Attacks inside your network | Reports port scans and one device probing many others. It can also isolate an infected internal device if you allow that. |
-| Malicious downloads (OPNsense) | Scans files in five steps (hash lists, similarity to known malware, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
+| Malicious downloads (OPNsense) | Scans files in four steps (hash lists, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
 | Unwanted applications | Recognises apps such as Tor, BitTorrent or remote-desktop tools even on unusual ports, and can log, reset or ban them per rule. |
 | Attackers who keep coming back | Each return makes the ban four times longer, up to 30 days (Fig. 5). |
 | Threats nobody has listed yet | One small model learns how each of your devices behaves and alerts when a device departs from its own past; see [Device behaviour model](#device-behaviour-model). A second scores every finished connection; see [Self-learning model](#self-learning-model). |
@@ -285,7 +285,7 @@ Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant wr
 | Suricata rules | 5 (ET Open, abuse.ch, OISF traffic ID) | | no |
 | YARA rules | 1 (YARA Forge core) | | no |
 | File hashes and ClamAV signatures | | 3 (MalwareBazaar, Sanesecurity, InterServer) | no |
-| Threat-intel platforms | | 3 (VirusTotal lookups, MISP, AlienVault OTX) | no |
+| Threat-intel platforms | | 2 (MISP, AlienVault OTX) | no |
 
 Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only to signed-in users, so those need your own key. The full list with licences is in [`feeds_manifest.json`](opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov/feeds_manifest.json).
 

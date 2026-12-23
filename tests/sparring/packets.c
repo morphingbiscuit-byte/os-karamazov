@@ -183,6 +183,7 @@ static const char *lie(rng_t *r, plan_t *p, frame_t *f, truth_t *t) {
         if (kind == 1u || kind == 4u) { q.version = 4u; }
         if (kind == 11u || kind == 12u) { q.version = 6u; }
         if (kind == 5u) { q.fragment = 1u; }
+        if (kind == 9u) { q.fragment = 0u; } /* the rest of a first fragment comes later: that is no lie */
         if (kind == 10u) { q.vlans = 3u; }
         if (kind == 11u) { q.exts = (uint8_t)(9u + below(r, 4u)); }
         if (kind == 12u && q.exts == 0u) { q.exts = 1u; }
