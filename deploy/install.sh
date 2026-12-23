@@ -122,6 +122,10 @@ fi
 cp -R "${ROOT}/usr/local/" /usr/local/
 if [ -d "${ROOT}/var/db/karamazov" ]; then
   install -d -m 0750 /var/db/karamazov
+  . /usr/local/libexec/karamazov/service-user.sh
+  karamazov_root_folders || die "the folders in /var/db/karamazov could not be prepared."
+  # The models folder belongs to the service user, so root does not write in it.
+  mv "${ROOT}/var/db/karamazov/models" "${WORKDIR}/models"
   cp -Rn "${ROOT}/var/db/karamazov/" /var/db/karamazov/
 fi
 install -d -m 0755 /usr/local/share/karamazov
@@ -129,9 +133,16 @@ tar -tzf "${TARBALL}" | sed -n 's|^\./|/|p' | grep -v '/$' > /usr/local/share/ka
 echo "${VERSION:-local}" > /usr/local/share/karamazov/VERSION
 # Root writes in the shared folders too. They belong to root and are sticky, so the service account
 # can add its own files but cannot swap one of root's for a link.
-install -d -m 1770 -o root -g _karamazov /var/run/karamazov /var/db/karamazov /var/db/karamazov/models
-install -d -m 0750 -o root -g _karamazov /usr/local/etc/karamazov /var/db/karamazov/feeds \
-  /var/db/karamazov/custom /var/db/karamazov/snapshots
+install -d -m 1770 -o root -g _karamazov /var/run/karamazov /var/db/karamazov
+if mkdir -m 0750 /var/db/karamazov/models 2>/dev/null; then
+  chown -h _karamazov:_karamazov /var/db/karamazov/models
+fi
+for model in "${WORKDIR}/models/"*.karamazovml; do
+  [ -f "${model}" ] || continue
+  su -m _karamazov -c "umask 027; cd /var/db/karamazov/models && [ -e '$(basename "${model}")' ] || cat > '$(basename "${model}")'" < "${model}" \
+    || warn "$(basename "${model}") was not installed."
+done
+install -d -m 0750 -o root -g _karamazov /usr/local/etc/karamazov
 install -d -m 0750 -o root -g _karamazov /var/spool/karamazov/filestore
 if mkdir -m 0700 /var/db/karamazov/quarantine 2>/dev/null; then
   chown -h _karamazov:_karamazov /var/db/karamazov/quarantine
@@ -148,13 +159,12 @@ configctl template reload OPNsense/Karamazov
 
 if [ ! -s /var/db/karamazov/karamazov.db ]; then
   note "Creating the telemetry database"
-  /usr/local/bin/python3 -c '
+  su -m _karamazov -c "exec /usr/local/bin/python3 -c '
 import sys
-sys.path.insert(0, "/usr/local/libexec/karamazov/karamazov-heuristics")
+sys.path.insert(0, \"/usr/local/libexec/karamazov/karamazov-heuristics\")
 from engine import TelemetryDB
-TelemetryDB("/var/db/karamazov/karamazov.db").close()
-'
-  chown -h _karamazov:_karamazov /var/db/karamazov/karamazov.db*
+TelemetryDB(\"/var/db/karamazov/karamazov.db\").close()
+'"
 fi
 
 if [ ! -s /var/db/karamazov/feeds/karamazov-compiled.yarc ] && command -v yarac >/dev/null 2>&1; then

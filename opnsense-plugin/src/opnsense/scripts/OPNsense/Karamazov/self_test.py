@@ -28,6 +28,7 @@ for _candidate in (
     if _candidate.is_dir() and str(_candidate) not in sys.path:
         sys.path.insert(0, str(_candidate))
 
+from drop_root import drop_root  # noqa: E402
 from model_manager import ModelManager  # noqa: E402
 from train_karamazov_ml import load_and_verify_karamazovml  # noqa: E402
 
@@ -51,6 +52,17 @@ def _sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _unreadable(path: Path) -> bool:
+    """True when the file may be there, but this user is not allowed to look."""
+    try:
+        with path.open("rb"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
 
 
 def _check_config_files(
@@ -100,7 +112,10 @@ def _check_config_files(
         if "AlertMacros" in clam_txt:
             errors.append("clamd.conf contains forbidden 'AlertMacros'")
 
-    if not suricata_conf_path.is_file():
+    if _unreadable(suricata_conf_path):
+        # The watchdog runs without root. The self-test of the web UI reads this file before it gives up root.
+        details["not_checked"] = [str(suricata_conf_path)]
+    elif not suricata_conf_path.is_file():
         errors.append(f"Missing Suricata override: {suricata_conf_path}")
     else:
         suri_txt = suricata_conf_path.read_text(encoding="utf-8")
@@ -177,9 +192,10 @@ def run_self_test(
     feeds_dir: Path = DEFAULT_FEEDS_DIR,
     db_path: Path = DEFAULT_DB_PATH,
     offline: bool = False,
+    config_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run integrity verification checks across configs, .karamazovml, .yarc, and SQLite."""
-    cfg_res = _check_config_files(
+    cfg_res = config_result or _check_config_files(
         config_path=config_path,
         protected_nets_path=protected_nets_path,
         clamd_conf_path=clamd_conf_path,
@@ -353,6 +369,12 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
 
+    config_result = None
+    if not args.watch:
+        config_result = _check_config_files(Path(args.config), Path(args.protected_nets),
+                                            Path(args.clamd_conf), Path(args.suricata_conf))
+    drop_root()
+
     if args.watch:
         interval = max(10, min(3600, int(args.interval)))
         stop = False
@@ -388,6 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         feeds_dir=Path(args.feeds_dir),
         db_path=Path(args.db),
         offline=bool(args.offline),
+        config_result=config_result,
     )
     print(json.dumps(report, sort_keys=True))
     return 0 if report["ok"] else 1

@@ -27,7 +27,7 @@ start_precmd="karamazov_enforcer_prestart"
 karamazov_enforcer_prestart()
 {
     # The group of the socket is set at start, so the user must exist by then.
-    karamazov_make_user || return 1
+    karamazov_make_user && karamazov_root_folders || return 1
     # Root-owned and sticky: a service user can add files here, but not swap one of root's for a link.
     install -d -m 1770 /var/run/karamazov /var/db/karamazov
     if pw usershow _karamazov >/dev/null 2>&1; then
