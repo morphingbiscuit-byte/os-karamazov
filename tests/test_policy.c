@@ -808,6 +808,8 @@ static void test_dpi_engine_inspect(void) {
 }
 
 /* One TCP segment through the calls of main.c. The server name that the policy sees, or "" if it was not inspected. */
+static int reset_after; /* what the daemon does when a rule blocks */
+
 static const char *name_seen(dpi_engine_t *eng, flow_table_t *ft, uint16_t port, uint32_t seq, uint8_t flags, const char *data, size_t len, dpi_result_t *res) {
     static uint8_t frame[2048];
     parsed_packet_t pkt;
@@ -830,6 +832,7 @@ static const char *name_seen(dpi_engine_t *eng, flow_table_t *ft, uint16_t port,
     flow->packets++;
     if (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame)) {
         CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1000u, res) == 0);
+        if (reset_after) { dpi_engine_note_reset(eng, flow, &pkt, frame); }
     }
     return res->sni;
 }
@@ -889,6 +892,17 @@ static void test_names_over_several_segments(void) {
         (void)name_seen(eng, ft, port, next - 1u, 2u, "", 0u, &res);
         (void)name_seen(eng, ft, port, next + (uint32_t)first, 0x18u, hello + first, turned ? end - 60u : 60u, &res);
         CHECK(strcmp(name_seen(eng, ft, port, next + (uint32_t)second, 0x18u, hello + second, turned ? 60u : end - 60u, &res), "blocked.example") == 0);
+    }
+    /* The same ports again after a reset that this program sent, three times, whole and in two parts. */
+    port++;
+    for (uint32_t i = 0u; i < 6u; i++) {
+        uint32_t next = 100u + i * (1u << 24);
+        size_t end = sizeof(hello) - 1u, first = i % 2u ? 60u : end;
+        (void)name_seen(eng, ft, port, next - 1u, 2u, "", 0u, &res);
+        if (first < end) { (void)name_seen(eng, ft, port, next, 0x18u, hello, first, &res); }
+        reset_after = 1;
+        CHECK(strcmp(name_seen(eng, ft, port, next + (uint32_t)(first % end), 0x18u, hello + first % end, first < end ? end - first : end, &res), "blocked.example") == 0);
+        reset_after = 0;
     }
     /* What follows the name need not be a port. */
     static const char *const hosts[][2] = { { "blocked.example:80:80", "blocked.example" }, { "blocked.example:x", "blocked.example" },

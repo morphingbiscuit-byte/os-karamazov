@@ -289,8 +289,24 @@ static int begins_with_tls(const dpi_engine_t *eng, const flow_entry_t *flow, co
     return (several ? s->data[0] : payload[0]) == 0x16u;
 }
 
+static uint32_t sequence(const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t *p = frame + pkt->l4_offset + 4u;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+void dpi_engine_note_reset(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    uint8_t reset[20] = { 0 };
+    char name[256];
+
+    if (pkt->l4_proto != 6u) { return; }
+    memcpy(reset + 4u, frame + pkt->l4_offset + 4u, 4u);
+    reset[12] = 0x50u;
+    reset[13] = 0x04u;
+    (void)read_name(&eng->names, &flow->name, reset, sizeof(reset), name);
+}
+
 int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
-    const uint8_t *seq = frame + pkt->l4_offset + 4u, *p = frame + pkt->payload_offset;
+    const uint8_t *p = frame + pkt->payload_offset;
     uint32_t behind, letters = 0u;
 
     if (pkt->l4_proto != 6u) { return 0; }
@@ -301,7 +317,7 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
         }
         return 0;
     }
-    behind = flow->name.start - (((uint32_t)seq[0] << 24) | ((uint32_t)seq[1] << 16) | ((uint32_t)seq[2] << 8) | seq[3]);
+    behind = flow->name.start - sequence(pkt, frame);
     /* A request may also begin after a TLS message that the server never got. One in a hundred encrypted packets begins
      * with three such bytes by chance. */
     while (letters < 3u && letters < pkt->payload_len &&
@@ -432,6 +448,10 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     memset(out, 0, sizeof(*out));
     out->vlan_id = pkt->vlan_id;
 
+    /* Another connection on the same ports: what nDPI knows, such as the name, is about the last one. */
+    if (pkt->l4_proto == 6u && (pkt->tcp_flags & 0x02u) != 0u && NAME_USED_AGAIN(&flow->name, sequence(pkt, frame) + 1u)) {
+        dpi_engine_forget_flow(flow);
+    }
     if (flow->ndpi_flow == NULL) {
         flow->ndpi_flow = counted_calloc(1u, eng->flow_struct_size);
         if (flow->ndpi_flow == NULL) {

@@ -110,6 +110,7 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
         if (policy_should_reset(&pkt, act) && pkt.ip_version == 4u && pkt.l4_proto == 6u) {
             uint8_t rst[KARAMAZOV_RST_IPV4_TCP_LEN];
             size_t rst_len = 0u;
+            dpi_engine_note_reset(eng, flow, &pkt, frame);
             uint32_t a;
             uint32_t b;
             memcpy(&a, pkt.src_ip, 4u);

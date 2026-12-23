@@ -271,6 +271,38 @@ static int request_after_made_up_tls(const uint8_t *hello, size_t n) {
     return !seen;
 }
 
+/* After a reset by this program, the next connection on the same ports is judged by its own name. */
+static int same_ports_after_reset(void) {
+    dpi_engine_t *eng = dpi_engine_create();
+    flow_table_t *ft = flow_table_create(1024);
+    dpi_result_t res;
+    uint8_t f[2048], hello[512];
+    int is_new, bad = 0;
+    if (eng == NULL || ft == NULL) { return 1; }
+    flow_table_set_free_cb(ft, dpi_engine_free_flow);
+    for (int turn = 0; turn < 4; turn++) {
+        const char *name = turn % 2 ? "other.example" : "video.example";
+        size_t n = client_hello(hello, name), at[4] = { 0u, 0u, 60u, n };
+        for (int i = 0; i < 3; i++) { /* SYN and two parts */
+            size_t len = frame(f, 6, 443, 0, i == 0 ? 2u : 0x18u, hello + at[i], i == 0 ? 0u : at[i + 1] - at[i]);
+            parsed_packet_t pkt;
+            flow_entry_t *flow;
+            put16(f + 38, (unsigned)turn << 8);
+            put16(f + 40, i == 0 ? 0u : 1u + (unsigned)at[i]);
+            if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
+            flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
+            flow->packets++;
+            if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0) { return 1; }
+            bad += strcmp(res.sni, i == 2 ? name : "") != 0;
+            if (i == 2) { dpi_engine_note_reset(eng, flow, &pkt, f); }
+        }
+    }
+    printf("%s same ports after a reset: %d wrong names\n", bad == 0 ? "ok  " : "FAIL", bad);
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+    return bad;
+}
+
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
@@ -286,5 +318,6 @@ int main(void) {
     bad += counted_memory(hello);
     bad += split_hello(hello, n);
     bad += request_after_made_up_tls(hello, n);
+    bad += same_ports_after_reset();
     return bad == 0 ? 0 : 1;
 }
