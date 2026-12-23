@@ -3,8 +3,9 @@
 or FreeBSD.
 
 Two networks behind a router, each in a network namespace (FreeBSD: a jail) of its own. Checks that both adapters are read and
-named, that one that is missing, goes away or comes back does not end the others, and that the program starts
-again when that brings one back.
+named, that one that is missing, goes away or comes back does not end the others, and that the program ends for a
+new start when that brings one back (Linux only: nothing would start it again on FreeBSD). On Linux the router is a
+network namespace too, so that the firewall of this machine has no part in it.
 """
 
 from __future__ import annotations
@@ -189,8 +190,13 @@ def main() -> None:
         early = time.monotonic() - daemon.started
         if early < RESTART_AFTER - 10:
             check("it does not start again within the first minute", daemon.process.poll() is None, daemon.said())
-        check("it ends for a new start once the adapter is back", daemon.process.wait(RESTART_AFTER + 20) == 0, daemon.said())
-        check("not earlier than after a minute", time.monotonic() - daemon.started >= RESTART_AFTER, daemon.said())
+        if FREEBSD:
+            time.sleep(max(0.0, RESTART_AFTER + 10 - (time.monotonic() - daemon.started)))
+            check("it goes on with the other one", daemon.process.poll() is None and daemon.interfaces()[A]["state"] == "watching",
+                  daemon.said())
+        else:
+            check("it ends for a new start once the adapter is back", daemon.process.wait(RESTART_AFTER + 20) == 0, daemon.said())
+            check("not earlier than after a minute", time.monotonic() - daemon.started >= RESTART_AFTER, daemon.said())
         daemon.stop()
 
         daemon = Daemon(program, work, [A, B])
@@ -213,4 +219,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if not FREEBSD and "--inside" not in sys.argv:
+        os.execvp("unshare", ["unshare", "--net", sys.executable, "-B", str(Path(__file__).resolve()), sys.argv[1], "--inside"])
     main()
