@@ -32,7 +32,7 @@ jobs:
             rc=0
             pkg info ndpi | head -3
             gmake -C daemon/karamazov-dpid print-ndpi-flags HAVE_NDPI=1
-            timeout -k 10 200 gmake -C daemon/karamazov-dpid test-ndpi HAVE_NDPI=1 || rc=1
+            LIBRARY_PATH=/usr/local/lib LD_LIBRARY_PATH=/usr/local/lib timeout -k 10 200 gmake -C daemon/karamazov-dpid test-ndpi HAVE_NDPI=1 || rc=1
             timeout -k 10 200 bash deploy/build_pkg.sh --cpu=generic --with-ndpi | grep -iE "ndpi|error|pkg" || rc=1
             ls -l dist || true
             timeout -k 10 200 sh tests/freebsd_install.sh --throwaway-machine || rc=1
