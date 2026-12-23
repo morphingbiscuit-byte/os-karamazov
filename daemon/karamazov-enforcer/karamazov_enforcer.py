@@ -1097,6 +1097,8 @@ class KaramazovEnforcer:
         flow offloading took over on OpenWrt passes no nftables chain. Without this, a connection to
         an address that enters a list would go on until one side closes it.
         """
+        if not os.path.isfile(path):
+            return 0
         open_to: dict[str, IPAddress | None] = {}
         for argv in self._backend.list_state_cmds():
             try:

@@ -1535,6 +1535,34 @@ class TestLongLists(unittest.TestCase):
         self.assertEqual(kept_names, ["bad.example", "x.good.example", "notgood.example"])
 
 
+class TestMergedList(unittest.TestCase):
+    def test_same_result_as_a_sorted_set(self) -> None:
+        import random
+        import feed_guard  # noqa: E402
+        import update_feeds  # noqa: E402
+
+        rng = random.Random(7)
+        with tempfile.TemporaryDirectory() as tmp:
+            for case in range(40):
+                feeds = [["".join(rng.choices("ab-.1/:", k=rng.randint(1, 4))) for _ in range(rng.randint(0, 40))]
+                         for _ in range(rng.randint(0, 5))]
+                merged = update_feeds.MergedList(Path(tmp), f"c{case}")
+                for entries in feeds:
+                    merged.extend(entries)
+                out = Path(tmp) / "out"
+                want = sorted({e for entries in feeds for e in entries})
+                self.assertEqual((bool(merged), merged.write(out)), (bool(want), len(want)))
+                self.assertEqual(out.read_text(), "\n".join(want) + "\n")
+            cache = feed_guard.FeedCache(tmp)
+            for entries in ([], ["a"], [f"h{i}.example" for i in range(500)],
+                            ['],"kind":"x","count":7,"fetched_at":1}']):
+                cache.store("f", entries, "domain_list")
+                with patch.object(cache, "load", side_effect=AssertionError):
+                    self.assertEqual(cache.count("f"), len(entries))
+            (Path(tmp) / "f.json").write_text('{"count": 3, "entries": ["a", "b", "c"]}')
+            self.assertEqual((cache.count("f"), cache.count("none")), (3, 0))
+
+
 class TestOneUpdateAtATime(unittest.TestCase):
     def test_a_second_update_ends_at_once(self) -> None:
         import contextlib

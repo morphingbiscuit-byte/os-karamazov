@@ -19,6 +19,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
 import time
 from typing import Any, Iterable
@@ -97,6 +98,10 @@ def stale_limit_sec(feed: dict[str, Any]) -> float:
     return max(DEFAULT_STALE_SEC, 4 * hours * 3600)
 
 
+# How store() ends a file. A list entry cannot look like this: its quotes would be escaped.
+_CACHE_END_RE = re.compile(rb'\],"kind":"[a-z0-9_]*","count":([0-9]{1,9}),"fetched_at":[0-9.e+]+\}\Z')
+
+
 class FeedCache:
     """Last good parsed entries per feed, one JSON file each, root-readable only."""
 
@@ -117,6 +122,19 @@ class FeedCache:
         if not all(isinstance(e, str) for e in data["entries"]):
             return None
         return data
+
+    def count(self, feed_id: str) -> int:
+        """How many entries the kept copy has, without reading all of them where possible."""
+        try:
+            with open(self._path(feed_id), "rb") as fh:
+                fh.seek(max(0, os.fstat(fh.fileno()).st_size - 128))
+                end = _CACHE_END_RE.search(fh.read())
+        except OSError:
+            return 0
+        if end:
+            return int(end.group(1))
+        data = self.load(feed_id)
+        return int(data.get("count", 0)) if data else 0
 
     def fresh(self, feed: dict[str, Any], now: float | None = None) -> dict[str, Any] | None:
         data = self.load(str(feed.get("id", "")))
