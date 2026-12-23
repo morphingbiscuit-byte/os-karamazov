@@ -47,11 +47,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Recognise plain traffic with nDPI, then fuzz for three minutes per target
+      - name: Recognise plain traffic with nDPI, read several adapters, then fuzz for three minutes per target
         run: |
           sudo apt-get update
           sudo apt-get install -y clang libndpi-dev libpcap-dev pkg-config
           make -C daemon/karamazov-dpid test-ndpi HAVE_NDPI=1 CC=clang
+          make -C daemon/karamazov-dpid karamazov-dpid HAVE_NDPI=1 CC=clang
+          sudo python3 -B tests/capture_live.py daemon/karamazov-dpid/karamazov-dpid
           tests/fuzz/run.sh 180
 
   rust:

@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""karamazov-dpid on real network adapters: python3 capture_live.py <karamazov-dpid>. Needs Linux, root and iproute2.
+
+Two networks behind a router, each in a network namespace of its own. Checks that both adapters are read and
+named, that one that is missing, goes away or comes back does not end the others, and that the program starts
+again when that brings one back.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+A, B, GONE = "kzta0", "kztb0", "kztc0"
+RESTART_AFTER = 60.0
+
+
+def ip(*args: str, check: bool = True) -> None:
+    subprocess.run(["ip", *args], check=check, stderr=None if check else subprocess.DEVNULL)
+
+
+def network(name: str, net: int) -> None:
+    ip("netns", "add", f"ns-{name}")
+    ip("link", "add", name, "type", "veth", "peer", "name", "eth0", "netns", f"ns-{name}")
+    ip("addr", "add", f"198.51.100.{net + 1}/28", "dev", name)
+    ip("link", "set", name, "up")
+    ip("-n", f"ns-{name}", "addr", "add", f"198.51.100.{net + 2}/28", "dev", "eth0")
+    ip("-n", f"ns-{name}", "link", "set", "eth0", "up")
+    ip("-n", f"ns-{name}", "route", "add", "default", "via", f"198.51.100.{net + 1}")
+
+
+def remove() -> None:
+    for name in (A, B, GONE):
+        ip("link", "del", name, check=False)
+        ip("netns", "del", f"ns-{name}", check=False)
+
+
+def talk(source: str, address: str) -> None:
+    code = ("import socket,sys\ns=socket.create_connection((sys.argv[1],8080),5)\n"
+            "s.sendall(b'GET / HTTP/1.1\\r\\nHost: watched.example\\r\\n\\r\\n')\ns.recv(100)")
+    subprocess.run(["ip", "netns", "exec", f"ns-{source}", sys.executable, "-I", "-c", code, address], check=True, timeout=20)
+
+
+def serve(where: str) -> subprocess.Popen:
+    code = ("import socket\ns=socket.create_server(('',8080))\nprint('up',flush=True)\n"
+            "while True:\n c,_=s.accept(); c.recv(500); c.sendall(b'HTTP/1.1 204 No Content\\r\\n\\r\\n'); c.close()")
+    p = subprocess.Popen(["ip", "netns", "exec", f"ns-{where}", sys.executable, "-I", "-c", code], stdout=subprocess.PIPE)
+    assert p.stdout is not None
+    p.stdout.readline()
+    return p
+
+
+class Daemon:
+    def __init__(self, program: str, run: Path, names: list[str]) -> None:
+        self.run = run
+        policy = run / "policy"
+        policy.write_text("alert | * | * | * | watched.example | * | *\n", encoding="ascii")
+        (run / "dpi-stats.json").unlink(missing_ok=True)
+        self.receiver = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        (run / "dpi.sock").unlink(missing_ok=True)
+        self.receiver.bind(str(run / "dpi.sock"))
+        os.chmod(run / "dpi.sock", 0o666)
+        self.receiver.listen(4)
+        self.conn: socket.socket | None = None
+        argv = [program, "-p", str(policy), "-r", str(run), "-e", str(run / "enforcer.sock"), "-t", str(run / "dpi.sock"), "-u", "nobody"]
+        for name in names:
+            argv += ["-i", name]
+        self.log = open(run / "log", "w+", encoding="utf-8")  # noqa: SIM115
+        self.started = time.monotonic()
+        self.process = subprocess.Popen(argv, stderr=self.log)
+
+    def said(self) -> str:
+        self.log.flush()
+        return (self.run / "log").read_text(encoding="utf-8")
+
+    def interfaces(self, wait: float = 12.0) -> dict[str, dict]:
+        """What the statistics say, from a file written after this call."""
+        path, since, end = self.run / "dpi-stats.json", time.time(), time.monotonic() + wait
+        while time.monotonic() < end:
+            if path.exists() and path.stat().st_mtime > since:
+                return {i["name"]: i for i in json.loads(path.read_text(encoding="ascii"))["interfaces"]}
+            time.sleep(0.1)
+        raise AssertionError(f"no statistics: {self.said()}")
+
+    def events(self) -> list[dict]:
+        if self.conn is None:
+            self.receiver.settimeout(5)
+            self.conn, _ = self.receiver.accept()
+        self.conn.settimeout(1.5)
+        data = b""
+        try:
+            while chunk := self.conn.recv(65536):
+                data += chunk
+        except TimeoutError:
+            pass
+        return [json.loads(line) for line in data.decode().splitlines()]
+
+    def stop(self) -> float:
+        begin = time.monotonic()
+        self.process.terminate()
+        self.process.wait(10)
+        self.receiver.close()
+        if self.conn is not None:
+            self.conn.close()
+        self.log.close()
+        return time.monotonic() - begin
+
+
+def check(what: str, ok: bool, detail: object = "") -> None:
+    print(("ok   " if ok else "FAIL ") + what + ("" if ok else f": {detail}"), flush=True)
+    if not ok:
+        raise SystemExit(1)
+
+
+def main() -> None:
+    program = str(Path(sys.argv[1]).resolve())
+    work = Path(tempfile.mkdtemp())
+    server = None
+    daemon = None
+    forward = Path("/proc/sys/net/ipv4/ip_forward")
+    before = forward.read_text(encoding="ascii")
+    remove()
+    try:
+        os.chmod(work, 0o777)
+        forward.write_text("1", encoding="ascii")
+        network(A, 0)
+        network(B, 16)
+        server = serve(B)
+
+        daemon = Daemon(program, work, [A, B, GONE, A])
+        got = daemon.interfaces()
+        check("a missing adapter does not stop the others",
+              {n: i["state"] for n, i in got.items()} == {A: "watching", B: "watching", GONE: "missing"}, got)
+        talk(A, "198.51.100.18")
+        events = daemon.events()
+        check("both adapters see the connection, and it is reported by the name of each",
+              {e["in_iface"] for e in events} == {A, B}, events)
+
+        ip("link", "set", B, "down")
+        time.sleep(1)
+        ip("link", "set", B, "up")
+        talk(A, "198.51.100.18")
+        got = daemon.interfaces()
+        check("one that goes down and up is still read", got[B]["state"] == "watching", got)
+        check("the new connection is seen on both", {e["in_iface"] for e in daemon.events()} == {A, B})
+
+        server.kill()
+        ip("link", "del", B)
+        ip("netns", "del", f"ns-{B}")
+        got = daemon.interfaces()
+        got = daemon.interfaces()
+        check("one that is removed is reported as missing, the other is still read",
+              got[A]["state"] == "watching" and got[B]["state"] == "missing", got)
+        network(B, 16)
+        server = serve(B)
+        talk(A, "198.51.100.18")
+        check("the other one still reports", {e["in_iface"] for e in daemon.events()} == {A})
+        early = time.monotonic() - daemon.started
+        if early < RESTART_AFTER - 10:
+            check("it does not start again within the first minute", daemon.process.poll() is None, daemon.said())
+        check("it ends for a new start once the adapter is back", daemon.process.wait(RESTART_AFTER + 20) == 0, daemon.said())
+        check("not earlier than after a minute", time.monotonic() - daemon.started >= RESTART_AFTER, daemon.said())
+        daemon.stop()
+
+        daemon = Daemon(program, work, [A, B])
+        check("the new start reads both", all(i["state"] == "watching" for i in daemon.interfaces().values()))
+        took = daemon.stop()
+        check("it stops at once", daemon.process.returncode == 0 and took < 2, (daemon.process.returncode, took))
+
+        daemon = Daemon(program, work, [GONE])
+        check("with no adapter at all it ends", daemon.process.wait(10) == 1, daemon.said())
+        daemon.stop()
+        daemon = None
+    finally:
+        if daemon is not None:
+            daemon.process.kill()
+        if server is not None:
+            server.kill()
+        remove()
+        forward.write_text(before, encoding="ascii")
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -275,6 +275,7 @@ else
       "${DPID_DIR}/rst_inject.c" \
       "${DPID_DIR}/rst_helper.c" \
       "${DPID_DIR}/sandbox_linux.c" \
+      "${DPID_DIR}/capture.c" \
       "${DPID_DIR}/main.c" \
       "${PARSER}" \
       -pie -Wl,-z,relro,-z,now ${EXTRA_DPID_LIBS} \
