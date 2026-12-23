@@ -195,6 +195,23 @@ Copying only the start of each packet was measured too and not adopted. Moving 3
 as much processor time with 256 captured bytes per packet as with whole packets, and rules on server names would miss
 names in later parts of a request.
 
+The rules added in 2.2 and 2.3 made each event 3 to 4% more expensive than in 2.1.0. Version 2.4 takes that back and
+more. The method was the same, on 2026-12-23, except that connections were recorded as late as Suricata records them
+and that instructions were counted for 30,000 events in the later part of each recording, when all rules are active.
+The traffic is **simulated**. The findings and state files were the same, byte for byte,
+as those of 2.3.0 before its release, on all 1,949,399 events.
+
+| Simulated network | Instructions per event | | | Memory of the engine after the whole recording | | |
+| --- | --- | --- | --- | --- | --- | --- |
+| | 2.1.0 | 2.3.0 | 2.4 | 2.1.0 | 2.3.0 | 2.4 |
+| Company, 69 devices | 363,000 | 377,000 | 339,000 (-6%) | 48 MB | 49 MB | 46 MB |
+| Office, 211 devices | 368,000 | 382,000 | 347,000 (-6%) | 94 MB | 97 MB | 86 MB |
+| Home, 22 devices | 481,000 | 498,000 | 425,000 (-12%) | 29 MB | 30 MB | 29 MB |
+| Attacks mixed in | 754,000 | 778,000 | 617,000 (-18%) | | | |
+| Quiet botnets mixed in | 718,000 | 741,000 | 595,000 (-17%) | | | |
+
+The percentages compare 2.4 with 2.1.0.
+
 ## Where to drop listed addresses
 
 Measured on 2026-12-22 on the same emulated router, with 60-byte UDP packets from one address at up to
