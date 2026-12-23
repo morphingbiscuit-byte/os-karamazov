@@ -111,6 +111,32 @@ Three further changes were measured for 2.3 and not made (simulated on 2026-12-2
 Not seen: calls to a service in use whose size changes every time or that rest for more than 5 hours, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 
+### Harmless changes: measured for 2.4 and not made
+
+About half of the harmless changes in the scenarios of the sparring tests get a notice. Several narrower rules were tried on 2026-12-23. All
+figures are simulated, with connection records as late as Suricata writes them (`RECORDS=suricata`), six cases of each scenario on
+every network, 1,176 attacks and 576 harmless changes for two networks:
+
+| Version, networks | Attacks noticed | Harmless changes with a notice | Notices on ordinary traffic |
+| --- | --- | --- | --- |
+| 2.3, networks 401 and 481 (used for tuning) | 954 | 303 | 14 |
+| Downloads and scattered connections not counted, same networks | 961 | 300 | 12 |
+| Half the allowance, same networks | 950 | 298 | 8 |
+| 2.3, networks 259 and 260 (not used before) | 966 | 286 | 13 |
+| Downloads and scattered connections not counted, same networks | 967 | 287 | 13 |
+| Half the allowance, same networks | 958 | 282 | 13 |
+
+- **Counting less in the device model.** Answers above 200,000 bytes were left out of the count of connections to one service, and the number
+  of connections counted only when half of them went to one service. Downloads caused fewer notices (3 instead of 6 of 12 on the unused
+  networks), but an open page of the router caused more (12 instead of 7), and the total stayed the same. The model adjusts its cut-off to
+  an allowance of about one notice a day, so what one change saves is given out again elsewhere.
+- **Half the allowance.** The simulated company had 138 instead of 160 false notices in 2 times 28 days, but on the four networks 12 more attacks were
+  missed for 9 harmless changes fewer. The allowance stays as it is.
+- **Counting answers of different size apart**, with a limit of 20,000 bytes. Without late records it looked good (284 instead of 311 of 640
+  harmless changes, attacks unchanged). An independent check with late records found 221 instead of 223 of 516, and 834 instead of 856 of 1,044
+  attacks: guesses at a page with a large or changing refusal were missed.
+- **No notice for an SSH connection in which the device mostly receives.** For up to 10 hours it spared 3 of 12 people who work on a server and hid 2 of 12 tunnels.
+
 ## Ordinary files
 
 A file rule that blocks ordinary software does harm of its own, so the file scanner (without ClamAV and without downloaded rules) was
