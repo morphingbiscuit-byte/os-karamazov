@@ -219,7 +219,7 @@ GOOD = {
     "packed tool": lambda r, n: (f"tool{n}.exe", pe(r, ("VirtualProtect", "LoadLibraryA", "IsDebuggerPresent"), (("UPX0", 0xE0000080), ("UPX1", 0xE0000040)), True)),
     "debugger": lambda r, n: (f"debug{n}.exe", pe(r, INJECT[:3])),
     "PDF form with scripts": lambda r, n: (f"form{n}.pdf", _pdf(r, b"/OpenAction 5 0 R/AcroForm 4 0 R/AA<</F 6 0 R>>/S/JavaScript/JS(AFNumber_Format\\(2\\);)"), "application/pdf"),
-    "PDF with an attachment": lambda r, n: (f"bill{n}.pdf", _pdf(r, b"/OpenAction 5 0 R/Names<</EmbeddedFiles 7 0 R>>/Type/EmbeddedFile") + b"/JS" + r.randbytes(9), "application/pdf"),
+    "PDF with an attachment": lambda r, n: (f"bill{n}.pdf", _pdf(r, b"/OpenAction 5 0 R/Names<</EmbeddedFiles 7 0 R>>/Type/EmbeddedFile") + b"/JS\x8f" + r.randbytes(9), "application/pdf"),  # the letters by chance; "(" and text after them would be a script
     "part of a web application": lambda r, n: (f"a{n}.php", b"<?php if (isset($_POST['host']) && ! WP_Filesystem($c)) { $db->exec($q); curl_exec($h); } " + prose(r, 9)),
     "empty database in a zip": lambda r, n: (f"db{n}.zip", zipped(r, [("app.db", b"SQLite format 3\0" + bytes(r.randrange(8000, 900000)))])),
     "letter": lambda r, n: (f"a{n}.docx", office(r)),
