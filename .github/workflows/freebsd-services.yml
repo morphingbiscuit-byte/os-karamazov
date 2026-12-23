@@ -16,8 +16,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Build the packet parser in Rust
-        run: deploy/build_rust_parser.sh freebsd
       - name: Start the services on FreeBSD 15
         uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915
         with:

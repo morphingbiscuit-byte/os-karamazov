@@ -46,7 +46,6 @@ check "the quarantine is the service user's" owner "_karamazov:_karamazov 0700" 
 check "the database is the service user's" [ "$(stat -f %Su "${db}/karamazov.db")" = _karamazov ]
 
 check "the feed account is there" pw usershow _karamazov_feed
-check "the enforcer's account is there" pw usershow _karamazov_enf
 
 echo "== over a version that ran as root"
 echo 203.0.113.7 >"${db}/feeds/karamazov-blocklist.txt"
@@ -82,7 +81,7 @@ for p in "${db}" "${etc}" /usr/local/libexec/karamazov /usr/local/etc/rc.d/karam
 done
 check "no switch in rc.conf.d is left" sh -c "! ls /etc/rc.conf.d/karamazov_*"
 sysrc -x karamazov_heuristics_enable >/dev/null
-check "the accounts are gone" sh -c "! pw usershow _karamazov && ! pw usershow _karamazov_feed && ! pw groupshow _karamazov_feed && ! pw usershow _karamazov_enf"
+check "the accounts are gone" sh -c "! pw usershow _karamazov && ! pw usershow _karamazov_feed && ! pw groupshow _karamazov_feed"
 
 [ "${failed}" -eq 0 ] || { cat "${work}/install"; grep -h karamazov /var/log/messages | tail -30; ls -laR "${db}" | head -60; }
 rm -rf "${work}" /usr/local/opnsense /usr/local/etc/rc.d/configd /usr/local/sbin/configctl

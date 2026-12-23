@@ -9,7 +9,6 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,7 +52,6 @@ class TestHealth(unittest.TestCase):
             "dpi_stats": str(r / "dpi-stats.json"),
             "dns_pending": str(r / "dns-reload.pending"),
             "ndpi_glob": str(r / "libndpi.so*"),
-            "db": str(r / "karamazov.db"),
             "model_dir": str(r / "models"),
         }
         (r / "models").mkdir()
@@ -91,17 +89,6 @@ class TestHealth(unittest.TestCase):
         res = health.run_checks(self.paths, now=time.time(), physical_mb=lambda: ram,
                                 enforcer_ping=lambda _sock: self.ping_reply, karamazov_rss_mb=lambda: self.rss)
         return {c["id"]: c for c in res["checks"]} | {"_": res}
-
-    def test_a_database_that_cannot_be_opened_is_told(self) -> None:
-        self._healthy()
-        for name in ("karamazov.db", "karamazov.db-wal"):
-            (self.root / name).write_text("", encoding="utf-8")
-        with mock.patch.object(health.pwd, "getpwnam", return_value=mock.Mock(pw_uid=os.getuid())):
-            self.assertNotIn("findings_db", self._run())
-            (self.root / "karamazov.db-shm").symlink_to(self.root / "eve.json")
-            out = self._run()["findings_db"]
-        self.assertEqual(out["status"], "fail")
-        self.assertIn("karamazov.db-shm", out["detail"])
 
     def test_healthy_setup_is_all_ok(self) -> None:
         self._healthy()

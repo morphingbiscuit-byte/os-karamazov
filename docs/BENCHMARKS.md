@@ -99,43 +99,8 @@ new programs of this kind, so a present-day network may see more of these notice
 A rule for one connection held open all day to a new address on a web port was examined and not added. In capture 44, four
 computers held such connections for 4 to 43 hours to addresses that fewer than three devices used, and none of them is marked as infected.
 
-Three further changes were measured for 2.3 and not made (simulated on 2026-12-23):
-
-- Calls of any size that go on day and night: on the scenarios of an independent check, 4 to 18 of 24 bots on a computer with
-  many other services, but also 1 to 23 of 24 computers with several new cloud programs.
-- Listing regular calls without a notice: it would have hidden 71 of the 102 bots noticed among 140, against 47 of the 51
-  harmless programs noticed among 100. Nothing in the connection records separates the two.
-- Calls on two days with a rest in between: 15 instead of 6 of 16 bots that work in office hours only, but also 16 instead of 3
-  of 16 harmless programs on devices that are switched off at night.
-
 Not seen: calls to a service in use whose size changes every time or that rest for more than 5 hours, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
-
-### Harmless changes: measured for 2.4 and not made
-
-About half of the harmless changes in the scenarios of the sparring tests get a notice. Several narrower rules were tried on 2026-12-23. All
-figures are simulated, with connection records as late as Suricata writes them (`RECORDS=suricata`), six cases of each scenario on
-every network, 1,176 attacks and 576 harmless changes for two networks:
-
-| Version, networks | Attacks noticed | Harmless changes with a notice | Notices on ordinary traffic |
-| --- | --- | --- | --- |
-| 2.3, networks 401 and 481 (used for tuning) | 954 | 303 | 14 |
-| Downloads and scattered connections not counted, same networks | 961 | 300 | 12 |
-| Half the allowance, same networks | 950 | 298 | 8 |
-| 2.3, networks 259 and 260 (not used before) | 966 | 286 | 13 |
-| Downloads and scattered connections not counted, same networks | 967 | 287 | 13 |
-| Half the allowance, same networks | 958 | 282 | 13 |
-
-- **Counting less in the device model.** Answers above 200,000 bytes were left out of the count of connections to one service, and the number
-  of connections counted only when half of them went to one service. Downloads caused fewer notices (3 instead of 6 of 12 on the unused
-  networks), but an open page of the router caused more (12 instead of 7), and the total stayed the same. The model adjusts its cut-off to
-  an allowance of about one notice a day, so what one change saves is given out again elsewhere.
-- **Half the allowance.** The simulated company had 138 instead of 160 false notices in 2 times 28 days, but on the four networks 12 more attacks were
-  missed for 9 harmless changes fewer. The allowance stays as it is.
-- **Counting answers of different size apart**, with a limit of 20,000 bytes. Without late records it looked good (284 instead of 311 of 640
-  harmless changes, attacks unchanged). An independent check with late records found 221 instead of 223 of 516, and 834 instead of 856 of 1,044
-  attacks: guesses at a page with a large or changing refusal were missed.
-- **No notice for an SSH connection in which the device mostly receives.** For up to 10 hours it spared 3 of 12 people who work on a server and hid 2 of 12 tunnels.
 
 ## Ordinary files
 
@@ -220,23 +185,6 @@ the same.
 Copying only the start of each packet was measured too and not adopted. Moving 3 GB over the loopback interface took
 as much processor time with 256 captured bytes per packet as with whole packets, and rules on server names would miss
 names in later parts of a request.
-
-The rules added in 2.2 and 2.3 made each event 3 to 4% more expensive than in 2.1.0. Version 2.4 takes that back and
-more. The method was the same, on 2026-12-23, except that connections were recorded as late as Suricata records them
-and that instructions were counted for 30,000 events in the later part of each recording, when all rules are active.
-The traffic is **simulated**. The findings and state files were the same, byte for byte,
-as those of 2.3.0 before its release, on all 1,949,399 events.
-
-| Simulated network | Instructions per event | | | Memory of the engine after the whole recording | | |
-| --- | --- | --- | --- | --- | --- | --- |
-| | 2.1.0 | 2.3.0 | 2.4 | 2.1.0 | 2.3.0 | 2.4 |
-| Company, 69 devices | 363,000 | 377,000 | 339,000 (-6%) | 48 MB | 49 MB | 46 MB |
-| Office, 211 devices | 368,000 | 382,000 | 347,000 (-6%) | 94 MB | 97 MB | 86 MB |
-| Home, 22 devices | 481,000 | 498,000 | 425,000 (-12%) | 29 MB | 30 MB | 29 MB |
-| Attacks mixed in | 754,000 | 778,000 | 617,000 (-18%) | | | |
-| Quiet botnets mixed in | 718,000 | 741,000 | 595,000 (-17%) | | | |
-
-The percentages compare 2.4 with 2.1.0.
 
 ## Where to drop listed addresses
 

@@ -20,7 +20,6 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -42,7 +41,7 @@ DESTINATION_DEVICES = 3
 ZONE_DEVICES, ZONE_DAYS = 5, 3
 # Behaviour that is about one outside address. A scan or a spread names its last victim, which says nothing.
 DESTINATION_BEHAVIOURS = frozenset({"beacon", "upload", "lasting_contact", "calls_dead_address", "transfer", "steady_contact",
-                                    "rare_port", "settled_contact", "new_name_server"})
+                                    "rare_port", "settled_contact"})
 MODEL = "ml_adaptive_device"
 # Which number says how large a finding is. Counts that only grow with time (callbacks, tries) are not a size.
 SIZES = {"upload": "bytes_out", "port_scan": "unique_dst_ports", "outside_scan": "unique_dst_ports", "host_sweep": "unique_hosts",
@@ -71,7 +70,6 @@ def size_of(f: Any) -> float:
     return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else 0.0
 
 
-@lru_cache(maxsize=1024)  # repeats of a finding ask for the same address several times
 def _network(ip: str) -> str:
     try:
         addr = ipaddress.ip_address(ip)
@@ -167,11 +165,9 @@ class Marks:
         """The mark on this finding, also when it has ended."""
         return self.marks.get(key)
 
-    def covering(self, f: Any, key: Key | None = None) -> Silence | None:
+    def covering(self, f: Any) -> Silence | None:
         """What keeps this finding quiet at its own time, or None."""
-        if not self.marks and not self.learned:
-            return None
-        size, mark = size_of(f), self.marks.get(key or finding_key(f))
+        size, mark = size_of(f), self.marks.get(finding_key(f))
         if mark is not None and f.ts < mark.ends:
             own = self._silence(mark)
             return own if own.covers(size, f.ts) else None  # it outgrew its own mark: that is news

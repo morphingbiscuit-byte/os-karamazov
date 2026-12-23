@@ -59,22 +59,6 @@ def frames():
     yield "many", [eth(0x0800, ip4(17, udp(dns, sport=1000 + n))) for n in range(12)]
 
 
-def pieces(folder):
-    """Input for fuzz_names.c: messages in one to four segments, in order and turned round."""
-    os.makedirs(folder, exist_ok=True)
-    tls = hello(b"abc.example")
-    split = b"\x16\3\1" + struct.pack("!H", 40) + tls[5:45] + b"\x16\3\1" + struct.pack("!H", len(tls) - 45) + tls[45:]
-    web = b"GET http://a@b.test/ HTTP/1.1\r\n\r\n", b"POST /a HTTP/1.1\r\nAccept: */*\r\nHost: abc.test\r\n\r\n", \
-        b"\r\nX-A ftp://a.test/ HTTP/1.1\r\nHost: A.test\r\n\r\n", b"CONNECT a.test:443 HTTP/1.1\r\nHost:\r\n b.test\r\n\r\n"
-    for number, text in enumerate((tls, split, *web)):
-        for count in range(1, 5):
-            size = len(text) // count + 1
-            steps = [struct.pack("<BBHH", 0x20, 0, at, size) for at in range(0, len(text), size)]
-            for turned in (steps, steps[::-1]):
-                with open(os.path.join(folder, f"{number}-{count}-{turned is steps}"), "wb") as fh:
-                    fh.write(bytes([len(steps)]) + b"".join(turned) + text)
-
-
 def main(folder):
     os.makedirs(folder, exist_ok=True)
     for name, items in frames():
@@ -84,4 +68,4 @@ def main(folder):
 
 
 if __name__ == "__main__":
-    pieces(sys.argv[2]) if sys.argv[1] == "names" else main(sys.argv[1])
+    main(sys.argv[1])

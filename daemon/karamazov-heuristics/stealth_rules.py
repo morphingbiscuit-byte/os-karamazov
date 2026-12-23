@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from array import array
 from collections import deque
-import ipaddress
 import json
 import logging
 import math
@@ -19,8 +18,8 @@ from typing import Any, Callable
 
 from attack_memory import median, with_devices
 from flow_rules import (
-    AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, PINGS, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, SmallCapped,
-    _block, begun, plain_ping)
+    AUTH_PORTS, DAY, LEARN_SEC, MAX_CLOCK_STEP, SENSITIVE_PORTS, TRANSFER_MIN_DEVICES, Capped, FlowRules, SmallCapped, _block,
+    begun, plain_ping)
 
 LOGGER = logging.getLogger("karamazov-heuristics.stealth_rules")
 
@@ -44,8 +43,6 @@ CALLBACK_SEC = HOUR
 WAKE_SEC = 10.0
 FIRSTS = 16
 KNOCK_SEC = 60.0          # a sleeping back door calls at once when its packet arrives
-PING_EXTRA = 100          # allows for the headers of packets that were split on the way
-PING_FILL = 22            # network cards fill small packets up to 60 or 64 bytes, and Suricata counts that in answers only
 UPLOAD_SLOT, UPLOAD_SLOTS = 1800.0, 24
 SLOW_UPLOAD, SLOW_UPLOAD_CONNECTIONS, SLOW_UPLOAD_HOURS = 2_000_000, 8, 4
 SETTLED_UPLOAD = 1_000_000
@@ -65,28 +62,7 @@ SLOW_PORTS = 8            # in a day; flow_rules.py looks for as many within two
 HABIT_CALLS, HABIT_SPAN = 16, HOUR
 PAUSE, NONSTOP_CALLS = 5 * HOUR, 12  # people sleep longer than this, and their programs with them
 NONSTOP_TELL = DAY + 3 * HOUR  # a program just installed on several devices is on the list of each by then
-PING_ANSWERS = 4          # answers to one ping that are taken for copies, as a broken network makes them
-LOOKUPS = 8  # name lookups after which a device counts as a user of a name server, not one that asked in passing
-LOOKUP_BYTES, LOOKUP_REST = 5e5, 6 * HOUR  # in an hour, about 5,000 lookups; more is looked at like any other traffic
-WEEKEND = 3 * DAY
-OWN_NAME_SERVERS = 16  # of one device; one that looks names up itself, as a resolver does, asks thousands
 SENT_MIN, SENT_TIMES = 500_000_000, 5  # videos and photos of a day are often 100 MB
-
-
-NEW_PROGRAM = "New mail, weather or update programs do this too: check whether one was installed"
-# Large public name servers. Whoever changes to one of them has most likely done so on purpose.
-PUBLIC_RESOLVERS = frozenset({  # NOSONAR (S1313) well-known public addresses
-    "1.1.1.1", "1.0.0.1", "1.1.1.2", "1.0.0.2", "1.1.1.3", "1.0.0.3", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
-    "208.67.222.222", "208.67.220.220", "94.140.14.14", "94.140.15.15",
-    "2606:4700:4700::1111", "2606:4700:4700::1001", "2001:4860:4860::8888", "2001:4860:4860::8844", "2620:fe::fe", "2620:fe::9"})
-
-
-def _is_public_resolver(ip: str) -> bool:
-    """Suricata writes IPv6 addresses with all their zeros."""
-    try:
-        return str(ipaddress.ip_address(ip)) in PUBLIC_RESOLVERS
-    except ValueError:
-        return False
 
 
 class _Contact:
@@ -170,9 +146,6 @@ class StealthRules:
         # connection. So the record of what woke a device may come after that of the call it made, and both orders count.
         self.calls: Capped = Capped(1024)     # (outside address, local address) -> the last calls that nothing had come before
         self.firsts: Capped = Capped(256)     # local address -> its last calls to addresses that nobody here had used
-        self.name_servers: Capped = Capped(256)  # outside name server -> (first asked regularly, the first few devices that do)
-        self.name_servers_from = self.rules.t
-        self.lookups: Capped = Capped(1024)   # local address -> [hour, bytes it sent to outside name servers, when they were too many]
         self.spreads: Capped = Capped(256)    # (device, day) -> the most it sent to new addresses in half a day
         self.zones: Capped = Capped(min(4096, 32 * cap))     # domain -> [first seen, the first few devices that asked]
 
@@ -190,8 +163,7 @@ class StealthRules:
                 for table in (watched.contacts, watched.pools, watched.uploads, watched.zones):
                     table.clear()
             self.last = f["ts"]
-        if f["ts"] > self.last:
-            self.last = f["ts"]
+        self.last = max(self.last, f["ts"])
         inside = rules.is_inside(src)
         if f["dns_query"]:
             return self._names(f) if inside and f.get("dns_type") not in ("answer", "response") else []
@@ -201,10 +173,6 @@ class StealthRules:
                 port == 53 and (not inside or f["proto"] != "TCP" and self.asked.get(rules._id(src)) == math.inf)):
             return []
         replies = f.get("pkts_in")
-        pings = f.get("pkts_out") or 0
-        if replies and pings and f["proto"] in PINGS and inside != rules.is_inside(dst) and (
-                0 < (f["bytes_out"] + PING_EXTRA) * min(PING_ANSWERS, max(1.0, replies / pings)) + PING_FILL * replies < f["bytes_in"]):
-            return [self._ping_answers(f, inside)]
         failed = replies == 0 or (replies == 1 and f["proto"] == "TCP" and f["bytes_in"] < 100)
         if not inside:
             if not failed and f["proto"] == "TCP" and (port < 1024 or 8000 <= port < 9000):
@@ -229,55 +197,19 @@ class StealthRules:
         if known is None or not known.answers:  # nothing has ever answered it: the address may be made up
             return []
         if port == 53:  # of name servers, only one that is new to this device and has just knocked
-            self._looked_up(device, f["bytes_out"])
             lookups = known.flows.get((rules._id(dst), 53)) or ()
-            moved = [] if failed or len(lookups) < LOOKUPS else self._name_server(f, rules._id(dst), device)
             if failed or len(lookups) > 8 or any(f["ts"] - x >= DAY for x in lookups):
-                return moved
+                return []
             if f["proto"] == "TCP" and self._knocked(f, rules._id(dst), device):
                 return [self._knocked_found(f)]
-            return moved or self._woken(f, rules._id(dst), device)
+            return self._woken(f, rules._id(dst), device)
         if self.outages != rules.outages:
             self.outages = rules.outages
             for other in self.devices.values():
                 other.today["failed"].clear()
                 other.dead.clear()
-        found = self._flow(f, device, known, self._watched(device), failed)
-        return rules.explain(f, found) if found else found
-
-    def _name_server(self, f: dict[str, Any], where: str, device: str) -> list[dict[str, Any]]:
-        """Several devices change to the same new name server at once when somebody changed the settings they get from the router."""
-        rules = self.rules
-        first, users = seen = self.name_servers.get(where) or (rules.t, [])
-        if device in users or len(users) >= MANY_USE:
-            self.name_servers.put(where, seen)
-            return []
-        # A device that is new here has changed nothing, and one computer can take several addresses to look like many. Nor may
-        # one device fill the table.
-        if not rules._may_vouch(device) or sum(device in u for _, u in self.name_servers.values()) >= OWN_NAME_SERVERS:
-            return []
-        users.append(device)
-        self.name_servers.put(where, seen)
-        # In the first days of this table a name server may be new to it only because an office was closed, and one that a full
-        # table forgot is not new either.
-        if len(users) < MANY_USE or rules.learning or rules.network_moved or first - self.name_servers_from < WEEKEND or (
-                rules.t - first >= DAY or len(self.name_servers) >= self.name_servers.cap or _is_public_resolver(f["dst_ip"])):
-            return []
-        return [self._found(f, "rogue_doh_dot", "T1557", 74, "new_name_server", f"{MANY_USE} devices have begun to ask the name server {f['dst_ip']} "
-                            "within a day, and nobody here had used it before. If you did not change it, check the name servers set in the router "
-                            "and its password", {"devices": MANY_USE}, about=f["dst_ip"])]
-
-    def _looked_up(self, device: str, sent: int) -> None:
-        hour, total, over = self.lookups.get(device) or (0, 0, -math.inf)
-        now = int(self.rules.t // HOUR)
-        total = sent + (total if hour == now else 0)
-        self.lookups.put(device, (now, total, self.rules.t if total > LOOKUP_BYTES else over))
-
-    def only_looks_up(self, src: str, dst: str) -> bool:
-        """Whether an outside address is a name server that several devices use, and this one sends no more than lookups need."""
-        if len(self.name_servers.get(self.rules._id(dst), (0, ()))[1]) < MANY_USE:
-            return False
-        return self.rules.t - self.lookups.get(self.rules._id(src), (0, 0, -math.inf))[2] > LOOKUP_REST
+        watched = self._watched(device)
+        return rules.explain(f, self._flow(f, device, known, watched, failed))
 
     def _watched(self, device: str) -> _Watched:
         today = int(self.rules.t // DAY)
@@ -343,21 +275,21 @@ class StealthRules:
                 say("lateral_recon", "T1071.003", 72, "mail_burst", f"This device sent mail directly to {len(watched.mail)} new mail servers "
                     "today and never did so before, as devices that spread spam do", {"mail_servers": len(watched.mail)}, about="25")
 
-        first, start, ping = rules.network.get(where), begun(f), plain_ping(f)
+        first = rules.network.get(where)
         if fresh and not rules.learning and first is not None:
-            if f["proto"] in PINGS:
-                if first == t and ping:
-                    self.pings.put((where, device), start)
-                elif ping:
+            if f["proto"] in ("ICMP", "IPV6-ICMP"):
+                if first == t and plain_ping(f):
+                    self.pings.put((where, device), begun(f))
+                elif plain_ping(f):
                     for call in self.firsts.get(device, ()):
-                        if call[1] == where and 0 <= call[0] - start < KNOCK_SEC and self._seldom(call[2]):
+                        if call[1] == where and 0 <= call[0] - begun(f) < KNOCK_SEC and self._seldom(call[2]):
                             out.append(self._pinged_found(self._earlier(f, call)))
                             break
-            elif self._seldom(f) and 0 <= start - self.pings.get((where, device), math.inf) < KNOCK_SEC:
+            elif self._seldom(f) and 0 <= begun(f) - self.pings.get((where, device), math.inf) < KNOCK_SEC:
                 out.append(self._pinged_found(f))
             if first == t:
                 out += self._woken(f, where, device)
-        if ping:
+        if plain_ping(f):
             return out
         contact = watched.contacts.get(where)
         if contact is None:
@@ -365,13 +297,13 @@ class StealthRules:
             unusual_here = first is not None and first >= LEARN_SEC and t - first < DAY
             # For a settled device an address is news even when others use it.
             if not fresh or rules.learning or not (unusual_here or settled is not None and settled <= SETTLED):
-                self._service(say, device, watched, where, port, up, down, start)
+                self._service(say, device, watched, where, port, up, down, begun(f))
                 return out
-            contact = _Contact(t, start)
+            contact = _Contact(t, begun(f))
         watched.contacts.put(where, contact)
         if t - contact.first > WATCH or rules.network_moved or self._shared(where, device):
             if rules._common(where):  # by now a service in use here
-                self._service(say, device, watched, where, port, up, down, start)
+                self._service(say, device, watched, where, port, up, down, begun(f))
             return out
         # In an office, a provider where several devices find new addresses is a service whose addresses change.
         try:
@@ -389,6 +321,7 @@ class StealthRules:
                 if self._knocked(f, where, device):
                     out.append(self._knocked_found(f))
 
+        start = begun(f)
         visit = not contact.times or start - contact.times[-1] >= VISIT_GAP
         contact.hours |= 1 << max(0, min(int(WATCH // HOUR), int(start // HOUR) - int(contact.begun // HOUR)))
         if visit:
@@ -447,13 +380,6 @@ class StealthRules:
     def _woken_found(self, f: dict[str, Any]) -> dict[str, Any]:
         return self._found(f, "c2_beacon", "T1205", 74, "lookup_wake", "This device is no name server. It got a name lookup, did not answer, "
                             f"and within seconds contacted a new outside address on port {f['dst_port']}, as a sleeping back door does", {})
-
-    def _ping_answers(self, f: dict[str, Any], asked: bool) -> dict[str, Any]:
-        """An honest answer to a ping repeats what it was sent (RFC 792), so all answers together are never larger."""
-        extra = abs(f["bytes_in"] - f["bytes_out"])
-        return self._found(f, "c2_beacon", "T1095", 78, "ping_answers", (
-            "An outside address answered this device's pings" if asked else f"{f['dst_ip']} answered pings from this outside address") +
-            f" with {extra} bytes more than it was sent. A real answer repeats what was sent, so these pings carry something else", {"extra_bytes": extra})
 
     def _knocked(self, f: dict[str, Any], where: str, device: str) -> bool:
         if f.get("app_proto") == "bittorrent":
@@ -564,10 +490,10 @@ class StealthRules:
                 continue
             if regular and timing < 0.3 and max(gaps) < 3 * every and min(gaps) > 0.15 * every:
                 say("c2_beacon", "T1102", 60, "service_calls", f"This device has begun to call a service in use here about every {every / 60:.0f} "
-                    f"minutes in the same way each time. {NEW_PROGRAM}", {"callbacks": n, "interval_sec": round(every), "spread": round(timing, 3)})
+                    "minutes in the same way each time", {"callbacks": n, "interval_sec": round(every), "spread": round(timing, 3)})
             elif begun - calls[0] >= NONSTOP_TELL:
                 say("c2_beacon", "T1102", 60, "service_calls", "This device has begun to call a service in use here by day and by night, in the "
-                    f"same way each time and never pausing for long. {NEW_PROGRAM}", {"callbacks": n, "hours": round((begun - calls[0]) / HOUR)})
+                    "same way each time and never pausing for long", {"callbacks": n, "hours": round((begun - calls[0]) / HOUR)})
 
     def _shared(self, where: str, device: str) -> bool:
         users = self.users.get(where) or []
@@ -709,8 +635,7 @@ class StealthRules:
             "version": STATE_VERSION, "of": self._of(),
             "zones": [[k, round(first), users] for k, (first, users) in self.zones.items()],
             "users": list(self.users.items()), "spreads": [[*k, v] for k, v in self.spreads.items()],
-            "regulars_from": round(self.regulars_from), "name_servers_from": round(self.name_servers_from),
-            "name_servers": [[k, round(first), users] for k, (first, users) in self.name_servers.items()],
+            "regulars_from": round(self.regulars_from),
             "regulars": [[k, *(x for d, v in who.items() for x in (d, round(v)))] for k, who in self.regulars.items()],
         }, ([k, w.day, w.active, {kind: sorted(v) for kind, v in w.today.items()}, list(w.past), [w.logins, w.sent], [
             [c, round(x.first), round(x.since), round(x.begun), [round(v) for v in x.times], [round(v) for v in x.sizes],
@@ -740,9 +665,6 @@ class StealthRules:
         for key, day, sent in st["spreads"]:
             self.spreads.put((str(key), int(number(day, today))), int(number(sent)))
         self.regulars_from = min(number(st.get("regulars_from", now)), now)  # not in the state of 2.0
-        self.name_servers_from = min(number(st.get("name_servers_from", now)), now)
-        for key, first, users in st.get("name_servers", ()):
-            self.name_servers.put(str(key), (min(number(first), now), [str(u) for u in users[:MANY_USE]]))
         for key, *who in st.get("regulars", ()):
             self.regulars.put(str(key), {str(d): min(number(v), now) for d, v in zip(who[:2 * MANY_USE:2], who[1::2], strict=False)})
         for key, day, active, new, past, *totals, contacts in st["devices"]:

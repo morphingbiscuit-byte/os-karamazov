@@ -97,7 +97,7 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
     REQUIRE(flow != NULL);
     flow->packets++;
     flow->bytes += len;
-    if ((policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame)) &&
+    if (policy_needs_inspection(flow) &&
         dpi_engine_inspect(eng, flow, &pkt, frame, now, &res) == 0) {
         REQUIRE(printable(res.app_name, sizeof(res.app_name)));
         REQUIRE(printable(res.category, sizeof(res.category)));

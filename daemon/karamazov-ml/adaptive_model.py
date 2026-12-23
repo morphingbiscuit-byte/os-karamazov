@@ -24,7 +24,6 @@ Pure standard library, Python 3.10+. Every table has a fixed size.
 
 from __future__ import annotations
 
-from array import array
 from collections import OrderedDict
 from functools import lru_cache
 import hashlib
@@ -118,17 +117,6 @@ _LOCAL_NETS = tuple(ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/
 
 # Fields of a destination record.
 FIRST, SLOTS, LAST_SLOT, SENT, LAST, GAP, GAP_DEV, GAPS, SOLO, AGE, RARITY = range(11)
-WHOLE = (SLOTS, LAST_SLOT, SENT, GAPS)
-# A record is an array of doubles, in half the memory of a list: there are up to a few hundred for each device.
-
-
-def _record_row(k: array) -> list[Any]:
-    """A destination record as the state file has it: whole numbers without a point, SOLO as true or false."""
-    row: list[Any] = [round(v, 1) for v in k]
-    for i in WHOLE:
-        row[i] = int(k[i])
-    row[SOLO] = bool(k[SOLO])
-    return row
 
 
 def _lg(x: float) -> float:
@@ -225,9 +213,8 @@ class _Baseline:
             v = keep * (v + a * d * d)
             if am:
                 lim = CLIP_SD * sqrt(av[i] + VAR_FLOOR)
-                low, high, most = am[i] - lim, am[i] + lim, MAX_VAR_GROWTH * (av[i] + VAR_FLOOR)
-                m = low if m < low else high if m > high else m
-                v = most if v > most else v
+                m = max(am[i] - lim, min(am[i] + lim, m))
+                v = min(v, MAX_VAR_GROWTH * (av[i] + VAR_FLOOR))
             self.m[i], self.v[i] = m, v
 
 
@@ -254,6 +241,10 @@ class _Tail:
         self.n = 0.0
         self.u, self.excess = 3.0, 1.0
         self.above = [1.0] * self.BINS
+
+    def add(self, z: float) -> None:
+        self.bins[max(0, min(self.BINS - 1, int(z / self.STEP)))] += 1
+        self.n += 1
 
     def fit(self) -> None:
         if self.n <= 0:
@@ -461,21 +452,21 @@ class AdaptiveModel:
                 self.owners.put(key, me)
             elif not fail and owner not in (None, me):
                 self.owners[key] = "*"
-            k = array("d", (t, 0, -1, 0, t, 0, 0, 0, owner is None or owner == me, 0, 0))
+            k = [t, 0, -1, 0, t, 0.0, 0.0, 0, owner is None or owner == me, 0.0, 0.0]
             host.known.put(key, k)
         else:
             gap = t - k[LAST]
             k[LAST] = t
             if gap > 2:
-                n = k[GAPS] = k[GAPS] + 1
-                a = 1 / n if n < 10 else 0.1
+                k[GAPS] += 1
+                a = max(0.1, 1 / k[GAPS])
                 d = gap - k[GAP]
                 k[GAP] += a * d
-                if n > 1:
+                if k[GAPS] > 1:
                     k[GAP_DEV] += a * (abs(d) - k[GAP_DEV])
             if k[SOLO] and self.owners.get(key, me) != me:
-                k[SOLO] = 0
-        slot = t // WINDOWS[0]
+                k[SOLO] = False
+        slot = int(t // WINDOWS[0])
         if k[LAST_SLOT] != slot:
             k[SLOTS] += 1
             k[LAST_SLOT] = slot
@@ -483,8 +474,7 @@ class AdaptiveModel:
 
         service = f"{f['proto']}/{port}"
         used = self.ports.get(service, 0)
-        share = (self.port_total + 1) / (used + 1)
-        rare = math.log2(share) - 8 if share > 256 else 0.0
+        rare = max(0.0, math.log2((self.port_total + 1) / (used + 1)) - 8)
         # Counted once per device and destination, so repeating a connection cannot make its port common.
         if new and (used or first.new_ports < MAX_NEW_PORTS):
             first.new_ports += not used
@@ -610,10 +600,8 @@ class AdaptiveModel:
         # Evidence that was not reported is kept, at the level that reports it next time.
         b.c = 0.0 if told and total > scale.slow_cutoff else min(total, scale.slow_cutoff)
         if settled:
-            for tail, zi in zip(scale.tails, z):  # no function call, as this runs 25 times for each window
-                i = int(zi / tail.STEP)
-                tail.bins[0 if i < 0 else i if i < tail.BINS else tail.BINS - 1] += 1
-                tail.n += 1
+            for tail, zi in zip(scale.tails, z):
+                tail.add(zi)
             scale.scores.append(score)
             if scale.reference < math.inf:  # before that every total is zero
                 scale.totals.append(total)
@@ -737,7 +725,7 @@ class AdaptiveModel:
         encode = json.JSONEncoder(separators=(",", ":"), allow_nan=False).encode
         hosts = ",".join([encode([
             key, round(h.seen, 1), [base(b) for b in h.scales], [[fam, round(u, 1), d] for fam, (u, d) in h.mute.items()],
-            [[d, *_record_row(k)] for d, k in h.known.items()]])
+            [[d, *[round(v, 1) if isinstance(v, float) else v for v in k]] for d, k in h.known.items()]])
             for key, h in self.hosts.items()])
         _atomic_write_text(self.state_path, encode(state)[:-2] + hosts + "]}")
 
@@ -791,7 +779,8 @@ class AdaptiveModel:
                 base(b, raw)
             h.mute = {int(fam): (float(u), float(d)) for fam, u, d in mutes}
             for dst, *k in known:
-                h.known.put(str(dst), array("d", numbers(k, RARITY + 1)))
+                numbers(k, RARITY + 1)
+                h.known.put(str(dst), k)
             self.hosts.put(str(key), h)
         for name, n in st["status"].items():
             if name in self.counts and name != "errors":  # errors count for this run only

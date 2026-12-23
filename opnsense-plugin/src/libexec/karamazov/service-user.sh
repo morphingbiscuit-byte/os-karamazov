@@ -19,10 +19,6 @@ karamazov_make_user()
     pw groupshow _karamazov_feed >/dev/null 2>&1 || pw groupadd _karamazov_feed || return 1
     pw usershow _karamazov_feed >/dev/null 2>&1 || \
         pw useradd _karamazov_feed -g _karamazov_feed -d /nonexistent -s /usr/sbin/nologin -c "Karamazov feeds" || return 1
-    # For the enforcer only, so that no other service can touch its process.
-    pw groupshow _karamazov_enf >/dev/null 2>&1 || pw groupadd _karamazov_enf || return 1
-    pw usershow _karamazov_enf >/dev/null 2>&1 || \
-        pw useradd _karamazov_enf -g _karamazov_enf -d /nonexistent -s /usr/sbin/nologin -c "Karamazov enforcer" || return 1
 }
 
 # Folders of root's inside the shared one: whatever has such a name and does not belong to root is removed.
@@ -56,20 +52,6 @@ karamazov_models()
     fi
     # A cache that an earlier version wrote as root; the service user cannot replace it.
     rm -f "${karamazov_db}/karamazov.db.summary.json"
-}
-
-# SQLite cannot open the database when it, or a file beside it, is a link or belongs to someone else, and in the
-# sticky folder the engine cannot remove that itself: no finding would be stored again. Nothing is deleted.
-karamazov_database()
-{
-    for _file in karamazov.db karamazov.db-wal karamazov.db-shm; do
-        _state="$(ls -ldn "${karamazov_db}/${_file}" 2>/dev/null)" || continue
-        case "$(echo "${_state}" | awk '{ print substr($1, 1, 1), $3 }')" in
-            "- $(id -u _karamazov)") ;;
-            *) logger -t karamazov "${_file} was not made by the engine; set aside"
-               mv -f "${karamazov_db}/${_file}" "${karamazov_db}/.${_file}.$(date +%s).$$" ;;
-        esac
-    done
 }
 
 # karamazov_service_user <service>: set the folders, hand over old files once.

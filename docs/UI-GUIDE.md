@@ -44,7 +44,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
   - `enabled` (`Enabled` checkbox)
   - `sid` (`Rule SID`, `9000000` to `9999999`)
   - `protocol` (`Application / Protocol`, `libndpi` protocol/category such as `TLS`, `QUIC`, `BitTorrent`, `SSH`, or `*`)
-  - `pattern` (`SNI / JA4 Match Pattern`, glob for TLS SNI / HTTP host, exact JA4 fingerprint, or `*`). `unreadable.invalid` matches connections whose server name cannot be told, for example because a part of it was sent twice with different content. In simulated web connections with 1 % packet loss this happened in about 1 of 1,500, and in about 1 of 200 connections that change from SMTP to TLS; use `alert` first.
+  - `pattern` (`SNI / JA4 Match Pattern`, glob for TLS SNI / HTTP host, exact JA4 fingerprint, or `*`)
   - `action` (`Action`: `allow`, `alert`, `drop_rst`, `ban`)
   - `priority` (`Priority`, `1` highest to `1000` lowest)
   - `vlanId` (`VLAN Tag Filter`, `1` to `4095`, or `0` for all VLANs)

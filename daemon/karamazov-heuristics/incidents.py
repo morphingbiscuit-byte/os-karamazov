@@ -76,10 +76,9 @@ class _Seen:
     unsaid: float = 0.0   # a habit of many devices, listed at this time without a notice
 
 
-def _told_key(f: Any, key: tuple[str, ...] = ()) -> tuple[str, ...]:
+def _told_key(f: Any) -> tuple[str, ...]:
     """The start-up summary is not enough: what goes on since then is told once more. A mark covers both."""
-    key = key or finding_key(f)
-    return (*key, "since the start") if f.evidence.get("since_start") is True else key
+    return (*finding_key(f), "since the start") if f.evidence.get("since_start") is True else finding_key(f)
 
 
 def _inside(ip: str) -> bool:
@@ -142,9 +141,8 @@ class Incidents:
     def judge(self, f: Any, target: str | None = None, outside: bool = False) -> Verdict:
         """target: the address a block would hit. outside: the finding is about an address on the internet."""
         target = f.dst_ip if target is None else target
-        key = finding_key(f)
-        told_key = _told_key(f, key)
-        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f, key)
+        key, told_key = finding_key(f), _told_key(f)
+        source, silence = SOURCES.get(f.detector, "other"), None if key in self.attacks else self.marks.covering(f)
         if silence is not None and silence.kind != "mark" and f.dst_ip in self.attackers:
             silence = None  # what others taught about this destination is wrong
         if silence is None or source not in CONFIRMING:  # quiet, but still evidence for something else
@@ -204,7 +202,7 @@ class Incidents:
         place = _place(f, self.is_own)
         if place is None:
             return False
-        near, known, told_before = self._many(f, place)
+        near, known, told_before = self._many(f)
         mine = near.get(f.src_ip)
         if told_before or known:
             if mine is None:
@@ -217,9 +215,9 @@ class Incidents:
             self.places.put(place, near)
         return known
 
-    def _many(self, f: Any, place: tuple[str, str, int] | None = None) -> tuple[dict[str, tuple[float, float]], bool, bool]:
+    def _many(self, f: Any) -> tuple[dict[str, tuple[float, float]], bool, bool]:
         """Devices with the same story, whether one more is no news, and whether this device was told itself."""
-        place = place or _place(f, self.is_own) or ("", "", 0)
+        place = _place(f, self.is_own) or ("", "", 0)
         keep = REPEAT_SEC if place[1] else HABIT_SEC
         near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < keep}
         size, mine, alone = size_of(f), near.get(f.src_ip), place[0] == "transfer"
@@ -281,8 +279,8 @@ class Incidents:
     # Blocking -----------------------------------------------------------------------------------
 
     def _note(self, target: str, source: str, f: Any) -> None:
-        if not target or f.evidence.get("learning") is True:
-            return
+        if not target or f.evidence.get("learning") is True or f.evidence.get("tunnelled") is True:
+            return  # a tunnelled or encapsulated packet carries a source the sender outside chose
         if source == "antivirus" and f.evidence.get("exact") is not True:
             source = "file check"  # a guess from the shape of a file, not a known piece of malware
         self.pointing.put(target, self.pointing.get(target) or {})[source] = f.ts
@@ -305,8 +303,8 @@ class Incidents:
         never = self._never(f, target)
         if never:
             return never
-        if SOURCES.get(f.detector) == "decoy" and target == f.src_ip:
-            return ""  # nobody has a reason to touch a decoy
+        if SOURCES.get(f.detector) == "decoy" and target == f.src_ip and f.evidence.get("tunnelled") is not True and self.is_own(f.src_ip):
+            return ""  # no device here has a reason to touch a decoy. An outside address may be forged
         if SOURCES.get(f.detector) == "threat list" and f.evidence.get("source") == "custom":
             return ""  # the administrator listed this domain by hand: an instruction, not a guess
         agree = {s for s, ts in self.pointing.get(target, {}).items() if abs(f.ts - ts) < QUIET_SEC}
