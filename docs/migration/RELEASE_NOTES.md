@@ -25,7 +25,7 @@ No setting has to be changed for the upgrade.
 - **Fewer rights on OPNsense.** The behaviour engine, the file scanner and the ICAP server no longer run as root but as the user
   `_karamazov`, as on OpenWrt. The learned state, the database and the quarantine are handed over at the first start. The enforcer and
   the packet inspector still run as root, because they change the firewall and capture packets. This was tested on FreeBSD 15.0 and
-  15.1, not on an OPNsense appliance. The scanner was tested together with a real Suricata on Linux only.
+  15.1, on the latter together with Suricata 8.0.9, not on an OPNsense appliance.
 - Fixed: a LibreOffice library was taken for a harmful file, because marks of Office macros also counted inside Linux programs.
 - Fixed on OPNsense: a YARA rule file could contain `include` and so read other local files when it was checked, and a downloaded
   Suricata list could contain `pass` rules, which switch detection off. Both are refused. Your own Suricata rules may still use `pass`.
