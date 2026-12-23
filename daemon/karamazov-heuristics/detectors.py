@@ -666,6 +666,11 @@ class HeuristicDetectors:
         f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
+        # Suricata decapsulates GRE, VXLAN, Teredo and IP-in-IP and reports the inner addresses, which a sender outside
+        # can choose. It marks such packet-derived events with pkt_src; flow records carry no mark. Findings from a
+        # tunnel never block by themselves and never confirm another finding, because the source may be forged.
+        pkt_src = str(get("pkt_src") or "")
+        f["tunnelled"] = "tunnel" in pkt_src or "encapsulation" in pkt_src
         if not _DETAIL_KEYS.isdisjoint(event):
             self._extract_details(event, f)
         return f
@@ -730,6 +735,8 @@ class HeuristicDetectors:
         weight = self.group_weights.get(_DETECTOR_TO_GROUP.get(detector, ""))
         if weight is not None:
             score = _clamp_score(round(score * weight))
+        if f.get("tunnelled") and "tunnelled" not in evidence:
+            evidence = {**evidence, "tunnelled": True}
         return Finding(
             detector=detector,
             mitre_id=mitre_id,

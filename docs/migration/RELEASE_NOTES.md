@@ -38,6 +38,9 @@ No setting has to be changed for the upgrade.
 - **Malware that calls a service already in use at irregular times** is recognised if its calls are about the same size and go on day and
   night. A harmless new program that does this on a single device can give a notice; it never leads to blocking by itself.
 - **A flood inside one connection and data sent in pings** are noticed. Both only report.
+- **Traffic inside tunnels can no longer lead to a block by itself** (OPNsense with Suricata), because a sender outside chooses the
+  addresses in it. For the same reason, an outside address that touches a decoy port is reported and needs a second kind of evidence
+  before it is blocked.
 - **Threat feeds are downloaded and unpacked without root.** Each download runs in a process of its own, as `_karamazov_feed` on
   OPNsense and as `karamazov` on OpenWrt. Archives, JSON, CSV and YARA rules are read there as well. Root checks what comes back
   and installs it.

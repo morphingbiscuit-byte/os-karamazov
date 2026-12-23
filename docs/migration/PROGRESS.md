@@ -364,7 +364,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 
 ## Late records, feeds without root and limits (2.2.0)
 
-- 836 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
+- 839 Python tests, the C tests with sanitizers, the PHP and the JavaScript checks pass.
 - Simulated company with 60 devices, 75 days (seeds 401, 402): 160 and 179 false notices instead of 187 and 213 with 2.1.0. The five
   attacks were reported in the same minute, no ordinary traffic qualified for a block, and the engine took 144 to 148 MB as before. An
   event took 76 and 72 microseconds instead of 70 and 67.
