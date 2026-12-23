@@ -20,6 +20,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
@@ -70,6 +71,7 @@ def size_of(f: Any) -> float:
     return float(value) if type(value) in (int, float) and math.isfinite(value) and value > 0 else 0.0
 
 
+@lru_cache(maxsize=1024)  # repeats of a finding ask for the same address several times
 def _network(ip: str) -> str:
     try:
         addr = ipaddress.ip_address(ip)
@@ -165,9 +167,11 @@ class Marks:
         """The mark on this finding, also when it has ended."""
         return self.marks.get(key)
 
-    def covering(self, f: Any) -> Silence | None:
+    def covering(self, f: Any, key: Key | None = None) -> Silence | None:
         """What keeps this finding quiet at its own time, or None."""
-        size, mark = size_of(f), self.marks.get(finding_key(f))
+        if not self.marks and not self.learned:
+            return None
+        size, mark = size_of(f), self.marks.get(key or finding_key(f))
         if mark is not None and f.ts < mark.ends:
             own = self._silence(mark)
             return own if own.covers(size, f.ts) else None  # it outgrew its own mark: that is news

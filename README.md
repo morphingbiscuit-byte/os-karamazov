@@ -335,7 +335,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.3.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.4.0.tar.gz   # on the firewall
 ```
 
 | Option | Effect |
