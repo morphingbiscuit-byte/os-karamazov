@@ -216,6 +216,7 @@ else
 fi
 
 echo "== stop and start again"
+check "the watchdog restarts within ten seconds" timeout 10 service karamazov_watchdog restart
 for s in watchdog icapd avd heuristics; do
   check "karamazov_${s} stops" service "karamazov_${s}" stop
 done

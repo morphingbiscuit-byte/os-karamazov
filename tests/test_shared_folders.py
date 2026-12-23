@@ -263,6 +263,26 @@ class TestJobsGiveUpRoot(unittest.TestCase):
                     self_test.main(args)
         self.assertFalse(connect.called or connect2.called)
 
+    def test_the_watchdog_stops_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import self_test; "
+                    "self_test.drop_root = lambda: False; self_test.run_watchdog_once = lambda **_k: "
+                    "print('cycle', flush=True) or {'consecutive_failures': 0}; self_test.main(['--watch'])")
+            scripts = SRC / "opnsense" / "scripts" / "OPNsense" / "Karamazov"
+            with subprocess.Popen([sys.executable, "-c", code, str(scripts)], cwd=tmp, stdout=subprocess.PIPE) as proc:
+                try:
+                    self.assertEqual(proc.stdout.readline(), b"cycle\n")
+                    proc.terminate()
+                    self.assertEqual(proc.wait(timeout=10), 0)
+                finally:
+                    proc.kill()
+
+    def test_a_service_that_hangs_is_reported(self) -> None:
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired("service", 30)):
+            res = karamazovctl._service_cmd("restart", "karamazov_watchdog")
+        self.assertEqual(res["returncode"], 124)
+        self.assertIn("karamazov_watchdog", res["stderr"])
+
     def test_a_file_the_watchdog_may_not_read_is_skipped_not_missing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             conf = Path(tmp) / "suricata.yaml"
