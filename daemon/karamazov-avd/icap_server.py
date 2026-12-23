@@ -85,7 +85,7 @@ _CDR_LITE_REASONS = frozenset({
     "office_macro",
     "ole2_ooxml_macro",
     "pdf_active_content",
-    "pdf_active_actions",
+    "pdf_runs_something",
     "mime_mismatch",
     "mime_extension_masquerade",
     "pe_executable",
@@ -611,7 +611,8 @@ def _cdr_lite_reason(verdict: ScanVerdict) -> str | None:
 
     for reason in reasons:
         base = reason.split(":", 1)[0].strip().lower()
-        if base in _CDR_LITE_REASONS:
+        # One such word is in many older pages and libraries, which ask for ActiveXObject where the browser is that old.
+        if base in _CDR_LITE_REASONS and reason != "obfuscated_script:1":
             return reason
 
     if details.get("mime_mismatch") is True:
