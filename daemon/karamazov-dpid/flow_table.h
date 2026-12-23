@@ -26,6 +26,16 @@ typedef struct flow_key {
     uint8_t proto;
 } flow_key_t;
 
+/* What read_name() in packet_parse.h remembers of one direction of a connection. Cleared for a new one. */
+typedef struct name_flow {
+    uint32_t start; /* sequence number of the message that is read, or of the last segment that went on from there */
+    uint16_t len;   /* of that segment */
+    uint16_t mark;  /* where the last message of several segments ended, in steps of 256 */
+    uint16_t ticket; /* whether the slot still belongs to this connection. 0: it never had one */
+    uint8_t slot;
+    uint8_t state;
+} name_flow_t;
+
 /*
  * Cache-line aligned flow entry stored inside the pre-allocated fixed pool.
  * Total struct size is padded to a multiple of 64 bytes.
@@ -48,6 +58,7 @@ typedef struct flow_entry {
     uint8_t detection_done;
     uint8_t action;
     uint8_t reported_action; /* what was reported then; 0 = nothing yet */
+    name_flow_t name;
 } flow_entry_t;
 
 typedef struct flow_table flow_table_t;
