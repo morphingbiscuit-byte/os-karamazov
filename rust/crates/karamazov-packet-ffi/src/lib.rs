@@ -144,7 +144,9 @@ unsafe fn give(found: Reading, name: *mut c_char) -> c_int {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<QuicReader>() == 8 + 128 * 4716 + 256 * 80);
+const _: () = assert!(
+    std::mem::size_of::<QuicReader>() == 8 + 128 * 4716 + 256 * 80 && std::mem::align_of::<QuicReader>() == 4
+);
 
 /// Server names in QUIC, see `packet_parse.h`.
 ///

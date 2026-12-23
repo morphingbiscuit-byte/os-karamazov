@@ -24,6 +24,8 @@ const VERSION_2: u32 = 0x6b33_43cf;
 const TEXT_MAX: usize = 2048;
 /// Packets in one datagram that are looked at.
 const PACKETS_MAX: usize = 16;
+/// Packets in one datagram that no key opens. Real clients send none, and each costs the work of several keys.
+const SHUT_MAX: usize = 4;
 /// Packets with parts of one ClientHello.
 const PARTS_MAX: u8 = 100;
 /// Messages of the same flow whose keys are tried for a packet with an unknown connection ID.
@@ -517,12 +519,19 @@ impl QuicReader {
         Ok((index, text))
     }
 
-    fn initial(&mut self, f: &mut NameFlow, p: &Initial<'_>) -> Reading {
+    /// `shut` counts the packets that no key opens.
+    fn initial(&mut self, f: &mut NameFlow, p: &Initial<'_>, shut: &mut usize) -> Reading {
         let mut text = [0; TEXT_MAX];
         let (index, text) = match self.message(f, p, &mut text) {
             Ok(found) => found,
-            Err(true) => return Reading::Unreadable,
-            Err(false) => return Reading::Nothing,
+            Err(unsure) => {
+                *shut += 1;
+                return if unsure {
+                    Reading::Unreadable
+                } else {
+                    Reading::Nothing
+                };
+            }
         };
         f.slot = index as u8; // below QUIC_SLOTS
         let Some(slot) = self.slot.get_mut(index) else {
@@ -568,6 +577,7 @@ impl QuicReader {
     pub fn read(&mut self, f: &mut NameFlow, datagram: &[u8]) -> Reading {
         let mut result = Reading::Nothing;
         let mut rest = datagram;
+        let mut shut = 0;
         for n in 0..=PACKETS_MAX {
             let Some((kind, after)) = next_packet(rest) else {
                 break;
@@ -576,7 +586,7 @@ impl QuicReader {
                 return Reading::Unreadable; // no client sends so many, and a server may read them all
             }
             let new = match kind {
-                Kind::Initial(p) => self.initial(f, &p),
+                Kind::Initial(p) => self.initial(f, &p, &mut shut),
                 Kind::CutInitial => Reading::Unreadable, // rest in another fragment of the IP packet, or ignored
                 Kind::Later if f.len != 0 => {
                     f.len = 0;
@@ -584,6 +594,9 @@ impl QuicReader {
                 }
                 Kind::Early | Kind::Later => Reading::Nothing,
             };
+            if shut > SHUT_MAX {
+                return Reading::Unreadable; // the rest is not looked at
+            }
             result = match (result, new) {
                 (Reading::Unreadable, _) | (_, Reading::Unreadable) => Reading::Unreadable,
                 (Reading::Found(a), Reading::Found(b)) if a != b => Reading::Unreadable,
@@ -844,6 +857,19 @@ mod tests {
         }
         // Whoever lost its place is not taken for a connection without a name.
         assert_ne!(r.read(&mut flows[QUIC_SLOTS + 7], &[0x40; 40]), Reading::Nothing);
+    }
+
+    #[test]
+    fn packets_that_nobody_can_open_are_few_or_unreadable() {
+        let h = hello(NAME, 0);
+        for n in 0..=SHUT_MAX + 1 {
+            let shut: Vec<_> = (0..n)
+                .flat_map(|i| packet(false, b"other", &[i as u8; 8], &[1]))
+                .collect();
+            let reading = reader().read(&mut NameFlow::default(), &[shut, first(&crypto(0, &h))].concat());
+            assert_eq!(matches!(reading, Reading::Unreadable), n > SHUT_MAX, "{n}");
+            assert_eq!(name(reading).is_some(), n <= SHUT_MAX, "{n}");
+        }
     }
 
     #[test]

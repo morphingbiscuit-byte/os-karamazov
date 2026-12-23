@@ -1308,9 +1308,9 @@ static void test_ban_address(void) {
     CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == NULL); /* sent again */
     CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == in.src_ip);
     CHECK(tcp_packet(ft, &out, 0x12u, 9000u, 8u) == out.dst_ip); /* and a late copy changes nothing */
-    CHECK(tcp_packet(ft, &in, 0x18u, 9u, 9001u + (1u << 19)) == in.src_ip);
+    CHECK(tcp_packet(ft, &in, 0x18u, 9u, 9001u + 0xFFFFu) == in.src_ip);
     /* One in an open connection: no ban from there on, and a new connection counts again. */
-    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 0x77777777u) == NULL);
+    CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u + 0x10000u) == NULL);
     CHECK(tcp_packet(ft, &in, 0x18u, 8u, 9001u) == NULL);
     CHECK(tcp_packet(ft, &out, 0x18u, 9001u, 8u) == NULL);
     CHECK(tcp_packet(ft, &in, 0x02u, 7u, 0u) == NULL);
