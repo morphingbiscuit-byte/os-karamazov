@@ -38,6 +38,7 @@ echo '{"mode": "enforce", "clamav_enabled": false, "icap_listen_port": 1344}' >"
 echo '{"mode": "monitor"}' >"${etc}/heuristics.json"
 echo '192.0.2.250' >"${etc}/protected-nets.conf"
 echo secret >"${etc}/keys/abusech"
+echo listed.example >"${db}/custom/domains.txt"
 chmod 0640 "${etc}"/*.json "${etc}/protected-nets.conf"
 chmod 0600 "${etc}/keys/abusech"
 echo '{}' >"${db}/models/flow-rules.json"
@@ -124,7 +125,7 @@ if suricata -V >"${work}/version" 2>&1; then
 ---
 vars: {address-groups: {HOME_NET: "any", EXTERNAL_NET: "any"}}
 outputs:
-  - eve-log: {enabled: yes, filetype: regular, filename: /var/log/suricata/eve.json, types: [http, files, flow]}
+  - eve-log: {enabled: yes, filetype: regular, filename: ${work}/eve.json, types: [http, files, flow]}
   - eve-log: {enabled: yes, filetype: unix_stream, filename: ${run}/eve.sock, types: [http, files, flow]}
   - file-store: {version: 2, enabled: yes, dir: ${fs}, write-fileinfo: yes, force-filestore: yes, stream-depth: 0, max-size: 100mb}
 stream: {checksum-validation: no, reassembly: {depth: 0}}
@@ -158,7 +159,18 @@ PY
   fi
   check "Suricata's stored file was scanned and quarantined" wait_for "[ \"\$(find ${db}/quarantine -type f | wc -l)\" -gt ${before} ]"
   check "nothing is left in the store" wait_for "[ -z \"\$(find ${fs} -type f ! -path '*/tmp/*')\" ]"
-  check "the engine has a stream from Suricata" sh -c "sockstat -u | grep -E 'suricata|python' | grep -q eve.sock"
+  # Suricata's own eve.json is elsewhere, so the engine can know this request only from the socket.
+  printf 'GET /b.exe HTTP/1.1\r\nHost: listed.example\r\nConnection: close\r\n\r\n' | nc -w 5 127.0.0.1 8099 >/dev/null
+  if ! wait_for "/usr/local/bin/python3 -c \"
+import sqlite3; c = sqlite3.connect('file:${db}/karamazov.db?mode=ro', uri=True)
+raise SystemExit(0 if c.execute(\\\"select count(*) from findings where detector='threat_intel_domain'\\\").fetchone()[0] else 1)\""; then
+    bad "an event from Suricata reaches the engine"
+    sockstat -uw | grep -E 'suricata|python'
+    grep -c listed.example "${work}/eve.json"
+    grep -iE 'eve.sock|warn|error' "${work}/suricata"
+  else
+    ok "an event from Suricata reaches the engine"
+  fi
   ls -ld "${fs}" "${fs}/tmp" "${fs}/00"
   # Not INT: sh starts background jobs with it ignored, and Python then keeps it ignored.
   kill -TERM "${suri}" "${web}" 2>/dev/null
