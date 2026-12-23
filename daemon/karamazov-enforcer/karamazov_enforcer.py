@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from bisect import bisect_left
 import concurrent.futures
+import contextlib
 import ipaddress
 import json
 import logging
@@ -171,12 +172,16 @@ def _open_store(sub: str) -> int:
         os.close(top)
 
 
+def stored_names_ok(sha256: Any, names: Any) -> bool:
+    """A stored file ("") or its records (".<seconds>.<id>.json"). Nothing else can be named."""
+    return (isinstance(sha256, str) and _SHA256_RE.match(sha256) is not None
+            and isinstance(names, list) and 0 < len(names) <= MAX_NAMES_PER_REMOVAL
+            and all(isinstance(n, str) and _STORED_SUFFIX_RE.match(n) for n in names))
+
+
 def drop_stored(sha256: Any, names: Any) -> dict[str, Any]:
-    """Delete a stored file ("") or its records (".<seconds>.<id>.json"). Nothing else can be named."""
-    if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
-        return {"ok": False, "status": "invalid_name"}
-    if (not isinstance(names, list) or not 0 < len(names) <= MAX_NAMES_PER_REMOVAL
-            or not all(isinstance(n, str) and _STORED_SUFFIX_RE.match(n) for n in names)):
+    """Delete a stored file or its records."""
+    if not stored_names_ok(sha256, names):
         return {"ok": False, "status": "invalid_name"}
     dropped = 0
     try:
@@ -395,6 +400,12 @@ def kill_state_commands(net: IPNetwork) -> list[list[str]]:
     return [["pfctl", "-k", target], ["pfctl", "-k", any_net, "-k", target]]
 
 
+def crowdsec_command(net: IPNetwork, ttl: int, reason: str) -> list[str]:
+    target, is_single_host = _format_kill_target(net)
+    return ["cscli", "decisions", "add", "--ip" if is_single_host else "--range", target,
+            "--duration", f"{ttl}s", "--type", "ban", "--reason", reason]
+
+
 class PfBackend:
     """FreeBSD pf tables (OPNsense)."""
 
@@ -584,6 +595,99 @@ class NftBackend:
         return [[self.conntrack_bin, "-L", "-f", family] for family in ("ipv4", "ipv6")]
 
 
+def permitted_command(argv: list[str], backend: PfBackend, site_protected_nets: frozenset[IPNetwork]) -> bool:
+    """What the root helper runs: exactly the commands that the enforcer makes, and no ban of a protected address."""
+    if argv in backend.list_state_cmds():
+        return True
+    if argv in backend.replace_cmds("feed", FEED_BLOCKLIST_PATH) + backend.replace_cmds("custom", CUSTOM_BLOCKLIST_PATH):
+        return True
+    crowdsec = len(argv) == 11 and argv[0] == "cscli"
+    try:
+        net = validate_target_network(argv[4 if crowdsec else -1])
+    except (IndexError, ValueError):
+        return False
+    if argv in backend.delete_cmds(str(net)):
+        return True
+    if classify_target_block(net, allow_internal=True, site_protected_nets=site_protected_nets) is not None:
+        return False
+    if crowdsec:
+        ttl, reason = argv[6][:-1], argv[10]
+        return (re.fullmatch(r"[0-9]{1,7}", ttl) is not None and MIN_TTL_SEC <= int(ttl) <= MAX_TTL_SEC
+                and sanitize_reason(reason) == reason and argv == crowdsec_command(net, int(ttl), reason))
+    return argv in backend.add_cmds(str(net)) + backend.kill_cmds(net)
+
+
+def root_works(backend: PfBackend, site_protected_nets: frozenset[IPNetwork], state_path: Path) -> dict[bytes, Any]:
+    """The five things that the root helper does for the enforcer, each checked again there."""
+    from root_helper import REFUSED, run_streamed  # noqa: PLC0415
+
+    def command(payload: bytes, send: Callable[[bytes], None]) -> tuple[int, str]:
+        argv = payload.decode("ascii").split("\0")
+        if not permitted_command(argv, backend, site_protected_nets):
+            return REFUSED, "not a command of the enforcer"
+        return run_streamed(argv, command_timeout(argv), send)
+
+    def bans(payload: bytes, send: Callable[[bytes], None]) -> tuple[int, str]:
+        targets = payload.decode("ascii").split()
+        if len(targets) > MAX_ACTIVE_BANS:
+            return REFUSED, "too many addresses"
+        for target in targets:
+            net = validate_target_network(target)
+            if classify_target_block(net, allow_internal=True, site_protected_nets=site_protected_nets) is not None:
+                return REFUSED, f"{net} is protected"
+        with list_file(targets, state_path.parent) as path:
+            argv = backend.replace_cmds("ban", path)[0]
+            return run_streamed(argv, command_timeout(argv), send)
+
+    def save(payload: bytes, _send: Callable[[bytes], None]) -> tuple[int, str]:
+        _atomic_write_text(state_path, payload.decode("ascii"), 0o600)
+        return 0, ""
+
+    def stored(payload: bytes, send: Callable[[bytes], None]) -> tuple[int, str]:
+        sha256, *names = payload.decode("ascii").split("\0")
+        send(json.dumps(drop_stored(sha256, names)).encode())
+        return 0, ""
+
+    def unfinished(_payload: bytes, send: Callable[[bytes], None]) -> tuple[int, str]:
+        send(json.dumps(drop_unfinished()).encode())
+        return 0, ""
+
+    return {b"c": (1024, command), b"b": (MAX_ACTIVE_BANS * 50, bans), b"s": (MAX_STATE_BYTES, save),
+            b"f": (2048, stored), b"u": (0, unfinished)}
+
+
+@contextlib.contextmanager
+def list_file(targets: Iterable[str], folder: Path) -> Iterator[str]:
+    """A list of addresses in a file of root's, for as long as pfctl or nft reads it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".restore.", dir=str(folder))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write("".join(f"{t}\n" for t in targets))
+        yield tmp
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def read_state_file(path: Path) -> bytes:
+    """The saved bans as bytes, or nothing. Root reads them; they are taken apart after it gave up root."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return b""
+        with path.open("rb") as fh:
+            raw = fh.read(MAX_STATE_BYTES + 1)
+    except OSError as exc:
+        LOGGER.error("Unreadable enforcer state %s (%s); starting empty", path, exc)
+        return b""
+    if len(raw) > MAX_STATE_BYTES:
+        LOGGER.error("Enforcer state %s is too large; starting empty", path)
+        return b""
+    return raw
+
+
 def detect_backend() -> str:
     """pf on FreeBSD/OPNsense, nft where pfctl is absent and nft exists (OpenWrt)."""
     forced = (os.environ.get("KARAMAZOV_FIREWALL") or "").strip().lower()
@@ -598,8 +702,40 @@ def detect_backend() -> str:
     return "pf"
 
 
+def shared_group() -> int | None:
+    """The group of the services, which may use the socket."""
+    if grp is None:
+        return None
+    try:
+        return grp.getgrnam(os.environ.get("KARAMAZOV_GROUP") or "_karamazov").gr_gid
+    except KeyError:
+        return None
+
+
+def bind_socket(path: Path) -> socket.socket:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        srv.bind(str(path))
+        gid = shared_group()
+        if gid is not None:
+            try:
+                os.chown(path, -1, gid)
+            except OSError:
+                pass
+        os.chmod(path, 0o660)
+    except BaseException:
+        srv.close()
+        raise
+    return srv
+
+
 class KaramazovEnforcer:
     """Privilege-separated firewall state and table enforcer."""
+
+    _root: Any = None  # the pipe to the root helper, once this process has given up root
 
     def __init__(
         self,
@@ -632,6 +768,22 @@ class KaramazovEnforcer:
         self.state_path: Path | None = Path(state_path) if state_path is not None else None
         self._dirty = False
         self._last_save = 0.0
+        self._saved: bytes | None = None
+
+    def split(self, user: Any, shared_gid: int, listener: socket.socket) -> None:
+        """Leave the firewall commands to a small helper that stays root, and give up root here."""
+        import root_helper  # noqa: PLC0415
+
+        assert isinstance(self._backend, PfBackend) and self.state_path is not None
+        self._saved = read_state_file(self.state_path)
+        works = root_works(self._backend, self._site_protected_nets, self.state_path)
+        self._root = root_helper.start(works, also_close=(listener,))
+        self._cmd_runner = self._ask_root
+        root_helper.give_up_root(user, shared_gid)
+
+    def _ask_root(self, argv: list[str]) -> subprocess.CompletedProcess[str]:
+        code, out, error = self._root.ask(b"c", "\0".join(argv).encode("ascii"), command_timeout(argv) > COMMAND_TIMEOUT_SEC)
+        return subprocess.CompletedProcess(argv, code, out.decode("utf-8", "replace"), error)
 
     @property
     def backend_name(self) -> str:
@@ -782,7 +934,6 @@ class KaramazovEnforcer:
 
         clean_reason = sanitize_reason(reason)
         target_str = str(net)
-        kill_target, is_single_host = _format_kill_target(net)
         ts = self._time_fn() if now is None else float(now)
 
         with self._lock:
@@ -806,22 +957,7 @@ class KaramazovEnforcer:
                 return {"ok": False, "status": "command_failed", "error": err_kill}
 
             if crowdsec_sync:
-                cscli_flag = "--ip" if is_single_host else "--range"
-                ok_cs, err_cs = self._run_cmd(
-                    [
-                        "cscli",
-                        "decisions",
-                        "add",
-                        cscli_flag,
-                        kill_target,
-                        "--duration",
-                        f"{clamped_ttl}s",
-                        "--type",
-                        "ban",
-                        "--reason",
-                        clean_reason,
-                    ]
-                )
+                ok_cs, err_cs = self._run_cmd(crowdsec_command(net, clamped_ttl, clean_reason))
                 if not ok_cs:
                     if not already_banned:
                         self._rollback_pf_ban(target_str)
@@ -911,7 +1047,13 @@ class KaramazovEnforcer:
             self._dirty = False
             self._last_save = ts
         try:
-            _atomic_write_text(self.state_path, json.dumps(payload, separators=(",", ":")), 0o600)
+            text = json.dumps(payload, separators=(",", ":"))
+            if self._root is None:
+                _atomic_write_text(self.state_path, text, 0o600)
+            else:
+                code, _, error = self._root.ask(b"s", text.encode("ascii"), True)
+                if code:
+                    raise OSError(error)
         except OSError as exc:
             LOGGER.error("Could not save enforcer state to %s: %s", self.state_path, exc)
             with self._lock:
@@ -920,16 +1062,15 @@ class KaramazovEnforcer:
         return True
 
     def _load_state(self) -> dict[str, Any]:
-        path = self.state_path
-        if path is None or not path.is_file() or path.is_symlink():
+        if self.state_path is None:
             return {}
+        raw, self._saved = self._saved, None
+        if raw is None:
+            raw = read_state_file(self.state_path)
         try:
-            if path.stat().st_size > MAX_STATE_BYTES:
-                LOGGER.error("Enforcer state %s is too large; starting empty", path)
-                return {}
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            LOGGER.error("Unreadable enforcer state %s (%s); starting empty", path, exc)
+            data = json.loads(raw) if raw else {}
+        except (ValueError, RecursionError) as exc:
+            LOGGER.error("Unreadable enforcer state %s (%s); starting empty", self.state_path, exc)
             return {}
         if not isinstance(data, dict) or data.get("schema") != STATE_SCHEMA:
             return {}
@@ -997,17 +1138,12 @@ class KaramazovEnforcer:
 
         # Replace the whole table in one pfctl call: re-adds saved bans after a reboot and
         # drops anything the enforcer no longer tracks.
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".restore.", dir=str(self.state_path.parent))
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write("".join(f"{t}\n" for t in kept))
-            ok, err = self._replace_from_file("ban", tmp)
-        finally:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
+        if self._root is None:
+            with list_file(kept, self.state_path.parent) as path:
+                ok, err = self._replace_from_file("ban", path)
+        else:
+            code, _, err = self._root.ask(b"b", "\n".join(kept).encode("ascii"), True)
+            ok = code == 0
         if not ok:
             LOGGER.error("Could not restore the ban table: %s", err)
             return {"ok": False, "status": self._fail_status, "error": err}
@@ -1170,9 +1306,12 @@ class KaramazovEnforcer:
         if action == "reload_custom_table":
             return self.reload_custom_table()
         if action == "drop_stored":
-            return drop_stored(cmd.get("sha256"), cmd.get("names"))
+            sha256, names = cmd.get("sha256"), cmd.get("names")
+            if self._root is None or not stored_names_ok(sha256, names):
+                return drop_stored(sha256, names)
+            return self._drop(b"f", "\0".join((sha256, *names)).encode("ascii"))
         if action == "drop_unfinished":
-            return drop_unfinished()
+            return drop_unfinished() if self._root is None else self._drop(b"u", b"")
         if action == "ping":
             # Read-only liveness check for the setup page: proves the daemon is serving requests.
             with self._lock:
@@ -1184,6 +1323,10 @@ class KaramazovEnforcer:
 
         expired = self.expire_bans(now=now)
         return {"ok": True, "status": "expired", "count": len(expired), "expired": expired}
+
+    def _drop(self, kind: bytes, payload: bytes) -> dict[str, Any]:
+        code, out, error = self._root.ask(kind, payload)
+        return json.loads(out) if code == 0 else {"ok": False, "status": "store_error", "error": error}
 
     def handle_line(self, raw_line: bytes | str, now: float | None = None) -> dict[str, Any]:
         """Parse and dispatch a single newline-delimited JSON IPC message."""
@@ -1269,24 +1412,13 @@ class KaramazovEnforcer:
         self,
         sock_path: str | os.PathLike[str] = DEFAULT_SOCKET_PATH,
         stop_event: threading.Event | None = None,
+        listener: socket.socket | None = None,
     ) -> None:
         """Serve newline-delimited JSON IPC requests on a Unix domain socket."""
         path = Path(sock_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if path.exists():
-            path.unlink()
-
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv = listener if listener is not None else bind_socket(path)
         sem = threading.BoundedSemaphore(MAX_IPC_WORKERS)
         try:
-            srv.bind(str(path))
-            if grp is not None:
-                try:
-                    karamazov_gid = grp.getgrnam(os.environ.get("KARAMAZOV_GROUP") or "_karamazov").gr_gid
-                    os.chown(path, -1, karamazov_gid)
-                except (KeyError, OSError):
-                    pass
-            os.chmod(path, 0o660)
             srv.listen(32)
             srv.settimeout(0.5)
             with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_IPC_WORKERS) as pool:
@@ -1310,8 +1442,10 @@ class KaramazovEnforcer:
                         conn.close()
         finally:
             srv.close()
-            if path.exists():
+            try:
                 path.unlink()
+            except OSError:  # it belongs to root when this process does not; the next start replaces it
+                pass
             self.flush_state(force=True)
 
 
@@ -1334,13 +1468,24 @@ def main(argv: list[str] | None = None) -> None:
     enforcer = KaramazovEnforcer(protected_nets_path=args.protected_nets, state_path=args.state, backend=backend,
                                  zones_path=args.zones)
     LOGGER.info("Firewall backend: %s", enforcer.backend_name)
+    listener = None
+    if kind == "pf":  # on OpenWrt ujail leaves the enforcer two capabilities instead
+        import root_helper  # noqa: PLC0415
+
+        user, gid = root_helper.account(), shared_group()
+        if user is not None and gid is not None:
+            listener = bind_socket(Path(args.socket))
+            enforcer.split(user, gid, listener)
+            LOGGER.info("Running as %s; a helper keeps the firewall commands", user.pw_name)
+        else:
+            LOGGER.warning("No account %s: the whole enforcer runs as root", root_helper.USER)
     enforcer.restore()
     if kind == "nft":
         # pf loads its persist-file tables with the ruleset; nftables sets start empty.
         for res in (enforcer.reload_feed_table(), enforcer.reload_custom_table()):
             if not res.get("ok"):
                 LOGGER.warning("Initial list load failed: %s", res)
-    enforcer.serve_unix_socket(sock_path=args.socket)
+    enforcer.serve_unix_socket(sock_path=args.socket, listener=listener)
 
 
 if __name__ == "__main__":

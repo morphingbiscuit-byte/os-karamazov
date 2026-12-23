@@ -7,6 +7,7 @@ compare versions of the model; they do not predict detection on a real network. 
 """
 import heapq
 import itertools
+import os
 import json
 import multiprocessing as mp
 from pathlib import Path
@@ -29,16 +30,29 @@ COUNTER = itertools.count()
 NOW = [1_750_000_000.0]  # where FlowSim starts
 
 
-def logged(stream):
-    """Flow records are written when the connection ends, so hand them over in that order.
+def _late(ev, seed=[0]):
+    """Seconds between the end of a connection and its record, as Suricata 7.0.3 writes them with its default time limits
+    (measured with real connections). It waits for more packets first, and less long after a TCP connection was closed."""
+    seed[0] = (seed[0] * 1103515245 + 12345) & 0x7FFFFFFF
+    replies, more = ev["flow"].get("pkts_toclient"), 5 * seed[0] / 0x7FFFFFFF
+    return more + (30 if not replies else 12 if ev["proto"] == "TCP" else 300)
 
+
+def logged(stream):
+    """Flow records are written after the connection ends, so hand them over in that order.
+
+    RECORDS=suricata in the environment: with the delays of Suricata. Otherwise at the moment the connection ends.
     Connections still open when a stream ends stay in OPEN and finish during the next one.
     """
+    late = os.environ.get("RECORDS") == "suricata"
     for ev, label in stream:
         start = ev["timestamp"]
         while OPEN and OPEN[0][0] <= start:
             yield heapq.heappop(OPEN)
-        heapq.heappush(OPEN, (start + ev.get("flow", {}).get("age", 0), next(COUNTER), ev, label))
+        end = start + ev.get("flow", {}).get("age", 0)
+        if late and ev["event_type"] == "flow":
+            end, ev = end + _late(ev), {**ev, "flow": {**ev["flow"], "start": float(start)}}
+        heapq.heappush(OPEN, (end, next(COUNTER), ev, label))
 
 
 def feed(model, stream):

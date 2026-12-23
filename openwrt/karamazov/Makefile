@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=karamazov
-PKG_VERSION:=2.1.0
+PKG_VERSION:=2.2.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=BSD-2-Clause
@@ -21,7 +21,7 @@ LIBEXEC := /usr/libexec/karamazov
 
 HEURISTICS_MODULES := engine.py detectors.py flow_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py
 ML_MODULES := live_model.py adaptive_model.py model_manager.py train_karamazov_ml.py
-SCRIPT_MODULES := update_feeds.py feed_guard.py dns_blocklist.py query_db.py false_alarms.py
+SCRIPT_MODULES := update_feeds.py feed_guard.py isolate.py dns_blocklist.py query_db.py false_alarms.py
 SCRIPT_DATA := feeds_manifest.json guard_domains.txt
 PLUGIN_SCRIPTS := $(KARAMAZOV_SRC)/opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov
 

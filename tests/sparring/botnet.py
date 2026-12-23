@@ -38,7 +38,7 @@ def _copy(dev):
         table = getattr(dev, name)
         if isinstance(table, dict):
             fresh = type(table)(table.cap) if hasattr(table, "cap") else type(table)()
-            fresh.update((k, _value(v)) for k, v in table.items()) if name not in ("known", "admin", "logins") else fresh.update(table)
+            fresh.update((k, _value(v)) for k, v in table.items()) if name not in ("known", "near", "admin", "logins") else fresh.update(table)
             setattr(new, name, fresh)
     return new
 

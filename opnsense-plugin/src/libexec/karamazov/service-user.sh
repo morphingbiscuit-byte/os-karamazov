@@ -15,6 +15,14 @@ karamazov_make_user()
     pw groupshow _karamazov >/dev/null 2>&1 || pw groupadd _karamazov || return 1
     pw usershow _karamazov >/dev/null 2>&1 || \
         pw useradd _karamazov -g _karamazov -d /nonexistent -s /usr/sbin/nologin -c "Karamazov NGFW" || return 1
+    # For the feed update only: it downloads and unpacks as this user, which owns nothing.
+    pw groupshow _karamazov_feed >/dev/null 2>&1 || pw groupadd _karamazov_feed || return 1
+    pw usershow _karamazov_feed >/dev/null 2>&1 || \
+        pw useradd _karamazov_feed -g _karamazov_feed -d /nonexistent -s /usr/sbin/nologin -c "Karamazov feeds" || return 1
+    # For the enforcer only, so that no other service can touch its process.
+    pw groupshow _karamazov_enf >/dev/null 2>&1 || pw groupadd _karamazov_enf || return 1
+    pw usershow _karamazov_enf >/dev/null 2>&1 || \
+        pw useradd _karamazov_enf -g _karamazov_enf -d /nonexistent -s /usr/sbin/nologin -c "Karamazov enforcer" || return 1
 }
 
 # Folders of root's inside the shared one: whatever has such a name and does not belong to root is removed.

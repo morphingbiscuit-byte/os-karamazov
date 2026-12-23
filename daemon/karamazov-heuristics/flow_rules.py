@@ -34,10 +34,13 @@ DAY = 86400.0
 LEARN_SEC = DAY  # findings of the first day are a start-up summary, never a reason to block
 MAX_CLOCK_STEP = 3600.0
 UNPROVEN_IDLE = 600.0  # a source address that nothing answers gives up its place after this long
+PINGS, GROUPS = frozenset({"ICMP", "IPV6-ICMP"}), frozenset(map(str, range(224, 240)))
 AUTH_PORTS = frozenset({21, 22, 23, 445, 3389, 5900})
 SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
 SESSION_WINDOW, SESSION_MIN_AGE, SESSION_MAX_RATE = 3 * 3600.0, 5400.0, 2000.0
+OFFLINE_DEVICES = 3  # get no answer from addresses they normally use, and nobody else gets one: the internet connection is down
+OFFLINE_NOISE = frozenset({"host_sweep", "port_scan", "new_failed", "calls_dead_address"})  # what an outage looks like
 MAIL_SERVERS = 10  # new ones within an hour, contacted directly
 # What common attacks look like on any network. These need no learned past, so they count from the first minute.
 SWEEP_LOGINS, SPREAD_LOGINS = 5, 32  # local addresses tried for remote administration: unanswered in an hour, any in ten minutes
@@ -45,6 +48,11 @@ SWEEP_LOGINS, SPREAD_LOGINS = 5, 32  # local addresses tried for remote administ
 USUAL_PORTS = frozenset({
     22, 25, 53, 80, 81, 110, 123, 143, 443, 465, 587, 853, 989, 990, 993, 995, 1194, 1723, 1883, 1935, 3478, 3479, 4070, 5061,
     5222, 5223, 5228, 5229, 5230, 5269, 5349, 5938, 7680, 8000, 8080, 8443, 8883})
+# A flood may be one connection with very many packets. Calls and tunnels are answered; what is sent blindly for a good
+# reason (a camera to its recorder, say) goes on for days and has done so since the first day.
+FLOOD_BYTES, FLOOD_RATE = 1e6, 1e5  # all of it unanswered; bytes a second
+# Pings that look after a line send at most one packet a second. An hour of that with the largest packets is 5.4 MB.
+PING_BYTES, PING_COUNT = 6e6, 10_000
 CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
 # In an office someone sends a large file to a new address every hour. A single transfer is only worth a
 # word when it is larger than what happens here about once a day.
@@ -84,6 +92,18 @@ def _block(ip: str) -> str:
     """The neighbourhood of an address: /20 in IPv4, /48 in IPv6."""
     addr = ipaddress.ip_address(ip)
     return f"{addr.version}:{int(addr) >> (12 if addr.version == 4 else 80):x}"
+
+
+def plain_ping(f: dict[str, Any]) -> bool:
+    """An answered echo of ordinary size, up to 56 bytes of content: a look whether a line works. Larger ones may carry data."""
+    n = f.get("pkts_in")
+    return bool(n) and f["proto"] in ("ICMP", "IPV6-ICMP") and max(f["bytes_out"], f["bytes_in"]) <= 104 * n
+
+
+def begun(f: dict[str, Any]) -> float:
+    """When the connection of this record began."""
+    start = f.get("begun")
+    return f["ts"] - f.get("age", 0.0) if start is None else start
 
 
 class Capped(OrderedDict):
@@ -144,11 +164,12 @@ class _Users:
 
 class _Device:
     __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good",
-                 "seen", "logins")
+                 "seen", "logins", "near")
 
     def __init__(self, t: float, max_known: int) -> None:
         self.born = self.seen = t
         self.known: SmallCapped = SmallCapped(max_known)   # (destination, port) -> first seen
+        self.near: SmallCapped = SmallCapped(max_known)    # the same for local devices, so that web pages do not push them out
         self.ports: SmallCapped = SmallCapped(32)          # destination -> {port: time} of connections that failed
         self.hosts: SmallCapped = SmallCapped(32)          # port -> {destination: time} of connections that failed
         self.flows: SmallCapped = SmallCapped(128)         # (destination, port) -> times of the last connections
@@ -161,6 +182,16 @@ class _Device:
         self.good: SmallCapped = SmallCapped(64)           # port -> [time, answered connections to outside, fading]
         self.logins: dict = {}  # local address tried for remote administration -> time
         self.novel, self.answered = 0.0, 0       # share of its connections that go to unusual addresses
+
+    @property
+    def answers(self) -> bool:
+        """Something has answered it, so its address is not made up."""
+        return bool(self.known or self.near)
+
+    def met(self, inside: bool, key: tuple[str, int]) -> float | None:
+        """First use of a destination. The state of 2.1 kept local ones among the others."""
+        first = self.near.get(key) if inside else None
+        return self.known.get(key) if first is None else first
 
 
 def _distinct(table: dict, key: Any, t: float, window: float, cap: int = 64) -> int:
@@ -229,6 +260,9 @@ class FlowRules:
         self.told_uploads: Capped = Capped(512)  # address block -> [first told, last seen, size told, by which device and to where]
         self.reported: Capped = Capped(2048)     # destination of a beacon, upload or lasting contact -> [last told, devices]
         self.first_day: dict[str, list] = {}     # the same, only suspicious while learning -> [when, first devices that use it]
+        self.online_at = -math.inf                 # start of the last connection that an outside address answered
+        self.unheard: Capped = Capped(64)          # device -> start and address of its last unanswered connection to one it normally uses
+        self.outages = 0                           # that have ended
         self.cleared: frozenset[str] = frozenset()  # of these, the ones the administrator released
         self.attackers: frozenset[str] = frozenset()  # destinations of confirmed attacks
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
@@ -268,6 +302,10 @@ class FlowRules:
         told = self.reported.get(key)  # here: marked as a false alarm, told often enough, or long ago
         released = told is not None and self.t - told[0] < REPORTED_MEMORY
         return released or key in self.cleared or self._vouched(self.users.get(key))
+
+    def pinged_before(self, f: dict[str, Any]) -> bool:
+        dev = self.devices.get(self._id(f["src_ip"]))
+        return dev is not None and len(dev.flows.get((self._id(f["dst_ip"]), f["dst_port"])) or ()) > 1
 
     def _vouched(self, users: dict[str, float]) -> bool:
         if len(users) < VOUCHERS or self.t - min(users.values()) < DAY:
@@ -386,7 +424,7 @@ class FlowRules:
         while self.unproven:  # nothing has ever answered these; the one not looked at for longest is first
             key, looked = next(iter(self.unproven.items()))
             dev = self.devices.get(key)
-            if dev is None or dev.known:
+            if dev is None or dev.answers:
                 del self.unproven[key]
             elif self.t - dev.seen >= UNPROVEN_IDLE:
                 del self.unproven[key], self.devices[key]
@@ -425,7 +463,35 @@ class FlowRules:
         dev = self._device(src)
         if dev is None:
             return []
-        return self._port_53(dev, f) if port == 53 else self._flow(dev, f)
+        return self._port_53(dev, f) if port == 53 else self.explain(f, self._flow(dev, f))
+
+    def _offline(self, began: float) -> bool:
+        """Whether nobody outside has answered for a minute, neither new addresses nor several that are in daily use."""
+        if began - self.online_at < 60:
+            return False
+        lost = [where for at, where in self.unheard.values() if max(self.online_at, began - 3600) < at]
+        return len(lost) >= OFFLINE_DEVICES and len(set(lost)) >= OFFLINE_DEVICES
+
+    def _back_online(self) -> None:
+        """What went unanswered during an outage says nothing about the devices."""
+        self.outages += 1
+        for dev in self.devices.values():
+            dev.hosts.clear()
+            dev.silent.clear()
+
+    def explain(self, f: dict[str, Any], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Unanswered calls while the internet connection is down are one story for the whole network. Three devices that
+        scan do not look like this: they do not lose addresses in daily use while nobody at all gets an answer."""
+        if not found or self.is_inside(f["dst_ip"]):
+            return found
+        if not self._offline(begun(f)):
+            return found
+        for x in found:
+            if x["evidence"]["behaviour"] in OFFLINE_NOISE:
+                x["evidence"].update(widespread=True, offline=True)
+                x["summary"] += ". Several devices got no answer from addresses they normally use: the internet connection was probably down"
+                x["about"] += "|offline"  # what goes on afterwards is told on its own
+        return found
 
     def _from_outside(self, f: dict[str, Any]) -> list[dict[str, Any]]:
         tried = self.outside.get(f["src_ip"])
@@ -485,13 +551,22 @@ class FlowRules:
         failed = None if replies is None else replies == 0 or (f["proto"] == "TCP" and replies <= 1 and down < 100)
         ntp = port == 123 and f["proto"] == "UDP" and up < 2000  # clocks ask many servers, at fixed intervals
         key = (where, port)
-        first = dev.known.get(key)
+        first = dev.met(inside, key)
         fresh = first is None
         if fresh:
             first = t
         if not failed:  # an address that never answers is not part of ordinary use
-            dev.known.put(key, first)
+            (dev.near if inside else dev.known).put(key, first)
         aged = not inside and self._aged(where)
+        if not inside and failed is not None:
+            began = begun(f)
+            if not failed:
+                if began > self.online_at:
+                    if self._offline(began):
+                        self._back_online()
+                    self.online_at = began
+            elif t - first >= DAY:
+                self.unheard.put(me, (began, where))
         if not failed and not inside:
             self._used(self.users, where, me)
             if port:
@@ -594,6 +669,22 @@ class FlowRules:
             return out
         if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
             out.append(self._flood(f))
+        elif replies == 0 and up >= FLOOD_BYTES and up >= FLOOD_RATE * (f.get("age") or 1) and not self._is_group(dst):
+            old = (me, key, "flood")
+            if self.learning:
+                self.excused.put(old, True)
+            if self.learning or old not in self.excused:
+                add(self._found("lateral_recon", "T1498", 78, "flood", f, f"This device sent one address {up / 1e6:.1f} MB "
+                                "at high speed without any answer", {"bytes_out": up, "seconds": f.get("age") or 0}))
+                out[-1]["evidence"].pop("known_attack", None)
+        if f["proto"] in PINGS:
+            # A ping that has run all day is one record at its end, so only an hour's share of it counts.
+            share = min(1.0, 3600 / max(1, f.get("age") or 0))
+            pinged, count, _ = self._sent(dev, where + "|ping", ts, int(up * share), int((replies or 0) * share))
+            if (pinged >= PING_BYTES or count >= PING_COUNT) and not always_did("upload"):
+                add(self._found("exfil_asymmetry", "T1048", 74, "upload", f, f"This device sent {pinged / 1e6:.1f} MB in pings to a "
+                                "new address within an hour, far more than a check of the line needs",
+                                {"bytes_out": pinged, "pings": count}, about=dst))
         if port == 25 and not common:
             n = self._mail_servers(dev, where, ts)
             if n:
@@ -618,6 +709,8 @@ class FlowRules:
             times = sorted(recent)
             if ts - recent[0] >= DAY:  # what comes once a day is an update or a backup
                 times = times[bisect_right(times, ts - DAY):]
+        if plain_ping(f):
+            times = []
         full = len(times) >= self.beacon_min and ts - times[0] > 1800
         if full or (self.memory.records and len(times) >= max(4, self.beacon_min * FACTOR) and ts - times[0] > 180):
             gaps = sorted(map(sub, times[1:], times))
@@ -667,6 +760,11 @@ class FlowRules:
         if n < MAIL_SERVERS or any(p == 25 and self.t - first >= DAY for (_, p), first in dev.known.items()):
             return 0
         return n
+
+    @staticmethod
+    def _is_group(ip: str) -> bool:
+        """Multicast: nobody answers, by design."""
+        return ip[:2].lower() == "ff" if ":" in ip else ip.split(".", 1)[0] in GROUPS
 
     @staticmethod
     def _sent(dev: _Device, target: str, ts: float, up: int, down: int) -> tuple[int, int, int]:
@@ -810,6 +908,7 @@ class FlowRules:
             "reported": [[k, round(last), *who] for k, (last, who) in self.reported.items()],
             "first_day": [[k, round(v), *users] for k, (v, users) in self.first_day.items()],
             "attacks": self.memory.state(),
+            "near": [[k, *(x for (a, p), v in d.near.items() for x in (a, p, round(v)))] for k, d in self.devices.items() if d.near],
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
         }, ([k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]] for k, d in self.devices.items())))
         for save in self.saved_with:
@@ -857,12 +956,15 @@ class FlowRules:
             if not math.isfinite(size) or size < 0:
                 raise ValueError("bad size")
             self.told_uploads.put(str(k), [when(first), when(last), float(size), [str(device), str(target)]])
+        near = {str(k): list(zip(row[::3], row[1::3], row[2::3], strict=True)) for k, *row in st.get("near", ())}  # not in the state of 2.1
         for k, born, known in st["devices"]:
             dev = _Device(when(born), self.max_known)
             dev.seen = self.t
             for a, p, v in known:
                 dev.known.put((str(a), int(p)), when(v))
-            if not dev.known:
+            for a, p, v in near.get(str(k), ()):
+                dev.near.put((str(a), int(p)), when(v))
+            if not dev.answers:
                 self.unproven[str(k)] = self.t
             self.devices.put(str(k), dev)
             if "users" not in st:  # made by 1.5; only outside addresses are in network
