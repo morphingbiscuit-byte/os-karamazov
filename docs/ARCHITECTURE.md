@@ -114,7 +114,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 
 ## 5. 5-Stage Active AV & Pre-Delivery ICAP (`karamazov-avd` + `karamazov-icapd`)
 
-- Installed at `/usr/local/libexec/karamazov/karamazov-avd/` (`scanner.py`, `file_heuristics.py`, `clamd_client.py`, `quarantine.py`, `icap_server.py`).
+- Installed at `/usr/local/libexec/karamazov/karamazov-avd/` (`scanner.py`, `file_heuristics.py`, `clamd_client.py`, `quarantine.py`, `icap_server.py`, `scan_load.py`).
 - **5-Stage Pipeline (`scanner.py`, 25 MiB cap):**
   1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs.
   2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback).
@@ -122,6 +122,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
   4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows).
   5. ClamAV `clamd` (`zINSTREAM` over `/var/run/clamav/clamd.sock` or optional remote TCP host) configured with `OLE2BlockMacros yes`, `StreamMaxLength 25M`, `HeuristicScanPrecedence yes`, `AlertBrokenExecutables yes`, `AlertBrokenMedia yes`, `AlertEncrypted yes`, and `DetectPUA yes`.
 - **RFC 3507 ICAP (`icap_server.py`):** Listens on `127.0.0.1:1344` for Squid `REQMOD` (exploit-class patterns: JNDI, SQLi, XXE, SSRF metadata, command injection, path traversal) and `RESPMOD` (5-stage AV + CDR-Lite active content blocking). Advertises `Preview: 4096` and `Allow: 204`, handles `0; ieof\r\n\r\n` without spurious `100 Continue`, drains post-`100 Continue` chunks, and computes exact `Encapsulated: res-hdr=0, res-body=<exact_len>` offsets.
+- **Load limits (`scan_load.py`):** Up to 256 connections. One client gets at most a quarter of them, half of the memory for bodies (an eighth of the RAM, at most 512 MiB in all) and all but one of the scans at a time. Bodies over 64 KiB and archives are scanned in processes of their own, so they do not hold up small pages. Of an upload the first 256 KiB are checked and the rest is passed on as it arrives. A download that is too large, too slow or cannot be scanned gets a page that says so: Squid counts ICAP errors and would stop asking the scanner after ten of them. `tests/bench_icap.py` measures all this.
 
 ## 6. Memory Budget
 
@@ -131,7 +132,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 | ClamAV `clamd` | ~1.4 GiB | Local Unix socket (or remote TCP offload) |
 | `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table, zero hot-path `malloc` |
 | `karamazov-ml` | `~574 KiB` (`< 1 MiB`) | 64-tree iForest (`~511 KiB`) + 64-tree GBDT (`~63 KiB`) |
-| `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons |
+| `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons; large downloads through the proxy add to it, see section 5 |
 | `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | Root IPC server + periodic self-test |
 | `/var/spool/karamazov/filestore` (`tmpfs`) | 256 MiB | Hard `tmpfs` size cap, `noexec,nosuid,nodev` |
 | Unbound DNS block list (optional) | ~50 MiB per 100,000 domains | Capped by `dnsBlockMax` (default 200,000) |
