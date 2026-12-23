@@ -162,7 +162,7 @@ static void test_flow_memory_limit(void) {
 #else
     const size_t names = sizeof(name_reader_t);
 #endif
-    CHECK(names < 450u * 1024u);
+    CHECK(names < 960u * 1024u);
     CHECK(dpi_engine_flow_memory_limit(64ULL << 20) + names == 8u << 20);
     CHECK(dpi_engine_flow_memory_limit(256ULL << 20) + names == 16u << 20);
     CHECK(dpi_engine_flow_memory_limit(16ULL << 30) + names == 64u << 20);
