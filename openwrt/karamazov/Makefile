@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=karamazov
-PKG_VERSION:=2.3.0
+PKG_VERSION:=2.4.0
 PKG_RELEASE:=1
 
 PKG_LICENSE:=BSD-2-Clause
@@ -19,7 +19,7 @@ include $(INCLUDE_DIR)/package.mk
 KARAMAZOV_SRC ?= $(CURDIR)/../..
 LIBEXEC := /usr/libexec/karamazov
 
-HEURISTICS_MODULES := engine.py detectors.py flow_rules.py login_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py
+HEURISTICS_MODULES := engine.py detectors.py flow_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py
 ML_MODULES := live_model.py adaptive_model.py model_manager.py train_karamazov_ml.py
 SCRIPT_MODULES := update_feeds.py feed_guard.py isolate.py dns_blocklist.py query_db.py false_alarms.py
 SCRIPT_DATA := feeds_manifest.json guard_domains.txt

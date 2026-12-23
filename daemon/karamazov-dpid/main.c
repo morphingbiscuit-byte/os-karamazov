@@ -289,10 +289,12 @@ static int send_rst(int raw_fd, const uint8_t *rst_pkt, size_t rst_len, uint32_t
 #endif
 }
 
-static void send_dual_tcp_rst(int raw_fd,
-                              const parsed_packet_t *pkt,
-                              const uint8_t *frame,
-                              dpid_stats_t *st) {
+/* Returns 1 if both sides were told. */
+static int send_dual_tcp_rst(int raw_fd,
+                             const parsed_packet_t *pkt,
+                             const uint8_t *frame,
+                             dpid_stats_t *st) {
+    int told = 0;
     uint8_t rst_pkt[KARAMAZOV_RST_IPV4_TCP_LEN];
     size_t rst_len = 0u;
     uint32_t src_ip_be = 0u;
@@ -302,7 +304,7 @@ static void send_dual_tcp_rst(int raw_fd,
 
     if (raw_fd < 0 || pkt == NULL || frame == NULL ||
         pkt->ip_version != 4u || pkt->l4_proto != 6u) {
-        return;
+        return 0;
     }
 
     memcpy(&src_ip_be, pkt->src_ip, 4u);
@@ -316,6 +318,7 @@ static void send_dual_tcp_rst(int raw_fd,
                            rst_pkt, sizeof(rst_pkt), &rst_len) == 0 &&
         send_rst(raw_fd, rst_pkt, rst_len, src_ip_be) == 0) {
         st->rst_sent_total++;
+        told++;
     }
 
     /* Direction 2: spoofed client -> server RST/ACK */
@@ -324,7 +327,9 @@ static void send_dual_tcp_rst(int raw_fd,
                            rst_pkt, sizeof(rst_pkt), &rst_len) == 0 &&
         send_rst(raw_fd, rst_pkt, rst_len, dst_ip_be) == 0) {
         st->rst_sent_total++;
+        told++;
     }
+    return told == 2;
 }
 #endif /* HAVE_PCAP */
 
@@ -627,7 +632,7 @@ int main(int argc, char **argv) {
                     flow->packets++;
                     flow->bytes += hdr->len;
                 }
-                if (flow != NULL && policy_needs_inspection(flow)) {
+                if (flow != NULL && (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame))) {
                     dpi_result_t res;
                     int rule_id = -1;
                     policy_action_t act;
@@ -642,8 +647,8 @@ int main(int argc, char **argv) {
                             stats.alerts_total++;
                             emit_telemetry_json(&telemetry, now_ms, &pkt, frame, &res, act, rule_id);
                         }
-                        if (policy_should_reset(&pkt, act)) {
-                            send_dual_tcp_rst(raw_fd, &pkt, frame, &stats);
+                        if (policy_should_reset(&pkt, act) && send_dual_tcp_rst(raw_fd, &pkt, frame, &stats)) {
+                            dpi_engine_note_reset(eng, flow, &pkt, frame);
                         }
                         if (act == KARAMAZOV_ACT_BAN && report &&
                             policy_ban_address(&pkt) != NULL) {

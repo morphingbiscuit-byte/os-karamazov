@@ -1,6 +1,5 @@
 #include "dpi_engine.h"
 
-#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -230,91 +229,15 @@ static void copy_host(char *dst, size_t dst_cap, const char *src, size_t src_len
 
     copy_sanitized_str(dst, dst_cap, src, src_len);
     colon = strchr(dst, ':');
-    if (colon != NULL && dst[0] != '[' && strchr(colon + 1, ':') == NULL) {
+    /* What follows the name need not be a port: some servers take "name:80:80". An IPv6 address without brackets stays. */
+    if (colon != NULL && dst[0] != '[' && (strchr(colon + 1, ':') == NULL || memchr(dst, '.', (size_t)(colon - dst)) != NULL ||
+                                           dst[strspn(dst, "0123456789abcdefABCDEF:.")] != '\0')) {
         *colon = '\0';
     }
     n = strlen(dst);
     while (n > 0u && dst[n - 1u] == '.') {
         dst[--n] = '\0';
     }
-}
-
-static int ci_starts_with(const uint8_t *buf, size_t len, const char *prefix) {
-    size_t plen = strlen(prefix);
-    if (len < plen) {
-        return 0;
-    }
-    for (size_t i = 0u; i < plen; i++) {
-        if (tolower((unsigned char)buf[i]) != tolower((unsigned char)prefix[i])) {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-static int inspect_http_payload(const uint8_t *p,
-                                size_t len,
-                                char *host_out,
-                                size_t host_cap) {
-    static const char *const prefixes[] = {
-        "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "HTTP/1."
-    };
-    int matched = 0;
-    size_t pos = 0u;
-    size_t target;
-
-    for (size_t i = 0u; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
-        size_t plen = strlen(prefixes[i]);
-        if (len >= plen && memcmp(p, prefixes[i], plen) == 0) {
-            matched = 1;
-            break;
-        }
-    }
-    if (!matched) {
-        return 0;
-    }
-
-    /* A full address in the request line ("GET http://name/ HTTP/1.1") counts instead of the
-     * Host header (RFC 9112, section 3.2.2), so that is the name to judge. */
-    target = 0u;
-    while (target < len && p[target] != ' ' && p[target] != '\n') {
-        target++;
-    }
-    if (target + 1u < len && ci_starts_with(p + target + 1u, len - target - 1u, "http://")) {
-        size_t v = target + 8u;
-        size_t v_end = v;
-        while (v_end < len && p[v_end] > ' ' && p[v_end] != '/' && p[v_end] != '?' && p[v_end] != '#') {
-            v_end++;
-        }
-        copy_host(host_out, host_cap, (const char *)(p + v), v_end - v);
-        return 1;
-    }
-
-    while (pos < len) {
-        size_t line_end = pos;
-        while (line_end < len && p[line_end] != '\n') {
-            line_end++;
-        }
-        size_t line_len = line_end - pos;
-        if (line_len > 0u && p[pos + line_len - 1u] == '\r') {
-            line_len--;
-        }
-        if (line_len == 0u) {
-            break;
-        }
-        if (ci_starts_with(p + pos, line_len, "Host:")) {
-            size_t v = pos + 5u;
-            size_t v_end = pos + line_len;
-            while (v < v_end && (p[v] == ' ' || p[v] == '\t')) {
-                v++;
-            }
-            copy_host(host_out, host_cap, (const char *)(p + v), v_end - v);
-            break;
-        }
-        pos = (line_end < len) ? (line_end + 1u) : len;
-    }
-
-    return 1;
 }
 
 void dpi_engine_forget_flow(flow_entry_t *flow) {
@@ -328,10 +251,11 @@ size_t dpi_engine_flow_memory_limit(uint64_t physical_bytes) {
     const uint64_t least = 8ULL << 20, most = 64ULL << 20;
     uint64_t share = physical_bytes / 16u;
 
-    return (size_t)(share < least ? least : (share > most ? most : share));
+    return (size_t)(share < least ? least : (share > most ? most : share)) - sizeof(name_reader_t);
 }
 
 struct dpi_engine {
+    name_reader_t names;
 #ifdef HAVE_NDPI
     struct ndpi_detection_module_struct *ndpi;
     uint32_t flow_struct_size;
@@ -340,6 +264,67 @@ struct dpi_engine {
     int initialized;
 #endif
 };
+
+/* The server name of a TLS or HTTP connection over TCP, also from several segments. */
+static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame, dpi_result_t *out) {
+    char name[256];
+    int found = NAME_NOTHING;
+
+    if (pkt->l4_proto == 6u) {
+        found = read_name(&eng->names, &flow->name, frame + pkt->l4_offset,
+                          (uint32_t)(pkt->payload_offset - pkt->l4_offset) + pkt->payload_len, name);
+        if (found == NAME_FOUND) {
+            copy_host(out->sni, sizeof(out->sni), name, strlen(name));
+        } else if (found == NAME_UNREADABLE) {
+            snprintf(out->sni, sizeof(out->sni), "%s", KARAMAZOV_UNREADABLE_NAME);
+        }
+    }
+    return found;
+}
+
+/* Whether the message with the name that was just found is a TLS ClientHello. If not, it is an HTTP request. */
+static int begins_with_tls(const dpi_engine_t *eng, const flow_entry_t *flow, const uint8_t *payload) {
+    const name_slot_t *s = &eng->names.slot[flow->name.slot % NAME_SLOTS];
+    int several = flow->name.ticket != 0u && s->used != 0u && s->ticket == flow->name.ticket && s->start == flow->name.start;
+    return (several ? s->data[0] : payload[0]) == 0x16u;
+}
+
+static uint32_t sequence(const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t *p = frame + pkt->l4_offset + 4u;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+void dpi_engine_note_reset(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    uint8_t reset[20] = { 0 };
+    char name[256];
+
+    if (pkt->l4_proto != 6u) { return; }
+    memcpy(reset + 4u, frame + pkt->l4_offset + 4u, 4u);
+    reset[12] = 0x50u;
+    reset[13] = 0x04u;
+    (void)read_name(&eng->names, &flow->name, reset, sizeof(reset), name);
+}
+
+int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t *p = frame + pkt->payload_offset;
+    uint32_t behind, letters = 0u;
+
+    if (pkt->l4_proto != 6u) { return 0; }
+    if (flow->name.state < NAME_STATE_CUT && pkt->payload_len == 0u) {
+        char name[256];
+        if ((pkt->tcp_flags & 0x07u) != 0u) { /* FIN, SYN, RST: the ports may be used again */
+            (void)read_name(&eng->names, &flow->name, frame + pkt->l4_offset, (uint32_t)(pkt->payload_offset - pkt->l4_offset), name);
+        }
+        return 0;
+    }
+    behind = flow->name.start - sequence(pkt, frame);
+    /* A request may also begin after a TLS message that the server never got. One in a hundred encrypted packets begins
+     * with three such bytes by chance. */
+    while (letters < 3u && letters < pkt->payload_len &&
+           ((p[letters] | 0x20u) - 'a' < 26u || p[letters] == '\r' || p[letters] == '\n')) { letters++; }
+    return flow->name.state >= NAME_STATE_READING || NAME_STATE_BEGINS(flow->name.state) || p[0] == 0x16u || behind < (1u << 20) ||
+           letters == 3u || letters == pkt->payload_len;
+}
 
 #ifdef HAVE_NDPI
 
@@ -454,6 +439,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     uint16_t cli_score = 0u;
     uint16_t srv_score = 0u;
     uint8_t seen_proto = 0u;
+    int found;
 
     if (eng == NULL || flow == NULL || pkt == NULL || frame == NULL || out == NULL) {
         return -1;
@@ -462,6 +448,10 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     memset(out, 0, sizeof(*out));
     out->vlan_id = pkt->vlan_id;
 
+    /* Another connection on the same ports: what nDPI knows, such as the name, is about the last one. */
+    if (pkt->l4_proto == 6u && (pkt->tcp_flags & 0x02u) != 0u && NAME_USED_AGAIN(&flow->name, sequence(pkt, frame) + 1u)) {
+        dpi_engine_forget_flow(flow);
+    }
     if (flow->ndpi_flow == NULL) {
         flow->ndpi_flow = counted_calloc(1u, eng->flow_struct_size);
         if (flow->ndpi_flow == NULL) {
@@ -496,6 +486,13 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     out->master_proto = KZ_MASTER_PROTO(proto);
     out->app_proto = KZ_APP_PROTO(proto);
 
+    found = find_name(eng, flow, pkt, frame, out);
+    /* nDPI goes by the port, or gives up, where the message comes in pieces that it does not join. */
+    if (found == NAME_FOUND && out->app_proto == 0u &&
+        (out->master_proto == 0u || out->master_proto == NDPI_PROTOCOL_DNS || out->master_proto == NDPI_PROTOCOL_MDNS)) {
+        out->master_proto = begins_with_tls(eng, flow, frame + pkt->payload_offset) ? NDPI_PROTOCOL_TLS : NDPI_PROTOCOL_HTTP;
+    }
+
     pname = ndpi_get_proto_name(
         eng->ndpi,
         (out->app_proto != 0u) ? out->app_proto : out->master_proto);
@@ -506,16 +503,12 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     copy_sanitized_str(out->category, sizeof(out->category), cname,
                        cname != NULL ? strlen(cname) : 0u);
 
-    host = (const char *)KZ_FLOW_CORE(nflow)->host_server_name;
-    if (host != NULL && host[0] != '\0') {
-        copy_host(out->sni, sizeof(out->sni), host, KZ_HOST_SCAN_MAX);
-    }
-    /* nDPI reads the name of the first request only; one connection can carry requests to several. */
-    if (pkt->l4_proto == 6u && pkt->payload_len > 0u) {
-        char name[sizeof(out->sni)] = "";
-        if (inspect_http_payload(frame + pkt->payload_offset, pkt->payload_len, name, sizeof(name)) &&
-            name[0] != '\0') {
-            memcpy(out->sni, name, sizeof(name));
+    /* nDPI reads the name of the first request only, and with some ports or records only in one segment. What it has
+     * while a message is not complete may be cut short. */
+    if (found == NAME_NOTHING) {
+        host = (const char *)KZ_FLOW_CORE(nflow)->host_server_name;
+        if (host != NULL && host[0] != '\0') {
+            copy_host(out->sni, sizeof(out->sni), host, KZ_HOST_SCAN_MAX);
         }
     }
 
@@ -543,137 +536,6 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 
 static uint16_t read_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static uint32_t read_be24(const uint8_t *p) {
-    return ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[2];
-}
-
-static int extract_tls_client_hello_sni(const uint8_t *p,
-                                        size_t len,
-                                        char *sni_out,
-                                        size_t sni_cap,
-                                        uint16_t *client_ver_out) {
-    size_t pos;
-    uint16_t rec_len;
-    size_t rec_end;
-    uint32_t hs_len;
-    size_t hs_end;
-    uint8_t sess_len;
-    uint16_t cs_len;
-    uint8_t comp_len;
-    uint16_t ext_len;
-    size_t ext_end;
-
-    /* TLS Record Header (5 bytes): ContentType=22 (Handshake), Version=0x03xx */
-    if (len < 9u || p[0] != 0x16u || p[1] != 0x03u) {
-        return 0;
-    }
-
-    rec_len = read_be16(p + 3u);
-    if (rec_len < 4u || (size_t)rec_len > len - 5u) {
-        return 0;
-    }
-    rec_end = 5u + (size_t)rec_len;
-    pos = 5u;
-
-    /* Handshake Header (4 bytes): HandshakeType=1 (ClientHello) */
-    if (p[pos] != 0x01u) {
-        return 0;
-    }
-    hs_len = read_be24(p + pos + 1u);
-    pos += 4u;
-    if (hs_len > rec_end - pos) {
-        return 0;
-    }
-    hs_end = pos + (size_t)hs_len;
-
-    /* ClientVersion (2) + Random (32) */
-    if (pos + 34u > hs_end) {
-        return 0;
-    }
-    if (client_ver_out != NULL) {
-        *client_ver_out = read_be16(p + pos);
-    }
-    pos += 34u;
-
-    /* SessionID */
-    if (pos + 1u > hs_end) {
-        return 0;
-    }
-    sess_len = p[pos++];
-    if (pos + (size_t)sess_len > hs_end) {
-        return 0;
-    }
-    pos += (size_t)sess_len;
-
-    /* CipherSuites */
-    if (pos + 2u > hs_end) {
-        return 0;
-    }
-    cs_len = read_be16(p + pos);
-    pos += 2u;
-    if (pos + (size_t)cs_len > hs_end) {
-        return 0;
-    }
-    pos += (size_t)cs_len;
-
-    /* CompressionMethods */
-    if (pos + 1u > hs_end) {
-        return 0;
-    }
-    comp_len = p[pos++];
-    if (pos + (size_t)comp_len > hs_end) {
-        return 0;
-    }
-    pos += (size_t)comp_len;
-
-    /* No extensions present is valid TLS ClientHello without SNI */
-    if (pos == hs_end) {
-        return 1;
-    }
-    if (pos + 2u > hs_end) {
-        return 0;
-    }
-    ext_len = read_be16(p + pos);
-    pos += 2u;
-    if (pos + (size_t)ext_len > hs_end) {
-        return 0;
-    }
-    ext_end = pos + (size_t)ext_len;
-
-    while (pos + 4u <= ext_end) {
-        uint16_t ext_type = read_be16(p + pos);
-        uint16_t ext_size = read_be16(p + pos + 2u);
-        pos += 4u;
-        if (pos + (size_t)ext_size > ext_end) {
-            return 0;
-        }
-        if (ext_type == 0x0000u && ext_size >= 5u) {
-            size_t sni_pos = pos;
-            uint16_t list_len = read_be16(p + sni_pos);
-            sni_pos += 2u;
-            if ((size_t)list_len <= (size_t)ext_size - 2u) {
-                size_t list_end = sni_pos + (size_t)list_len;
-                while (sni_pos + 3u <= list_end) {
-                    uint8_t name_type = p[sni_pos];
-                    uint16_t name_len = read_be16(p + sni_pos + 1u);
-                    sni_pos += 3u;
-                    if (name_len > 255u || sni_pos + (size_t)name_len > list_end) {
-                        return 0;
-                    }
-                    if (name_type == 0x00u && name_len > 0u) {
-                        copy_host(sni_out, sni_cap, (const char *)(p + sni_pos), (size_t)name_len);
-                        return 1;
-                    }
-                    sni_pos += (size_t)name_len;
-                }
-            }
-        }
-        pos += (size_t)ext_size;
-    }
-
-    return 1;
 }
 
 static int inspect_dns_qname(const uint8_t *p,
@@ -756,6 +618,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
                        dpi_result_t *out) {
     const uint8_t *payload;
     size_t plen;
+    int found;
 
     (void)now_ms;
 
@@ -773,10 +636,16 @@ int dpi_engine_inspect(dpi_engine_t *eng,
         out->payload_entropy = karamazov_shannon_entropy(payload, plen);
     }
 
+    found = find_name(eng, flow, pkt, frame, out); /* a SYN too: it says where the first message begins */
     if (pkt->l4_proto == 6u && plen > 0u) {
-        uint16_t tls_ver = 0u;
-        if (extract_tls_client_hello_sni(payload, plen, out->sni,
-                                         sizeof(out->sni), &tls_ver)) {
+        static const char *const http[] = { "GET ", "POST ", "PUT ", "HEAD ", "DELETE ", "OPTIONS ", "PATCH ", "HTTP/1." };
+        int is_http = found == NAME_FOUND && !begins_with_tls(eng, flow, payload);
+
+        for (size_t i = 0u; i < sizeof(http) / sizeof(http[0]) && !is_http; i++) {
+            is_http = plen >= strlen(http[i]) && memcmp(payload, http[i], strlen(http[i])) == 0;
+        }
+        if ((found == NAME_FOUND && !is_http) || (plen >= 11u && payload[0] == 0x16u && payload[1] == 0x03u && payload[5] == 0x01u)) {
+            uint16_t tls_ver = plen >= 11u && payload[0] == 0x16u ? read_be16(payload + 9u) : 0u;
             out->master_proto = 91u;
             out->app_proto = 91u;
             snprintf(out->app_name, sizeof(out->app_name), "TLS");
@@ -792,7 +661,7 @@ int dpi_engine_inspect(dpi_engine_t *eng,
             snprintf(out->app_name, sizeof(out->app_name), "SSH");
             snprintf(out->category, sizeof(out->category), "RemoteAccess");
             out->detection_done = 1u;
-        } else if (inspect_http_payload(payload, plen, out->sni, sizeof(out->sni))) {
+        } else if (is_http) {
             out->master_proto = 7u;
             out->app_proto = 7u;
             snprintf(out->app_name, sizeof(out->app_name), "HTTP");

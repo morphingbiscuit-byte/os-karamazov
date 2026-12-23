@@ -17,7 +17,6 @@ import time
 from typing import Any, Callable, Sequence
 
 from flow_rules import FlowRules, plain_ping
-from login_rules import OUTSIDE_LOGINS, OpenTunnels
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import UNZONED, ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
@@ -198,13 +197,21 @@ def sanitize_telemetry_text(text: Any, max_len: int = 256) -> str:
     return cleaned
 
 
+_clean_known = lru_cache(maxsize=1024)(sanitize_telemetry_text)
+
+
+def _clean_short(text: Any, max_len: int) -> str:
+    """The same for what repeats from finding to finding: names of rules, zones, fields and addresses."""
+    return _clean_known(text, max_len) if type(text) is str and len(text) <= 64 else sanitize_telemetry_text(text, max_len)
+
+
 def sanitize_evidence(value: Any, depth: int = 0) -> Any:
     """Recursively sanitize untrusted string values inside an evidence dictionary."""
     if depth > 4:
         return sanitize_telemetry_text(value)
     if isinstance(value, dict):
         return {
-            sanitize_telemetry_text(k, max_len=64): sanitize_evidence(v, depth + 1)
+            _clean_short(k, 64): sanitize_evidence(v, depth + 1)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
@@ -258,6 +265,8 @@ def _parse_timestamp(raw_ts: Any) -> float:
 def _started(raw: Any, ts: float, age: int) -> float:
     """When a connection began. Suricata writes the record 15 seconds to ten minutes after the end, when it has
     forgotten the connection, so the time of the record and the age do not tell."""
+    if type(raw) is float and -1e15 < raw <= ts:  # as our own collector and Suricata's reader give it
+        return raw or ts - age
     if raw:
         try:
             start = _parse_timestamp(raw) if isinstance(raw, float) else datetime.fromisoformat(raw).timestamp()
@@ -279,8 +288,8 @@ def _parse_port(raw_port: Any) -> int:
 
 
 def _parse_int(raw_val: Any) -> int:
-    if type(raw_val) is int:
-        return min(max(0, raw_val), 1 << 63)
+    if type(raw_val) is int and 0 <= raw_val <= 1 << 63:
+        return raw_val
     try:
         return min(max(0, int(raw_val)), 1 << 63)
     except (TypeError, ValueError, OverflowError):
@@ -435,16 +444,16 @@ class Finding:
     evidence_hash: str = ""
 
     def __post_init__(self) -> None:
-        self.detector = sanitize_telemetry_text(self.detector, max_len=64)
-        self.mitre_id = sanitize_telemetry_text(self.mitre_id, max_len=32)
+        self.detector = _clean_short(self.detector, 64)
+        self.mitre_id = _clean_short(self.mitre_id, 32)
         self.score = _clamp_score(self.score)
-        self.src_ip = sanitize_telemetry_text(self.src_ip, max_len=64)
-        self.dst_ip = sanitize_telemetry_text(self.dst_ip, max_len=64)
+        self.src_ip = _clean_short(self.src_ip, 64)
+        self.dst_ip = _clean_short(self.dst_ip, 64)
         self.dst_port = _parse_port(self.dst_port)
-        self.proto = sanitize_telemetry_text(self.proto, max_len=16)
-        self.vlan_zone = sanitize_telemetry_text(self.vlan_zone, max_len=32)
-        self.sni = sanitize_telemetry_text(self.sni, max_len=256)
-        self.ja4 = sanitize_telemetry_text(self.ja4, max_len=128)
+        self.proto = _clean_short(self.proto, 16)
+        self.vlan_zone = _clean_short(self.vlan_zone, 32)
+        self.sni = _clean_short(self.sni, 256)
+        self.ja4 = _clean_short(self.ja4, 128)
         raw_summary = self.summary
         self.summary = sanitize_telemetry_text(raw_summary, max_len=256)
         try:
@@ -526,10 +535,6 @@ _NO_DETAILS: dict[str, Any] = {
     "http_status": 0, "ja4l": None, "self_signed": False, "ech_present": False, "is_nrd": False, "canary_hit": False,
     "verdict": {}, "ml_features": None, "ndpi_risk_score": 0.0,
 }
-
-
-# The behaviours that Incidents may let block without a second kind of evidence, if the kernel recorded the connections.
-MAY_BLOCK = OUTSIDE_LOGINS | {"flood"}
 
 
 class HeuristicDetectors:
@@ -644,7 +649,6 @@ class HeuristicDetectors:
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._automated_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._open_tunnels = OpenTunnels()
         self._automated_4xx_uri_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
 
     def _extract_fields(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -655,12 +659,15 @@ class HeuristicDetectors:
             flow_obj = {}
         f = dict(_NO_DETAILS)
         f["ts"] = _parse_timestamp(get("ts") if "ts" in event else get("timestamp"))
-        f["event_type"] = str(get("event_type") or "")[:32].lower()
+        kind = get("event_type")
+        f["event_type"] = "flow" if kind == "flow" else str(kind or "")[:32].lower()
         f["src_ip"] = str(get("src_ip") or "")[:64]
         f["dst_ip"] = str(get("dst_ip") or get("dest_ip") or "")[:64]
         f["dst_port"] = _parse_port(get("dst_port") or get("dest_port") or 0)
-        f["proto"] = str(get("proto") or "TCP")[:16].upper()
-        f["app_proto"] = str(get("app_proto") or get("ndpi_proto") or "")[:32].lower()
+        proto = get("proto")
+        f["proto"] = proto if proto == "TCP" or proto == "UDP" else str(proto or "TCP")[:16].upper()
+        app = get("app_proto") or get("ndpi_proto")
+        f["app_proto"] = str(app)[:32].lower() if app else ""
         f["vlan_zone"] = self.zone_map.resolve(event)
         f["dst_vlan_zone"] = self.zone_map.resolve_dst(event)
         f["bytes_out"] = _parse_int(
@@ -670,12 +677,8 @@ class HeuristicDetectors:
         # None: the source does not count packets, which is not the same as no reply.
         f["pkts_in"] = _parse_int(flow_obj["pkts_toclient"]) if "pkts_toclient" in flow_obj else None
         f["pkts_out"] = _parse_int(flow_obj["pkts_toserver"]) if "pkts_toserver" in flow_obj else None
-        # Only the kernel's own table shows that a connection really passed here. Suricata reports what it
-        # reads on the line, which is good enough for a notice and not for a block without any other evidence.
-        f["kernel"] = get("source") == "conntrack" and not self._open_tunnels()
         f["age"] = _parse_int(flow_obj.get("age"))
         f["begun"] = _started(flow_obj.get("start"), f["ts"], f["age"])
-        f["timed"] = bool(flow_obj.get("start"))  # otherwise begun is a guess
         # Suricata decapsulates GRE, VXLAN, Teredo and IP-in-IP and reports the inner addresses, which a sender outside
         # can choose. It marks such packet-derived events with pkt_src; flow records carry no mark. Findings from a
         # tunnel never block by themselves and never confirm another finding, because the source may be forged.
@@ -769,8 +772,7 @@ class HeuristicDetectors:
         return [
             self._mk_finding(
                 {**f, **r["of"]} if "of" in r else f,  # it is about a connection whose record came before this one
-                r["detector"], r["mitre_id"], r["score"], r["summary"],
-                {**r["evidence"], "about": r["about"], **({"by_kernel": True} if f["kernel"] and r["evidence"].get("behaviour") in MAY_BLOCK else {})})
+                r["detector"], r["mitre_id"], r["score"], r["summary"], {**r["evidence"], "about": r["about"]})
             for r in (*self.flow_rules.observe(f), *self.stealth_rules.observe(f))
             if _DETECTOR_TO_GROUP.get(r["detector"]) not in self.disabled_groups
         ]
@@ -1161,6 +1163,10 @@ class HeuristicDetectors:
 
     def _detect_rogue_doh_dot(self, f: dict[str, Any]) -> Finding | None:
         if f["dst_ip"] and f["dst_ip"] in self.configured_dns_ips:
+            return None
+
+        if f["dst_port"] != 853 and f["app_proto"] not in ("doh", "dot", "doq") and not (
+                f["sni"] or f["http_host"] or f["http_uri"] or f["http_content_type"]):  # nearly always
             return None
 
         sni = _normalize_domain(f["sni"])
