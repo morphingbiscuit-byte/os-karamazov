@@ -34,6 +34,7 @@ DAY = 86400.0
 LEARN_SEC = DAY  # findings of the first day are a start-up summary, never a reason to block
 MAX_CLOCK_STEP = 3600.0
 UNPROVEN_IDLE = 600.0  # a source address that nothing answers gives up its place after this long
+PINGS, GROUPS = frozenset({"ICMP", "IPV6-ICMP"}), frozenset(map(str, range(224, 240)))
 AUTH_PORTS = frozenset({21, 22, 23, 445, 3389, 5900})
 SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
@@ -45,6 +46,11 @@ SWEEP_LOGINS, SPREAD_LOGINS = 5, 32  # local addresses tried for remote administ
 USUAL_PORTS = frozenset({
     22, 25, 53, 80, 81, 110, 123, 143, 443, 465, 587, 853, 989, 990, 993, 995, 1194, 1723, 1883, 1935, 3478, 3479, 4070, 5061,
     5222, 5223, 5228, 5229, 5230, 5269, 5349, 5938, 7680, 8000, 8080, 8443, 8883})
+# A flood may be one connection with very many packets. Calls and tunnels are answered; what is sent blindly for a good
+# reason (a camera to its recorder, say) goes on for days and has done so since the first day.
+FLOOD_BYTES, FLOOD_RATE = 1e6, 1e5  # all of it unanswered; bytes a second
+# Pings that look after a line send at most one packet a second. An hour of that with the largest packets is 5.4 MB.
+PING_BYTES, PING_COUNT = 6e6, 10_000
 CALLS_MIN = 60  # unanswered connections to one address, over an hour or more
 # In an office someone sends a large file to a new address every hour. A single transfer is only worth a
 # word when it is larger than what happens here about once a day.
@@ -604,6 +610,22 @@ class FlowRules:
             return out
         if replies == 0 and len(recent) == 64 and ts - recent[0] < 60:
             out.append(self._flood(f))
+        elif replies == 0 and up >= FLOOD_BYTES and up >= FLOOD_RATE * (f.get("age") or 1) and not self._is_group(dst):
+            old = (me, key, "flood")
+            if self.learning:
+                self.excused.put(old, True)
+            if self.learning or old not in self.excused:
+                add(self._found("lateral_recon", "T1498", 78, "flood", f, f"This device sent one address {up / 1e6:.1f} MB "
+                                "at high speed without any answer", {"bytes_out": up, "seconds": f.get("age") or 0}))
+                out[-1]["evidence"].pop("known_attack", None)
+        if f["proto"] in PINGS:
+            # A ping that has run all day is one record at its end, so only an hour's share of it counts.
+            share = min(1.0, 3600 / max(1, f.get("age") or 0))
+            pinged, count, _ = self._sent(dev, where + "|ping", ts, int(up * share), int((replies or 0) * share))
+            if (pinged >= PING_BYTES or count >= PING_COUNT) and not always_did("upload"):
+                add(self._found("exfil_asymmetry", "T1048", 74, "upload", f, f"This device sent {pinged / 1e6:.1f} MB in pings to a "
+                                "new address within an hour, far more than a check of the line needs",
+                                {"bytes_out": pinged, "pings": count}, about=dst))
         if port == 25 and not common:
             n = self._mail_servers(dev, where, ts)
             if n:
@@ -679,6 +701,11 @@ class FlowRules:
         if n < MAIL_SERVERS or any(p == 25 and self.t - first >= DAY for (_, p), first in dev.known.items()):
             return 0
         return n
+
+    @staticmethod
+    def _is_group(ip: str) -> bool:
+        """Multicast: nobody answers, by design."""
+        return ip[:2].lower() == "ff" if ":" in ip else ip.split(".", 1)[0] in GROUPS
 
     @staticmethod
     def _sent(dev: _Device, target: str, ts: float, up: int, down: int) -> tuple[int, int, int]:

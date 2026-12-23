@@ -79,6 +79,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
      - repeated logins and new remote-administration targets (`>= 4` in 2 hours);
      - the first use of an administration port (22, 135, 139, 445, 3389, 5985) from one zone to another, once per pair of zones; an attempt that is not answered does not become usual;
      - connections that stay open on a port that fewer than three devices use, floods, and an address that is tried 60 times and never answers;
+     - a flood inside one connection (1 MB or more at 100 KB/s without any answer), and pings that carry far more than a check of the line needs (6 MB or 10,000 pings an hour);
      - many different long names under one domain.
      Three limits follow the network, because on a busy one the fixed limits report ordinary work (since 1.5.1). With 50 devices or more, a single upload is reported only when it is larger than what other devices here send to new addresses about once a day; that limit counts each device once a day and never exceeds 1 GB, and repeated uploads keep the fixed limit. A sweep to the internet needs more failed connections than recent answered ones on that port. When at least 5 devices, or 3% of them, get a new regular contact within an hour, the following ones join the network change incident, which never blocks.
 
