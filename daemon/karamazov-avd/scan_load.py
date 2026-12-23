@@ -102,6 +102,8 @@ class ScanProcesses:
         if pid == 0:
             try:
                 self._keep(theirs, work, before)
+            except Exception:  # noqa: BLE001 - keep the reason
+                LOGGER.exception("The process for scans ends")
             finally:
                 os._exit(0)
         self.keeper = pid
@@ -116,7 +118,8 @@ class ScanProcesses:
         os.closerange(3, keep)
         os.closerange(keep + 1, 65536)  # the limit itself may be "none"
         while True:
-            _, fds, _, _ = socket.recv_fds(control, 1, 1)
+            # Room for two: FreeBSD aligns what it hands over, and closes a descriptor that does not fit with its padding.
+            _, fds, _, _ = socket.recv_fds(control, 1, 2)
             if not fds:
                 return
             try:
