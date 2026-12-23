@@ -339,6 +339,32 @@ class TestFlowRules(unittest.TestCase):
         seen = [flow(self.t + i * 60, dst=BAD, port=50, down=0, pkts_in=0) for i in range(70)]
         self.assertEqual(self.see(*seen), {"calls_dead_address"})
 
+    def test_unanswered_calls_during_an_outage_are_one_story(self) -> None:
+        def sweep(start: float, src: str) -> list[dict]:
+            return [x for i in range(12) for x in self.r.observe(
+                flow(start + i, src=src, dst=f"2001:db8:{int(start):x}::{i:x}", pkts_in=0, down=0, age=0))]
+
+        def usual(start: float, **kw) -> None:
+            for src, dst in zip((PC, NAS, TV), servers, strict=True):
+                self.r.observe(flow(start, src=src, dst=dst, age=0, **kw))
+
+        servers = [WEB, "198.51.100.8", "198.51.100.9"]
+        usual(self.t)
+        self.wait(self.t, 49)
+        self.t += 49 * 3600
+        usual(self.t)
+        down = {"pkts_in": 0, "down": 0}
+        self.assertNotIn("offline", sweep(self.t + 10, PC)[-1]["evidence"], "one device that scans")
+        usual(self.t + 600, **down)
+        found = sweep(self.t + 610, NAS)
+        self.assertTrue(found and all(x["evidence"]["widespread"] and x["evidence"]["offline"] for x in found))
+        usual(self.t + 700)
+        found = sweep(self.t + 710, NAS)
+        self.assertEqual((len(found), any("offline" in x["evidence"] for x in found)), (5, False), "the line is back, counting starts again")
+        self.r.observe(flow(self.t + 5000, **down, age=0))
+        self.r.observe(flow(self.t + 5001, src=NAS, dst=servers[1], **down, age=0))
+        self.assertFalse(any("offline" in x["evidence"] for x in sweep(self.t + 5010, TV)), "two devices are no outage")
+
     def test_web_pages_do_not_push_out_the_local_devices_one_administers(self) -> None:
         local = [flow(self.t + i, dst=f"10.9.0.{30 + i}", port=5985) for i in range(8)]
         self.assertIn("lateral_movement", self.see(*local))

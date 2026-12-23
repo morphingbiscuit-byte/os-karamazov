@@ -133,6 +133,7 @@ class StealthRules:
         self.regulars: Capped = Capped(1024)  # service in use -> {device that calls it at even intervals: since when}
         self.regulars_from = self.rules.t     # habits as old as this table are not new
         self.callers: Capped = Capped(1024)   # outside address -> (time, port) of its last answered connection to us
+        self.outages = self.rules.outages
         self.pings: Capped = Capped(1024)     # (outside address, local address) -> first ping, sent when nobody knew the address
         self.asked: Capped = Capped(256)      # local address -> last name lookup it did not answer; inf if it answers any
         self.knocks: Capped = Capped(1024)    # (outside address, local address) -> when its last unanswered connection began
@@ -182,8 +183,13 @@ class StealthRules:
             if new and f["proto"] == "TCP" and self._knocked(f, rules._id(dst), device):
                 return [self._knocked_found(f)]
             return self._woken(f, device) if new else []
+        if self.outages != rules.outages:
+            self.outages = rules.outages
+            for other in self.devices.values():
+                other.today["failed"].clear()
+                other.dead.clear()
         watched = self._watched(device)
-        return self._flow(f, device, known, watched, failed)
+        return rules.explain(f, self._flow(f, device, known, watched, failed))
 
     def _watched(self, device: str) -> _Watched:
         today = int(self.rules.t // DAY)

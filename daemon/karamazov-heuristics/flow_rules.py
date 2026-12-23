@@ -38,6 +38,8 @@ AUTH_PORTS = frozenset({21, 22, 23, 445, 3389, 5900})
 SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
 SESSION_WINDOW, SESSION_MIN_AGE, SESSION_MAX_RATE = 3 * 3600.0, 5400.0, 2000.0
+OFFLINE_DEVICES = 3  # get no answer from addresses they normally use, and nobody else gets one: the internet connection is down
+OFFLINE_NOISE = frozenset({"host_sweep", "port_scan", "new_failed", "calls_dead_address"})  # what an outage looks like
 MAIL_SERVERS = 10  # new ones within an hour, contacted directly
 # What common attacks look like on any network. These need no learned past, so they count from the first minute.
 SWEEP_LOGINS, SPREAD_LOGINS = 5, 32  # local addresses tried for remote administration: unanswered in an hour, any in ten minutes
@@ -246,6 +248,9 @@ class FlowRules:
         self.told_uploads: Capped = Capped(512)  # address block -> [first told, last seen, size told, by which device and to where]
         self.reported: Capped = Capped(2048)     # destination of a beacon, upload or lasting contact -> [last told, devices]
         self.first_day: dict[str, list] = {}     # the same, only suspicious while learning -> [when, first devices that use it]
+        self.online_at = -math.inf                 # start of the last connection that an outside address answered
+        self.unheard: Capped = Capped(64)          # device -> start and address of its last unanswered connection to one it normally uses
+        self.outages = 0                           # that have ended
         self.cleared: frozenset[str] = frozenset()  # of these, the ones the administrator released
         self.attackers: frozenset[str] = frozenset()  # destinations of confirmed attacks
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
@@ -446,7 +451,35 @@ class FlowRules:
         dev = self._device(src)
         if dev is None:
             return []
-        return self._port_53(dev, f) if port == 53 else self._flow(dev, f)
+        return self._port_53(dev, f) if port == 53 else self.explain(f, self._flow(dev, f))
+
+    def _offline(self, began: float) -> bool:
+        """Whether nobody outside has answered for a minute, neither new addresses nor several that are in daily use."""
+        if began - self.online_at < 60:
+            return False
+        lost = [where for at, where in self.unheard.values() if max(self.online_at, began - 3600) < at]
+        return len(lost) >= OFFLINE_DEVICES and len(set(lost)) >= OFFLINE_DEVICES
+
+    def _back_online(self) -> None:
+        """What went unanswered during an outage says nothing about the devices."""
+        self.outages += 1
+        for dev in self.devices.values():
+            dev.hosts.clear()
+            dev.silent.clear()
+
+    def explain(self, f: dict[str, Any], found: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Unanswered calls while the internet connection is down are one story for the whole network. Three devices that
+        scan do not look like this: they do not lose addresses in daily use while nobody at all gets an answer."""
+        if not found or self.is_inside(f["dst_ip"]):
+            return found
+        if not self._offline(f["ts"] - f.get("age", 0.0)):
+            return found
+        for x in found:
+            if x["evidence"]["behaviour"] in OFFLINE_NOISE:
+                x["evidence"].update(widespread=True, offline=True)
+                x["summary"] += ". Several devices got no answer from addresses they normally use: the internet connection was probably down"
+                x["about"] += "|offline"  # what goes on afterwards is told on its own
+        return found
 
     def _from_outside(self, f: dict[str, Any]) -> list[dict[str, Any]]:
         tried = self.outside.get(f["src_ip"])
@@ -513,6 +546,15 @@ class FlowRules:
         if not failed:  # an address that never answers is not part of ordinary use
             (dev.near if inside else dev.known).put(key, first)
         aged = not inside and self._aged(where)
+        if not inside and failed is not None:
+            began = ts - f.get("age", 0.0)
+            if not failed:
+                if began > self.online_at:
+                    if self._offline(began):
+                        self._back_online()
+                    self.online_at = began
+            elif t - first >= DAY:
+                self.unheard.put(me, (began, where))
         if not failed and not inside:
             self._used(self.users, where, me)
             if port:
