@@ -443,7 +443,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 
 ## Intrusion prevention for OpenWrt (2.6.0)
 
-- 942 Python tests, the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
+- 953 Python tests, the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
 - OpenWrt 23.05.6 (x86-64 image in QEMU, packages built with the official SDK, the release's own kernel modules): the package installs over
   2.5.0 and its program runs as the user `karamazov` with 141 rules loaded.
 - Requests through that router, from the internet to a forwarded port and from inside to a server outside: in `detect`, two ordinary and
@@ -467,7 +467,11 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   and 218, listed: 222 and 222. With each attack judged all alone: 222 and 221; 27 are told later, 16 of them by less than an hour, the longest by 94
   hours. In 6.3 million judged findings no block differed. A 14th network ended with a fault of the test script and is left out.
 - `bench_rules_and_model.py`, seeds 411 to 414, old and new: 52 of 52 attacks reported by both; 42 and 28 notices on 24 simulated days.
-- Not verified: ARM devices, a physical router, traffic of a real network, the label of a hint in a browser.
+- The overview page on the emulated 23.05.6 router, seen in a browser with one ordinary finding and one hint put into the database: the hint
+  carries its label, and the counters show one finding.
+- The packages were built again from the final code in the 25.12.6 SDK container. `luci-app-karamazov` was not built there, because it needs a
+  feed that was not available offline.
+- Not verified: ARM devices, a physical router, a running OpenWrt 25.12, traffic of a real network.
 
 ## Next steps
 
