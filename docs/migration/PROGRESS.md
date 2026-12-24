@@ -427,7 +427,7 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 
 ## Interfaces, packet inspection and file scanning (2.5.0)
 
-- 923 Python tests, 106,527 checks of the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
+- 924 Python tests, 106,527 checks of the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
 - FreeBSD 15 with nDPI 6.0, the Rust reader and several interfaces: the packet inspector's own tests and the services pass.
 - OpenWrt 23.05.6 (x86-64 image in QEMU, nDPI 4.8, Rust reader): two interfaces are read at once, rules on website names work for TCP,
   connections with a made-up source caused no ban, and a real TLS connection had its server banned.

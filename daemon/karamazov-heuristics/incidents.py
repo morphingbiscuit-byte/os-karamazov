@@ -76,7 +76,7 @@ class _Seen:
     row: int
     count: int
     written: float
-    blocks: bool = False  # it was once good enough to block, so it may block again when the ban ran out
+    blocks: str = ""      # the address it was once good enough to block, so it may block it again when the ban ran out
     told: float = 0.0     # when it became a finding of its own
     size: float = 0.0     # as the stored finding says
     acted: bool = False   # a block was asked for
@@ -185,13 +185,13 @@ class Incidents:
         if old is not None and -CLOCK_SLACK <= f.ts - old.last < REPEAT_SEC:
             self.seen.move_to_end(told_key)
             self._told_nearby(f)  # it goes on, so it is remembered
-            if not old.blocks and not self._hold(f, target):
+            if old.blocks != target and not self._hold(f, target):
                 if not old.acted:
                     old.written, old.acted = 0.0, True  # act on it now, not at the next write
                 if "block_reason" in f.evidence:
                     return self._again(old, f, "")  # decided anew each time: the sign it rests on may end or be marked
-                old.blocks = True
-            return self._again(old, f, self._never(f, target) if old.blocks else
+                old.blocks = target
+            return self._again(old, f, self._never(f, target) if target and old.blocks == target else
                                MADE_UP if f.evidence.get("unconfirmed") is True else "needs a second kind of evidence")
 
         group = _group(f, outside)
@@ -210,7 +210,7 @@ class Incidents:
             inc.behaviours.add(behaviour)
         hold = self._hold(f, target)
         told = max(f.ts, mark.ts + 1.0) if mark is not None and again else f.ts  # after the mark, also for a late event
-        self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, not hold and "block_reason" not in f.evidence, told, size_of(f), not hold,
+        self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, "" if hold or "block_reason" in f.evidence else target, told, size_of(f), not hold,
                                         f.ts if quiet and not (_place(f, self.is_own) or ("", ""))[1] else 0.0))
         return Verdict(inc.id, news, hold)
 
@@ -281,7 +281,9 @@ class Incidents:
             # Findings of 1.4 and older were judged by other rules.
             if incident and f.evidence.get("unconfirmed") is not True and not (source in CONFIRMING and self.marks.covering(f)):
                 self._note(target, source, f)
-            self.seen.put(_told_key(f), _Seen(f.ts, row, count, 0.0, blocks and "block_reason" not in f.evidence,  # the mode may have changed
+            # The mode may have changed. A finding about many addresses does not say which one was blocked.
+            again = blocks and "block_reason" not in f.evidence and target in str(f.evidence.get("about", target))
+            self.seen.put(_told_key(f), _Seen(f.ts, row, count, 0.0, target if again else "",
                                                 told[0] if told else f.ts, size_of(f)))
             if incident:
                 group = _group(f, outside)

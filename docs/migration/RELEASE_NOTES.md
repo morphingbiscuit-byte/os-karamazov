@@ -29,6 +29,12 @@ No setting has to be changed for the upgrade. A single interface chosen for pack
   first packet of a QUIC connection about twice as many.
 - Not covered: Encrypted Client Hello, QUIC versions other than 1 and 2, and QUIC on MIPS beyond the names that nDPI finds.
 
+**Blocking**
+
+- In Enforce, a finding about many addresses, for example an upload spread over many new places, could block an address with no evidence of
+  its own after another address of the same finding had been blocked for a good reason. Each address now needs its own evidence. The fault
+  was found in a simulated network and is also in 2.3.0 and older versions.
+
 **File scanning (OPNsense)**
 
 - The scanner reads what formats hide: macros and old macro sheets, links and fields that start something, embedded files, packed PDF objects,
