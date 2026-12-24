@@ -30,7 +30,7 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 | --- | --- | --- |
 | Versions | 26.7 (amd64) | 22.03, 23.05, 24.10 and 25.12, any CPU |
 | Where to find it | Services > Karamazov NGFW | Services > Karamazov (LuCI) |
-| What you get | Everything below | Blocking, feeds, DNS blocking, behaviour checks, the learning model and, from 23.05, app detection. No Suricata or file scanning. |
+| What you get | Everything below | Blocking, feeds, DNS blocking, behaviour checks, the learning model and, from 23.05, app detection and intrusion prevention (optional packages). No Suricata or file scanning. |
 
 > [!NOTE]
 > Karamazov installs switched off and starts in Monitor mode, where it only records what it finds. This is still a young project: it runs on real firewalls and routers, but not yet on many different setups.
@@ -131,6 +131,8 @@ This model watches devices, not single connections. For each device on your netw
 
 It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, then aims for about one alert a day for the whole network. That number is a target for how many alerts you get. It says nothing about how many of them are real attacks.
 
+A finding of this model without any other sign is listed as a hint: it is labelled, it does not count as a finding on the overview, and it goes to the log server as information. It becomes an ordinary finding when a different kind of finding about the same device comes within a day, when it goes on for more than a day, or when it spreads to several devices.
+
 Findings from this model only raise alerts, in every mode. They never cut a connection or ban anything by themselves. Its saved state holds salted hashes instead of addresses.
 
 The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they note which servers and ports each device uses, and afterwards they judge mainly what is new. Behaviour that points to an attack on any network is reported for the device from the first minute: scans, login attempts across many local devices, repeated remote logins, floods, data hidden in DNS names, and regular contact on TCP ports that ordinary services do not use.
@@ -209,18 +211,18 @@ Traffic outside every zone shows as `UNZONED` and is only monitored unless you c
 
 ## Install on OpenWrt
 
-You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at least 256 MB of RAM and about 25 MB of free storage, mostly for Python. App detection (karamazov-dpid) needs OpenWrt 23.05 or later and is best on routers with 512 MB of RAM or more.
+You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at least 256 MB of RAM and about 25 MB of free storage, mostly for Python. App detection (karamazov-dpid) needs OpenWrt 23.05 or later and is best on routers with 512 MB of RAM or more. Intrusion prevention ([karamazov-ips](docs/INTRUSION-PREVENTION.md)) needs OpenWrt 23.05 or later on an x86-64, 64-bit ARM or ARMv7 router; it cuts off connections that match a rule for a known attack.
 
 <p align="center"><sub>TABLE V<br>OPENWRT PACKAGES</sub></p>
 
-| OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid |
-| --- | --- | --- | --- |
-| 22.03 | `.ipk` | yes | no (its nDPI 4.0 is too old) |
-| 23.05 | `.ipk` | yes | yes |
-| 24.10 | `.ipk` | yes | yes |
-| 25.12 | `.apk` | yes | yes |
+| OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid | karamazov-ips |
+| --- | --- | --- | --- | --- |
+| 22.03 | `.ipk` | yes | no (its nDPI 4.0 is too old) | no |
+| 23.05 | `.ipk` | yes | from source | from source, not for MIPS |
+| 24.10 | `.ipk` | yes | from source | from source, not for MIPS |
+| 25.12 | `.apk` | yes | `aarch64_cortex-a53`; others from source | `aarch64_cortex-a53`; others from source, not for MIPS |
 
-1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. For app detection also get `openwrt-23.05_<your CPU>_karamazov-dpid_...`; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints your CPU type. Check them against `SHA256SUMS-openwrt`.
+1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. Releases carry the compiled packages for one processor only, `aarch64_cortex-a53` with OpenWrt 25.12, which many current Wi-Fi 6 routers have; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints yours. For app detection also get `openwrt-25.12_aarch64_cortex-a53_karamazov-dpid-...`, and for intrusion prevention `openwrt-25.12_aarch64_cortex-a53_karamazov-ips-...`, and install them in the same way after the first two. For another processor, build them from source: see "Build the OPNsense and OpenWrt packages" below. Check them against `SHA256SUMS-openwrt`.
 2. Copy them to `/tmp` on the router (with `scp`, or with `wget` on the router itself).
 3. Install, letting the package manager fetch Python and the other dependencies from the OpenWrt feeds:
 
@@ -318,8 +320,8 @@ sh /usr/local/share/karamazov/uninstall.sh --purge  # also remove data, quaranti
 OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` is kept. To remove:
 
 ```sh
-opkg remove luci-app-karamazov karamazov-dpid karamazov   # 22.03 to 24.10
-apk del luci-app-karamazov karamazov-dpid karamazov       # 25.12 and later
+opkg remove luci-app-karamazov karamazov-ips karamazov-dpid karamazov   # 22.03 to 24.10
+apk del luci-app-karamazov karamazov-ips karamazov-dpid karamazov       # 25.12 and later
 ```
 
 Removing it also removes its firewall table, DNS block list and scheduled jobs.
@@ -335,7 +337,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.5.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.6.0.tar.gz   # on the firewall
 ```
 
 | Option | Effect |
@@ -351,8 +353,16 @@ OpenWrt: this repository is also an OpenWrt package feed. In an [OpenWrt SDK](ht
 ```sh
 echo "src-git karamazov https://github.com/morphingbiscuit-byte/os-karamazov.git" >> feeds.conf.default
 ./scripts/feeds update -a
-./scripts/feeds install -p karamazov karamazov luci-app-karamazov karamazov-dpid
+./scripts/feeds install -p karamazov karamazov luci-app-karamazov karamazov-dpid karamazov-ips
+make defconfig
 make package/karamazov/compile package/luci-app-karamazov/compile package/karamazov-dpid/compile
+```
+
+With [Rust](https://rustup.rs) installed, two scripts add the parts written in Rust for your CPU (as printed by `grep DISTRIB_ARCH /etc/openwrt_release`). Run the first before you compile `karamazov-dpid`, which otherwise uses its parser in C, and the second before `karamazov-ips`, which has no version for MIPS:
+
+```sh
+feeds/karamazov/deploy/build_rust_parser.sh <CPU>
+feeds/karamazov/deploy/build_rust_ips.sh <CPU> && make package/karamazov-ips/compile
 ```
 
 On Linux, `make test` runs the full test suite without building anything.

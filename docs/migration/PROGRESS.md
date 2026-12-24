@@ -441,6 +441,38 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - The figures on applications, instructions, memory and files are in the release notes, with the data they come from.
 - Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance, real malware.
 
+## Intrusion prevention for OpenWrt (2.6.0)
+
+- 953 Python tests, the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
+- OpenWrt 23.05.6 (x86-64 image in QEMU, packages built with the official SDK, the release's own kernel modules): the package installs over
+  2.5.0 and its program runs as the user `karamazov` with 141 rules loaded.
+- Requests through that router, from the internet to a forwarded port and from inside to a server outside: in `detect`, two ordinary and
+  three attack requests pass and the attacks are reported. In `prevent`, the ordinary requests pass and the three attacks are cut off;
+  the server behind the router received only the ordinary ones.
+- That test showed the server outside being banned when a device inside attacked it. After the correction the attack is still cut off
+  and reported, and no address is banned.
+- `karamazov-dpid` and `karamazov-ips` build in the official OpenWrt 25.12.6 SDK container for `aarch64_cortex-a53`, the one processor that
+  releases are built for. Under QEMU user emulation the C tests pass with the packaged nDPI 5.0 (106,527 checks), the Rust parser and
+  intrusion rule tests pass, and the packaged programs start and load the 141 rules. One test of `karamazov-ipsd` that starts itself
+  again could not run under that emulation.
+- Review of unusual deliveries on 2026-12-24 (damaged, repeated, late, urgent and first packets with data): in 600,000 simulated
+  deliveries `prevent` let no attack through unread. On the emulated 23.05.6 router with the real nftables rules, attacks over IPv4 and
+  IPv6 were cut off in both directions, also inside first packets with data while 2,000 such packets a second arrived.
+- `karamazov-ips` with the unpacker was built again in the official 25.12.6 SDK container for `aarch64_cortex-a53`. Under QEMU user
+  emulation the packaged program gives the same alerts as the x86-64 one on the attack list and on 20,121 generated requests.
+- The settings and overview pages were used in a browser on the emulated 23.05.6 router: the new lists accept addresses and rule
+  numbers, refuse other text, and reach the program after saving.
+- Hints of the device model (2026-12-24): the findings of 13 simulated networks (6 of 46 days without attacks, 7 of 30 days with 241 attacks,
+  networks not used for tuning) were judged by the old and the new code. False notices without attacks: 1.49 and 0.71 a day. Attacks told: 219
+  and 218, listed: 222 and 222. With each attack judged all alone: 222 and 221; 27 are told later, 16 of them by less than an hour, the longest by 94
+  hours. In 6.3 million judged findings no block differed. A 14th network ended with a fault of the test script and is left out.
+- `bench_rules_and_model.py`, seeds 411 to 414, old and new: 52 of 52 attacks reported by both; 42 and 28 notices on 24 simulated days.
+- The overview page on the emulated 23.05.6 router, seen in a browser with one ordinary finding and one hint put into the database: the hint
+  carries its label, and the counters show one finding.
+- The packages were built again from the final code in the 25.12.6 SDK container. `luci-app-karamazov` was not built there, because it needs a
+  feed that was not available offline.
+- Not verified: ARM devices, a physical router, a running OpenWrt 25.12, traffic of a real network.
+
 ## Next steps
 
 1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.

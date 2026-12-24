@@ -15,6 +15,17 @@ config karamazov 'main'
 	# The network adapters it reads, 16 at most: one "list dpi_interface" line for each.
 	list dpi_interface 'br-lan'
 
+	# Intrusion prevention, if the karamazov-ips package is installed: off, detect (reads copies of the first packets
+	# of each connection and reports attacks) or prevent (holds these packets and cuts off a connection with an attack;
+	# needs mode 'enforce'). Your own rules: /etc/karamazov/ips-local.rules
+	option ips 'off'
+	# Memory in MB for the contents of connections.
+	option ips_memory '4'
+	# Connections with these addresses are reported and never cut off, for example a server that receives logs.
+	#list ips_exception '192.168.1.20'
+	# Rules that are not used, by the number that the finding shows.
+	#list ips_disabled_rule '4551529'
+
 	# Learn what normal traffic looks like on this network (off by default).
 	option ml_adaptive '1'
 	option ml_self_learning '0'

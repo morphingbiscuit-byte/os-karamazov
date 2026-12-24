@@ -19,4 +19,9 @@ RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked --targe
 work="$(mktemp -d)"
 (cd "${work}" && ar x "${root}/rust/target/${target}/release/libkaramazov_packet_rs.a" && rm -f "${out}" \
   && ar rcs "${out}" karamazov_packet*.o)
+# What is missing here would only show when the package is linked.
+if nm -u "${out}" | grep -E '4core|5alloc|3std'; then
+  echo "$1: the parser calls the functions of Rust's library named above, which ${out##*/} does not hold" >&2
+  exit 1
+fi
 ls -l "${out}"

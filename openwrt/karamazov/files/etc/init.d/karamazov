@@ -4,7 +4,7 @@
 START=95
 STOP=10
 USE_PROCD=1
-EXTRA_COMMANDS="save_state"
+EXTRA_COMMANDS="save_state offload_later offload_check"
 EXTRA_HELP="	save_state	Copy active bans from RAM to flash"
 
 PY=/usr/bin/python3
@@ -78,6 +78,7 @@ update_cron() {
 		17 3 * * * nice -n $NICE /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
 		41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
 		EOF
+		[ "$2" = 1 ] && echo "*/5 * * * * /etc/init.d/karamazov offload_check $CRON_TAG" >> "$tmp"
 	fi
 	if ! cmp -s "$tmp" /etc/crontabs/root; then
 		cat "$tmp" > /etc/crontabs/root
@@ -107,6 +108,47 @@ load_table() {
 	fi
 }
 
+# The chains that hand packets to karamazov-ips come from a file of their own: if this router's nft refuses them,
+# because a kernel module is missing, everything else goes on.
+load_ips() {
+	nft -f "$RUN_ETC/ips.nft" 2>/dev/null
+}
+
+ips_loaded() {
+	nft list chain inet karamazov ips_forward >/dev/null 2>&1
+}
+
+# The file says to take the chains away when prevention is off.
+unload_ips() {
+	ips_loaded && load_ips
+	offload_at_once
+}
+
+# Offloading works as fw4 wrote it again.
+offload_at_once() {
+	nft list chain inet fw4 forward 2>/dev/null | grep -q "ct packets .*flow add" && ips_offload off
+	return 0
+}
+
+# Flow offloading would take connections away before they were read.
+ips_offload() {
+	"$PY" "$LIB/karamazov_openwrt.py" ips-offload "$@" >/dev/null 2>&1
+}
+
+# "fw4 reload" typed by hand tells nobody, so cron looks every five minutes.
+offload_check() {
+	ips_loaded || return 0
+	nft list chain inet fw4 forward 2>/dev/null | grep "flow add" | grep -qv "ct packets" && ips_offload
+	return 0
+}
+
+# fw4 writes its rules anew when its settings change, at about the same time as this is called.
+offload_later() {
+	ips_loaded || return 0
+	sleep 5
+	ips_offload
+}
+
 # Take away every right of root that the open instance does not need, for good. procd honours
 # no_new_privs and a capability list only for services that it starts through ujail.
 confine() {
@@ -117,10 +159,11 @@ confine() {
 }
 
 start_service() {
-	local enabled flow dns dpi dpi_ifs dpi_args i hours
+	local enabled flow dns dpi dpi_ifs dpi_args i hours ips mode ips_memory ips_args reading=0
 	config_load karamazov
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != 1 ]; then
+		offload_at_once
 		nft delete table inet karamazov 2>/dev/null
 		remove_dns
 		update_cron ""
@@ -129,6 +172,12 @@ start_service() {
 	config_get_bool flow main flow_events 1
 	config_get_bool dns main dns_events 0
 	config_get_bool dpi main dpi 0
+	config_get ips main ips off
+	config_get mode main mode monitor
+	config_get ips_memory main ips_memory 4
+	case "$ips_memory" in ''|*[!0-9]*) ips_memory=4 ;; esac
+	# Monitor never blocks, so there is no reason to hold packets.
+	[ "$ips" = prevent ] && [ "$mode" != enforce ] && ips=detect
 	config_get hours main feeds_interval_hours 12
 	case "$hours" in ''|*[!0-9]*) hours=12 ;; esac
 	[ "$hours" -lt 1 ] && hours=1
@@ -228,6 +277,47 @@ start_service() {
 		fi
 	fi
 
+	if [ "$ips" = detect ] || [ "$ips" = prevent ]; then
+		if [ ! -x /usr/sbin/karamazov-ipsd ]; then
+			log "ips is on but karamazov-ips is not installed"
+			unload_ips
+		elif ! load_ips; then
+			log "ips is on but nftables refused its rules (kmod-nft-queue or kmod-nfnetlink-log missing?)"
+		else
+			sysctl -q -w net.netfilter.nf_conntrack_acct=1 2>/dev/null
+			ips_args=""
+			[ "$ips" = prevent ] && ips_args="--prevent"
+			[ -s /etc/karamazov/ips-local.rules ] && ips_args="$ips_args --rules /etc/karamazov/ips-local.rules"
+			# Written by render, from digits, letters and . : / , only.
+			i="$(cat "$RUN_ETC/ips.spare" 2>/dev/null)"
+			[ -n "$i" ] && ips_args="$ips_args --spare $i"
+			i="$(cat "$RUN_ETC/ips.without" 2>/dev/null)"
+			[ -n "$i" ] && ips_args="$ips_args --without $i"
+			# While it is away, packets pass.
+			procd_open_instance ips
+			procd_set_param command /usr/sbin/karamazov-ipsd --rules /usr/share/karamazov/ips.rules $ips_args \
+				--home "$(cat "$RUN_ETC/ips.home")" --user "$SVC_USER" --memory "$ips_memory" \
+				--events /var/run/karamazov/eve.sock --stats /var/run/karamazov/ips-stats.json
+			procd_set_param file /etc/karamazov/ips-local.rules /usr/share/karamazov/ips.rules
+			# Never root: it starts as the karamazov user with the one right that the kernel asks for. Without
+			# ujail it has to start as root and gives up the rest itself.
+			if [ -x /sbin/ujail ]; then
+				procd_set_param user "$SVC_USER"
+				procd_set_param group "$SVC_USER"
+			fi
+			confine karamazov-ips
+			# Held packets wait for this program, so it is not put behind the others.
+			[ "$ips" = detect ] && procd_set_param nice "$NICE"
+			procd_set_param respawn 3600 5 0
+			procd_set_param stderr 1
+			procd_close_instance
+			ips_offload
+			reading=1
+		fi
+	else
+		unload_ips
+	fi
+
 	# First feed download after boot, once the network is up.
 	if [ ! -s /var/db/karamazov/feeds/karamazov-blocklist.txt ]; then
 		procd_open_instance feeds
@@ -236,7 +326,7 @@ start_service() {
 		procd_set_param stderr 1
 		procd_close_instance
 	fi
-	update_cron "$hours"
+	update_cron "$hours" "$reading"
 }
 
 stop_service() {
@@ -245,6 +335,7 @@ stop_service() {
 
 service_stopped() {
 	# Stopped means not blocking: remove the table and the DNS list (enabled or not).
+	offload_at_once
 	nft delete table inet karamazov 2>/dev/null
 	remove_dns
 }
@@ -255,6 +346,9 @@ reload_service() {
 
 service_triggers() {
 	procd_add_reload_trigger "karamazov"
+	procd_open_trigger
+	procd_add_config_trigger "config.change" "firewall" /etc/init.d/karamazov offload_later
+	procd_close_trigger
 	# A new WAN lease can bring new DNS servers or a new gateway: protect them too.
 	procd_add_raw_trigger "interface.*.up" 3000 /etc/init.d/karamazov reload
 }

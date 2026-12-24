@@ -2,6 +2,47 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.6.0
+
+No setting has to be changed for the upgrade.
+
+**Fewer false notices**
+
+- What only the device model finds unusual is now listed as a hint. It is labelled, does not count as a finding on the overview, and goes to a
+  log server as information (syslog severity 6) instead of a warning (4). It becomes an ordinary finding when a different kind of finding about
+  the same device comes within a day, when it goes on for more than a day, or when three devices show it.
+- Unanswered calls during an outage of the internet connection are one incident for the whole network.
+- On six simulated networks without any attack, not used for tuning, false notices fell from 1.49 to 0.71 a day. On seven simulated networks with
+  attacks, 218 of 241 attacks were told instead of 219; all of them are still listed as before. Some attacks are told later. Rules, lists,
+  signatures and antivirus are told at once as before, and nothing about blocks has changed.
+- If a rule on your log server looks for warnings of `ml_adaptive_device`, add severity 6 to it.
+
+**Intrusion detection and prevention for OpenWrt (`karamazov-ips`)**
+
+- A new optional package, off by default, compares the first packets of each connection with 141 rules for known attacks on routers, cameras,
+  storage and web servers. Your own rules in the language of Suricata can be added. `docs/INTRUSION-PREVENTION.md` describes it.
+- Choose off, detect or prevent in the settings page. Prevent cuts off a connection that matches a rule for an attack, and works only in the
+  mode Enforce. Start with detect. The program bans no address. Its alerts count as evidence like those of Suricata on OPNsense, so a second
+  kind of evidence about the same address can lead to a ban. An address that a device of yours attacks is never banned for it.
+- Request bodies with gzip or deflate are unpacked and read. Addresses can be made exceptions, whose connections are reported and never cut
+  off, and single rules can be switched off, both on the settings page.
+- The program is written in Rust and runs as an ordinary user with one right, which it gives up in detect. If it is missing, stops or cannot
+  keep up, packets pass.
+- Between network namespaces on one test computer it needed 8 MB of memory and forwarded 23.8 Gbit/s in prevent; Suricata 7.0.3 with the same
+  rules and every packet held needed 146 MB and forwarded 1.5 Gbit/s. A request of 10 KB took 351 microseconds instead of 118 without inspection.
+- Of 163 attack requests in a published list of a botnet it finds 158, and 128 with the general rules that were written before the list was
+  read. Of 20,120 harmless requests chosen to be hard, 1 was cut off.
+- A web hook or log line from the internet that quotes an attack can be cut off when it is sent without encryption. The usual addresses of
+  common log collectors are left out. The documentation lists what to do for the others.
+- The code supports x86-64, 64-bit ARM and ARMv7 with OpenWrt 23.05 and later, not MIPS. It was not tested on a physical router.
+
+**Fewer compiled packages for OpenWrt**
+
+- `karamazov-dpid` and `karamazov-ips` are published for one processor and the newest OpenWrt only: `aarch64_cortex-a53` on 25.12. Few compiled
+  files keep the supply chain small. `karamazov` and `luci-app-karamazov` stay available for every router with OpenWrt 22.03 or later.
+- On another processor or release, build the two packages from source before you upgrade (see "Build the OPNsense and OpenWrt packages" in the README). An older
+  `karamazov-dpid` beside a newer `karamazov` was not tested.
+
 ## New in 2.5.0
 
 No setting has to be changed for the upgrade. A single interface chosen for packet inspection is kept.

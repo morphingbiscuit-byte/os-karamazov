@@ -64,6 +64,30 @@ return view.extend({
 		o.noaliases = true;
 		o.default = 'br-lan';
 
+		o = s.taboption('watch', form.ListValue, 'ips', _('Intrusion prevention'),
+			_('Needs the karamazov-ips package. Compares the first packets of each connection with rules for known attacks. Prevent holds these packets until they were read and cuts off a connection with an attack. It needs the mode Enforce; in Monitor it only detects.'));
+		o.value('off', _('Off'));
+		o.value('detect', _('Detect (reads copies, no delay)'));
+		o.value('prevent', _('Prevent (cuts off attacks)'));
+		o.default = 'off';
+
+		o = s.taboption('watch', form.Value, 'ips_memory', _('Memory for connection contents (MB)'));
+		o.datatype = 'range(1,256)';
+		o.placeholder = '4';
+		o.depends('ips', 'detect');
+		o.depends('ips', 'prevent');
+
+		o = s.taboption('watch', form.DynamicList, 'ips_exception', _('Report only, never cut off'),
+			_('Addresses or networks, 64 at most. Attacks in their connections are reported, but the connections are not cut off. Use it for a server of yours that receives texts about attacks, such as a log collector. An address on the internet counts only after it has shown that it is not made up.'));
+		o.datatype = 'or(ipaddr, cidr)';
+		o.depends('ips', 'prevent');
+
+		o = s.taboption('watch', form.DynamicList, 'ips_disabled_rule', _('Rules that are not used'),
+			_('The number of the rule, as a finding shows it. For a rule that keeps reporting something harmless.'));
+		o.datatype = 'range(1,999999999)';
+		o.depends('ips', 'detect');
+		o.depends('ips', 'prevent');
+
 		o = s.taboption('blocking', form.Value, 'alert_threshold', _('Alert at score'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '40';

@@ -41,6 +41,7 @@ SENSITIVE_PORTS = frozenset({22, 135, 139, 445, 3389, 5985})
 SCAN_PORT_WINDOW, SCAN_HOST_WINDOW, LATERAL_WINDOW, DNS_WINDOW = 7200.0, 3600.0, 7200.0, 600.0
 SESSION_WINDOW, SESSION_MIN_AGE, SESSION_MAX_RATE = 3 * 3600.0, 5400.0, 2000.0
 OFFLINE_DEVICES = 3  # get no answer from addresses they normally use, and nobody else gets one: the internet connection is down
+MODEL_LOOKS_BACK = 7200.0  # its longer window, see adaptive_model.py
 OFFLINE_NOISE = frozenset({"host_sweep", "port_scan", "new_failed", "calls_dead_address"})  # what an outage looks like
 MAIL_SERVERS = 10  # new ones within an hour, contacted directly
 # What common attacks look like on any network. These need no learned past, so they count from the first minute.
@@ -267,6 +268,7 @@ class FlowRules:
         self.online_at = -math.inf                 # start of the last connection that an outside address answered
         self.unheard: Capped = Capped(64)          # device -> start and address of its last unanswered connection to one it normally uses
         self.outages = 0                           # that have ended
+        self.back_at = -math.inf                   # when the last one did
         self.cleared: frozenset[str] = frozenset()  # of these, the ones the administrator released
         self.attackers: frozenset[str] = frozenset()  # destinations of confirmed attacks
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
@@ -483,9 +485,14 @@ class FlowRules:
         lost = [where for at, where in self.unheard.values() if max(self.online_at, began - 3600) < at]
         return len(lost) >= OFFLINE_DEVICES and len(set(lost)) >= OFFLINE_DEVICES
 
+    def lately_offline(self, f: dict[str, Any]) -> bool:
+        """Whether the connection is down, or came back so recently that the model still looks at the time without it."""
+        return self.t - self.back_at < MODEL_LOOKS_BACK or self._offline(begun(f))
+
     def _back_online(self) -> None:
         """What went unanswered during an outage says nothing about the devices."""
         self.outages += 1
+        self.back_at = self.t
         for dev in self.devices.values():
             dev.hosts.clear()
             dev.silent.clear()
