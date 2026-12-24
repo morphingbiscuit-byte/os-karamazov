@@ -1,5 +1,5 @@
 #!/bin/sh
-# Sets up the receiver on a fresh Debian or Ubuntu server. Run as root, next to the program:
+# Sets up the receiver on a Debian or Ubuntu server without another web server. Run as root, next to the program:
 #   CGO_ENABLED=0 go build -trimpath -o training-server .     (on your own computer)
 #   scp training-server setup.sh root@SERVER:                 and there: sh setup.sh training.example.org
 # Before that, the domain must point at the server. Running it again is harmless and installs a new program.
@@ -12,6 +12,15 @@ esac
 [ -f ./training-server ] || { echo "training-server is not here" >&2; exit 2; }
 DATA=/var/lib/karamazov-training
 
+# Stop before anything is changed when this server already does other work.
+if [ ! -d "$DATA" ]; then
+	if ss -Hltn | awk '{print $4}' | grep -Eq ':(80|443)$'; then
+		echo "Another program uses port 80 or 443 on this server. Nothing was changed." >&2; exit 1
+	fi
+	[ ! -s /etc/caddy/Caddyfile ] || { echo "Caddy is already set up on this server. Nothing was changed." >&2; exit 1; }
+fi
+
+install -d -m 0755 -o root -g root "$DATA"
 apt-get update -q
 apt-get install -y -q caddy ufw unattended-upgrades rsync
 
@@ -19,7 +28,6 @@ apt-get install -y -q caddy ufw unattended-upgrades rsync
 getent group training-in >/dev/null || groupadd --system training-in
 id training-receive >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin -g training-in training-receive
 id training-archive >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin --user-group -G training-in training-archive
-install -d -m 0755 -o root -g root "$DATA"
 install -d -m 0700 -o training-receive -g training-in "$DATA/state"
 install -d -m 2770 -o training-receive -g training-in "$DATA/incoming"
 install -d -m 0700 -o training-archive -g training-archive "$DATA/archive"
@@ -114,10 +122,21 @@ $DOMAIN {
 }
 EOF
 
-ufw allow OpenSSH >/dev/null
+# Keep the way in: every port on which this server takes SSH, and the one of this login.
+{ sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; echo "${SSH_CONNECTION:-}" | awk '{print $4}'; echo 22; } | sort -u | while read -r port; do
+	[ -z "$port" ] || ufw allow "$port/tcp" >/dev/null
+done
 ufw allow 80/tcp >/dev/null
 ufw allow 443 >/dev/null
-ufw --force enable >/dev/null
+if ufw status | grep -q inactive; then
+	OTHER="$(ss -Hltn | awk '{print $4}' | grep -Ev '^(127\.|\[::1\])' | grep -Ev ':(22|80|443)$' || true)"
+	if [ -n "$OTHER" ] && [ "${FIREWALL:-}" != yes ]; then
+		echo "The firewall stays off, because these other ports are open and it would close them:"; echo "$OTHER"
+		echo "To switch it on anyway: FIREWALL=yes sh setup.sh $DOMAIN"
+	else
+		ufw --force enable >/dev/null
+	fi
+fi
 
 systemctl daemon-reload
 systemctl enable --now training-receive.service training-nightly.timer

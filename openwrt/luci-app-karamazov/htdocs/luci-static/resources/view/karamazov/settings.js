@@ -205,7 +205,7 @@ return view.extend({
 		o.datatype = 'hostname';
 
 		o = s.taboption('training', form.Flag, 'ml_share_training', _('Do you want to share training data?'),
-			_('Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. Needs "Watch every device for unusual behaviour".'));
+			_('Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. The receiver is run by morphingbiscuit-byte (https://github.com/morphingbiscuit-byte), who also answers questions. Needs "Watch every device for unusual behaviour".'));
 		o.default = '0';
 
 		o = s.taboption('training', form.DummyValue, '_training', _('Your data'));

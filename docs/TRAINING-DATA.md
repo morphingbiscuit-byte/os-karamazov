@@ -35,6 +35,8 @@ The connection itself shows the server your internet address. The server uses it
 The server deletes everything of the router within two days, and everything after a year at the latest. The maintainer's copy follows
 with its next fetch. A model that was already trained is not changed by a deletion.
 
+Questions about this data: [morphingbiscuit-byte on GitHub](https://github.com/morphingbiscuit-byte), who runs the receiver. Issues there are public, so leave out addresses and names.
+
 ## Why false data does little harm
 
 Anyone can run the program, change it and send invented numbers, so nothing here relies on a report being true.
