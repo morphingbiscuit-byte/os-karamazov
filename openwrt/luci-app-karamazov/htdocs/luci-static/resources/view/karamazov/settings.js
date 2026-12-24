@@ -3,6 +3,49 @@
 'require form';
 'require uci';
 'require tools.widgets as widgets';
+'require rpc';
+'require ui';
+
+var callPreview = rpc.declare({ object: 'luci.karamazov', method: 'training_preview', expect: { '': {} } });
+var callDelete = rpc.declare({ object: 'luci.karamazov', method: 'training_delete', expect: { '': {} } });
+var callJoin = rpc.declare({ object: 'luci.karamazov', method: 'training_join', params: [ 'code' ], expect: { '': {} } });
+
+function closeButton() {
+	return E('div', { 'class': 'right' }, E('button', { 'class': 'btn', 'click': ui.hideModal }, _('Close')));
+}
+
+function told(title, res, good) {
+	ui.showModal(title, [ E('p', {}, res.ok ? good : (res.error || _('The request failed.'))), closeButton() ]);
+}
+
+function showReport() {
+	return callPreview().then(function(res) {
+		var text = !res.ok ? (res.error || _('The report could not be read.')) :
+			!res.report ? _('Nothing has been collected. The first rows come after a day of learning.') :
+			res.ready ? _('This report is sent next.') :
+			_('This is what the oldest day would send now. It waits about %s more days for your marks.').format(res.days_left);
+		if (res.ok && !res.server)
+			text += ' ' + _('This version has no server for training data, so nothing leaves the router.');
+		ui.showModal(_('What is sent'), [
+			E('p', {}, text),
+			res.report ? E('pre', { 'style': 'max-height:50vh;overflow:auto' }, JSON.stringify(res.report, null, 2)) : '',
+			closeButton()
+		]);
+	});
+}
+
+function deleteData() {
+	if (!confirm(_('Delete all training data here and on the server? An invitation is given up too.')))
+		return Promise.resolve();
+	return callDelete().then(function(res) {
+		told(_('Delete my data'), res, _('Your training data was deleted. The server finishes within two days.'));
+	});
+}
+
+function useCode() {
+	var code = document.getElementById('k-training-code').value.trim();
+	return callJoin(code).then(function(res) { told(_('Invitation'), res, _('The invitation was accepted.')); });
+}
 
 return view.extend({
 	load: function() {
@@ -21,6 +64,7 @@ return view.extend({
 		s.tab('blocking', _('Blocking'));
 		s.tab('dns', _('DNS blocking'));
 		s.tab('feeds', _('Feeds and lists'));
+		s.tab('training', _('Training data'));
 
 		o = s.taboption('general', form.Flag, 'enabled', _('Enable'));
 		o.rmempty = false;
@@ -150,6 +194,27 @@ return view.extend({
 
 		o = s.taboption('feeds', form.DynamicList, 'block_domain', _('My blocked domains'));
 		o.datatype = 'hostname';
+
+		o = s.taboption('training', form.Flag, 'ml_share_training', _('Do you want to share training data?'),
+			_('Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. Needs "Watch every device for unusual behaviour".'));
+		o.default = '0';
+
+		o = s.taboption('training', form.DummyValue, '_training', _('Your data'));
+		o.renderWidget = function() {
+			return E('div', {}, [
+				E('button', { 'class': 'btn cbi-button', 'click': ui.createHandlerFn(this, showReport) }, _('Show what is sent')), ' ',
+				E('button', { 'class': 'btn cbi-button cbi-button-remove', 'click': ui.createHandlerFn(this, deleteData) }, _('Delete my data'))
+			]);
+		};
+
+		o = s.taboption('training', form.DummyValue, '_invitation', _('Invitation code'),
+			_('Only if you received one from the project.'));
+		o.renderWidget = function() {
+			return E('div', {}, [
+				E('input', { 'id': 'k-training-code', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': 40, 'autocomplete': 'off' }), ' ',
+				E('button', { 'class': 'btn cbi-button', 'click': ui.createHandlerFn(this, useCode) }, _('Use code'))
+			]);
+		};
 
 		s = m.section(form.GridSection, 'zone', _('Zones'),
 			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else. Choose the interfaces, or type networks, or both. A zone can block only while the mode at the top is Enforce. Off hides what is found about devices of that zone and blocks nothing because of it. The threat lists and your own block lists still apply to every network.'));

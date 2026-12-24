@@ -1597,6 +1597,7 @@ class TestTask10WebUiAndWidget(unittest.TestCase):
             ("settings", "SettingsController.php"),
             ("threats", "ThreatsController.php"),
             ("policy", "PolicyController.php"),
+            ("training", "TrainingController.php"),
         ):
             php_text = (self.API_DIR / fname).read_text(encoding="utf-8")
             actions: dict[str, bool] = {}

@@ -68,6 +68,10 @@
                 <Default>0</Default>
                 <Required>Y</Required>
             </mlSelfLearning>
+            <mlShareTraining type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </mlShareTraining>
             <memoryCapMb type="IntegerField">
                 <Default>4096</Default>
                 <MinimumValue>1024</MinimumValue>

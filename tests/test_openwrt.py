@@ -873,8 +873,8 @@ class TestPackageFiles(unittest.TestCase):
                           "luci-app-karamazov.json").read_text(encoding="utf-8"))["luci-app-karamazov"]
         read = set(acl["read"]["ubus"]["luci.karamazov"])
         write = set(acl["write"]["ubus"]["luci.karamazov"])
-        self.assertEqual(read, {"status", "threats", "bans", "silenced"})
-        self.assertEqual(write, {"unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds"})
+        self.assertEqual(read, {"status", "threats", "bans", "silenced", "training_preview"})
+        self.assertEqual(write, {"unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds", "training_delete", "training_join"})
         self.assertIn("*[!0-9]*) fail \"invalid id\"", text)
         self.assertNotIn("file", acl["read"])
         self.assertNotIn("file", acl["write"])

@@ -78,6 +78,7 @@ update_cron() {
 		17 3 * * * nice -n $NICE /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
 		41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
 		EOF
+		[ "$3" = 1 ] && echo "23 * * * * nice -n $NICE /usr/sbin/karamazov training send >/dev/null 2>&1 $CRON_TAG" >> "$tmp"
 		[ "$2" = 1 ] && echo "*/5 * * * * /etc/init.d/karamazov offload_check $CRON_TAG" >> "$tmp"
 	fi
 	if ! cmp -s "$tmp" /etc/crontabs/root; then
@@ -160,7 +161,7 @@ confine() {
 }
 
 start_service() {
-	local enabled flow dns dpi dpi_ifs dpi_args i hours ips mode ips_memory ips_args reading=0
+	local enabled flow dns dpi dpi_ifs dpi_args i hours ips mode ips_memory ips_args share reading=0
 	config_load karamazov
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != 1 ]; then
@@ -175,6 +176,7 @@ start_service() {
 	config_get_bool dpi main dpi 0
 	config_get ips main ips off
 	config_get mode main mode monitor
+	config_get_bool share main ml_share_training 0
 	config_get ips_memory main ips_memory 4
 	case "$ips_memory" in ''|*[!0-9]*) ips_memory=4 ;; esac
 	# Monitor never blocks, so there is no reason to hold packets.
@@ -327,7 +329,7 @@ start_service() {
 		procd_set_param stderr 1
 		procd_close_instance
 	fi
-	update_cron "$hours" "$reading"
+	update_cron "$hours" "$reading" "$share"
 }
 
 stop_service() {

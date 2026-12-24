@@ -1,6 +1,7 @@
 #!/bin/sh
 # Karamazov command line: render, status, threats, bans, unban <ip>, false-alarm <id> [yes|no],
-# confirm-attack <id> [yes|no], silenced, unsilence <id>, update-feeds, learn.
+# confirm-attack <id> [yes|no], silenced, unsilence <id>, update-feeds, learn,
+# training preview|send|delete|join <code>.
 LIB=/usr/libexec/karamazov
 export KARAMAZOV_LIBEXEC_DIR="$LIB" KARAMAZOV_ETC_DIR=/var/etc/karamazov
 exec /usr/bin/python3 "$LIB/karamazov_openwrt.py" "$@"

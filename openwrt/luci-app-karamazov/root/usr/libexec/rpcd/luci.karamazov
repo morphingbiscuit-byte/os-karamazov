@@ -49,6 +49,11 @@ case "$1" in
 		json_add_boolean value 1
 		json_close_object
 		json_add_object update_feeds; json_close_object
+		json_add_object training_preview; json_close_object
+		json_add_object training_delete; json_close_object
+		json_add_object training_join
+		json_add_string code ""
+		json_close_object
 		json_dump
 		;;
 	call)
@@ -107,6 +112,21 @@ case "$1" in
 				esac
 				[ "${#id}" -eq 16 ] || fail "invalid id"
 				run_json unsilence "$id"
+				;;
+			training_preview)
+				run_json training preview
+				;;
+			training_delete)
+				run_json training delete
+				;;
+			training_join)
+				json_load "$input" 2>/dev/null
+				json_get_var code code
+				case "$code" in
+					''|*[!A-Za-z0-9-]*) fail "invalid code" ;;
+				esac
+				[ "${#code}" -le 40 ] || fail "invalid code"
+				run_json training join "$code"
 				;;
 			update_feeds)
 				pid="$(cat "$FEEDS_PID" 2>/dev/null)"

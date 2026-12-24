@@ -22,6 +22,7 @@
     "model_path": "/var/db/karamazov/models/active.karamazovml",
     "self_learning": {{ (OPNsense.Karamazov.general.mlSelfLearning|default('0') == '1')|lower }},
     "adaptive": {{ (OPNsense.Karamazov.general.mlAdaptive|default('1') == '1')|lower }},
+    "share_training": {{ (OPNsense.Karamazov.general.mlShareTraining|default('0') == '1')|lower }},
     "adaptive_max_hosts": 512
   },
   "tuning": {
