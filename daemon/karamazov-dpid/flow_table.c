@@ -10,8 +10,7 @@
 
 _Static_assert(_Alignof(flow_entry_t) == 64u,
                "flow_entry_t must be 64-byte aligned");
-_Static_assert((sizeof(flow_entry_t) % 64u) == 0u,
-               "flow_entry_t size must be a multiple of 64");
+_Static_assert(sizeof(flow_entry_t) == 128u, "a flow entry takes two cache lines");
 
 struct flow_table {
     int32_t *buckets;
@@ -316,6 +315,19 @@ int flow_table_evict_oldest(flow_table_t *ft) {
     return 1;
 }
 
+flow_entry_t *flow_table_find(const flow_table_t *ft, const flow_key_t *key) {
+    size_t slot = (size_t)flow_key_hash(ft, key) & ft->bucket_mask;
+
+    while (ft->buckets[slot] != FLOW_SLOT_EMPTY) {
+        flow_entry_t *e = &ft->entries[ft->buckets[slot]];
+        if (flow_key_equal(&e->key, key)) {
+            return e;
+        }
+        slot = (slot + 1u) & ft->bucket_mask;
+    }
+    return NULL;
+}
+
 flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
                                        const flow_key_t *key,
                                        uint64_t now_ms,
@@ -373,7 +385,6 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
     e = &ft->entries[idx];
     memset(e, 0, sizeof(*e));
     e->key = *key;
-    e->first_seen_ms = now_ms;
     e->last_seen_ms = now_ms;
     e->hash_slot = (uint32_t)slot;
     e->lru_prev = -1;

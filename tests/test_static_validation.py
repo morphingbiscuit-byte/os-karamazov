@@ -1021,7 +1021,7 @@ class TestTask9MvcApiAndForms(unittest.TestCase):
             "zone.mode",
             "dpiRule.sid",
             "karamazov.heuristics.beaconEnabled",
-            "karamazov.antivirus.vtApiKey",
+            "karamazov.antivirus.cdrLiteEnabled",
             "karamazov.feeds.autoUpdate",
         ):
             self.assertIn(required_id, seen_ids)

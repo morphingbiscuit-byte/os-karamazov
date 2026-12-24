@@ -17,7 +17,7 @@ printf 'ban|7|HTTP|*|*.example|*|40\nalert|*|*|Web|a?b*|*|0\n' > "$work/policy/s
 # shellcheck disable=SC2086
 clang $flags -I"$src" "$here/fuzz_dpid.c" $core -lm -o "$work/fuzz_dpid"
 # shellcheck disable=SC2086
-clang $flags -I"$src" "$here/fuzz_policy.c" "$src/policy.c" -o "$work/fuzz_policy"
+clang $flags -I"$src" "$here/fuzz_policy.c" "$src/policy.c" "$src/flow_table.c" -o "$work/fuzz_policy"
 # shellcheck disable=SC2046
 if printf '#include <ndpi_api.h>\n' | clang $(pkg-config --cflags libndpi 2>/dev/null) -D_DEFAULT_SOURCE -x c -fsyntax-only - 2>/dev/null; then
     # shellcheck disable=SC2046,SC2086
@@ -35,10 +35,17 @@ fi
 if command -v cargo >/dev/null; then
     (cd "$here/../../rust" && cargo build -q --release --locked -p karamazov-packet-ffi)
     # shellcheck disable=SC2086
-    clang $flags -fsanitize=fuzzer-no-link -fno-sanitize=fuzzer -I"$src" -Dparse_l2_l3_l4=c_parse -c "$src/packet_parse.c" -o "$work/c_parse.o"
+    clang $flags -fsanitize=fuzzer-no-link -fno-sanitize=fuzzer -I"$src" -Dparse_l2_l3_l4=c_parse -Dread_name=c_names \
+        -c "$src/packet_parse.c" -o "$work/c_parse.o"
     # shellcheck disable=SC2086
     clang $flags -I"$src" "$here/fuzz_parity.c" "$work/c_parse.o" "$here/../../rust/target/release/libkaramazov_packet_rs.a" \
         -o "$work/fuzz_parity"
     "$work/fuzz_parity" -max_total_time="$secs" -max_len=4096 -timeout=5 -print_final_stats=1 \
         -artifact_prefix="$work/crash-parity-" "$work/dpid"
+    # And the two readers of server names on every sequence of segments.
+    python3 "$here/make_seeds.py" names "$work/names"
+    # shellcheck disable=SC2086
+    clang $flags -I"$src" "$here/fuzz_names.c" "$work/c_parse.o" "$here/../../rust/target/release/libkaramazov_packet_rs.a" -o "$work/fuzz_names"
+    "$work/fuzz_names" -max_total_time="$secs" -max_len=4500 -timeout=5 -print_final_stats=1 \
+        -artifact_prefix="$work/crash-names-" "$work/names"
 fi

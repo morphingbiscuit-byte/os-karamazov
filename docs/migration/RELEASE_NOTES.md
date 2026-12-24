@@ -2,6 +2,29 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.4.0
+
+No setting has to be changed for the upgrade.
+
+- **Website names that arrive in several packets are read.** Application policies and the behaviour engine now see the server name of a
+  TLS or HTTP connection when the first message is cut into several packets or TLS records. The buffers for this take 296 KiB, are
+  allocated once at the start and are part of the existing memory limit.
+- **A name that cannot be told is shown as `unreadable.invalid`**: bytes that came twice with different content, a gap that stays open,
+  wrong lengths, or a first message of more than 4 KiB. A policy rule can match this name. In simulated web traffic with 1 percent
+  packet loss, about 1 of 1,400 connections got it, so try a rule for this name with Alert first. No rule for it is set on its own.
+- **A ban rule needs a connection that both sides have confirmed.** An application rule with the action Ban now bans an address only when it
+  has acknowledged a number that our side sent. A packet with a made-up source address can no longer cause a ban. The connection is ended
+  as before. For UDP, where the name comes in the first packet, and for a connection whose beginning was not seen, no address is banned.
+- **The rules need less processor time and memory.** In simulated networks an event takes 6 to 18 percent fewer instructions than in
+  2.1.0 (2.3.0 took 3 to 4 percent more), and the behaviour engine needs 86 MB instead of 97 MB with 211 devices. Findings and saved
+  state are the same as those of 2.3.0 on 3.6 million simulated events.
+- Not read are names hidden by Encrypted Client Hello, names in QUIC beyond what nDPI reads, and a second HTTP request inside one packet.
+- **Strip active content** in the web proxy scanner refuses fewer harmless files. A PDF is refused when it starts a program, or when it runs a
+  script and holds no form, and a script needs more than one suspicious sign. Of 697 PDF files from published packages 2 are refused
+  instead of 81. The help text now says that the setting also blocks every program for Windows and Linux.
+- The settings for VirusTotal are gone from the page: no version has ever made such a lookup. The documentation no longer says that files are
+  compared with similar malware, because no list for that is supplied.
+
 ## New in 2.3.0
 
 No setting has to be changed for the upgrade.

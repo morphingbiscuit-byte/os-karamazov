@@ -26,13 +26,24 @@ typedef struct flow_key {
     uint8_t proto;
 } flow_key_t;
 
+/* What read_name() in packet_parse.h remembers of one direction of a connection. Cleared for a new one. */
+typedef struct name_flow {
+    uint32_t start; /* sequence number of the message that is read, or of the last segment that went on from there */
+    uint16_t len;   /* of that segment */
+    uint16_t mark;  /* where the last message of several segments ended, in steps of 256 */
+    uint16_t ticket; /* whether the slot still belongs to this connection. 0: it never had one */
+    uint8_t slot;
+    uint8_t state;
+} name_flow_t;
+
 /*
  * Cache-line aligned flow entry stored inside the pre-allocated fixed pool.
  * Total struct size is padded to a multiple of 64 bytes.
  */
 typedef struct flow_entry {
     _Alignas(64) flow_key_t key;
-    uint64_t first_seen_ms;
+    uint32_t peer_ack;   /* policy_watch_peer(). From our side: what the outside address must acknowledge */
+    uint8_t peer_state;  /* PEER_ in policy.h */
     uint64_t last_seen_ms;
     uint64_t packets;
     uint64_t bytes;
@@ -48,6 +59,7 @@ typedef struct flow_entry {
     uint8_t detection_done;
     uint8_t action;
     uint8_t reported_action; /* what was reported then; 0 = nothing yet */
+    name_flow_t name;
 } flow_entry_t;
 
 typedef struct flow_table flow_table_t;
@@ -95,6 +107,9 @@ flow_entry_t *flow_table_get_or_insert(flow_table_t *ft,
                                        const flow_key_t *key,
                                        uint64_t now_ms,
                                        int *is_new);
+
+/* Look up an existing flow and leave it as it is. NULL if there is none. */
+flow_entry_t *flow_table_find(const flow_table_t *ft, const flow_key_t *key);
 
 /* Remove the least-recently-used entry and count it as an eviction. Returns 0 if the table is empty. */
 int flow_table_evict_oldest(flow_table_t *ft);

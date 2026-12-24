@@ -975,6 +975,23 @@ class TestKaramazovICAPServer(unittest.TestCase):
         self.assertIsNotNone(refused(page, "cat.jpg", ""))
         self.assertIsNotNone(refused(b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0" + bytes(400), "", "text/html"))
 
+    def test_documents_and_libraries_that_run_nothing_are_not_refused(self) -> None:
+        scanner = PipelineScanner()
+
+        def refused(data: bytes, name: str, mime: str) -> str | None:
+            return _cdr_lite_reason(scanner.scan_bytes(data, filename=name, declared_mime=mime))
+
+        def pdf(entries: bytes) -> bytes:
+            return b"%PDF-1.7\n1 0 obj<<" + entries + b">>endobj\n%%EOF"
+
+        for entries in (b"/Type/Catalog/OpenAction[3 0 R/Fit]", b"/Type/Catalog/OpenAction 5 0 R", b"/Names<</EmbeddedFiles 7 0 R>>/Type/EmbeddedFile",
+                        b"/AcroForm 4 0 R/AA<</F 6 0 R>>/S/JavaScript/JS(AFNumber_Format\\(2\\);)"):
+            self.assertIsNone(refused(pdf(entries), "a.pdf", "application/pdf"), entries)
+        for entries in (b"/OpenAction 2 0 R/S/JavaScript/JS(app.alert)", b"/S/J#61vaScript/JS(app.alert)", b"/AcroForm 4 0 R/S/Launch/F(a.exe)", b"/S/L#61unch/F(a.exe)"):
+            self.assertIsNotNone(refused(pdf(entries), "a.pdf", "application/pdf"), entries)
+        self.assertIsNone(refused(b"var x = window.ActiveXObject ? new ActiveXObject('Microsoft.XMLHTTP') : 0;", "a.js", "text/javascript"))
+        self.assertIsNotNone(refused(b"$b = [Convert]::FromBase64String($a)\nInvoke-Expression $c", "a.ps1", "text/plain"))
+
     def test_14_icap_respmod_preview_without_ieof_100_continue_cdr_lite_and_xss_escape(self) -> None:
         docm_buf = io.BytesIO()
         with zipfile.ZipFile(docm_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:

@@ -403,6 +403,28 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   from a name rule.
 - Not verified: a physical router, an OPNsense appliance, a real company network.
 
+## Website names in several packets and faster rules (2.4.0)
+
+- 892 Python tests, the C tests with sanitizers, the Rust tests, the PHP and the JavaScript checks pass.
+- Generated sequences with made-up packets: 60 million, and 320 million generated connections, without a name lost without notice. The C
+  and the Rust reader gave the same answers under fuzzing.
+- Ban rules on the emulated router: a connection with a made-up source address (two packets) caused no ban, and a real TLS connection to the
+  listed name had its server's address banned.
+- FreeBSD 15 with nDPI 6.0 and the Rust reader: the packet inspector's own tests and the services pass.
+- OpenWrt 23.05.6 (x86-64 image in QEMU, nDPI 4.8, Rust reader): with a rule that resets one website, real TLS connections to it were
+  reset when the first message came in one packet, in two packets cut inside the name, in five packets, in two TLS records, and from
+  source ports 53 and 5353. The same connections to another name on the same address worked.
+- The same router with 60,000 connections that begin a TLS message and never end it: the packet inspector stayed at 47 MB and went on
+  resetting the website.
+- Faster rules: findings and state files are byte for byte those of 2.3.0 on nine simulated recordings with 3.6 million events, with a
+  save and a reload in the middle. `docs/BENCHMARKS.md` has the figures.
+- Simulated company with 60 devices, 75 days (seeds 401, 402): 148 and 184 false notices (2.3.0: 152 and 186). The five attacks were
+  reported and no ordinary traffic qualified for a block.
+- The Rust packet and name reader's tests pass under emulation for MIPS and PowerPC (big-endian), MIPSel, ARMv7 and ARM64.
+- Known gap: a connection that begins again on the same two ports and sends its first message in pieces is read only if its sequence
+  number has risen by 1 MiB or more. Otherwise it is reported as `unreadable.invalid`.
+- Not verified: ARM and MIPS devices, a physical router, an OPNsense appliance.
+
 ## Next steps
 
 1. Build the packages on an OPNsense and an OpenWrt SDK and measure forwarding latency on a device.
