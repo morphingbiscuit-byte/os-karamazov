@@ -2,14 +2,19 @@
 'require view';
 'require form';
 'require uci';
+'require rpc';
 'require tools.widgets as widgets';
+
+var callFeeds = rpc.declare({ object: 'luci.karamazov', method: 'feeds', expect: { '': {} } });
 
 return view.extend({
 	load: function() {
-		return uci.load('karamazov');
+		// Without the names, an ID can still be typed.
+		return Promise.all([ callFeeds().catch(function() { return {}; }), uci.load('karamazov') ]);
 	},
 
-	render: function() {
+	render: function(data) {
+		var feeds = data[0];
 		var m, s, o;
 
 		m = new form.Map('karamazov', _('Karamazov settings'),
@@ -26,7 +31,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'mode', _('Mode'),
-			_('Monitor records what it finds and what it would have blocked. Enforce also blocks, but only when two different kinds of evidence point at the same address, or a domain is on your own list. The Blocking tab has a further exception that is off.'));
+			_('Monitor records what it finds and what it would have blocked. Enforce also blocks: what is on the threat lists and your own lists, and any other address only when two different kinds of evidence point at it. The Blocking tab has a further exception that is off.'));
 		o.value('monitor', _('Monitor (records only)'));
 		o.value('enforce', _('Enforce (blocks)'));
 		o.default = 'monitor';
@@ -143,16 +148,20 @@ return view.extend({
 			_('Larger or stricter lists that can block more than you expect.'));
 
 		o = s.taboption('feeds', form.DynamicList, 'disabled_feed', _('Turn off these feeds'),
-			_('Feed IDs, as shown by "karamazov status".'));
+			_('Choose from the list. A saved change is downloaded and used within a few minutes.'));
+		(feeds.id || []).forEach(function(id, i) {
+			o.value(id, (feeds.name || [])[i] || id);
+		});
 
-		o = s.taboption('feeds', form.DynamicList, 'block_ip', _('My blocked addresses'));
+		o = s.taboption('feeds', form.DynamicList, 'block_ip', _('My blocked addresses'),
+			_('Addresses or networks on the internet. Private ones, such as 192.168.1.20, are left out.'));
 		o.datatype = 'ipaddr';
 
 		o = s.taboption('feeds', form.DynamicList, 'block_domain', _('My blocked domains'));
 		o.datatype = 'hostname';
 
 		s = m.section(form.GridSection, 'zone', _('Zones'),
-			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else. Choose the interfaces, or type networks, or both. A zone can block only while the mode at the top is Enforce. Off hides what is found about devices of that zone and blocks nothing because of it. The threat lists and your own block lists still apply to every network.'));
+			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else. Choose the interfaces, or type networks, or both. A zone can block only while the mode at the top is Enforce. Off hides what is found about devices of that zone and blocks nothing because of it. The threat lists, your own block lists and intrusion prevention apply to every network.'));
 		s.anonymous = true;
 		s.addremove = true;
 		s.nodescriptions = true;

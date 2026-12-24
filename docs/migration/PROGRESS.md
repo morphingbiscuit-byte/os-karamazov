@@ -257,8 +257,15 @@ Every source file was read by hand, and Ruff, Bandit, ShellCheck, cppcheck, the 
 - The new handling of request bodies was compared with the old one on 40,000 random deliveries, and the changed search of regular expressions on
   about 79 million searches. The results were equal, apart from the crash that is fixed.
 - The web pages were opened in Chromium with simulated answers of the firewall, and every button was pressed.
-- Not verified: a run on a physical firewall or router, the packages built by the OpenWrt kits, and downloads from OTX and AbuseIPDB with a real
-  key.
+- Every feature of the OpenWrt package was used on an emulated router (23.05.6, x86-64, packages assembled by hand from the sources), with a client
+  and servers on both sides: installation over an earlier build, DNS blocking, feeds over HTTPS, your own lists, intrusion prevention in both
+  directions with exceptions and switched-off rules, detection of a port scan and of guessed passwords, an automatic ban and its removal, false alarm
+  marks, a zone in Monitor, messages to a log server, a restart, a cleared firewall and removal. The faults listed in the release notes were found
+  this way and tried again after the correction.
+- In Monitor, a listed address reached the router's forwarded port and could be reached from inside; in Enforce both failed. The same change of the
+  OPNsense rules was checked only by rendering the template, not with `pfctl`.
+- The overview page took 8.7 s before and 2.4 s after the change on that router, which runs without hardware support for emulation.
+- Not verified: a run on a physical firewall or router, a running OPNsense, and downloads from OTX and AbuseIPDB with a real key.
 
 ## Intrusion prevention for OpenWrt (2.6.0)
 

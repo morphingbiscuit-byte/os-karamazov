@@ -392,7 +392,7 @@ def query_stream_once(db_path: Path, since_id: int = 0, limit: int = 100) -> dic
 
 
 FEEDS_MANIFEST_PATH = Path(__file__).resolve().with_name("feeds_manifest.json")
-_CATALOG_TEXT_FIELDS = ("id", "name", "license", "homepage", "description")
+_CATALOG_TEXT_FIELDS = ("id", "name", "license", "homepage", "description", "target")
 
 
 def feed_catalog(records: dict[str, Any], manifest_path: Path = FEEDS_MANIFEST_PATH) -> list[dict[str, Any]]:

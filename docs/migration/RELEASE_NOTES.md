@@ -25,10 +25,21 @@ are kept.
 - The feed table shows the new state after an update, and the counts on the dashboard are at most a minute old.
 - A connection that fails while it is accepted no longer ends the enforcer or the web proxy scanner.
 
+- Monitor blocks nothing, as documented. The threat lists and your own blocked addresses were applied in Monitor too, on OPNsense and on OpenWrt.
+  **If you rely on these lists, set the mode to Enforce.** Addresses you ban by hand are blocked in both modes.
+- Messages to a log server carry the name of the machine. They all said `opnsense`, on routers too.
+- OpenWrt: a new or removed entry of your own blocked addresses is used within seconds. Before, it took a restart.
+- OpenWrt: feeds you turn on, turn off or add are downloaded at once instead of up to 12 hours later, and a first download that fails is
+  repeated after 5, 15 and 60 minutes.
+- OpenWrt: when another program clears the firewall, the table and its blocks are loaded again within five minutes. Before, a reload brought back
+  an empty table.
+- OpenWrt: the package leaves no compiled Python files behind when it is removed.
+
 **Speed**
 
 - Intrusion prevention: the most expensive packet of the tests takes about 2.3 ms instead of 8.5 ms.
-- OpenWrt: asking whether the block table is loaded takes 3 ms instead of 277 ms with 50,000 entries. The overview page starts fewer programs.
+- OpenWrt: asking whether the block table is loaded takes 3 ms instead of 277 ms with 50,000 entries. The overview page starts one program instead of four and
+  opened in 2.4 instead of 8.7 seconds on an emulated router. Feeds are chosen by name.
 - Quarantine: a new file takes 4.4 ms instead of 58 ms when 2,000 are kept.
 - The self-test reads the whole database of findings once an hour, or while something is wrong, instead of every minute.
 - These numbers are from one test computer, not from a router or firewall.

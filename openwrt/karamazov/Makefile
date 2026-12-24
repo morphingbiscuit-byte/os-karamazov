@@ -91,6 +91,8 @@ define Package/karamazov/prerm
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] && exit 0
 /etc/init.d/karamazov stop >/dev/null 2>&1
+# Python's compiled files belong to no package.
+find /usr/libexec/karamazov -name __pycache__ -exec rm -rf {} + 2>/dev/null
 nft delete table inet karamazov >/dev/null 2>&1
 if ls /tmp/dnsmasq*.d/karamazov-dnsbl.conf >/dev/null 2>&1; then
 	rm -f /tmp/dnsmasq*.d/karamazov-dnsbl.conf

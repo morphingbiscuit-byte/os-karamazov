@@ -5,13 +5,10 @@
 'require poll';
 'require dom';
 
-var callStatus = rpc.declare({ object: 'luci.karamazov', method: 'status', expect: { '': {} } });
+var callOverview = rpc.declare({ object: 'luci.karamazov', method: 'overview', params: [ 'silenced' ], expect: { '': {} } });
 var callFalseAlarm = rpc.declare({ object: 'luci.karamazov', method: 'false_alarm', params: [ 'id', 'value' ], expect: { '': {} } });
 var callConfirm = rpc.declare({ object: 'luci.karamazov', method: 'confirm_attack', params: [ 'id', 'value' ], expect: { '': {} } });
-var callThreats = rpc.declare({ object: 'luci.karamazov', method: 'threats', params: [ 'limit', 'search' ], expect: { '': {} } });
-var callBans = rpc.declare({ object: 'luci.karamazov', method: 'bans', expect: { '': {} } });
 var callUnban = rpc.declare({ object: 'luci.karamazov', method: 'unban', params: [ 'target' ], expect: { '': {} } });
-var callSilenced = rpc.declare({ object: 'luci.karamazov', method: 'silenced', expect: { '': {} } });
 var callUnsilence = rpc.declare({ object: 'luci.karamazov', method: 'unsilence', params: [ 'id' ], expect: { '': {} } });
 var callUpdateFeeds = rpc.declare({ object: 'luci.karamazov', method: 'update_feeds', expect: { '': {} } });
 
@@ -313,14 +310,11 @@ function bansTable(data, onUnban) {
 	return table;
 }
 
-/* Each answer starts a program on the router, so the poll asks for the list that rarely changes once a minute. */
+/* The poll asks for the list that rarely changes once a minute. */
 function ask(silenced) {
-	return Promise.all([
-		L.resolveDefault(callStatus(), {}),
-		L.resolveDefault(callThreats(50, ''), {}),
-		L.resolveDefault(callBans(), {}),
-		silenced ? L.resolveDefault(callSilenced(), {}) : null
-	]);
+	return L.resolveDefault(callOverview(silenced), {}).then(function(o) {
+		return [ o.status || {}, o.threats || {}, o.bans || {}, silenced ? o.silenced || {} : null ];
+	});
 }
 
 return view.extend({

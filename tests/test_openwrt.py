@@ -523,6 +523,52 @@ class TestUciAndRenderers(unittest.TestCase):
             json.loads((out / "heuristics.json").read_text(encoding="utf-8"))
             self.assertEqual((out / "dpi-interfaces").read_text(encoding="utf-8"), "br-lan\n")
             self.assertIn("bad.example", (custom / "domains.txt").read_text(encoding="utf-8"))
+            self.assertEqual(json.loads((out / "feeds-wanted").read_text(encoding="utf-8")),
+                             json.loads((out / "karamazov.json").read_text(encoding="utf-8"))["feeds"])
+            # A running enforcer reads your own list again when it changed, and only then.
+            asked: list[dict] = []
+
+            def reload(payload: dict, timeout: float) -> dict:
+                asked.append(payload)
+                return {"ok": True}
+
+            kow.cmd_render(run=run, out_dir=out, custom_dir=custom, reload=reload)
+            self.assertEqual(asked, [])
+            (custom / "blocklist.txt").write_text("45.66.77.0/24\n", encoding="utf-8")
+            kow.cmd_render(run=run, out_dir=out, custom_dir=custom, reload=reload)
+            self.assertEqual(asked, [{"action": "reload_custom_table"}])
+
+    def test_monitor_applies_only_the_ban_list(self) -> None:
+        for early in (False, True):
+            for render in (kow.render_nft, kow.render_protect_update):
+                watching = render(["192.0.2.1/32"], early, enforce=False)
+                blocking = render(["192.0.2.1/32"], early, enforce=True)
+                verdicts = [ln for ln in watching.splitlines() if " drop" in ln or " reject" in ln]
+                self.assertTrue(verdicts)
+                self.assertTrue(all("@ban" in ln for ln in verdicts), verdicts)
+                for name in ("custom", "feed", "feedip"):
+                    self.assertIn(f"@{name}4 counter drop", blocking)
+                    self.assertIn(f"set {name}4 {{", watching)  # kept, so that a change to Enforce needs no download
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode in ("monitor", "enforce"):
+                uci = re.sub(r"(main\.mode=)'\w+'", rf"\1'{mode}'", UCI_SHOW)
+                self.assertIn(f"main.mode='{mode}'", uci)
+                kow.cmd_render(run=lambda argv, uci=uci: uci if argv[0] == "uci" else "", out_dir=Path(tmp), custom_dir=Path(tmp))
+                for name in ("karamazov.nft", "protect-update.nft"):
+                    text = (Path(tmp) / name).read_text(encoding="utf-8")
+                    self.assertEqual("@feedip4 counter drop" in text, mode == "enforce", (mode, name))
+
+    def test_overview_shows_the_rest_when_one_part_fails(self) -> None:
+        with patch.object(kow, "cmd_status", side_effect=OSError("no ubus")), \
+                patch.object(kow, "cmd_threats", return_value={"ok": True, "items": []}), \
+                patch.object(kow, "cmd_silenced", return_value={"ok": True, "items": []}), \
+                patch.object(kow, "enforcer_call", return_value={"ok": True, "bans": []}):
+            res = kow.cmd_overview()
+            self.assertEqual(set(res), {"ok", "status", "threats", "bans"})
+            self.assertEqual(res["status"], {"ok": False, "error": "no ubus"})
+            self.assertTrue(res["threats"]["ok"] and res["bans"]["ok"])
+            self.assertIn("silenced", kow.cmd_overview(with_silenced=True))
 
     def test_status_reports_services_and_learning_switch(self) -> None:
         svc = {"karamazov": {"instances": {"enforcer": {"running": True}, "heuristics": {"running": False}}}}
@@ -551,6 +597,11 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertTrue(st["firewall_table_loaded"])
         self.assertEqual(st["mode"], "enforce")
         self.assertIsNone(st["active_bans"])  # no enforcer socket here
+        # The feeds are sent once, and only those that a router uses.
+        self.assertNotIn("feeds", st["summary"])
+        self.assertTrue(st["feeds"]["catalog"])
+        self.assertTrue(all(set(f["target"].split(",")) & set(kow.OPENWRT_FEED_TARGETS.split(","))
+                            for f in st["feeds"]["catalog"]), st["feeds"]["catalog"])
 
     def test_update_feeds_argv_targets_router_lists_only(self) -> None:
         seen: list[list[str]] = []
@@ -563,16 +614,24 @@ class TestUciAndRenderers(unittest.TestCase):
             seen.append([payload["action"]])
             return {"ok": True}
 
-        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd, reload=reload), {"ok": True})
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        out = Path(tmp.name)
+        (out / "feeds-wanted").write_text("chosen\n", encoding="utf-8")
+        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd, reload=reload, out_dir=out), {"ok": True})
+        self.assertEqual((out / "feeds-used").read_text(encoding="utf-8"), "chosen\n")
         # The enforcer loads the list only once the updater, and its memory, is gone.
         self.assertEqual(seen[1:], [["reload_feed_table"]])
         self.assertIn("--leave-table", seen[0])
-        failed = kow.cmd_update_feeds(run_cmd=run_cmd, reload=lambda *_a, **_k: {"ok": False, "error": "x"})
+        failed = kow.cmd_update_feeds(run_cmd=run_cmd, reload=lambda *_a, **_k: {"ok": False, "error": "x"},
+                                      out_dir=out)
         self.assertEqual(failed, {"ok": True, "firewall_error": "x"})
         argv = seen[0]
         seen.clear()
-        kow.cmd_update_feeds(run_cmd=lambda *_a, **_k: FakeResult(stdout='{"ok": false}\n'), reload=reload)
+        (out / "feeds-used").unlink()
+        kow.cmd_update_feeds(run_cmd=lambda *_a, **_k: FakeResult(stdout='{"ok": false}\n'), reload=reload, out_dir=out)
         self.assertEqual(seen, [])
+        self.assertFalse((out / "feeds-used").exists())  # so the service tries again
         self.assertEqual(argv[argv.index("--firewall") + 1], "nft")
         self.assertEqual(argv[argv.index("--dns-backend") + 1], "dnsmasq")
         self.assertEqual(argv[argv.index("--targets") + 1], "pf_blocklist,domain_list")
@@ -851,8 +910,19 @@ class TestPackageFiles(unittest.TestCase):
         self.assertIn("no_new_privs", text)
         # A service that crashed several times is still started again.
         respawn = re.findall(r"procd_set_param respawn (.+)", text)
-        self.assertEqual(len(respawn), text.count("procd_open_instance") - 1)  # the feed update runs once
+        self.assertEqual(len(respawn), text.count("procd_open_instance") - 1)  # the feed update ends by itself
         self.assertTrue(all(r.split()[2] == "0" for r in respawn), respawn)
+        # A download that failed is repeated, and a new choice of feeds starts one.
+        feeds = text.split("procd_open_instance feeds", 1)[1].split("procd_close_instance", 1)[0]
+        self.assertIn("update-feeds && exit", feeds)
+        self.assertIn('procd_set_param file "$RUN_ETC/feeds-wanted"', feeds)
+        # A table that is made anew is empty: the enforcer has to start again and fill it.
+        enforcer = text.split("procd_open_instance enforcer", 1)[1].split("procd_close_instance", 1)[0]
+        self.assertIn('"$RUN_ETC/table-made"', enforcer)
+        self.assertIn('> "$RUN_ETC/table-made"', text.split("load_table() {", 1)[1].split("\n}", 1)[0])
+        check = text.split("\ncheck() {", 1)[1].split("\n}", 1)[0]
+        self.assertIn("running || return 0", check)
+        self.assertIn("/etc/init.d/karamazov check $CRON_TAG", text)
         # Stopped or switched off means not blocking: firewall table and DNS list both go.
         stopped = text.split("service_stopped() {", 1)[1].split("\n}", 1)[0]
         self.assertIn("nft delete table inet karamazov", stopped)
@@ -865,15 +935,13 @@ class TestPackageFiles(unittest.TestCase):
     def test_rpcd_plugin_validates_inputs(self) -> None:
         text = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")
         self.assertIn("*[!0-9A-Fa-f.:/]*", text)  # unban target
-        self.assertIn("*[!A-Za-z0-9._:-]*", text)  # search text
-        self.assertIn('"--search=$search"', text)  # a search may begin with "-"
         self.assertNotIn("eval ", text)
         # Each method the ACL grants exists in the plugin, and nothing more is exposed.
         acl = json.loads((LUCI / "root" / "usr" / "share" / "rpcd" / "acl.d" /
                           "luci-app-karamazov.json").read_text(encoding="utf-8"))["luci-app-karamazov"]
         read = set(acl["read"]["ubus"]["luci.karamazov"])
         write = set(acl["write"]["ubus"]["luci.karamazov"])
-        self.assertEqual(read, {"status", "threats", "bans", "silenced"})
+        self.assertEqual(read, {"overview", "feeds"})
         self.assertEqual(write, {"unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds"})
         self.assertIn("*[!0-9]*) fail \"invalid id\"", text)
         self.assertNotIn("file", acl["read"])

@@ -168,7 +168,7 @@ def format_rfc5424_syslog(
     action: str,
     zone_mode: str,
     crowdsec_push: bool = False,
-    hostname: str = "opnsense",
+    hostname: str | None = None,
     app_name: str = "karamazov-heuristics",
     pid: int | None = None,
 ) -> bytes:
@@ -177,7 +177,7 @@ def format_rfc5424_syslog(
     iso_ts = datetime.fromtimestamp(finding.ts, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
-    safe_host = _sanitize_syslog_ident(hostname, "opnsense", max_len=64)
+    safe_host = _sanitize_syslog_ident(hostname or socket.gethostname(), "karamazov", max_len=64)
     safe_app = _sanitize_syslog_ident(app_name, "karamazov-heuristics", max_len=48)
     proc_id = os.getpid() if pid is None else int(pid)
     header = f"<{134 if finding.evidence.get('hint') is True else 132}>1 {iso_ts} {safe_host} {safe_app} {proc_id} - - "

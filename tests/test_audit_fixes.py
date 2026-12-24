@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -273,6 +274,8 @@ class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
         self.assertEqual([r["hint"] for r in rows], [False, True])
         self.assertTrue(format_rfc5424_syslog(hint, "alert", "enforce").startswith(b"<134>1 "))
         self.assertTrue(format_rfc5424_syslog(fake, "alert", "enforce").startswith(b"<132>1 "))
+        with patch("responder.socket.gethostname", return_value="attic-router"):  # a router is not called opnsense
+            self.assertEqual(format_rfc5424_syslog(fake, "alert", "enforce").split()[2], b"attic-router")
 
     def test_legacy_database_without_new_columns_still_summarises(self) -> None:
         import sqlite3

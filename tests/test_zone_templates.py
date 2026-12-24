@@ -89,6 +89,19 @@ class TestZoneTemplates(unittest.TestCase):
         ctx["helpers"] = FakeHelpers(cfg)
         return tpl.render(ctx)
 
+    def test_lists_block_only_in_enforce(self) -> None:
+        for mode in ("monitor", "enforce", None):
+            cfg = _config(ZONES)
+            general = cfg["OPNsense"]["Karamazov"].setdefault("general", {})
+            general.pop("mode", None)
+            if mode:
+                general["mode"] = mode
+            text = self.render("karamazov-pf.conf", cfg)
+            for table in ("feed_ban", "custom_ban"):
+                self.assertIn(f"table <karamazov_{table}> persist file", text)
+                self.assertEqual(f"block drop quick from <karamazov_{table}>" in text, mode == "enforce", mode)
+            self.assertIn("block drop quick from <karamazov_ban>", text)  # banned by hand
+
     def test_heuristics_json_carries_user_zones(self) -> None:
         data = json.loads(self.render("karamazov-heuristics.json", _config(ZONES)))
         self.assertEqual(data["default_zone_mode"], "monitor")

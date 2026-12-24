@@ -13,7 +13,7 @@
         <id>karamazov.general.mode</id>
         <label>Global mode</label>
         <type>dropdown</type>
-        <help>Monitor only logs findings. Enforce lets zones set to enforce block traffic. Start with Monitor and switch once the alerts look right.</help>
+        <help>Monitor only logs findings; the threat lists and your own block lists stop nothing either. Enforce applies those lists and lets zones set to enforce block traffic. Start with Monitor and switch once the alerts look right.</help>
     </field>
     <field>
         <type>header</type>

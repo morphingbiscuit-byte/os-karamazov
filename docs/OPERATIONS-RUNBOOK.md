@@ -14,7 +14,7 @@ See the [README](../README.md#install). The installer verifies the release check
 
 ## 3. Rolling out: monitor first, then enforce
 
-The global mode caps every zone. In **Monitor**, nothing is blocked anywhere; this includes the file scanner and the web proxy, which record what they would have stopped (since 1.5.1). In **Enforce**, zones set to `enforce` block and zones set to `monitor` keep logging. New zones start in `monitor`; traffic outside every zone (`UNZONED`) is monitored unless you change it.
+The global mode caps every zone. In **Monitor**, nothing is blocked anywhere; this includes the file scanner and the web proxy, which record what they would have stopped (since 1.5.1), and the address lists (since 2.6.1). An address you ban by hand is blocked in both modes, and a ban that is running when you switch to Monitor runs on. In **Enforce**, zones set to `enforce` block and zones set to `monitor` keep logging. New zones start in `monitor`; traffic outside every zone (`UNZONED`) is monitored unless you change it.
 
 ### Phase A: observe (first 2 to 3 days)
 
