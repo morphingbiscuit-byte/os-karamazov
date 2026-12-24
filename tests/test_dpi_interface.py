@@ -88,7 +88,7 @@ class TestSeveralInterfaces(unittest.TestCase):
             zones = {} if value is None else {"dpiInterface": value}
             cfg = {"interfaces": {"lan": {"if": "igb1"}, "opt1": {"if": "vlan0.20"}},
                    "OPNsense": {"Karamazov": {"general": {}, "zones": zones}}}
-            out = jinja2.Template(TEMPLATE.read_text(encoding="utf-8")).render(**cfg, helpers=FakeHelpers(cfg))
+            out = jinja2.Template(TEMPLATE.read_text(encoding="utf-8"), autoescape=True).render(**cfg, helpers=FakeHelpers(cfg))
             return next(line for line in out.splitlines() if line.startswith("iface="))
 
         self.assertEqual(render("lan"), "iface=igb1")  # a setting made with an earlier version

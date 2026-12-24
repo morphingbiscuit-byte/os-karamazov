@@ -21,7 +21,7 @@ flowchart LR
     PF --> S[Suricata IPS<br/>ET Open and other rule feeds, your rules]
     PF -. copy of traffic .-> D[karamazov-dpid<br/>nDPI + iForest]
     S -->|EVE events| H[karamazov-heuristics<br/>behaviour detectors + domain intel]
-    S -->|carved files| A[karamazov-avd<br/>hash, TLSH, static, YARA, ClamAV]
+    S -->|carved files| A[karamazov-avd<br/>hash, static, YARA, ClamAV]
     Q[Squid, opt-in zones] --> I[karamazov-icapd]
     I --> A
     D --> H
@@ -131,7 +131,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
   1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs. The files inside an archive or document are looked up too.
   2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback). No feed supplies a list for it yet, so this step is skipped in the released packages.
   3. Deep static heuristics (`file_heuristics.py`): PE/ELF section entropy (`> 7.2`), suspicious API imports, OLE2/OOXML macros (`vbaProject.bin`), PDF active actions (`/JavaScript`, `/Launch`, `/OpenAction`, `/EmbeddedFile`), LNK/ISO/VHD/OneNote/HTA smuggling, script obfuscation, magic-vs-MIME mismatch, and zero-extraction ZIP/GZIP bomb guard (ratio `> 100:1` or depth `> 3`), fused with `karamazov-ml` GBDT.
-     Content that a format hides is read first (`file_contents.py`): the source of Office macros and what it does, old Excel macro sheets, links and fields that start something, files embedded in Office and RTF documents, PDF object streams and scripts, the files on ISO images, the arguments of shortcuts, and files that a web page or script carries as Base64. Embedded files are judged like files in an archive.
+     Content that a format hides is read first (`file_contents.py`): the source of Office macros and what it does, old Excel macro sheets, links and fields that start something, files embedded in Office and RTF documents, PDF object streams (also with row filters, comments or misleading words in their description) and scripts, the files on ISO images, the arguments of shortcuts, and files that a web page or script carries as Base64. Embedded files are judged like files in an archive.
   4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows). The rules also read the files in an archive and what was packed in a document. Rules replaced by a feed update are taken up without a restart; rules that cannot be read do not replace good ones.
   5. ClamAV `clamd` (`zINSTREAM` over `/var/run/clamav/clamd.sock` or optional remote TCP host) configured with `OLE2BlockMacros yes`, `StreamMaxLength 25M`, `HeuristicScanPrecedence yes`, `AlertBrokenExecutables yes`, `AlertBrokenMedia yes`, `AlertEncrypted yes`, and `DetectPUA yes`.
 - **RFC 3507 ICAP (`icap_server.py`):** Listens on `127.0.0.1:1344` for Squid `REQMOD` (exploit-class patterns: JNDI, SQLi, XXE, SSRF metadata, command injection, path traversal) and `RESPMOD` (5-stage AV + CDR-Lite active content blocking). Advertises `Preview: 4096` and `Allow: 204`, handles `0; ieof\r\n\r\n` without spurious `100 Continue`, drains post-`100 Continue` chunks, and computes exact `Encapsulated: res-hdr=0, res-body=<exact_len>` offsets.

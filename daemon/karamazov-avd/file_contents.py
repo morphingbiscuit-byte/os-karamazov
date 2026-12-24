@@ -268,32 +268,72 @@ def read_office(data: bytes) -> OfficeContents:
 
 # --- PDF -------------------------------------------------------------------------------------------------------------
 
-_PDF_STREAM_RE = re.compile(rb"stream\r?\n")
-_PDF_FILTER_RE = re.compile(rb"/(?:Filter|F)\s{0,8}(\[[^\]]{0,200}\]|/[A-Za-z0-9#]{1,40})")
-_PDF_PICTURE_RE = re.compile(rb"/(?:Image|FontFile|DCTDecode|JPXDecode|CCITTFaxDecode|JBIG2Decode|Length1|Metadata|XRef)\b")
+_PDF_STREAM_RE = re.compile(rb"stream[ \t\0\f]{0,64}(?:\r\n|\n|\r)")
+_PDF_OBJECT_RE = re.compile(rb"\d\s{1,64}\d{1,10}\s{1,64}obj(?![A-Za-z0-9])")
+_PDF_SPACE = rb"(?:[\s\0]|%[^\r\n]{0,200}[\r\n]){0,64}"
+_PDF_FILTER_RE = re.compile(rb"/(?:Filter|F)" + _PDF_SPACE + rb"(\[[^\]]{0,300}\]|/[A-Za-z0-9]{1,40})")
+_PDF_PREDICTOR_RE = re.compile(rb"/(Predictor|Columns|Colors|BitsPerComponent)" + _PDF_SPACE + rb"(\d{1,6})")
 _PDF_NAME_RE = re.compile(rb"#([0-9A-Fa-f]{2})")
+MAX_PDF_HEAD = 8192
+MAX_PDF_LONG = 16
+MAX_PDF_ROWS = 512 * 1024
 
 
-def _pdf_unpack(raw: bytes, filters: bytes, limit: int) -> bytes:
-    for name in re.findall(rb"/([A-Za-z0-9]{1,20})", filters)[:4]:
+def _pdf_unpack(raw: bytes, filters: bytes, limit: int) -> tuple[bytes, bool]:
+    """The content of a stream, and whether the packed data was there to its end."""
+    whole = True
+    for name in re.findall(rb"/([A-Za-z0-9]{1,20})", re.sub(rb"%[^\r\n]*", b"", filters))[:4]:
         if name in (b"FlateDecode", b"Fl"):
+            work = zlib.decompressobj()
             try:
-                raw = zlib.decompressobj().decompress(raw, limit)
+                raw = work.decompress(raw, limit)
             except zlib.error:
-                raw = zlib.decompressobj(-15).decompress(raw[2:], limit)  # readers forgive a wrong start or checksum
+                work = zlib.decompressobj(-15)
+                raw = work.decompress(raw[2:], limit)  # readers forgive a wrong start or checksum
+            whole = work.eof or len(raw) >= limit
         elif name in (b"ASCIIHexDecode", b"AHx"):
             digits = re.sub(rb"[^0-9A-Fa-f]", b"", raw.split(b">", 1)[0])
             raw = binascii.unhexlify(digits[: len(digits) // 2 * 2])
         elif name in (b"ASCII85Decode", b"A85"):
             raw = base64.a85decode(raw.split(b"~>", 1)[0].strip().removeprefix(b"<~"))
         else:
-            return b""
-    return raw[:limit]
+            return b"", True
+    return raw[:limit], whole
+
+
+def _pdf_unpredict(text: bytes, head: bytes) -> bytes:
+    """Undo the PNG row filters (PDF 32000-1, 7.4.4.4), which otherwise change every name in the text."""
+    told = {k: int(v) for k, v in _PDF_PREDICTOR_RE.findall(head)}
+    if told.get(b"Predictor", 1) < 10:
+        return text
+    bits = max(1, min(32, told.get(b"Colors", 1))) * max(1, min(16, told.get(b"BitsPerComponent", 8)))
+    step, width = max(1, bits // 8), max(1, (bits * told.get(b"Columns", 1) + 7) // 8)
+    if width > MAX_PDF_STREAM:
+        return text
+    out, above = bytearray(), bytes(width)
+    for at in range(0, len(text), width + 1):
+        kind, row = text[at], bytearray(text[at + 1 : at + 1 + width])
+        if kind == 2:
+            row = bytearray((x + y) & 255 for x, y in zip(row, above))
+        elif kind in (1, 3, 4):
+            for i, x in enumerate(row):
+                a, b, c = (row[i - step], above[i], above[i - step]) if i >= step else (0, above[i], 0)
+                if kind == 1:
+                    guess = a
+                elif kind == 3:
+                    guess = (a + b) // 2
+                else:
+                    pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
+                    guess = a if pa <= pb and pa <= pc else b if pb <= pc else c
+                row[i] = (x + guess) & 255
+        out += row
+        above = bytes(row).ljust(width, b"\0")
+    return bytes(out)
 
 
 def read_pdf(data: bytes) -> bytes:
     """The objects of a document and its scripts, unpacked, without pictures, fonts and drawn pages."""
-    plain, out, room, packed, number, after = [], [], MAX_PDF_BYTES, MAX_PDF_PACKED, 0, 0
+    plain, out, room, packed, rows, number, after, long = [], [], MAX_PDF_BYTES, MAX_PDF_PACKED, MAX_PDF_ROWS, 0, 0, 0
     for match in _PDF_STREAM_RE.finditer(data):
         begin = match.start()
         if begin < after or data[begin - 3 : begin] == b"end":
@@ -303,24 +343,33 @@ def read_pdf(data: bytes) -> bytes:
             break
         plain.append(data[after:begin][-MAX_PDF_STREAM:])
         room -= len(plain[-1])
-        head = plain[-1][-600:]
-        head = head[head.rfind(b"obj") + 3 :] if b"obj" in head else head
+        head = plain[-1][-MAX_PDF_HEAD:]
+        starts = [m.end() for m in _PDF_OBJECT_RE.finditer(head)]
+        head = head[starts[-1] :] if starts else head
         end = data.find(b"endstream", match.end())
         after = end if end != -1 else len(data)
         if b"#" in head:
             head = _PDF_NAME_RE.sub(lambda m: bytes((int(m.group(1), 16),)), head)
         filters = _PDF_FILTER_RE.search(head)
-        if filters is None or _PDF_PICTURE_RE.search(head):
+        if filters is None:
             continue
         objects = b"/ObjStm" in head
-        raw = data[match.end() : min(after, match.end() + 4 * MAX_PDF_STREAM)]
+        most = match.end() + 4 * MAX_PDF_STREAM
+        raw = data[match.end() : min(after, most)]
         try:
-            # A drawn page shows itself in its first bytes; only scripts and objects are read further.
-            text = _pdf_unpack(raw, filters.group(1), MAX_PDF_STREAM if objects else 4096)
+            # A drawn page or a picture shows itself in its first bytes; only scripts and objects are read further.
+            text, whole = _pdf_unpack(raw, filters.group(1), MAX_PDF_STREAM if objects else 4096)
             if not objects:
                 if not _PDF_SCRIPT_RE.search(text):
                     continue
-                text = _pdf_unpack(raw, filters.group(1), MAX_PDF_STREAM)
+                text, whole = _pdf_unpack(raw, filters.group(1), MAX_PDF_STREAM)
+            if not whole and long < MAX_PDF_LONG:  # the word endstream can stand inside the packed data
+                long += 1
+                raw = data[match.end() : most]
+                text, _ = _pdf_unpack(raw, filters.group(1), MAX_PDF_STREAM)
+            if objects and rows > 0 and b"/Predictor" in head:
+                rows -= len(text)
+                text = _pdf_unpredict(text, head)
         except (zlib.error, ValueError, binascii.Error):
             continue
         packed -= len(raw)

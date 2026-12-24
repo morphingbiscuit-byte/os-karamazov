@@ -78,6 +78,37 @@ class TestReaders(unittest.TestCase):
         self.assertIn(b"var secret", text)
         self.assertNotIn(b"/F1 12 Tf", text)  # a drawn page
 
+    def test_pdf_objects_however_they_are_written_down(self) -> None:
+        wanted, pack = b"<</Type/Catalog/OpenAction<</S/Launch/F(a.exe)>>>>", contents.zlib.compress
+
+        def pdf(packed: bytes, words: bytes = b"/Filter/FlateDecode", start: bytes = b"stream\n") -> bytes:
+            return b"%PDF-1.7\n1 0 obj<</Type/ObjStm/N 1/First 4" + words + b">>" + start + packed + b"\nendstream endobj\n%%EOF"
+
+        def rows(kinds: bytes, width: int = 8) -> bytes:
+            text, above, out = wanted.ljust((len(wanted) + width - 1) // width * width), bytes(width), b""
+            for number, at in enumerate(range(0, len(text), width)):
+                row, kind = text[at : at + width], kinds[number % len(kinds)]
+                left, corner = b"\0" + row[:-1], b"\0" + above[:-1]
+                guess = {0: bytes(width), 1: left, 2: above, 3: bytes((a + b) // 2 for a, b in zip(left, above)),
+                         4: bytes(min((abs(b - c), 0, a), (abs(a - c), 1, b), (abs(a + b - 2 * c), 2, c))[2] for a, b, c in zip(left, above, corner))}[kind]
+                out, above = out + bytes((kind,)) + bytes((x - y) & 255 for x, y in zip(row, guess)), row
+            return pack(out)
+
+        # A block that is only stored and holds the word, before one that is packed.
+        note = b"% endstream \n"
+        split = b"\x78\x9c\0" + struct.pack("<HH", len(note), len(note) ^ 0xFFFF) + note + pack(wanted)[2:-4] + struct.pack(">I", contents.zlib.adler32(note + wanted))
+        predicted = b"/Filter/FlateDecode/DecodeParms<</Predictor 12/Columns 8>>"
+        cases = {"ordinary": pdf(pack(wanted)), "rows, up": pdf(rows(b"\2"), predicted), "rows, all kinds": pdf(rows(b"\0\1\2\3\4"), predicted),
+                 "word with obj": pdf(pack(wanted), b"/Filter/FlateDecode/xobj 1"), "long head": pdf(pack(wanted), b"/Filter/FlateDecode" + b" " * 3000),
+                 "blank behind stream": pdf(pack(wanted), start=b"stream \r\n"), "old line end": pdf(pack(wanted), start=b"stream\r"),
+                 "blanks before the filter": pdf(pack(wanted), b"/Filter" + b" " * 40 + b"/FlateDecode"),
+                 "comment before the filter": pdf(pack(wanted), b"/Filter%x\n/FlateDecode"), "comment in the filters": pdf(pack(wanted), b"/Filter[%/X\n/FlateDecode]"),
+                 "endstream inside": pdf(split),
+                 "called a picture": pdf(pack(wanted), b"/Filter/FlateDecode/Metadata 1/Image 2")}
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.assertIn(b"/S/Launch/F(a.exe)", contents.read_pdf(data))
+
     def test_disc_image(self) -> None:
         found = list(contents.read_disc(formats.disc([("Long name.lnk", b"one"), ("b.dll", b"two" * 1000)]), 100))
         self.assertEqual(found, [("Long name.lnk", b"one"), ("b.dll", (b"two" * 1000)[:100])])

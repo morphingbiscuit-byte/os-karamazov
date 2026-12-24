@@ -688,6 +688,21 @@ class TestIncidents(unittest.TestCase):
         v = again.judge(finding(ts=NOW + 6))
         self.assertEqual((v.row, v.count, v.hold, v.write), (7, 4, "", True))
 
+    def test_what_was_confirmed_for_one_address_blocks_no_other(self) -> None:
+        """An upload to many new addresses is one finding. Only one of them is on a list."""
+        def upload(dst: str, t: float) -> Any:
+            return finding("exfil_asymmetry", "spread_upload", dst=dst, ts=NOW + t, about="")
+
+        other = "198.51.100.9"
+        self.i.judge(finding("threat_intel_domain", "", ts=NOW))
+        self.assertEqual(self.i.judge(upload(BAD, 1)).hold, "")
+        again = Incidents()
+        again.restore([(finding("threat_intel_domain", "", ts=NOW), 1, 1, "x", False, False, BAD), (upload(other, 1), 2, 5, "x", True, False, other)])
+        for i in (self.i, again):
+            for t in (400, 800):
+                self.assertIn("second kind", i.judge(upload(other, t)).hold)
+                self.assertEqual(i.judge(upload(BAD, t + 1)).hold, "")
+
     def test_evidence_survives_a_restart_but_not_from_older_versions(self) -> None:
         def after(incident: str, marked: bool = False) -> str:
             i = Incidents()
