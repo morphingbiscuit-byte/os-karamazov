@@ -113,6 +113,8 @@ function renderStatus(st) {
 	if (ips.mode === 'detect' || ips.mode === 'prevent') {
 		ipsText = (ips.mode === 'prevent' ? _('Prevent') : _('Detect')) + ': ' +
 			_('%d rules, %d packets read, %d matches, %d connections cut off').format(ips.rules || 0, ips.packets || 0, ips.alerts || 0, ips.blocked || 0);
+		if (ips.skipped)
+			ipsText += '. ' + _('%d packets were not read completely, because the traffic asked for too much work').format(ips.skipped);
 		if (ips.chains_loaded === false)
 			ipsText += '. ' + _('The firewall does not hand over packets; see the system log');
 		else if (ips.offload_hides_traffic)

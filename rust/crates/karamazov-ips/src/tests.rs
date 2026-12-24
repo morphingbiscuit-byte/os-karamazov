@@ -71,6 +71,7 @@ fn engine_with(rules: &str, prevent: bool) -> Engine {
             home,
             max_flows: 64,
             max_held: 1 << 20,
+            spared: Vec::new(),
         },
     )
 }
@@ -397,6 +398,7 @@ fn memory_stays_within_its_limits() {
         home: Vec::new(),
         max_flows: 100,
         max_held: 60_000,
+        spared: Vec::new(),
     };
     let mut e = Engine::new(loaded.rules, limits);
     let mut dice = Dice(3);

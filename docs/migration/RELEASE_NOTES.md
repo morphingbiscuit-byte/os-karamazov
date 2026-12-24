@@ -13,6 +13,8 @@ No setting has to be changed for the upgrade, and nothing changes without the ne
 - Choose off, detect or prevent in the settings page. Prevent cuts off a connection that matches a rule for an attack, and works only in the
   mode Enforce. Start with detect. The program bans no address. Its alerts count as evidence like those of Suricata on OPNsense, so a second
   kind of evidence about the same address can lead to a ban. An address that a device of yours attacks is never banned for it.
+- Request bodies with gzip or deflate are unpacked and read. Addresses can be made exceptions, whose connections are reported and never cut
+  off, and single rules can be switched off, both on the settings page.
 - The program is written in Rust and runs as an ordinary user with one right, which it gives up in detect. If it is missing, stops or cannot
   keep up, packets pass.
 - Between network namespaces on one test computer it needed 8 MB of memory and forwarded 23.8 Gbit/s in prevent; Suricata 7.0.3 with the same

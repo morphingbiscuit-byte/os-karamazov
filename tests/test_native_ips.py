@@ -167,6 +167,25 @@ class TestSettings(unittest.TestCase):
         self.assertEqual(self.options(ips="prevent")["ips"], "detect")
         self.assertEqual(self.options(ips="prevent", mode="enforce")["ips"], "prevent")
 
+    def test_exceptions_and_disabled_rules_are_numbers_and_networks_only(self) -> None:
+        opts = {"ips_exception": ["192.168.1.20", "2001:db8::/64", "192.168.1.20/32", "0.0.0.0/0", "::/0", "x; reboot", "10.1.2.3/8"],
+                "ips_disabled_rule": ["4551529", "4551529", "1 02", "-3", "7;id", "", "99999999999"]}
+        self.assertEqual(kow.ips_exceptions(opts), ["192.168.1.20/32", "2001:db8::/64", "10.0.0.0/8"])
+        self.assertEqual(kow.ips_disabled_rules(opts), ["4551529", "1", "2"])
+        self.assertEqual((kow.ips_exceptions({}), kow.ips_disabled_rules({})), ([], []))
+        self.assertEqual(len(kow.ips_exceptions({"ips_exception": [f"192.0.2.{i}" for i in range(200)]})), kow.MAX_IPS_EXCEPTIONS)
+
+    def test_render_writes_what_the_start_script_reads(self) -> None:
+        uci = ("karamazov.main=karamazov\nkaramazov.main.ips_exception='192.168.1.20' '10.9.0.0/16'\n"
+               "karamazov.main.ips_disabled_rule='4551529'\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            kow.cmd_render(lambda cmd: uci if cmd[0] == "uci" else "", Path(tmp) / "run", Path(tmp) / "custom")
+            self.assertEqual((Path(tmp) / "run" / "ips.spare").read_text(encoding="utf-8"), "192.168.1.20/32,10.9.0.0/16\n")
+            self.assertEqual((Path(tmp) / "run" / "ips.without").read_text(encoding="utf-8"), "4551529\n")
+        init = (PKG / "files" / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+        for name, option in (("ips.spare", "--spare"), ("ips.without", "--without")):
+            self.assertRegex(init, rf'cat "\$RUN_ETC/{name}"[^\n]*\n[^\n]*{option} \$i"')
+
     def test_nothing_is_read_without_the_program(self) -> None:
         opts = self.options(ips="detect", enabled="1")
         with mock.patch.object(kow, "IPS_PROGRAM", Path("/nonexistent")):

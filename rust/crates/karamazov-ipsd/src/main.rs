@@ -15,6 +15,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const USAGE: &str = "karamazov-ipsd --rules FILE [--rules FILE]... [options]
 
   --home NET[,NET]...  networks behind the router (default: the private ranges)
+  --spare NET[,NET]... connections with these addresses are reported and never cut
+  --without SID[,SID]  leave these rules out
   --prevent            hold packets and cut connections that match a drop rule
   --number N           queue or copy group for packets from the caller, N+1 for answers (default 77)
   --user NAME          run as this user after the start (default karamazov)
@@ -28,6 +30,8 @@ const USAGE: &str = "karamazov-ipsd --rules FILE [--rules FILE]... [options]
 pub struct Options {
     rules: Vec<String>,
     home: Vec<Net>,
+    spare: Vec<Net>,
+    without: Vec<u32>,
     prevent: bool,
     number: u16,
     user: String,
@@ -51,6 +55,8 @@ fn options() -> Result<Options, String> {
     let mut o = Options {
         rules: Vec::new(),
         home: nets("10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,fe80::/10")?,
+        spare: Vec::new(),
+        without: Vec::new(),
         prevent: false,
         number: 77,
         user: "karamazov".into(),
@@ -68,6 +74,13 @@ fn options() -> Result<Options, String> {
         match name.as_str() {
             "--rules" => o.rules.push(value()?),
             "--home" => o.home = nets(&value()?)?,
+            "--spare" => o.spare = nets(&value()?)?,
+            "--without" => {
+                for v in value()?.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+                    o.without
+                        .push(v.parse().map_err(|_| format!("'{v}' is no number of a rule"))?);
+                }
+            }
             "--prevent" => o.prevent = true,
             "--number" => o.number = u16::try_from(number(value()?)?).map_err(|_| "--number is too large")?,
             "--user" => o.user = value()?,
@@ -97,6 +110,7 @@ fn load(o: &Options) -> Result<Loaded, String> {
         let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
         loaded.add(&String::from_utf8_lossy(&bytes), o.max_rules);
     }
+    loaded.rules.retain(|r| !o.without.contains(&r.sid));
     loaded.rules.shrink_to_fit();
     Ok(loaded)
 }
@@ -129,6 +143,7 @@ fn run() -> Result<(), String> {
         home: o.home.clone(),
         max_flows: 1024 * o.memory,
         max_held: o.memory << 20,
+        spared: o.spare.clone(),
     };
     let mut engine = Engine::new(loaded.rules, settings);
     if let Some(path) = &o.read {

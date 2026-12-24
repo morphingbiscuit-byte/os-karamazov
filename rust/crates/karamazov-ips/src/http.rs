@@ -1,5 +1,7 @@
 //! Takes HTTP/1 messages, TLS server names and DNS questions apart, a piece at a time.
 
+use crate::unpack::Unpacker;
+
 /// Longest start line with headers that is kept, and longest part of a body.
 pub const MAX_HEAD: usize = 8 * 1024;
 pub const MAX_BODY: usize = 8 * 1024;
@@ -56,6 +58,11 @@ pub struct Message {
     chunked: bool,
     /// The body begins like JSON.
     pub json: bool,
+    /// The contents of a request body that is sent compressed, beside the body as it is: a device that does not know
+    /// the header reads that one.
+    unpacker: Option<Box<Unpacker>>,
+    unpacked: Vec<u8>,
+    unpacked_json: bool,
 }
 
 fn blank(b: u8) -> bool {
@@ -131,11 +138,19 @@ impl Message {
             length: None,
             chunked: false,
             json: false,
+            unpacker: None,
+            unpacked: Vec::new(),
+            unpacked_json: false,
         }
     }
 
     pub fn bytes(&self) -> usize {
-        self.head.capacity() + self.body.capacity() + self.uri.capacity() + self.line.capacity()
+        self.head.capacity()
+            + self.body.capacity()
+            + self.uri.capacity()
+            + self.line.capacity()
+            + self.unpacked.capacity()
+            + self.unpacker.as_ref().map_or(0, |u| u.bytes())
     }
 
     pub fn response(&self) -> bool {
@@ -304,8 +319,40 @@ impl Message {
         self.scanned = self.head.len();
     }
 
+    /// Unpacks the next part of a compressed body, from `at` on. Returns where the new contents begin. They take the
+    /// place of the body until `swap` is called again. `work`: how much it may still cost.
+    pub fn unpack(&mut self, part: &[u8], at: &mut usize, work: &mut usize) -> Option<usize> {
+        let mut new = Vec::new();
+        while new.is_empty() && *at < part.len() {
+            let unpacker = self.unpacker.as_mut()?;
+            *at += unpacker.read(&part[*at..], &mut new);
+            *work = work.saturating_sub(std::mem::take(&mut unpacker.work));
+            if unpacker.is_over() || *work == 0 {
+                self.unpacker = None;
+            }
+        }
+        if new.is_empty() {
+            return None;
+        }
+        self.swap();
+        Some(self.keep(&new))
+    }
+
+    pub fn is_packed(&self) -> bool {
+        self.unpacker.is_some()
+    }
+
+    /// Exchanges the body and its unpacked contents.
+    pub fn swap(&mut self) {
+        std::mem::swap(&mut self.body, &mut self.unpacked);
+        std::mem::swap(&mut self.json, &mut self.unpacked_json);
+    }
+
     /// Bytes of the body that went by unseen.
     pub fn skip(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.unpacker = None;
+        }
         if let State::Body(left) = self.state {
             self.state = if left > bytes {
                 State::Body(left - bytes)
@@ -400,6 +447,12 @@ impl Message {
                     b"content-length" => {
                         length = std::str::from_utf8(text).ok().and_then(|t| t.parse::<u64>().ok())
                     }
+                    b"content-encoding" if !self.response && self.unpacker.is_none() => {
+                        let text = text.to_ascii_lowercase();
+                        if has(&text, b"gzip") || has(&text, b"deflate") {
+                            self.unpacker = Some(Box::default());
+                        }
+                    }
                     b"transfer-encoding" => chunked = text.to_ascii_lowercase().ends_with(b"chunked"),
                     _ => {}
                 }
@@ -445,6 +498,10 @@ impl TrimBoth for Vec<u8> {
             .map_or(from, |n| n + 1);
         &self[from..to]
     }
+}
+
+fn has(text: &[u8], word: &[u8]) -> bool {
+    text.windows(word.len()).any(|w| w == word)
 }
 
 fn chunk_size(line: &[u8]) -> Option<u64> {

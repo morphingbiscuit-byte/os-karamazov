@@ -53,6 +53,8 @@ IPS_MODES = ("off", "detect", "prevent")
 IPS_NUMBER = 77
 IPS_PROGRAM = Path("/usr/sbin/karamazov-ipsd")
 IPS_LOCAL_RULES = Path("/etc/karamazov/ips-local.rules")
+MAX_IPS_EXCEPTIONS = 64
+MAX_IPS_DISABLED = 200
 IPS_STATS = Path("/var/run/karamazov/ips-stats.json")
 # Feed targets a router can use: IP lists (nftables) and domain lists (dnsmasq, heuristics).
 OPENWRT_FEED_TARGETS = "pf_blocklist,domain_list"
@@ -667,6 +669,27 @@ def _write(path: Path, content: str, mode: int = 0o640) -> None:
         raise
 
 
+def ips_exceptions(opts: dict[str, Any]) -> list[str]:
+    """Addresses and networks whose connections are reported and never cut off. Not everything at once: that is what
+    `detect` is for."""
+    nets: list[str] = []
+    for raw in _as_list(opts.get("ips_exception")):
+        try:
+            net = ipaddress.ip_network(raw.strip(), strict=False)
+        except ValueError:
+            continue
+        if net.prefixlen and str(net) not in nets:
+            nets.append(str(net))
+    return nets[:MAX_IPS_EXCEPTIONS]
+
+
+def ips_disabled_rules(opts: dict[str, Any]) -> list[str]:
+    """The numbers of rules that the user switched off."""
+    numbers = [str(int(n)) for raw in _as_list(opts.get("ips_disabled_rule")) for n in raw.split()
+               if re.fullmatch(r"[0-9]{1,9}", n)]
+    return list(dict.fromkeys(numbers))[:MAX_IPS_DISABLED]
+
+
 def has_local_rules(path: Optional[Path] = None) -> bool:
     try:
         text = (path or IPS_LOCAL_RULES).read_text(encoding="utf-8", errors="replace")
@@ -706,6 +729,8 @@ def cmd_render(run: Runner = _run, out_dir: Path = RUN_ETC, custom_dir: Path = C
     _write(out_dir / "karamazov.nft", render_nft(protected, early), 0o600)
     _write(out_dir / "protect-update.nft", render_protect_update(protected, early), 0o600)
     _write(out_dir / "ips.nft", render_ips_nft(ips_mode(opts), facts["wan_devices"], has_local_rules()), 0o600)
+    _write(out_dir / "ips.spare", ",".join(ips_exceptions(opts)) + "\n", 0o644)
+    _write(out_dir / "ips.without", ",".join(ips_disabled_rules(opts)) + "\n", 0o644)
     _write(out_dir / "ips.home", ",".join(facts["home"]) + "\n", 0o644)
     nets, domains = custom_lists(opts, protected)
     _write(custom_dir / "blocklist.txt", "".join(f"{n}\n" for n in nets), 0o644)

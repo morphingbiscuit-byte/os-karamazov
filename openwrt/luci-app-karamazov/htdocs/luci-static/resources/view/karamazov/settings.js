@@ -77,6 +77,17 @@ return view.extend({
 		o.depends('ips', 'detect');
 		o.depends('ips', 'prevent');
 
+		o = s.taboption('watch', form.DynamicList, 'ips_exception', _('Report only, never cut off'),
+			_('Addresses or networks, 64 at most. Attacks in their connections are reported, but the connections are not cut off. Use it for a server of yours that receives texts about attacks, such as a log collector. An address on the internet counts only after it has shown that it is not made up.'));
+		o.datatype = 'or(ipaddr, cidr)';
+		o.depends('ips', 'prevent');
+
+		o = s.taboption('watch', form.DynamicList, 'ips_disabled_rule', _('Rules that are not used'),
+			_('The number of the rule, as a finding shows it. For a rule that keeps reporting something harmless.'));
+		o.datatype = 'range(1,999999999)';
+		o.depends('ips', 'detect');
+		o.depends('ips', 'prevent');
+
 		o = s.taboption('blocking', form.Value, 'alert_threshold', _('Alert at score'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '40';

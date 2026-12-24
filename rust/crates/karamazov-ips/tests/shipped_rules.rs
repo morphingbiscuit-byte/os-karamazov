@@ -18,6 +18,7 @@ fn engine() -> Engine {
         home: vec![Net::parse("192.168.0.0/16").unwrap()],
         max_flows: 4096,
         max_held: 4 << 20,
+        spared: Vec::new(),
     };
     Engine::new(loaded.rules, settings)
 }

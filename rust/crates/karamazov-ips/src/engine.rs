@@ -35,6 +35,10 @@ const MAX_PENDING: usize = 24;
 const PACKET_STEPS: u32 = 500_000;
 const STEPS_PER_MS: u32 = 12_000;
 const MOST_STEPS: u32 = 4_000_000;
+/// The most bytes of compressed bodies that are unpacked for one packet, for each millisecond, and at once.
+const PACKET_UNPACKED: usize = 128 * 1024;
+const UNPACKED_PER_MS: usize = 2 * 1024;
+const MOST_UNPACKED: usize = 1024 * 1024;
 const MAX_TRIES: u32 = 20_000;
 const REPEAT_MS: u64 = 60_000;
 const HANDSHAKES: usize = 2048;
@@ -49,6 +53,8 @@ pub struct Settings {
     pub max_flows: usize,
     /// Most memory for the contents of connections, in bytes.
     pub max_held: usize,
+    /// Connections with these addresses are reported and never cut off.
+    pub spared: Vec<Net>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -496,6 +502,7 @@ pub struct Engine {
     hasher: RandomState,
     /// Work that expressions may cost now, and when it was last topped up.
     steps: u32,
+    room: usize,
     steps_since: u64,
     pub counters: Counters,
 }
@@ -514,6 +521,9 @@ struct Matcher<'a> {
     search: &'a Search,
     tested: u64,
     steps: u32,
+    /// What may still be unpacked, and whether that was not enough.
+    room: usize,
+    short: bool,
     found: Vec<u32>,
     app: App,
     host: Vec<u8>,
@@ -657,21 +667,15 @@ impl Matcher<'_> {
             }
             let (read, event) = message.read(&raw[unread.clone()]);
             unread.start += read;
-            let mut decoded = Vec::new();
+            let (mut decoded, mut packed) = (Vec::new(), Vec::new());
             match event {
                 Event::Nothing => break,
                 Event::Line | Event::Head => self.scan_head(message, &view, &mut hits),
                 Event::Body(from) => {
-                    self.scan(Buffer::Body, &message.body, from, &mut hits);
-                    if !view.reply && self.search.wants(Buffer::BodyDecoded) {
-                        // Decoding makes nothing longer, and one byte comes from a few at most.
-                        let old = http::MOST_CODED * self.search.longest(Buffer::BodyDecoded);
-                        let new = http::decode(&message.body[from.saturating_sub(old)..], true, message.json);
-                        self.scan(Buffer::BodyDecoded, &new, 0, &mut hits);
-                        if !hits.is_empty() || !pending.is_empty() {
-                            decoded = http::decode(&message.body, true, message.json);
-                        }
+                    if message.is_packed() {
+                        packed = message.body[from..].to_vec();
                     }
+                    decoded = self.scan_body(message, &view, from, !pending.is_empty(), &mut hits);
                 }
             }
             if !hits.is_empty() || !pending.is_empty() {
@@ -682,6 +686,20 @@ impl Matcher<'_> {
                 };
                 self.test(&view, std::mem::take(&mut hits), pending, fired);
             }
+            let mut at = 0;
+            while let Some(from) = message.unpack(&packed, &mut at, &mut self.room) {
+                decoded = self.scan_body(message, &view, from, !pending.is_empty(), &mut hits);
+                if !hits.is_empty() || !pending.is_empty() {
+                    let view = View {
+                        http: Some(message),
+                        decoded: &decoded,
+                        ..view
+                    };
+                    self.test(&view, std::mem::take(&mut hits), pending, fired);
+                }
+                message.swap();
+                self.short |= self.room == 0;
+            }
         }
         if !hits.is_empty() {
             let view = View {
@@ -691,6 +709,29 @@ impl Matcher<'_> {
             self.test(&view, hits, pending, fired);
         }
         false
+    }
+
+    /// Searches the body from this place on. Returns the decoded body if rules have to be tested.
+    fn scan_body(
+        &self,
+        message: &Message,
+        view: &View,
+        from: usize,
+        waiting: bool,
+        hits: &mut Vec<u32>,
+    ) -> Vec<u8> {
+        self.scan(Buffer::Body, &message.body, from, hits);
+        if view.reply || !self.search.wants(Buffer::BodyDecoded) {
+            return Vec::new();
+        }
+        // Decoding makes nothing longer, and one byte comes from a few at most.
+        let old = http::MOST_CODED * self.search.longest(Buffer::BodyDecoded);
+        let new = http::decode(&message.body[from.saturating_sub(old)..], true, message.json);
+        self.scan(Buffer::BodyDecoded, &new, 0, hits);
+        if hits.is_empty() && !waiting {
+            return Vec::new();
+        }
+        http::decode(&message.body, true, message.json)
     }
 
     fn scan_head(&self, message: &Message, view: &View, hits: &mut Vec<u32>) {
@@ -918,6 +959,7 @@ impl Engine {
             hasher: RandomState::new(),
             steps: MOST_STEPS,
             steps_since: 0,
+            room: MOST_UNPACKED,
             counters: Counters::default(),
         }
     }
@@ -932,10 +974,11 @@ impl Engine {
     }
 
     /// Counts the work that one packet has cost.
-    fn spend(&mut self, tested: u64, left: u32) {
+    fn spend(&mut self, tested: u64, left: (u32, usize, bool)) {
         self.counters.tested += tested;
-        self.steps -= PACKET_STEPS.min(self.steps) - left;
-        self.counters.skipped += u64::from(left == 0);
+        self.steps -= PACKET_STEPS.min(self.steps) - left.0;
+        self.room -= PACKET_UNPACKED.min(self.room) - left.1;
+        self.counters.skipped += u64::from(left.0 == 0 || left.2);
     }
 
     fn hash(&self, what: impl Hash) -> u64 {
@@ -954,6 +997,8 @@ impl Engine {
         self.counters.packets += 1;
         let more = now.saturating_sub(self.steps_since).min(1000) as u32 * STEPS_PER_MS;
         self.steps = self.steps.saturating_add(more).min(MOST_STEPS);
+        let more = now.saturating_sub(self.steps_since).min(1000) as usize * UNPACKED_PER_MS;
+        self.room = (self.room + more).min(MOST_UNPACKED);
         self.steps_since = now;
         let Some(mut p) = packet::parse(data) else {
             self.counters.unreadable += 1;
@@ -989,6 +1034,8 @@ impl Engine {
             search: &self.search,
             tested: 0,
             steps: PACKET_STEPS.min(self.steps),
+            room: PACKET_UNPACKED.min(self.room),
+            short: false,
             found: Vec::new(),
             app: App::Any,
             host: Vec::new(),
@@ -1014,7 +1061,7 @@ impl Engine {
                 &mut Vec::new(),
                 &mut Vec::new(),
             );
-            let (tested, left) = (m.tested, m.steps);
+            let (tested, left) = (m.tested, (m.steps, m.room, m.short));
             let found = Found {
                 rules: m.found,
                 app: m.app,
@@ -1210,7 +1257,7 @@ impl Engine {
                 caught_up(half, &mut m, &view);
             }
         }
-        let (tested, left) = (m.tested, m.steps);
+        let (tested, left) = (m.tested, (m.steps, m.room, m.short));
         let found = Found {
             rules: m.found,
             app: m.app,
@@ -1249,7 +1296,11 @@ impl Engine {
 
     /// Notes what was found. Returns whether the packet has to be stopped.
     fn tell(&mut self, p: &Packet, found: Found, proven: bool, now: u64, alerts: &mut Vec<Alert>) -> bool {
-        let block = self.settings.prevent && found.rules.iter().any(|&r| self.rules[r as usize].block);
+        let spared = |e: &Endpoint| self.settings.spared.iter().any(|n| n.has(&e.ip));
+        // Anyone can write the address of someone else as the sender, so that has to be proven.
+        let spared = spared(&p.dst) || (proven && spared(&p.src));
+        let block =
+            self.settings.prevent && !spared && found.rules.iter().any(|&r| self.rules[r as usize].block);
         if block {
             self.counters.blocked += 1;
         }

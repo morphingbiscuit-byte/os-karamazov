@@ -16,6 +16,7 @@ pub mod rules;
 pub mod search;
 
 mod flows;
+pub mod unpack;
 
 #[cfg(test)]
 mod tests;

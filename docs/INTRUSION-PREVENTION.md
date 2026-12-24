@@ -25,6 +25,18 @@ karamazov status                       # block "ips": packets read, matches, con
 Start with `detect` and look at the findings for some days. A connection is cut off alone: no address is banned because
 of one alert. An alert is one kind of evidence for the behaviour engine, which still needs a second kind for a ban.
 
+A connection that must not be cut off, for example to a server of yours that receives logs, can be an exception. Attacks
+in it are still reported. A single rule can be switched off by the number that the finding shows. Both settings are also
+on the settings page.
+
+```sh
+uci add_list karamazov.main.ips_exception='192.168.1.20'     # an address or a network, 64 at most
+uci add_list karamazov.main.ips_disabled_rule='4551529'
+```
+
+An exception for an address on the internet counts only after the sender has shown that the address is its own. An alert
+still counts as evidence against an address outside; to rule out a ban as well, add the address to "Never block".
+
 Your own rules go into `/etc/karamazov/ips-local.rules`, one on each line, in the rule language of Suricata.
 `karamazov-ipsd --rules FILE --check` says which rules it cannot use and why. A rule with an option that the program does
 not know is left out as a whole, so it never matches more than its author meant. Rules of other providers are not part
@@ -39,6 +51,8 @@ of the package, because their licences differ from the licence of this project.
 2. `karamazov-ipsd` puts TCP data in order, takes HTTP requests, TLS server names and DNS questions apart, and compares
    them with the rules. A second version of data that was already seen is dropped, so that a device cannot be shown
    something else than the program.
+   Request bodies that are sent with gzip or deflate are read twice, as they are and unpacked, because some devices do not
+   know the header.
    Data that a device throws away, because its timestamp is old or it has a signature nobody asked for, is not counted
    as read. In `prevent`, the mark for urgent data is cleared, because most programs leave such a byte out.
    Some devices do read it, so in `detect` it is searched as a second reading.
@@ -70,7 +84,10 @@ five minutes until connections are read from their beginning again.
 
 - It knows known attacks only. Encrypted contents (HTTPS, HTTP/3) cannot be read; for these, the behaviour engine works
   with what can be seen from outside.
-- Compressed request bodies are not unpacked. HTTP/2 without encryption is not taken apart.
+- Compressed answers, and request bodies in other formats than gzip and deflate, are not unpacked. HTTP/2 without
+  encryption is not taken apart.
+- At most 128 KB are unpacked for one packet and 2 MB for each second. What a request contains beyond that is not read;
+  the status counts it (`skipped`).
 - With flow offloading, at most about 60 packets of a connection are read. An attack that comes later in a connection is
   missed. Without it, the limits above apply.
 - There is a limit to the work for one packet and for each second. An attacker who sends much data made to be slow can
@@ -80,7 +97,7 @@ five minutes until connections are read from their beginning again.
 - Text that quotes an attack looks like the attack. Log collectors may receive such lines at the usual addresses of
   Elasticsearch, Loki, Splunk, Graylog, OpenTelemetry, Sentry and GitLab. At other addresses, and for web hooks and build
   servers that are called from the internet without encryption, a request that contains such a line can be cut off. Use
-  HTTPS for these, or `detect`.
+  HTTPS for these, an exception, or `detect`.
 - `detect` sees copies and cannot decide which of two different versions of the same data a device used. It searches
   the likely ones. In simulated deliveries made to confuse it, it still missed a few attacks in 60,000 cases; `prevent`,
   which lets only one version through, missed none in 600,000.
@@ -142,16 +159,18 @@ inside, and the harmless requests beside them passed. The device got nothing of 
 attack was complete, and the reset it got was valid. The same held for an attack in a first packet with data, also while
 2,000 such packets a second came from made-up addresses, and for attacks with a byte marked as urgent. Harmless
 first packets with data were answered during that flood too. In `detect` and when switched off, everything passed.
-In an earlier test of this version, everything also passed after the package was removed, and emulated 64-bit ARM and
-ARMv7 routers (OpenWrt 23.05.6) cut off and reported the IPv4 attacks in the same way; that was not repeated with the
-latest changes, and speed was not measured there.
+Attacks in bodies with gzip and deflate were cut off too, exceptions let them pass, and a rule could be switched off.
+Everything also passed after the package was removed. In an earlier test of this version, emulated 64-bit ARM and ARMv7
+routers (OpenWrt 23.05.6) cut off and reported the IPv4 attacks in the same way; that was not repeated with the latest
+changes, and speed was not measured there.
 
 **Why it does not share the capture of `karamazov-dpid`.** The two need different packets. `karamazov-dpid` reads a copy
 of every packet: 0.56 s of processor time for the same 4.5 GB and 89 MB of memory, against 0.01 s here. A copy also
 arrives when the packet has already passed, so it cannot stop an attack.
 
-**Hostile traffic.** Requests made to be slow took 50 to 100 µs a packet in the worst case. The engine was given 5 million damaged packets
-and streams without a crash, and its expressions were compared with Python's `re` in 160,000 random cases without a
-difference.
+**Hostile traffic.** Requests made to be slow took 50 to 100 µs a packet in the worst case, also when they were
+compressed. The engine was given 5 million damaged packets and streams without a crash, and its expressions were
+compared with Python's `re` in 160,000 random cases without a difference. The unpacker gave the same result as zlib for
+about 9,000 random files, cut into pieces of six sizes, and took 1.2 million damaged files without a crash.
 
 [1]: https://github.com/bitsight-research/threat_research/blob/main/rondodox/cve_poc_table.md
