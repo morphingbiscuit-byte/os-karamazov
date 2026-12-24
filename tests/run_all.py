@@ -313,6 +313,17 @@ def check_c11(require_c: bool = False) -> CheckResult:
             if p_run.returncode != 0:
                 return CheckResult("c11", "FAIL", f"test_rst_helper failed: {p_run.stdout}{p_run.stderr}")
 
+            cap_bin = tmp / "test_capture"
+            p_compile = subprocess.run(
+                [cc_bin, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-DHAVE_PCAP",
+                 f"-I{REPO_ROOT / 'tests' / 'fake_pcap'}", f"-I{dpid}", str(REPO_ROOT / "tests" / "test_capture.c"),
+                 str(dpid / "capture.c"), "-o", str(cap_bin)], capture_output=True, text=True, check=False)
+            if p_compile.returncode != 0:
+                return CheckResult("c11", "FAIL", f"test_capture compile failed: {p_compile.stderr}")
+            p_run = subprocess.run([str(cap_bin)], capture_output=True, text=True, check=False)
+            if p_run.returncode != 0:
+                return CheckResult("c11", "FAIL", f"test_capture failed: {p_run.stdout}{p_run.stderr}")
+
         ml_bin = tmp / "test_ml"
         cmd_ml = [
             cc_bin,
@@ -337,7 +348,7 @@ def check_c11(require_c: bool = False) -> CheckResult:
         if m_run.returncode != 0:
             return CheckResult("c11", "FAIL", f"test_ml failed: {m_run.stderr or m_run.stdout}")
 
-    return CheckResult("c11", "PASS", f"Compiled & passed test_policy + test_sandbox + test_rst_helper + test_ml ({cc_bin} ASan/UBSan)")
+    return CheckResult("c11", "PASS", f"Compiled & passed test_policy + test_sandbox + test_rst_helper + test_capture + test_ml ({cc_bin} ASan/UBSan)")
 
 
 def check_js(require_node: bool = False) -> CheckResult:

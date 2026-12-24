@@ -56,13 +56,15 @@ policy_action_t policy_match(const policy_set_t *ps,
 
 /* A matched flow is reported at once, when its action changes, and then once per interval. */
 #define KARAMAZOV_REPORT_AGAIN_MS 60000ULL
-/* Encrypted flows show nothing new after the handshake. */
+/* Packets of both directions after which nothing new is to be expected: nDPI stops at 32, and encrypted connections show
+ * nothing after the handshake. */
 #define KARAMAZOV_INSPECT_PACKETS 64ULL
 
 /* 1 if this result should be reported now; records that it was. */
 int policy_should_report(flow_entry_t *flow, policy_action_t act, uint64_t now_ms);
 
-/* 0 once an encrypted flow is identified and needs no reset or ban, so its packets can be skipped. */
+/* 0 once the packets of a connection can be skipped: no rule matches it, or it is an encrypted one and needs no reset or ban.
+ * dpi_engine_begins_again() still finds the packets that may bring another server name. */
 int policy_needs_inspection(const flow_entry_t *flow);
 
 /* 1 if a reset should be sent for this packet. Never for a reset: the capture sees our own. */

@@ -22,6 +22,38 @@ var SERVICE_NAMES = {
 	dpid: _('Deep packet inspection')
 };
 
+var CAPTURE_STATES = {
+	watching: _('watching'),
+	missing: _('not there or down'),
+	unreadable: _('a kind it cannot read'),
+	starting: _('starting'),
+	stopped: _('stopped')
+};
+
+var ZONE_MODES = { disabled: _('Off'), monitor: _('Monitor'), enforce: _('Enforce') };
+
+function captureList(items) {
+	return E('ul', { 'style': 'margin:0', 'id': 'k-interfaces' }, items.map(function(i) {
+		var text = i.name + ': ' + (CAPTURE_STATES[i.state] || i.state);
+		if (i.state === 'watching')
+			text += ', ' + _('%d packets').format(i.packets);
+		if (i.dropped)
+			text += ', ' + _('%d missed because the router was too busy').format(i.dropped);
+		return E('li', {}, [
+			E('span', { 'style': 'color:' + (i.state === 'watching' ? '#2a7d2a' : '#b00020') }, i.state === 'watching' ? '\u25cf ' : '\u25cb '),
+			text
+		]);
+	}));
+}
+
+function zoneList(zones) {
+	return E('ul', { 'style': 'margin:0', 'id': 'k-zones' }, zones.map(function(z) {
+		var where = (z.networks || []).join(', ');
+		return E('li', {}, [ z.name + ': ' + (ZONE_MODES[z.mode] || z.mode) + ', ' +
+			(where || _('no network of yours found, so this zone covers nothing')) ]);
+	}));
+}
+
 function fmtTime(ts) {
 	if (!ts)
 		return '-';
@@ -100,6 +132,10 @@ function renderStatus(st) {
 		E('div', { 'class': 'cbi-section' }, [
 			E('p', {}, [ E('strong', {}, _('Services')) ]),
 			services,
+			(st.dpi_interfaces || []).length ? E('p', {}, [ E('strong', {}, _('Packet inspection on')) ]) : '',
+			(st.dpi_interfaces || []).length ? captureList(st.dpi_interfaces) : '',
+			(st.zones || []).length ? E('p', {}, [ E('strong', {}, _('Zones')) ]) : '',
+			(st.zones || []).length ? zoneList(st.zones) : '',
 			E('p', {}, [ E('strong', {}, _('Firewall table')), ' ',
 				st.firewall_table_loaded ? _('loaded (runs before firewall4)') : _('not loaded') ]),
 			E('p', {}, [ E('strong', {}, _('Device behaviour')), ' ', adText ]),

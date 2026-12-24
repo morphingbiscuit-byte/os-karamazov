@@ -35,13 +35,24 @@ fi
 if command -v cargo >/dev/null; then
     (cd "$here/../../rust" && cargo build -q --release --locked -p karamazov-packet-ffi)
     # shellcheck disable=SC2086
-    clang $flags -fsanitize=fuzzer-no-link -fno-sanitize=fuzzer -I"$src" -Dparse_l2_l3_l4=c_parse -Dread_name=c_names \
+    clang $flags -fsanitize=fuzzer-no-link -fno-sanitize=fuzzer -I"$src" -Dparse_frame=c_parse -Dparse_knows_link=c_knows \
+        -Dparse_l2_l3_l4=c_ethernet -Dread_name=c_names \
         -c "$src/packet_parse.c" -o "$work/c_parse.o"
     # shellcheck disable=SC2086
     clang $flags -I"$src" "$here/fuzz_parity.c" "$work/c_parse.o" "$here/../../rust/target/release/libkaramazov_packet_rs.a" \
         -o "$work/fuzz_parity"
     "$work/fuzz_parity" -max_total_time="$secs" -max_len=4096 -timeout=5 -print_final_stats=1 \
         -artifact_prefix="$work/crash-parity-" "$work/dpid"
+    # The unit tests and the first target again with the Rust parser, which also reads QUIC.
+    rust="$here/../../rust/target/release/libkaramazov_packet_rs.a"
+    make -s -C "$src" test CC=clang RUST_PARSER="$rust"
+    # shellcheck disable=SC2086
+    clang $flags -DKARAMAZOV_QUIC -I"$src" "$here/fuzz_dpid.c" "$src/flow_table.c" "$src/dpi_engine.c" "$src/policy.c" \
+        "$src/rst_inject.c" "$rust" -lm -o "$work/fuzz_quic"
+    mkdir -p "$work/quic"
+    python3 "$here/make_seeds.py" "$work/quic"
+    "$work/fuzz_quic" -max_total_time="$secs" -max_len=4096 -timeout=5 -print_final_stats=1 \
+        -artifact_prefix="$work/crash-quic-" "$work/quic"
     # And the two readers of server names on every sequence of segments.
     python3 "$here/make_seeds.py" names "$work/names"
     # shellcheck disable=SC2086

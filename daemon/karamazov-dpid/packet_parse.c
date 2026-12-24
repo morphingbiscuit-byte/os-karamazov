@@ -16,6 +16,10 @@
 #define ETHERTYPE_IPV6 0x86DDu
 #define ETHERTYPE_VLAN_8021Q 0x8100u
 #define ETHERTYPE_VLAN_8021AD 0x88A8u
+#define ETHERTYPE_PPPOE 0x8864u
+
+#define PPP_IPV4 0x0021u
+#define PPP_IPV6 0x0057u
 
 #define PROTO_HOPOPT 0u
 #define PROTO_ICMP 1u
@@ -33,6 +37,14 @@
 
 static uint16_t read_be16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint16_t ppp_ethertype(uint16_t proto) {
+    return proto == PPP_IPV4 ? ETHERTYPE_IPV4 : proto == PPP_IPV6 ? ETHERTYPE_IPV6 : 0u;
+}
+
+static uint16_t raw_ip_ethertype(uint8_t first) {
+    return (first >> 4) == 4u ? ETHERTYPE_IPV4 : (first >> 4) == 6u ? ETHERTYPE_IPV6 : 0u;
 }
 
 static int is_ipv6_ext_hdr(uint8_t next_hdr) {
@@ -56,7 +68,8 @@ static int parse_ipv4(const uint8_t *frame,
                       parsed_packet_t *out,
                       uint32_t *l4_offset_out,
                       uint32_t *l3_end_out,
-                      uint8_t *l4_proto_out) {
+                      uint8_t *l4_proto_out,
+                      int *cut) {
     uint8_t ver_ihl;
     uint8_t version;
     uint8_t ihl;
@@ -90,6 +103,7 @@ static int parse_ipv4(const uint8_t *frame,
         return -1;
     }
 
+    *cut = (frame[offset + 6u] & 0x20u) != 0u; /* more fragments follow */
     out->ip_version = 4u;
     out->l3_len = total_len;
     memcpy(out->src_ip, frame + offset + 12u, 4u);
@@ -107,7 +121,8 @@ static int parse_ipv6(const uint8_t *frame,
                       parsed_packet_t *out,
                       uint32_t *l4_offset_out,
                       uint32_t *l3_end_out,
-                      uint8_t *l4_proto_out) {
+                      uint8_t *l4_proto_out,
+                      int *cut) {
     uint8_t version;
     uint16_t payload_len;
     uint32_t total_len;
@@ -153,6 +168,7 @@ static int parse_ipv6(const uint8_t *frame,
             if ((read_be16(frame + cursor + 2u) & 0xFFF8u) != 0u) {
                 return -1; /* not the first fragment */
             }
+            *cut = (frame[cursor + 3u] & 1u) != 0u;
             next_hdr = frame[cursor];
             cursor += IPV6_FRAG_HDR_LEN;
         } else {
@@ -187,6 +203,7 @@ static int parse_l4(const uint8_t *frame,
                     uint32_t l4_offset,
                     uint32_t l3_end,
                     uint8_t l4_proto,
+                    int cut,
                     parsed_packet_t *out) {
     uint32_t l4_avail;
 
@@ -226,8 +243,11 @@ static int parse_l4(const uint8_t *frame,
             return -1;
         }
         udp_len = read_be16(frame + l4_offset + 4u);
-        if (udp_len < UDP_HDR_LEN || (uint32_t)udp_len > l4_avail) {
+        if (udp_len < UDP_HDR_LEN || (cut == 0 && (uint32_t)udp_len > l4_avail)) {
             return -1;
+        }
+        if ((uint32_t)udp_len > l4_avail) { /* the rest is in the next fragments */
+            udp_len = (uint16_t)l4_avail;
         }
 
         out->src_port = read_be16(frame + l4_offset);
@@ -254,19 +274,82 @@ static int parse_l4(const uint8_t *frame,
 }
 
 int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) {
-    uint32_t offset = ETH_HDR_LEN;
+    return parse_frame(KARAMAZOV_LINK_ETHERNET, frame, caplen, out);
+}
+
+/* Where the packet begins and its EtherType, which is 0 for a type of PPP packet that is not read. */
+static int parse_link(int link, const uint8_t *frame, uint32_t caplen, uint32_t *offset, uint16_t *ethertype) {
+    switch (link) {
+    case KARAMAZOV_LINK_ETHERNET:
+        *offset = ETH_HDR_LEN;
+        break;
+    case KARAMAZOV_LINK_LINUX_SLL:
+        *offset = 16u;
+        break;
+    case KARAMAZOV_LINK_LINUX_SLL2:
+        *offset = 20u;
+        break;
+    case KARAMAZOV_LINK_NULL:
+    case KARAMAZOV_LINK_LOOP: /* four bytes whose order and numbers differ between systems */
+        *offset = 4u;
+        break;
+    case KARAMAZOV_LINK_PPP: /* with or without address and control */
+        *offset = caplen >= 2u && frame[0] == 0xFFu && frame[1] == 0x03u ? 4u : 2u;
+        break;
+    case KARAMAZOV_LINK_PPP_ETHER:
+        *offset = 8u;
+        break;
+    case KARAMAZOV_LINK_RAW:
+    case KARAMAZOV_LINK_RAW_OPENBSD:
+    case KARAMAZOV_LINK_RAW_FILE:
+        *offset = 0u;
+        break;
+    default:
+        return -1;
+    }
+    if (caplen <= *offset) {
+        return -1;
+    }
+    switch (link) {
+    case KARAMAZOV_LINK_ETHERNET:
+    case KARAMAZOV_LINK_LINUX_SLL:
+        *ethertype = read_be16(frame + *offset - 2u);
+        break;
+    case KARAMAZOV_LINK_LINUX_SLL2:
+        *ethertype = read_be16(frame);
+        break;
+    case KARAMAZOV_LINK_PPP:
+    case KARAMAZOV_LINK_PPP_ETHER:
+        *ethertype = ppp_ethertype(read_be16(frame + *offset - 2u));
+        break;
+    default:
+        *ethertype = raw_ip_ethertype(frame[*offset]);
+        break;
+    }
+    return 0;
+}
+
+int parse_knows_link(int link) {
+    static const uint8_t some[24] = { 0 };
+    uint32_t offset;
     uint16_t ethertype;
+    return parse_link(link, some, sizeof(some), &offset, &ethertype) == 0;
+}
+
+int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) {
+    uint32_t offset = 0u;
+    uint16_t ethertype = 0u;
+    int cut = 0;
     uint8_t vlan_depth = 0u;
     uint32_t l4_offset = 0u;
     uint32_t l3_end = 0u;
     uint8_t l4_proto = 0u;
 
-    if (frame == NULL || out == NULL || caplen < ETH_HDR_LEN || caplen > 65535u) {
+    if (frame == NULL || out == NULL || caplen > 65535u || parse_link(link, frame, caplen, &offset, &ethertype) != 0) {
         return -1;
     }
 
     memset(out, 0, sizeof(*out));
-    ethertype = read_be16(frame + 12u);
 
     while (ethertype == ETHERTYPE_VLAN_8021Q || ethertype == ETHERTYPE_VLAN_8021AD) {
         uint16_t tci;
@@ -285,22 +368,30 @@ int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) 
         vlan_depth++;
     }
 
+    if (ethertype == ETHERTYPE_PPPOE) { /* version, type, code, session, length; then the PPP protocol */
+        if (offset + 8u > caplen || frame[offset] != 0x11u || frame[offset + 1u] != 0u) {
+            return -1;
+        }
+        ethertype = ppp_ethertype(read_be16(frame + offset + 6u));
+        offset += 8u;
+    }
+
     out->ethertype = ethertype;
     out->l3_offset = (uint16_t)offset;
 
     if (ethertype == ETHERTYPE_IPV4) {
-        if (parse_ipv4(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto) != 0) {
+        if (parse_ipv4(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto, &cut) != 0) {
             return -1;
         }
     } else if (ethertype == ETHERTYPE_IPV6) {
-        if (parse_ipv6(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto) != 0) {
+        if (parse_ipv6(frame, caplen, offset, out, &l4_offset, &l3_end, &l4_proto, &cut) != 0) {
             return -1;
         }
     } else {
         return -1;
     }
 
-    if (parse_l4(frame, l4_offset, l3_end, l4_proto, out) != 0) {
+    if (parse_l4(frame, l4_offset, l3_end, l4_proto, cut, out) != 0) {
         return -1;
     }
 
@@ -385,16 +476,52 @@ static int hello_name(const uint8_t *p, uint32_t have, uint32_t total, char name
     return SCAN_NAMELESS;
 }
 
+#define NOT_WHOLE UINT32_MAX
+
+/* The size of a record that a server passes over in front of a second ClientHello and between its parts: a change of
+ * ciphers or a warning. 0: another record. NOT_WHOLE: it is not complete. */
+static uint32_t between(const uint8_t *p, uint32_t n) {
+    static const uint8_t whole[2][7] = { { 0x14u, 3u, 0u, 0u, 1u, 1u }, { 0x15u, 3u, 0u, 0u, 2u, 1u, 0u } };
+    uint32_t i, kind, size;
+
+    if (n == 0u || (p[0] != 0x14u && p[0] != 0x15u)) { return 0u; }
+    kind = p[0] - 0x14u;
+    size = 6u + kind;
+    for (i = 1u; i < n && i < size; i++) {
+        if (p[i] != whole[kind][i] && i != 2u && i != 6u) { return 0u; }
+    }
+    return n < size ? NOT_WHOLE : size;
+}
+
+/* Whether another handshake message comes next. */
+static int follows(const uint8_t *p, uint32_t n) {
+    uint32_t size;
+
+    while ((size = between(p, n)) != 0u) {
+        if (size == NOT_WHOLE) { return 1; }
+        p += size;
+        n -= size;
+    }
+    return n != 0u && p[0] == 0x16u;
+}
+
 static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
     uint8_t hello[NAME_BYTES];
     uint32_t at = 0u, have = 0u, total = 0u;
-    int broken = 0, sure, found;
+    int broken = 0, open = 0, passed = 0, sure, found; /* passed: over a record of another kind, just now */
 
     while (at < n && have < NAME_BYTES) {
         uint32_t size, part;
         if (have >= 4u) {
             total = 4u + (((uint32_t)hello[1] << 16) | ((uint32_t)hello[2] << 8) | hello[3]);
             if (have >= total) { break; }
+        }
+        size = between(p + at, n - at);
+        if (size == NOT_WHOLE) { open = 1; break; }
+        if (size != 0u) {
+            at += size;
+            passed = 1;
+            continue;
         }
         if (p[at] != 0x16u || (n - at > 1u && p[at + 1u] != 3u)) { broken = 1; break; }
         if (n - at < 5u) { break; }
@@ -405,16 +532,19 @@ static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
         if (part > NAME_BYTES - have) { part = NAME_BYTES - have; }
         memcpy(hello + have, p + at, part);
         have += part;
-        if (part < size) { break; }
+        passed = 0;
+        if (part < size) { open = 1; break; }
         at += part;
     }
-    if (have == 0u) { return broken ? SCAN_NO : SCAN_MORE; }
+    if (have == 0u) { return broken || (passed && at == n) ? SCAN_NO : SCAN_MORE; }
     if (hello[0] != 1u || (have > 1u && hello[1] > 3u) || (have > 4u && hello[4] < 3u)) { return SCAN_NO; }
     sure = have > 5u;
     if (!sure) { return broken ? SCAN_NO : SCAN_MORE; }
     total = 4u + (((uint32_t)hello[1] << 16) | ((uint32_t)hello[2] << 8) | hello[3]);
     found = hello_name(hello, have < total ? have : total, total, name);
     if (found == SCAN_MORE) { return broken ? SCAN_BAD : SCAN_SURE; }
+    /* A client that knows what the server will ask for can send its second ClientHello with the first one. */
+    if (have >= total && (open || have > total || follows(p + at, n - at))) { return SCAN_BAD; }
     return found;
 }
 
@@ -512,7 +642,7 @@ static int scan_http(const uint8_t *p, uint32_t n, char name[256]) {
 }
 
 static int scan(const uint8_t *p, uint32_t n, char name[256]) {
-    return p[0] == 0x16u ? scan_tls(p, n, name) : scan_http(p, n, name);
+    return p[0] - 0x14u <= 2u ? scan_tls(p, n, name) : scan_http(p, n, name);
 }
 
 static name_slot_t *slot_of(name_reader_t *r, const name_flow_t *f) {
@@ -560,6 +690,7 @@ static int open_slot(name_reader_t *r, name_flow_t *f, uint32_t at, const uint8_
     s->gap = 0u;
     f->slot = (uint8_t)(best | (f->slot >= ONE_READ ? MORE_READ : 0u));
     f->ticket = s->ticket;
+    f->len = UINT16_MAX; /* while it is read: where it must end */
     note_gap(s, at, p, n);
     (void)put(s, at, p, n);
     return NAME_READING;
@@ -602,7 +733,7 @@ static int next_part(name_flow_t *f, name_slot_t *s, uint32_t seq, const uint8_t
         f->state = found == SCAN_SURE ? FLOW_SURE : FLOW_READING;
         return NAME_READING;
     }
-    if (s->gap != 0u && more_after(s)) { return give_up(f, s, seq, n); }
+    if ((s->gap != 0u && more_after(s)) || s->len > f->len) { return give_up(f, s, seq, n); }
     s->done = 1u; /* kept, to see whether a byte comes again with another value */
     if (f->slot < ONE_READ) { f->slot |= ONE_READ; }
     f->mark = (uint16_t)((f->start + s->len) >> 8);
@@ -759,10 +890,14 @@ static int read_segment(name_reader_t *reader, name_flow_t *f, const uint8_t *tc
         return give_up(f, NULL, seq, n);
     }
     if (found == SCAN_MORE || found == SCAN_SURE) {
+        uint32_t old = (uint32_t)f->len - (uint32_t)off; /* only used if it is not negative */
         go_to(f, found == SCAN_SURE ? FLOW_SURE : FLOW_READING, seq, n);
         found = open_slot(reader, f, 0u, p, n);
         s = slot_of(reader, f);
-        if (!first && !forward && s != NULL && s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+        if (!first && !forward && s != NULL) {
+            if (s->gap == 0u) { s->gap = 1u; } /* more of it may have passed already, so its end is no harmless one */
+            f->len = (uint16_t)old; /* the server has these bytes: this may repeat them, but not hide what follows */
+        }
         return found;
     }
     go_to(f, found == SCAN_NO ? FLOW_PLAIN : FLOW_NAMED, seq, n);

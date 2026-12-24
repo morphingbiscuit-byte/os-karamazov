@@ -7,6 +7,7 @@ own addresses, DNS servers and default gateways, and writes:
   /var/etc/karamazov/heuristics.json   behaviour engine settings
   /var/etc/karamazov/karamazov.json    feed and DNS blocking settings (OPNsense-compatible keys)
   /var/etc/karamazov/protected-nets.conf  addresses that must never be blocked
+  /var/etc/karamazov/dpi-interfaces    network adapters for karamazov-dpid, one on each line
   /var/etc/karamazov/karamazov.nft     the "inet karamazov" table, loaded with nft -f
 
 The other subcommands print JSON for the LuCI app and the command line: status, threats, bans,
@@ -35,8 +36,9 @@ MODEL_DIR = STATE_DIR / "models"
 DB_PATH = Path("/var/db/karamazov/karamazov.db")
 FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
+DPI_STATS = Path("/var/run/karamazov/dpi-stats.json")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "2.4.0"
+VERSION = "2.5.0"
 
 Runner = Callable[[list[str]], str]
 
@@ -148,6 +150,21 @@ def main_options(uci: dict[str, Any]) -> dict[str, Any]:
     return opts
 
 
+# As the kernel allows them (15 characters), without what could mean something to a shell.
+_DEVICE_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.:@+-]{0,14}")
+MAX_DPI_INTERFACES = 16  # CAPTURE_MAX in capture.h
+
+
+def device_names(value: Any, limit: int = MAX_DPI_INTERFACES) -> list[str]:
+    """Network adapters from a UCI option or list, without repeats and without what cannot be a name."""
+    names = [n for word in _as_list(value) for n in word.split() if _DEVICE_RE.fullmatch(n)]
+    return list(dict.fromkeys(names))[:limit]
+
+
+def dpi_interfaces(opts: dict[str, Any]) -> list[str]:
+    return device_names(opts.get("dpi_interface"))
+
+
 # ---------------------------------------------------------------- system facts
 
 def interface_dump(run: Runner = _run) -> list[dict[str, Any]]:
@@ -195,6 +212,36 @@ def default_gateways(ifaces: list[dict[str, Any]]) -> list[str]:
                 if gw and gw not in ("0.0.0.0", "::"):
                     gws.add(gw)
     return sorted(gws)
+
+
+def _is_private(net: Any) -> bool:
+    return any(net.version == p.version and net.subnet_of(p) for p in map(ipaddress.ip_network, (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")))
+
+
+def interface_networks(ifaces: list[dict[str, Any]]) -> dict[str, dict[str, list[str]]]:
+    """For each netifd interface: its network adapter and the networks on it.
+
+    The public network of an interface towards the internet belongs to the provider. Counted as your
+    own, its other customers would be taken for your devices, so it is left out.
+    """
+    out: dict[str, dict[str, list[str]]] = {}
+    for iface in ifaces:
+        name = str(iface.get("interface") or "")
+        upstream = any(isinstance(r, dict) and r.get("mask") == 0 for r in iface.get("route", []) or [])
+        nets = []
+        for key in ("ipv4-address", "ipv6-address", "ipv6-prefix-assignment"):
+            for entry in iface.get(key, []) or []:
+                try:
+                    net = ipaddress.ip_network(f"{entry['address']}/{int(entry['mask'])}", strict=False)
+                except (TypeError, KeyError, ValueError):
+                    continue
+                if not upstream or _is_private(net):
+                    nets.append(str(net))
+        if name:
+            out[name] = {"devices": device_names([str(iface.get("l3_device") or iface.get("device") or "")]),
+                         "networks": sorted(set(nets))}
+    return out
 
 
 def interface_dns(ifaces: list[dict[str, Any]]) -> list[str]:
@@ -357,18 +404,26 @@ def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str],
     return sorted(set(nets)), sorted(set(domains))
 
 
-def render_heuristics(uci: dict[str, Any], facts: dict[str, list[str]]) -> dict[str, Any]:
-    opts = main_options(uci)
-    alert = _int(opts, "alert_threshold", 1, 100)
-    ban_short = max(alert, _int(opts, "ban_short_threshold", 1, 100))
-    ban_long = max(ban_short, _int(opts, "ban_long_threshold", 1, 100))
+def zone_list(uci: dict[str, Any], interfaces: dict[str, dict[str, list[str]]]) -> list[dict[str, Any]]:
+    """The zones, each with the networks and adapters of the interfaces that it names."""
     zones = []
     for z in uci["typed"].get("zone", []):
         name = str(z.get("name", "")).strip()
         if not name:
             continue
-        zones.append({"name": name, "mode": str(z.get("mode", "monitor")),
-                      "networks": _as_list(z.get("network")), "devices": _as_list(z.get("device"))})
+        chosen = [w for v in _as_list(z.get("interface")) for w in v.split()]
+        found = [interfaces[i] for i in chosen if i in interfaces]
+        zones.append({"name": name, "mode": str(z.get("mode", "monitor")), "interfaces": chosen,
+                      "networks": list(dict.fromkeys(_as_list(z.get("network")) + [n for f in found for n in f["networks"]])),
+                      "devices": list(dict.fromkeys(_as_list(z.get("device")) + [d for f in found for d in f["devices"]]))})
+    return zones
+
+
+def render_heuristics(uci: dict[str, Any], facts: dict[str, Any]) -> dict[str, Any]:
+    opts = main_options(uci)
+    alert = _int(opts, "alert_threshold", 1, 100)
+    ban_short = max(alert, _int(opts, "ban_short_threshold", 1, 100))
+    ban_long = max(ban_short, _int(opts, "ban_long_threshold", 1, 100))
     cfg: dict[str, Any] = {
         "mode": opts["mode"] if _bool(opts, "enabled") else "monitor",
         "thresholds": {"alert": alert, "ban_short": ban_short, "ban_long": ban_long},
@@ -387,7 +442,7 @@ def render_heuristics(uci: dict[str, Any], facts: dict[str, list[str]]) -> dict[
         "eve_sock": "/var/run/karamazov/eve.sock",
         "eve_json": "/var/run/karamazov/no-suricata.json",
         "dpi_sock": "/var/run/karamazov/dpi.sock",
-        "zones": zones,
+        "zones": zone_list(uci, facts.get("interfaces", {})),
         # Traffic outside any zone follows the global mode unless default_zone_mode says
         # otherwise; the global mode stays the ceiling (monitor never blocks).
         "default_zone_mode": str(opts.get("default_zone_mode") or opts["mode"])
@@ -443,12 +498,13 @@ def render_karamazov_json(uci: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def gather_facts(run: Runner = _run) -> dict[str, list[str]]:
+def gather_facts(run: Runner = _run) -> dict[str, Any]:
     ifaces = interface_dump(run)
     return {
         "addresses": router_addresses(ifaces),
         "dns": sorted(set(interface_dns(ifaces)) | set(upstream_dns())),
         "gateways": default_gateways(ifaces),
+        "interfaces": interface_networks(ifaces),
     }
 
 
@@ -476,6 +532,7 @@ def cmd_render(run: Runner = _run, out_dir: Path = RUN_ETC, custom_dir: Path = C
     _write(out_dir / "heuristics.json", json.dumps(render_heuristics(uci, facts), indent=2) + "\n", 0o644)
     _write(out_dir / "karamazov.json", json.dumps(render_karamazov_json(uci), indent=2) + "\n", 0o644)
     _write(out_dir / "protected-nets.conf", render_protected_nets(protected), 0o644)
+    _write(out_dir / "dpi-interfaces", "".join(f"{i}\n" for i in dpi_interfaces(opts)), 0o644)
     _write(out_dir / "karamazov.nft", render_nft(protected, early), 0o600)
     _write(out_dir / "protect-update.nft", render_protect_update(protected, early), 0o600)
     nets, domains = custom_lists(opts, protected)
@@ -520,6 +577,31 @@ def service_running(name: str, run: Runner = _run) -> bool:
     return bool(isinstance(inst, dict) and inst.get(name, {}).get("running"))
 
 
+def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) -> list[dict[str, Any]]:
+    """Each chosen adapter and whether karamazov-dpid reads it now: watching, missing, unreadable or stopped."""
+    told: dict[str, dict[str, Any]] = {}
+    if running:
+        try:
+            # The service user writes this file and root reads it here.
+            with _import("live_model").open_plain(path) as fh:
+                rows = json.loads(fh.read(65536)).get("interfaces")
+            told = {r["name"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str)}
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError, ImportError):
+            pass
+
+    def count(value: Any) -> int:
+        return value if type(value) is int and value > 0 else 0
+
+    out = []
+    for name in dpi_interfaces(opts):
+        row = told.get(name, {})
+        state = row.get("state")
+        out.append({"name": name, "state": state if state in ("watching", "missing", "unreadable") else
+                    "starting" if running else "stopped",
+                    "packets": count(row.get("packets")), "dropped": count(row.get("dropped"))})
+    return out
+
+
 def cmd_status(run: Runner = _run) -> dict[str, Any]:
     uci = parse_uci_show(run(["uci", "-q", "show", "karamazov"]))
     opts = main_options(uci)
@@ -530,6 +612,9 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         "dns_blocking": opts["dns_blocking"],
         "services": {n: service_running(n, run) for n in ("enforcer", "heuristics", "collect", "dpid")},
     }
+    out["dpi_interfaces"] = capture_status(opts, out["services"]["dpid"]) if _bool(opts, "dpi") else []
+    out["zones"] = [{k: z[k] for k in ("name", "mode", "interfaces", "networks")}
+                    for z in zone_list(uci, interface_networks(interface_dump(run)))]
     try:
         qdb = _import("query_db")
         out["summary"] = qdb.query_summary(DB_PATH, FEEDS_DIR)
