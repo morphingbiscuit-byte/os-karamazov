@@ -20,8 +20,8 @@ KARAMAZOV_SRC ?= $(CURDIR)/../..
 LIBEXEC := /usr/libexec/karamazov
 
 HEURISTICS_MODULES := engine.py detectors.py flow_rules.py login_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py
-ML_MODULES := live_model.py adaptive_model.py model_manager.py train_karamazov_ml.py
-SCRIPT_MODULES := update_feeds.py feed_guard.py isolate.py dns_blocklist.py query_db.py false_alarms.py
+ML_MODULES := live_model.py adaptive_model.py training_share.py model_manager.py train_karamazov_ml.py
+SCRIPT_MODULES := update_feeds.py feed_guard.py isolate.py dns_blocklist.py query_db.py false_alarms.py drop_root.py
 SCRIPT_DATA := feeds_manifest.json guard_domains.txt
 PLUGIN_SCRIPTS := $(KARAMAZOV_SRC)/opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov
 

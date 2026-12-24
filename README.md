@@ -16,7 +16,7 @@
   <a href="#more-detail">Documentation</a>
 </p>
 
-Karamazov watches what crosses your network: which servers your devices talk to, which domains they look up, how often and how much. It blocks what is known to be bad and tells you when a device starts to behave unlike itself. Everything runs on your own firewall or router, from open-source parts, with no cloud service and no subscription.
+Karamazov watches what crosses your network: which servers your devices talk to, which domains they look up, how often and how much. It blocks what is known to be bad and tells you when a device starts to behave unlike itself. Everything runs on your own firewall or router, from open-source parts, with no cloud service and no subscription. Nothing about your network leaves it unless you agree to [share training data](docs/TRAINING-DATA.md).
 
 <p align="center">
   <img src="docs/figures/system.svg" width="640" alt="Block diagram. Connections from your devices pass DNS lists, firewall lists and Suricata inside the firewall or router before the internet. A copy goes to the background checks. Findings become one incident record per device, which is reported to you, and in Enforce mode the enforcer can add a ban to the firewall lists.">

@@ -91,6 +91,8 @@
 - A confirmed attack can only make later alerts earlier. The worst that wrong confirmations can do is a limited number of extra alerts. What was only suspected is never remembered as an attack.
 - Admins mark wrong findings on the Threats page (`karamazovctl false-alarm`). Per zone, machine-learning findings raised since the active model was installed (last hour at most) are measured: when at least 3 are marked and their share is more than 3x the baseline, or ML alerts exceed 50 a minute, the model is rolled back to `previous.karamazovml` (or `factory-default.karamazovml`). The check runs on each mark and each watchdog cycle, with a one-hour cool-down after a rollback. Tested in software; not yet exercised on an appliance.
 
+**Shared training data** (off until the user agrees) holds no address, name or time and is treated as untrusted by its receiver: [TRAINING-DATA.md](TRAINING-DATA.md).
+
 ## 9. Web UI, API & Secret Hygiene
 
 - **No DOM XSS Sinks:** `karamazov-ui.js`, `KaramazovStatus.js`, and all 7 `.volt` views prohibit `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function`, `.html()`, and inline `on*=` attributes. All untrusted network telemetry is rendered via `document.createElement()` and `textContent`.

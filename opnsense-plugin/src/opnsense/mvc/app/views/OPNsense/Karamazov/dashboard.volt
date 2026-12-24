@@ -181,6 +181,27 @@
             </button>
         </div>
     </div>
+
+    <div class="content-box __mb">
+        <div class="content-box-main">
+            <div class="karamazov-head">
+                <div>
+                    <h3>{{ lang._('Shared training data') }}</h3>
+                    <p class="text-muted" id="karamazov-training-note">{{ lang._('Only if you switched it on in the settings above. Look at the next report before it is sent, or take everything back.') }}</p>
+                </div>
+                <div class="karamazov-head-tools">
+                    <button type="button" class="btn btn-default btn-sm" id="btn-training-preview">{{ lang._('Show what is sent') }}</button>
+                    <button type="button" class="btn btn-default btn-sm" id="btn-training-delete">{{ lang._('Delete my data') }}</button>
+                </div>
+            </div>
+            <div class="form-inline">
+                <label for="karamazov-training-code">{{ lang._('Invitation code, if you received one') }}</label>
+                <input type="text" class="form-control input-sm" id="karamazov-training-code" maxlength="40" autocomplete="off">
+                <button type="button" class="btn btn-default btn-sm" id="btn-training-join">{{ lang._('Use code') }}</button>
+            </div>
+            <pre class="hidden" id="karamazov-training-report" tabindex="0"></pre>
+        </div>
+    </div>
 </div>
 
 <script src="{{ cache_safe('/ui/js/karamazov/karamazov-ui.js') }}"></script>

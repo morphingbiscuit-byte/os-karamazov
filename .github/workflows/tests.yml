@@ -31,6 +31,27 @@ jobs:
       - name: Hygiene, XML, PHP, shell, C11 (ASan and UBSan), JavaScript and Python suites
         run: python3 -B tests/run_all.py --strict
 
+  training-server:
+    # The receiver for shared training data, and the way from a router to the trained models.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        # v4.4.0, pinned to a full commit so the implementation cannot change under the tag.
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Vet, test and fuzz the receiver, then run the whole path
+        working-directory: training-server
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test -race ./...
+          go test -run xxx -fuzz FuzzMessage -fuzztime 30s
+          sudo apt-get update
+          sudo apt-get install -y python3-sklearn
+          /usr/bin/python3 -B path_test.py
+
   fuzz:
     # Hostile frames and policy files against the packet inspection, with ASan and UBSan.
     runs-on: ubuntu-latest

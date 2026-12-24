@@ -264,7 +264,8 @@ class TestJobsGiveUpRoot(unittest.TestCase):
     def test_every_job_on_these_files_does_it_first(self) -> None:
         stop = mock.Mock(side_effect=PermissionError("stop here"))
         jobs = {"false-alarm": ["--id=1"], "confirm-attack": ["--id=1"], "silenced": [], "unsilence": ["--id=x"], "ml-rollback": [],
-                "quarantine-list": [], "quarantine-delete": ["--sha256=" + "a" * 64], "quarantine-purge": []}
+                "quarantine-list": [], "quarantine-delete": ["--sha256=" + "a" * 64], "quarantine-purge": [],
+                "training": ["--action=preview"]}
         self.assertEqual(set(jobs), karamazovctl.SERVICE_USER_COMMANDS)
         with mock.patch.object(karamazovctl, "drop_root", stop), \
                 mock.patch.object(karamazovctl, "ModelManager") as models, \

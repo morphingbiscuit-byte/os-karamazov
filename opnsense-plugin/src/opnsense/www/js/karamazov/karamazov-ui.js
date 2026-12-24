@@ -806,6 +806,8 @@
             healthBtn.addEventListener("click", loadHealth);
         }
 
+        initTrainingData();
+
         // One row per daemon, created once and updated in place, so a poll never
         // destroys the button the user is focused on or about to click.
         var serviceRows = {};
@@ -1493,6 +1495,62 @@
                 });
             });
         }
+    }
+
+    /**
+     * Shared training data: the next report as it is sent, deletion, and an invitation code.
+     */
+    function initTrainingData() {
+        var report = document.getElementById("karamazov-training-report");
+        var note = document.getElementById("karamazov-training-note");
+        var code = document.getElementById("karamazov-training-code");
+        if (!report || !note || !code) {
+            return;
+        }
+        function on(id, ask) {
+            var btn = document.getElementById(id);
+            btn.addEventListener("click", function () {
+                var work = ask();
+                if (!work) {
+                    return;
+                }
+                btn.disabled = true;
+                work.catch(function (err) {
+                    showBanner("danger", err && err.message ? err.message : "The request failed.");
+                }).then(function () {
+                    btn.disabled = false;
+                });
+            });
+        }
+        on("btn-training-preview", function () {
+            return apiGet("/api/karamazov/training/preview").then(function (res) {
+                report.classList.toggle("hidden", !res.report);
+                if (!res.ok) {
+                    note.textContent = formatApiError(res, "The report could not be read.");
+                    return;
+                }
+                report.textContent = res.report ? JSON.stringify(res.report, null, 2) : "";
+                note.textContent = (!res.report ? "Nothing has been collected. The first rows come after a day of learning." :
+                    res.ready ? "This report is sent next." :
+                        "This is what the oldest day would send now. It waits about " + String(res.days_left) + " more days for your marks.") +
+                    (res.server ? "" : " This version has no server for training data, so nothing leaves the firewall.");
+            });
+        });
+        on("btn-training-delete", function () {
+            if (!root.confirm("Delete all training data here and on the server? An invitation is given up too.")) {
+                return null;
+            }
+            return apiPost("/api/karamazov/training/delete", {}).then(function (res) {
+                report.classList.add("hidden");
+                showBanner(res.ok ? "success" : "danger", res.ok ? "Your training data was deleted. The server finishes within two days." :
+                    formatApiError(res, "Deletion failed."));
+            });
+        });
+        on("btn-training-join", function () {
+            return apiPost("/api/karamazov/training/join", { code: code.value.trim() }).then(function (res) {
+                showBanner(res.ok ? "success" : "danger", res.ok ? "The invitation was accepted." : formatApiError(res, "The code was not accepted."));
+            });
+        });
     }
 
     function initSnapshots() {

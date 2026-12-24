@@ -349,6 +349,7 @@ class AdaptiveModel:
                 self.note = "state_reset"
         # Model time is uptime carried across restarts: a jump of the wall clock cannot touch it.
         self._offset = self.t - clock()
+        self.on_window: Callable[..., None] | None = None  # takes finished windows, see training_share.py
         self.next_save = self.t + FIRST_SAVE_SEC
 
     def _reset(self, max_hosts: int) -> None:
@@ -624,6 +625,9 @@ class AdaptiveModel:
         b.learn(x, HOST_RATE, self.t)
         if settled:
             net.learn(x, NETWORK_RATE, self.t)
+            if self.on_window is not None and self.t > WARMUP_SEC:
+                size = WINDOWS[self.scales.index(scale)]
+                self.on_window(self._id(host.ip), w.id * size, (w.id + 1) * size, size == WINDOWS[1], x, z, score)
 
     def _alert(self, scale: _Scale, host: _Host, w: _Window, top: list[tuple[float, int]], score: float,
                total: float, settled: bool, alerts: list[dict[str, Any]]) -> bool:
