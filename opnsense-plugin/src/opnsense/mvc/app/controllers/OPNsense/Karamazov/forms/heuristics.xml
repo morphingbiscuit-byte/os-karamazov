@@ -88,9 +88,9 @@
     </field>
     <field>
         <id>karamazov.heuristics.nrdEnabled</id>
-        <label>Detect newly registered domains</label>
+        <label>Detect domains new to your network</label>
         <type>checkbox</type>
-        <help>Flags connections to domains registered in the last few days. New domains are common for phishing and malware.</help>
+        <help>Flags a first contact with a domain nobody here has used before, when it comes from a program that is no browser or when data is sent to it right away. The first day is used to learn which domains are normal here.</help>
     </field>
     <field>
         <id>karamazov.heuristics.nrdSensitivity</id>
@@ -101,9 +101,9 @@
     </field>
     <field>
         <id>karamazov.heuristics.newDomainWindowMinutes</id>
-        <label>Remember seen domains for (minutes)</label>
+        <label>A domain counts as new for (minutes)</label>
         <type>text</type>
-        <help>A domain first seen within this window counts as new to your network. 1 to 10080 (7 days). Default 60.</help>
+        <help>How long after its first use here a domain still counts as new. 1 to 10080 (7 days). Default 60.</help>
         <hint>60</hint>
     </field>
     <field>
@@ -133,7 +133,7 @@
         <id>karamazov.heuristics.ja4Enabled</id>
         <label>Check TLS fingerprints</label>
         <type>checkbox</type>
-        <help>Compares each TLS client fingerprint (JA4) and server name with what is normal, and flags hidden server names, mismatched host headers and forced downgrades.</help>
+        <help>Flags outdated encryption (TLS 1.1 and older) and outside servers whose certificate names localhost and is signed by itself.</help>
     </field>
     <field>
         <id>karamazov.heuristics.ja4Sensitivity</id>

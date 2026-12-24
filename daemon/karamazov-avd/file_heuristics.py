@@ -14,7 +14,7 @@ import math
 import re
 import struct
 import tarfile
-from typing import Any, Iterator, NamedTuple
+from typing import Iterator, NamedTuple
 import zipfile
 import zlib
 
@@ -247,7 +247,6 @@ class FileHeuristicReport:
     zip_bomb: bool = False
     archive_depth: int = 0
     max_section_entropy: float = 0.0
-    features_16: list[float] = field(default_factory=lambda: [0.0] * 16)
 
 
 def shannon_entropy(data: bytes) -> float:
@@ -442,7 +441,6 @@ class Unpacked:
     members: list[Member] = field(default_factory=list)
     left: int = MAX_MEMBERS_BYTES
     bomb: bool = False
-    looked_at_all: bool = True
     odd: bool = False
     locked: list[str] = field(default_factory=list)  # names of files that need a password
     reading: Reading = field(default_factory=lambda: Reading())  # of the file itself
@@ -558,7 +556,6 @@ def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
                 box.locked += [i.filename for i in infos if i.flag_bits & 1][:MAX_MEMBERS]
                 infos = [i for i in infos if not i.flag_bits & 1]
             infos.sort(key=_look_first)  # so that a pile of other files does not use up the limit
-            box.looked_at_all &= len(infos) <= MAX_MEMBERS
             for info in infos[:MAX_MEMBERS]:
                 limit = min(MAX_MEMBER_BYTES, box.left)
                 # Not z.read(): it trusts the size that the file states, which may be false.
@@ -571,14 +568,12 @@ def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
                 elif info.compress_type == zipfile.ZIP_STORED:
                     out = raw
                 else:
-                    box.looked_at_all = False
                     continue
                 yield Member(info.filename, out[:limit])
     elif data.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")):
         limit = min(MAX_MEMBER_BYTES, box.left)
         out, more = _open_stream(data, limit, box)
         if more:  # a small file that packs well is no danger to anyone
-            box.looked_at_all = False
             box.bomb |= len(out) > max(MIN_BOMB_BYTES, MAX_ARCHIVE_RATIO * len(data))
         yield Member("", out)
     elif data[257:262] == b"ustar":
@@ -602,7 +597,6 @@ def unpack(data: bytes) -> Unpacked:
             reading, files = _read_document(outer)
         except (ValueError, struct.error, IndexError, MemoryError):
             reading, files = Reading(), []
-            box.looked_at_all = False
         if depth <= MAX_ARCHIVE_DEPTH:
             todo.append((outer, depth, files))
         return reading
@@ -613,12 +607,11 @@ def unpack(data: bytes) -> Unpacked:
         try:
             for member in itertools.chain(files, _members_of(outer, box)):
                 if len(box.members) >= MAX_MEMBERS or box.left <= 0:
-                    box.looked_at_all = False
                     return box
                 box.left -= len(member.data)
                 box.members.append(member._replace(reading=take(member.data, depth + 1)))
         except _DAMAGED:
-            box.looked_at_all = False
+            pass
     return box
 
 
@@ -677,12 +670,8 @@ def _is_executable_masquerade(detected_type: str, filename: str, declared_mime: 
 def _parse_pe_metrics(data: bytes) -> dict[str, float | int | bool]:
     res: dict[str, float | int | bool] = {
         "max_section_entropy": 0.0,
-        "overlay_ratio": 0.0,
-        "resource_entropy": 0.0,
         "writable_exec_sections": 0,
         "packed_name": False,
-        "timestamp_anomaly": False,
-        "parsed_sections": 0,
     }
     if len(data) < 64 or not data.startswith(b"MZ"):
         return res
@@ -695,15 +684,12 @@ def _parse_pe_metrics(data: bytes) -> dict[str, float | int | bool]:
     (
         _machine,
         num_sections,
-        timestamp,
+        _timestamp,
         _sym_ptr,
         _num_syms,
         opt_size,
         _chars,
     ) = struct.unpack_from("<HHIIIHH", data, e_lfanew + 4)
-
-    if timestamp == 0 or timestamp < 0x28000000 or timestamp > 0x7A000000:
-        res["timestamp_anomaly"] = True
 
     sec_table_off = e_lfanew + 24 + opt_size
     if num_sections == 0 or sec_table_off + 40 > len(data):
@@ -711,9 +697,7 @@ def _parse_pe_metrics(data: bytes) -> dict[str, float | int | bool]:
         return res
 
     bounded_sections = min(num_sections, MAX_PE_SECTIONS)
-    max_raw_end = 0
     max_ent = 0.0
-    rsrc_ent = 0.0
     w_exec = 0
     packed = False
     parsed = 0
@@ -735,8 +719,6 @@ def _parse_pe_metrics(data: bytes) -> dict[str, float | int | bool]:
             w_exec += 1
         if raw_size > 0 and raw_ptr < len(data):
             end = min(len(data), raw_ptr + raw_size)
-            if end > max_raw_end:
-                max_raw_end = end
             if (raw_ptr, end) in seen_ranges:
                 continue
             budget_rem = MAX_HEURISTIC_BYTES - hashed_bytes
@@ -748,28 +730,20 @@ def _parse_pe_metrics(data: bytes) -> dict[str, float | int | bool]:
             ent = shannon_entropy(data[raw_ptr:slice_end])
             if ent > max_ent:
                 max_ent = ent
-            if sec_name == ".rsrc" and ent > rsrc_ent:
-                rsrc_ent = ent
 
     if parsed == 0:
         max_ent = _chunk_max_entropy(data)
-    if max_raw_end > 0 and max_raw_end < len(data):
-        res["overlay_ratio"] = (len(data) - max_raw_end) / float(len(data))
 
     res["max_section_entropy"] = max_ent
-    res["resource_entropy"] = rsrc_ent
     res["writable_exec_sections"] = w_exec
     res["packed_name"] = packed
-    res["parsed_sections"] = parsed
     return res
 
 
 def _parse_elf_metrics(data: bytes) -> dict[str, float | int | bool]:
     res: dict[str, float | int | bool] = {
         "max_section_entropy": 0.0,
-        "overlay_ratio": 0.0,
         "writable_exec_sections": 0,
-        "parsed_sections": 0,
     }
     if len(data) < 52 or not data.startswith(b"\x7fELF"):
         return res
@@ -803,7 +777,6 @@ def _parse_elf_metrics(data: bytes) -> dict[str, float | int | bool]:
         return res
 
     max_ent = 0.0
-    max_end = 0
     w_exec = 0
     parsed = 0
     seen_ranges: set[tuple[int, int]] = set()
@@ -822,8 +795,6 @@ def _parse_elf_metrics(data: bytes) -> dict[str, float | int | bool]:
             w_exec += 1
         if sh_type != 8 and sh_size > 0 and sh_offset < len(data):
             end = min(len(data), sh_offset + sh_size)
-            if end > max_end:
-                max_end = end
             if (sh_offset, end) in seen_ranges:
                 continue
             budget_rem = MAX_HEURISTIC_BYTES - hashed_bytes
@@ -838,11 +809,8 @@ def _parse_elf_metrics(data: bytes) -> dict[str, float | int | bool]:
 
     if parsed == 0:
         max_ent = _chunk_max_entropy(data)
-    if max_end > 0 and max_end < len(data):
-        res["overlay_ratio"] = (len(data) - max_end) / float(len(data))
     res["max_section_entropy"] = max_ent
     res["writable_exec_sections"] = w_exec
-    res["parsed_sections"] = parsed
     return res
 
 
@@ -952,14 +920,12 @@ def _inspect_zip_bytes(data: bytes, depth: int, state: dict[str, object]) -> Non
         ratio_container = total_uncomp / float(container_len)
         ratio_entries = total_uncomp / float(max(total_comp, 1))
         ratio = max(ratio_container, ratio_entries)
-        if ratio > float(state["max_ratio"]):
-            state["max_ratio"] = ratio
         if ratio > MAX_ARCHIVE_RATIO and total_uncomp > MIN_BOMB_BYTES:
             state["zip_bomb"] = True
 
 
-def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
-    """Whether the data unpacks to more than 100 times its size and 1 MB, and the ratio seen. Memory stays small.
+def _inspect_gzip_bytes(data: bytes) -> bool:
+    """Whether the data unpacks to more than 100 times its size and 1 MB. Memory stays small.
 
     The size in the last four bytes proves nothing: other bytes stand there when a download stopped early or something
     was appended, as OpenWrt does with its images. It only decides how far to unpack to find out.
@@ -983,11 +949,11 @@ def _inspect_gzip_bytes(data: bytes) -> tuple[bool, float]:
                     pending = stream.unconsumed_tail
                     total_out += len(chunk)
                     if total_out > limit:
-                        return True, total_out / size
+                        return True
             pos -= len(stream.unused_data)
     except zlib.error:
         pass
-    return False, total_out / size
+    return False
 
 
 def _judge_macro(source: bytes, names: bytes) -> tuple[int, str]:
@@ -1104,7 +1070,7 @@ def analyze_bytes(
     declared_mime: str = "",
     unpacked: Unpacked | None = None,
 ) -> FileHeuristicReport:
-    """Static checks of a file and of the files in it, and a 16-float feature vector for the model.
+    """Static checks of a file and of the files in it.
 
     unpacked: what unpack() returned for this file, when the caller has it already.
     """
@@ -1116,14 +1082,12 @@ def analyze_bytes(
             score=0,
             reasons=["exceeds_max_heuristic_bytes"],
             detected_type="oversized",
-            features_16=[0.0] * 16,
         )
     if not buf:
         return FileHeuristicReport(
             score=0,
             reasons=[],
             detected_type="empty",
-            features_16=[0.0] * 16,
         )
 
     reasons: list[str] = []
@@ -1146,21 +1110,15 @@ def analyze_bytes(
         score = max(score, 85)
 
     max_sec_ent = overall_ent
-    overlay_ratio = 0.0
-    resource_ent = 0.0
     w_exec_sections = 0
     packed_name = False
-    ts_anomaly = False
     susp_import_hits = 0
 
     if detected_type == "pe":
         pe = _parse_pe_metrics(buf)
         max_sec_ent = float(pe["max_section_entropy"])
-        overlay_ratio = float(pe["overlay_ratio"])
-        resource_ent = float(pe["resource_entropy"])
         w_exec_sections = int(pe["writable_exec_sections"])
         packed_name = bool(pe["packed_name"])
-        ts_anomaly = bool(pe["timestamp_anomaly"])
         for sym in _SUSPICIOUS_PE_IMPORTS:
             if sym in buf:
                 susp_import_hits += 1
@@ -1189,7 +1147,6 @@ def analyze_bytes(
     elif detected_type == "elf":
         elf = _parse_elf_metrics(buf)
         max_sec_ent = float(elf["max_section_entropy"])
-        overlay_ratio = float(elf["overlay_ratio"])
         w_exec_sections = int(elf["writable_exec_sections"])
         if w_exec_sections > 0:
             reasons.append("elf_writable_executable_section")
@@ -1270,12 +1227,10 @@ def analyze_bytes(
 
     zip_bomb = False
     archive_depth = 0
-    archive_ratio = 1.0
 
     if detected_type == "zip":
         zip_state: dict[str, object] = {
             "max_depth": 1,
-            "max_ratio": 1.0,
             "zip_bomb": False,
             "nested_bomb": False,
             "has_macro": False,
@@ -1287,13 +1242,11 @@ def analyze_bytes(
         }
         _inspect_zip_bytes(buf, 1, zip_state)
         archive_depth = int(zip_state["max_depth"])
-        archive_ratio = float(zip_state["max_ratio"])
         if bool(zip_state["zip_bomb"]) or bool(zip_state["nested_bomb"]):
             zip_bomb = True
             reasons.append("zip_bomb_detected")
             score = max(score, 95)
         if bool(zip_state["has_macro"]) and "ole2_ooxml_macro" not in reasons:
-            macro_hits += 1
             reasons.append("ole2_ooxml_macro")
             score += 55
         if bool(zip_state["unreadable"]):
@@ -1303,10 +1256,8 @@ def analyze_bytes(
             reasons.append("archive_executable_member")
             score += 25
     elif detected_type == "gzip":
-        gz_bomb, gz_ratio = _inspect_gzip_bytes(buf)
         archive_depth = 1
-        archive_ratio = gz_ratio
-        if gz_bomb:
+        if _inspect_gzip_bytes(buf):
             zip_bomb = True
             reasons.append("gzip_bomb_detected")
             score = max(score, 95)
@@ -1324,40 +1275,12 @@ def analyze_bytes(
             reasons += [f"inside:{r}" for r in inner_reasons]
             score = max(score, inner_score)
 
-    final_score = max(0, min(100, int(score)))
-    packed_indicator = 1.0 if packed_name else (0.75 if (detected_type in ("pe", "elf") and max_sec_ent > 7.2) else 0.0)
-    import_sparsity = 0.8 if (detected_type == "pe" and max_sec_ent > 7.0 and susp_import_hits >= 1) else 0.1
-    if zip_bomb:
-        ratio_norm = 0.96
-    else:
-        ratio_norm = min(1.0, math.log10(max(1.0, archive_ratio)) / 3.0)
-
-    features_16 = [
-        min(1.0, max_sec_ent / 8.0),
-        min(1.0, overall_ent / 8.0),
-        min(1.0, susp_import_hits / 4.0),
-        min(1.0, w_exec_sections / 2.0),
-        packed_indicator,
-        min(1.0, max(0.0, overlay_ratio)),
-        min(1.0, (resource_ent if resource_ent > 0.0 else max_sec_ent * 0.9) / 8.0),
-        1.0 if macro_hits > 0 else 0.0,
-        min(1.0, pdf_action_hits / 2.0),
-        1.0 if mime_mismatch else 0.0,
-        min(1.0, script_hits / 2.0),
-        min(1.0, archive_depth / 4.0),
-        ratio_norm,
-        1.0 if ts_anomaly else 0.0,
-        import_sparsity,
-        0.0,
-    ]
-
     return FileHeuristicReport(
-        score=final_score,
+        score=max(0, min(100, int(score))),
         reasons=reasons,
         detected_type=detected_type,
         mime_mismatch=mime_mismatch,
         zip_bomb=zip_bomb,
         archive_depth=archive_depth,
         max_section_entropy=round(max_sec_ent, 4),
-        features_16=features_16,
     )

@@ -56,7 +56,7 @@ LOCAL_SID_MAX = 1_999_999
 
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}\Z")
 _DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z"
+    r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])\Z"
 )
 _CIDR_CHARS_RE = re.compile(r"^[0-9a-fA-F.:/]{2,49}\Z")
 _SID_RE = re.compile(r"\bsid\s*:\s*(\d+)\s*;")

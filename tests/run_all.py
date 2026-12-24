@@ -324,31 +324,7 @@ def check_c11(require_c: bool = False) -> CheckResult:
             if p_run.returncode != 0:
                 return CheckResult("c11", "FAIL", f"test_capture failed: {p_run.stdout}{p_run.stderr}")
 
-        ml_bin = tmp / "test_ml"
-        cmd_ml = [
-            cc_bin,
-            "-std=c11",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fsanitize=address,undefined",
-            "-fno-omit-frame-pointer",
-            f"-I{REPO_ROOT / 'daemon' / 'karamazov-ml'}",
-            str(REPO_ROOT / "tests" / "test_ml.c"),
-            str(REPO_ROOT / "daemon" / "karamazov-ml" / "karamazov_ml.c"),
-            "-lm",
-            "-o",
-            str(ml_bin),
-        ]
-        m_compile = subprocess.run(cmd_ml, capture_output=True, text=True, check=False)
-        if m_compile.returncode != 0:
-            return CheckResult("c11", "FAIL", f"test_ml compile failed: {m_compile.stderr}")
-        m_run = subprocess.run([str(ml_bin)], capture_output=True, text=True, check=False)
-        if m_run.returncode != 0:
-            return CheckResult("c11", "FAIL", f"test_ml failed: {m_run.stderr or m_run.stdout}")
-
-    return CheckResult("c11", "PASS", f"Compiled & passed test_policy + test_sandbox + test_rst_helper + test_capture + test_ml ({cc_bin} ASan/UBSan)")
+    return CheckResult("c11", "PASS", f"Compiled & passed test_policy + test_sandbox + test_rst_helper + test_capture ({cc_bin} ASan/UBSan)")
 
 
 def check_js(require_node: bool = False) -> CheckResult:

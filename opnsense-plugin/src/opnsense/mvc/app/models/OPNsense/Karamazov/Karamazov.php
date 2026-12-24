@@ -115,14 +115,6 @@ class Karamazov extends BaseModel
         }
 
         // 3. Numeric range and ordering invariants.
-        $mlThreshold = (int)(string)$this->general->mlThreshold;
-        if ($mlThreshold < 1 || $mlThreshold > 99) {
-            $messages->appendMessage(new Message(
-                gettext('ML threshold must be between 1 and 99.'),
-                'general.mlThreshold'
-            ));
-        }
-
         $memoryCapMb = (int)(string)$this->general->memoryCapMb;
         if ($memoryCapMb < 1024 || $memoryCapMb > 8192) {
             $messages->appendMessage(new Message(
@@ -141,18 +133,7 @@ class Karamazov extends BaseModel
             ));
         }
 
-        // 4. VirusTotal API key required when vtEnabled=1.
-        if ((string)$this->antivirus->vtEnabled === '1') {
-            $vtKey = trim((string)$this->antivirus->vtApiKey);
-            if ($vtKey === '' || preg_match('/^[a-fA-F0-9]{32,128}$/D', $vtKey) !== 1) {
-                $messages->appendMessage(new Message(
-                    gettext('A valid hex VirusTotal API key is required when VirusTotal hash enrichment is enabled.'),
-                    'antivirus.vtApiKey'
-                ));
-            }
-        }
-
-        // 5. Protected CIDRs validation (if configured).
+        // 4. Protected CIDRs validation (if configured).
         $rawCidrs = trim((string)$this->zones->protectedCidrs);
         if ($rawCidrs !== '') {
             foreach (preg_split('/[\s,]+/', $rawCidrs, -1, PREG_SPLIT_NO_EMPTY) as $token) {

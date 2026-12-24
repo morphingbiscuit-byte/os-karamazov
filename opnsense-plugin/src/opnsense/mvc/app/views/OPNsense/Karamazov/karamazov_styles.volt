@@ -14,7 +14,7 @@
     .karamazov-page h3 { font-size: 16px; font-weight: 600; }
     .karamazov-page h4 { font-size: 14px; font-weight: 600; }
     .karamazov-page p { text-wrap: pretty; overflow-wrap: anywhere; }
-    .karamazov-page p.text-muted, .karamazov-page .karamazov-lead { margin: 4px 0 0; max-width: 75ch; }
+    .karamazov-page p.text-muted { margin: 4px 0 0; max-width: 75ch; }
     .karamazov-page code { white-space: normal; overflow-wrap: anywhere; }
 
     /* Section header: title and description on the left, tools on the right, wraps instead of overlapping. */
@@ -76,7 +76,6 @@
     /* Findings the admin marked as false alarms: muted text (still 5.7:1 on white), struck summary. */
     .karamazov-page tr.karamazov-false-alarm-row td { color: #666; }
     .karamazov-page tr.karamazov-false-alarm-row td.karamazov-summary { text-decoration: line-through; }
-    .karamazov-page .karamazov-zone-select { min-width: 130px; }
 
     /* OPNsense settings forms (base_form): wider labels, help text shown under each field. */
     .karamazov-page form table colgroup col:nth-child(1) { width: 34% !important; }

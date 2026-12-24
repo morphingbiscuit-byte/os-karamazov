@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.70"
 license = "BSD-2-Clause"
-description = "parse_l2_l3_l4() for karamazov-dpid, on top of karamazov-packet"
+description = "The packet parser for karamazov-dpid, on top of karamazov-packet"
 
 [lib]
 name = "karamazov_packet_rs"

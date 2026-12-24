@@ -18,7 +18,6 @@ from test_rules_and_incidents import BAD, NAS, PC, WEB, finding, flow, learned, 
 from attack_memory import EARLY_MAX, EARLY_WINDOW, MAX_RECORDS, RECORD_MEMORY, TOLERANCE, AttackMemory, shape  # noqa: E402
 from engine import _atomic_write_text  # noqa: E402
 import false_alarms  # noqa: E402
-from flow_rules import DAY  # noqa: E402
 
 NEXT, THIRD = "203.0.113.201", "203.0.113.202"
 

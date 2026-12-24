@@ -19,6 +19,12 @@ ATTACKER = "203.0.113.7"
 OTHER = "198.51.100.77"
 
 
+def level(enforcer: ke.KaramazovEnforcer, now: float) -> int:
+    """How often the attacker came back; -1 when the address is not known."""
+    target = ATTACKER + "/32"
+    return enforcer._level_locked(target, now) if target in enforcer._offenders else -1
+
+
 class Harness:
     def __init__(self, tmp: Path, protected: str = "192.0.2.0/30\n") -> None:
         self.tmp = tmp
@@ -67,7 +73,7 @@ class TestEscalation(unittest.TestCase):
             self.h.now = res["expires_at"] + 1  # ban expired, address returns
             self.enf.expire_bans()
         self.assertEqual(ttls, [900, 3600, 14400, 57600])
-        self.assertEqual(self.enf.repeat_level(ATTACKER), 3)
+        self.assertEqual(level(self.enf, self.h.now), 3)
 
     def test_escalation_is_capped_at_the_maximum_ban(self) -> None:
         ttls = []
@@ -83,7 +89,7 @@ class TestEscalation(unittest.TestCase):
         first = self._ban()
         self.h.now += 10
         second = self._ban()
-        self.assertEqual(self.enf.repeat_level(ATTACKER), 0)
+        self.assertEqual(level(self.enf, self.h.now), 0)
         # Never shortens an existing ban.
         self.assertGreaterEqual(second["expires_at"], first["expires_at"])
 
@@ -99,7 +105,7 @@ class TestEscalation(unittest.TestCase):
         self.enf.expire_bans()
         self.assertEqual(self._ban(escalate=False)["ttl"], 900)
         self.enf.handle_command({"action": "unban", "ip": ATTACKER})
-        self.assertEqual(self.enf.repeat_level(ATTACKER), -1)
+        self.assertEqual(level(self.enf, self.h.now), -1)
         self.assertEqual(self._ban()["ttl"], 900)
 
     def test_escalate_must_be_a_real_boolean(self) -> None:
@@ -133,7 +139,7 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(self.h.replaced[-1], [ATTACKER + "/32"])
         self.assertEqual([b["target"] for b in restarted.list_bans()], [ATTACKER + "/32"])
         # Offence history came back too, so the next ban still escalates.
-        self.assertEqual(restarted.repeat_level(ATTACKER), 0)
+        self.assertEqual(level(restarted, self.h.now), 0)
         self.h.now = restarted.list_bans()[0]["expires_at"] + 1
         restarted.expire_bans()
         self.assertEqual(restarted.ban(ATTACKER, ttl=900, escalate=True)["ttl"], 3600)

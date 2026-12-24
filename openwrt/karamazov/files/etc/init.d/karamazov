@@ -100,7 +100,8 @@ remove_dns() {
 }
 
 load_table() {
-	if nft list table inet karamazov >/dev/null 2>&1; then
+	# One chain stands for the table: to list that, nft reads every address of the feeds.
+	if nft list chain inet karamazov input >/dev/null 2>&1; then
 		# Keep the ban and feed sets: refresh only the addresses that must never be blocked.
 		nft -f "$RUN_ETC/protect-update.nft"
 	else

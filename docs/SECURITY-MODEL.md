@@ -8,13 +8,13 @@
 |---|---|---|
 | 1. Raw L2/L3/L4 Packets (`karamazov-dpid`) | Malformed Ethernet/VLAN/IPv6 chains, flood traffic | Parser in safe Rust (C on MIPS), strict bounds checks, `ext_depth <= 8`, fixed 65,536-slot LRU table, `_karamazov` user + FreeBSD Capsicum (`cap_enter(2)`) |
 | 1a. First packets of connections on OpenWrt (`karamazov-ipsd`) | Damaged packets, contradicting TCP data, requests made to be slow, forged senders | Engine in Rust without `unsafe`, fixed limits for memory and work, never root on OpenWrt, one right (none in `detect`), system call filter, packets pass when it fails; alerts from unproven senders do not count as evidence |
-| 2. Local ML Weights (`karamazov-ml`) | Corrupted/tampered `.karamazovml` files, adversarial drift | Embedded pure-C11 SHA-256 verification before load; clean-only (`score < 20`) Welford updates; auto-rollback driven by admin false-alarm marks |
+| 2. Local ML Weights (`karamazov-ml`) | Corrupted/tampered `.karamazovml` files, adversarial drift | Embedded SHA-256 verified before load; no host may hold more than 2% of the learning sample; auto-rollback driven by admin false-alarm marks |
 | 3. Suricata Filestore (`karamazov-avd`) | Malicious executables, macro docs, ZIP bombs, symlinks | `256 MiB` `tmpfs` (`noexec,nosuid,nodev`), `O_NOFOLLOW`, 25 MiB cap, zero disk extraction, `0600` `.karamazovq` vault |
 | 4. Squid HTTP Streams (`karamazov-icapd`) | Slowloris, chunk smuggling, `0; ieof` desync, exploit payloads | Strict RFC 3507 parser, connection/request deadlines, exact `Encapsulated` offsets, per-zone opt-in |
 | 5. Threat Intelligence Feeds (`update_feeds.py`) | Compromised HTTP mirrors, SSRF redirects, HTML error pages, broken rules | HTTPS-only (`ca-root-nss.crt`), DNS pinning, redirect header stripping, staged `suricata -T` / `yarac` / `pfctl -nf` before atomic swap |
 | 6. Firewall Enforcement (`karamazov-enforcer`) | Spoofed source IPs, internal scan noise, command injection over IPC, a tampered state file | Sole `pfctl` caller, immutable protected CIDRs, default `allow_internal=False`, `shell=False` argv execution, `TTL` clamping, saved bans re-validated on restore; on OPNsense without root, with a helper that checks each command again |
 | 6a. DNS resolver (`dns_blocklist.py`) | Feed domains crafted to inject Unbound directives | Strict hostname regex (letters, digits, hyphen, dot only), `unbound-checkconf` before reload with rollback, size cap, allowlist overrides |
-| 7. OPNsense MVC & `configd` (`actions_karamazov.conf`) | Malicious API parameters, shell metacharacters, raw YARA DoS | `Karamazov.xml` model types, regex allowlists (`^[a-f0-9]{64}$`, `ip_network()`), zero shell interpolation, `vtApiKey` masking |
+| 7. OPNsense MVC & `configd` (`actions_karamazov.conf`) | Malicious API parameters, shell metacharacters, raw YARA DoS | `Karamazov.xml` model types, regex allowlists (`^[a-f0-9]{64}$`, `ip_network()`), zero shell interpolation |
 | 8. Web UI (`dashboard`..`policy.volt`, `karamazov-ui.js`) | Untrusted SNI, HTTP User-Agent, DNS queries, filenames | Strict DOM text-node rendering (`textContent`, `createElement`, `replaceChildren`); zero `innerHTML` or inline `on*=` handlers |
 | 9. Installation & Repo Hygiene (`deploy/install.sh`, CI) | Tampered release archives, archive path traversal, leaked credentials | SHA-256 check against the release `SHA256SUMS` before extraction, refusal of absolute or `..` paths, plugin installed disabled in Monitor mode, CI hygiene gate for keys and local-only files |
 
@@ -52,7 +52,7 @@
 
 ## 6. Zero-MITM Default & Per-Zone ICAP Opt-In
 
-- Every zone runs in **Zero-MITM** mode by default (`enableIcap=0`, and each zone's `icap` flag off): visibility comes from Force-TCP QUIC blocking (`UDP/443`), JA4+/SNI/cert/NRD heuristics, and Suricata `file-store` v2 carving.
+- Every zone runs in **Zero-MITM** mode by default (`enableIcap=0`, and each zone's `icap` flag off): visibility comes from Force-TCP QUIC blocking (`UDP/443`), server names, JA4 fingerprints and certificates, and Suricata `file-store` v2 carving.
 - ICAP scanning needs two explicit choices: `enableIcap=1` and at least one zone with `icap=1` (the model refuses the first without the second). Squid's `adaptation_access` rules allow only the static networks of those zones and deny everything else; if those zones have no static network, `icap_enable off` is rendered.
 - When ICAP is off (or the file scanning module is off), `karamazovctl.py reconfigure` stops `karamazov_icapd` and renders `icap_enable off` in `/usr/local/etc/karamazov/squid-icap.conf`.
 
@@ -73,9 +73,8 @@
 
 ## 8. `.karamazovml` Cryptographic Integrity & Anti-Poisoning
 
-- Every `.karamazovml` file embeds a SHA-256 digest over `header[0:48] + payload`. Both C11 (`karamazov_ml.c`) and Python (`train_karamazov_ml.py`) verify this digest before loading weights.
+- Every `.karamazovml` file embeds a SHA-256 digest over `header[0:48] + payload`. `train_karamazov_ml.py` verifies this digest and the shape of every tree before a model is used.
 - `ModelManager.promote_candidate()` requires passing shadow-canary false-positive and recall gates before atomically updating `previous.karamazovml` and `active.karamazovml`.
-- Welford drift tracking updates running statistics exclusively on low-score clean samples (`score < 20`), preventing attackers from poisoning anomaly baselines.
 - Self-learning cannot be steered by one host: each source may hold at most 2% of the learning sample, sources are stored as salted hashes, only flows that no check flagged are sampled, and a new model must pass the same shadow gates (under 5% false positives on held-back traffic, at least 80% of planted anomalies caught). Flow-model findings never ban by themselves, and the file model can only push a file over the block line when the static checks already scored it. A network that is already compromised while learning can still teach the model that its traffic is normal; the help text says so and learning is off by default.
 - The device behaviour model (`ml.adaptive`) keeps learning, so an attacker on the network can try to teach it. Three limits slow that down: one window counts for at most 3 standard deviations, the mean, variance and cut-off may each move only a fixed step per week from a saved anchor, and events more than 15 minutes from the current time are ignored. When the device table is full, a new address gets a slot only if the longest-idle device has been silent for 6 hours, so a flood of made-up addresses cannot push out active devices. The saved state holds salted hashes, no addresses.
 - What those limits do not solve: a device infected before or during the first 24 hours is learned as normal; a patient ramp inside the limits is not flagged; two infected devices sharing one server make that server look less unusual; a device that can forge a neighbour's address can spoil the neighbour's history unless the switch prevents it; and root on the firewall can edit the state. For these reasons its findings only alert, whatever the zone mode, and nothing promotes them to blocking automatically.

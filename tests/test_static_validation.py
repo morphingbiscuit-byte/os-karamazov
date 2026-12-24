@@ -7,7 +7,6 @@ import ast
 import importlib.util
 import io
 import json
-import os
 from pathlib import Path
 import re
 import shutil
@@ -213,7 +212,6 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         self.assertIsNone(items.find("inspection/icapZones"))
         for module in ("dpiEnabled", "heuristicsEnabled", "antivirusEnabled"):
             self.assertEqual(items.findtext(f"general/{module}/Default"), "1", module)
-        self.assertEqual(items.findtext("antivirus/vtEnabled/Default"), "0")
         self.assertEqual(items.findtext("feeds/includeOptIn/Default"), "0")
 
         acl_text = (
@@ -319,7 +317,6 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         ):
             self.assertIn(directive, clamd_tpl)
         self.assertNotIn("AlertMacros", clamd_tpl)
-        self.assertIn("OPNsense.Karamazov.inspection.clamdHost", clamd_tpl)
 
         avd_tpl = (TEMPLATES_DIR / "karamazov-avd.json").read_text(encoding="utf-8")
         self.assertIn("OPNsense.Karamazov.inspection.clamdHost", avd_tpl)
@@ -424,7 +421,7 @@ class TestControlAndQueryScripts(unittest.TestCase):
                     {
                         "general": {"enabled": True, "mode": "enforce", "memoryCapMb": 4096},
                         "zones": {"LAB": "enforce", "SERVERS": "monitor", "DMZ": "monitor"},
-                        "inspection": {"blockQuic": True, "divertPort": 8000, "clamdMode": "local"},
+                        "inspection": {"clamdMode": "local"},
                     }
                 ),
                 encoding="utf-8",
@@ -507,46 +504,6 @@ class TestControlAndQueryScripts(unittest.TestCase):
             rb_out = json.loads(buf.getvalue())
             self.assertTrue(rb_out["ok"])
             self.assertEqual(rb_out["target_used"], "factory-default")
-
-            # Export and import profile with secret stripping and SHA-256 tamper rejection.
-            cfg.write_text(
-                json.dumps(
-                    {
-                        "general": {"enabled": True, "mode": "monitor", "memoryCapMb": 4096},
-                        "antivirus": {"vtEnabled": False, "vtApiKey": "deadbeef" * 8},
-                    }
-                ),
-                encoding="utf-8",
-            )
-            profile_path = tmp / "profile.json"
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc_exp = karamazovctl.main(["export-profile", "--config", str(cfg), "--out", str(profile_path)])
-            self.assertEqual(rc_exp, 0)
-            exported = json.loads(profile_path.read_text(encoding="utf-8"))
-            self.assertNotIn("vtApiKey", exported["config"]["antivirus"])
-
-            # Tamper profile config and ensure import rejects SHA-256 mismatch.
-            exported["config"]["general"]["mode"] = "enforce"
-            tampered_path = tmp / "tampered-profile.json"
-            tampered_path.write_text(json.dumps(exported), encoding="utf-8")
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc_imp_bad = karamazovctl.main(
-                    ["import-profile", "--in", str(tampered_path), "--config", str(tmp / "imported.json"), "--protected-nets", str(prot)]
-                )
-            self.assertNotEqual(rc_imp_bad, 0)
-            self.assertFalse(json.loads(buf.getvalue())["ok"])
-
-            # Valid profile imports cleanly.
-            imported_cfg = tmp / "imported.json"
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc_imp_ok = karamazovctl.main(
-                    ["import-profile", "--in", str(profile_path), "--config", str(imported_cfg), "--protected-nets", str(prot)]
-                )
-            self.assertEqual(rc_imp_ok, 0)
-            self.assertTrue(imported_cfg.is_file())
 
             # Invalid DPI policy rejected by validate.
             bad_policy = tmp / "bad-dpi.conf"
@@ -718,11 +675,7 @@ class TestControlAndQueryScripts(unittest.TestCase):
             self.assertEqual(rc_empty, 0)
             self.assertEqual(len(json.loads(buf.getvalue())["items"]), 2)
 
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc_stream = query_db.main(["stream-once", "--db", str(db_path), "--since-id", "1"])
-            self.assertEqual(rc_stream, 0)
-            stream_out = json.loads(buf.getvalue())
+            stream_out = query_db.query_stream_once(db_path, since_id=1)
             self.assertEqual(len(stream_out["items"]), 1)
             self.assertEqual(stream_out["items"][0]["id"], 2)
 
@@ -760,7 +713,7 @@ class TestControlAndQueryScripts(unittest.TestCase):
                         "general": {"enabled": True, "mode": "monitor", "memoryCapMb": 4096},
                         "default_zone_mode": "monitor",
                         "zones": [{"name": "HOME", "mode": "enforce", "icap": False, "devices": ["", "igb1"], "networks": [""]}],
-                        "inspection": {"blockQuic": True, "divertPort": 8000, "enableIcap": False, "clamdMode": "local"},
+                        "inspection": {"enableIcap": False, "clamdMode": "local"},
                     }
                 ),
                 encoding="utf-8",
@@ -1133,12 +1086,10 @@ class TestTask9MvcApiAndForms(unittest.TestCase):
         self.assertGreater(flt_idx, rec_idx)
         self.assertIn("statusAction", svc_text)
 
-        # SettingsController vtApiKey masking and BaseModel CRUD hooks.
+        # SettingsController BaseModel CRUD hooks.
         set_text = (self.API_DIR / "SettingsController.php").read_text(encoding="utf-8")
         for token in (
             "ApiMutableModelControllerBase",
-            "vtApiKey",
-            "********",
             "searchDpiRulesAction",
             "getDpiRuleAction",
             "addDpiRuleAction",
@@ -1243,7 +1194,7 @@ namespace OPNsense\Base {
         public MockModelNode $antivirus;
         public MockModelNode $zones;
         public function __construct() {
-            $this->antivirus = new MockModelNode(['vtEnabled' => '1', 'vtApiKey' => '0123456789abcdef0123456789abcdef']);
+            $this->antivirus = new MockModelNode(['yaraEnabled' => '1']);
             $this->zones = new MockModelNode(['defaultMode' => 'monitor']);
         }
         public function setNodes(array $d): void {
@@ -1324,17 +1275,14 @@ namespace {
     $badStart = $svc->startAction('evil_daemon;id');
     if (($badStart['result'] ?? '') !== 'failed') { fwrite(STDERR, "invalid service must fail\n"); exit(5); }
 
-    // 2. SettingsController vtApiKey masking + mask preservation.
+    // 2. SettingsController saves.
     $set = new \OPNsense\Karamazov\Api\SettingsController();
-    $got = $set->getAction();
-    if (($got['karamazov']['antivirus']['vtApiKey'] ?? '') !== '********') {
-        fwrite(STDERR, "vtApiKey not masked on GET\n"); exit(6);
-    }
+    if (($set->setAction()['result'] ?? '') !== 'failed') { fwrite(STDERR, "GET must not save\n"); exit(6); }
     $set->request->post = true;
-    $set->request->postData = ['karamazov' => ['antivirus' => ['vtEnabled' => '1', 'vtApiKey' => '********']]];
+    $set->request->postData = ['karamazov' => ['antivirus' => ['yaraEnabled' => '0']]];
     $saved = $set->setAction();
-    if (($saved['result'] ?? '') !== 'saved' || \OPNsense\Base\ApiMutableModelControllerBase::$sharedModel->antivirus->data['vtApiKey'] !== '0123456789abcdef0123456789abcdef') {
-        fwrite(STDERR, "masked vtApiKey overwrote secret\n"); exit(7);
+    if (($saved['result'] ?? '') !== 'saved' || \OPNsense\Base\ApiMutableModelControllerBase::$sharedModel->antivirus->data['yaraEnabled'] !== '0') {
+        fwrite(STDERR, "settings were not saved\n"); exit(7);
     }
     // 3. ThreatsController validation (including leading-dash argparse guard) + SSE stream.
     $thr = new \OPNsense\Karamazov\Api\ThreatsController();
@@ -1657,6 +1605,7 @@ class TestTask10WebUiAndWidget(unittest.TestCase):
                 body = TestTask9MvcApiAndForms._extract_php_method_body(php_text, f"{act_name}Action")
                 actions[act_name] = "$this->request->isPost()" in body
             controller_actions[ctrl_key] = actions
+        controller_actions["settings"]["get"] = False  # OPNsense's own
 
         api_re = re.compile(r"/api/karamazov/([a-zA-Z0-9_]+)/([a-zA-Z0-9_]+)")
         scan_files = list(self.VIEWS_DIR.glob("*.volt")) + [self.KARAMAZOV_UI_JS, self.WIDGET_JS]
@@ -1851,31 +1800,14 @@ assert.strictEqual(ui.trackSeenId(seen, 5, 3), true);
 // Verify formatApiError handles errors arrays cleanly.
 assert.strictEqual(ui.formatApiError({ errors: ["e1", "e2"] }, "fb"), "e1; e2");
 
-// Verify apiPost fetch fallback sends JSON + CSRF token rather than [object Object].
-let capturedFetch = null;
-globalThis.document = {
-    querySelector(sel) {
-        if (sel.indexOf("csrf-token") !== -1) {
-            return { getAttribute(name) { return name === "content" ? "tok-123" : null; } };
-        }
-        return null;
-    }
-};
-globalThis.fetch = async (url, init) => {
-    capturedFetch = { url, init };
-    return { ok: true, status: 200, json: async () => ({ result: "saved" }) };
-};
-ui.apiPost("/api/karamazov/settings/set", { karamazov: { zones: { defaultMode: "monitor" } } }).then((res) => {
-    assert.strictEqual(res.result, "saved");
-    assert.strictEqual(capturedFetch.url, "/api/karamazov/settings/set");
-    assert.strictEqual(capturedFetch.init.headers["Content-Type"], "application/json; charset=UTF-8");
-    assert.strictEqual(capturedFetch.init.headers["X-CSRFToken"], "tok-123");
-    assert.strictEqual(capturedFetch.init.body, JSON.stringify({ karamazov: { zones: { defaultMode: "monitor" } } }));
-    console.log("JS_HELPERS_OK");
-}).catch((err) => {
-    console.error(err);
-    process.exit(1);
-});
+// The block button is for the address outside, whichever side started the connection.
+assert.strictEqual(ui.blockableAddress({ src_ip: "203.0.113.7", dst_ip: "192.168.1.20" }), "203.0.113.7");
+assert.strictEqual(ui.blockableAddress({ src_ip: "192.168.1.20", dst_ip: "203.0.113.7" }), "203.0.113.7");
+assert.strictEqual(ui.blockableAddress({ src_ip: "2001:db8::7", dst_ip: "fd00::1" }), "2001:db8::7");
+assert.strictEqual(ui.blockableAddress({ src_ip: "10.0.0.5", dst_ip: "172.16.0.9" }), "172.16.0.9");
+assert.strictEqual(ui.blockableAddress({ src_ip: "172.32.0.5", dst_ip: "-" }), "172.32.0.5");
+assert.strictEqual(ui.blockableAddress({ src_ip: "<b>", dst_ip: null }), "");
+console.log("JS_HELPERS_OK");
 """
         widget_test = r"""
 import assert from "node:assert/strict";
@@ -2098,7 +2030,7 @@ class TestTask11PackagingAndDocs(unittest.TestCase):
 
     def test_makefiles_targets_and_flags(self) -> None:
         root_mk = (REPO_ROOT / "Makefile").read_text(encoding="utf-8")
-        for target in ("all:", "build-dpid:", "build-ml:", "test:", "hygiene:", "stage:", "pkg:", "clean:"):
+        for target in ("all:", "build-dpid:", "test:", "hygiene:", "stage:", "pkg:", "clean:"):
             self.assertIn(target, root_mk, f"Missing target {target} in root Makefile")
         self.assertIn("-O3 -march=x86-64-v3 -flto", root_mk)
         self.assertIn("-O2", root_mk)
@@ -2288,7 +2220,6 @@ class TestTask12VerificationAndHarness(unittest.TestCase):
             "shell",
             "innerHTML",
             "test_policy.c",
-            "test_ml.c",
             "unittest",
         ):
             self.assertIn(token, text, f"run_all.py missing {token!r}")

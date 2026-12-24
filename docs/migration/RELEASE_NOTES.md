@@ -2,6 +2,47 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.6.1
+
+A maintenance release after a review of the whole code. Settings that are gone had no effect, or belonged to parts that were removed; the others
+are kept.
+
+**Security**
+
+- Intrusion prevention for OpenWrt (`karamazov-ips` 2.6.0): a crafted web request could end the program. It restarts by itself and packets pass in
+  the meantime, so an attacker could avoid inspection. Update if you use this package.
+
+**Faults that are fixed**
+
+- The feeds of AlienVault OTX and AbuseIPDB read their keys from `/usr/local/etc/karamazov/keys/`, as documented. AbuseIPDB is asked for a plain
+  list, because its usual answer could not be read.
+- Domains with an international ending (`xn--...`) are no longer dropped from feeds, from your own lists and from DNS blocking.
+- Connections with TLS 1.0 and self-signed certificates for `localhost` are reported. Both checks existed and never matched.
+- Domains that were seen before are remembered over a restart of the behaviour checks.
+- A finding of the file scanner no longer makes the behaviour checks skip events that Suricata wrote to its log file.
+- The buttons Block and Unblock on the Threats page act on the address outside your networks. For a connection from outside they named your own
+  device, which the firewall refuses to block.
+- The feed table shows the new state after an update, and the counts on the dashboard are at most a minute old.
+- A connection that fails while it is accepted no longer ends the enforcer or the web proxy scanner.
+
+**Speed**
+
+- Intrusion prevention: the most expensive packet of the tests takes about 2.3 ms instead of 8.5 ms.
+- OpenWrt: asking whether the block table is loaded takes 3 ms instead of 277 ms with 50,000 entries. The overview page starts fewer programs.
+- Quarantine: a new file takes 4.4 ms instead of 58 ms when 2,000 are kept.
+- The self-test reads the whole database of findings once an hour, or while something is wrong, instead of every minute.
+- These numbers are from one test computer, not from a router or firewall.
+
+**Removed, because nothing used it or it had no effect**
+
+- The library of anomaly detectors in Rust and C, which no program called, and the file model, which did not change any verdict.
+- The settings Fail open, Suricata divert port and the anomaly threshold for files; the file comparison by TLSH and the VirusTotal lookup.
+- The MISP CIRCL feed, which never delivered an entry because its index holds only titles, two entries that were always off (ClamAV's own
+  database, which `freshclam` updates, and VirusTotal), and code for feed
+  signatures that no feed has. 31 feeds remain, 20 of them on by default.
+- Checks for data that no source delivers: domain fronting, fingerprints of the JA4 family other than JA4 itself, encrypted client hello and weak
+  ciphers.
+
 ## New in 2.6.0
 
 No setting has to be changed for the upgrade.

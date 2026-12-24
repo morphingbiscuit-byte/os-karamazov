@@ -35,7 +35,7 @@ def _cfg(enabled: bool = True, icap: bool = False, **modules: bool) -> dict:
                     "modules": {"dpi": True, "heuristics": True, "antivirus": True, **modules}},
         "default_zone_mode": "monitor",
         "zones": [],
-        "inspection": {"enableIcap": icap, "divertPort": 8000, "clamdMode": "remote"},
+        "inspection": {"enableIcap": icap, "clamdMode": "remote"},
     }
 
 

@@ -41,6 +41,8 @@ DEFAULT_SURICATA_CONF_PATH = Path("/usr/local/etc/suricata/conf.d/karamazov.yaml
 DEFAULT_MODEL_DIR = Path("/var/db/karamazov/models")
 DEFAULT_FEEDS_DIR = Path("/var/db/karamazov/feeds")
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
+# The watchdog reads the whole database this often, and at every cycle while something is wrong.
+DEEP_CHECK_SEC = 3600
 
 
 def _sha256_file(path: Path) -> str:
@@ -164,18 +166,33 @@ def _check_feeds_and_yarc(feeds_dir: Path) -> dict[str, Any]:
     return {"ok": len(errors) == 0, "errors": errors, "hashes": hashes}
 
 
-def _check_sqlite_db(db_path: Path) -> dict[str, Any]:
+def _findings_wanted(config_path: Path) -> bool:
+    """False when the settings switch off the engine that makes the database, so that a missing one is no fault."""
+    try:
+        general = json.loads(config_path.read_text(encoding="utf-8"))["general"]
+        return general.get("enabled") is not False and general.get("modules", {}).get("heuristics", True) is not False
+    except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+        return True
+
+
+def _check_sqlite_db(db_path: Path, *, wanted: bool = True, deep: bool = True) -> dict[str, Any]:
+    """`deep` reads the whole file, up to 250 MB; without it only that the database opens is checked."""
     errors: list[str] = []
     if not db_path.is_file():
+        if not wanted:
+            return {"ok": True, "errors": [], "details": {"not_checked": "behaviour checks are turned off"}}
         errors.append(f"Missing SQLite DB: {db_path}")
         return {"ok": False, "errors": errors}
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
         try:
-            row = conn.execute("PRAGMA integrity_check;").fetchone()
-            status = row[0] if row else "unknown"
-            if status != "ok":
-                errors.append(f"SQLite integrity_check failed: {status}")
+            if deep:
+                row = conn.execute("PRAGMA integrity_check;").fetchone()
+                status = row[0] if row else "unknown"
+                if status != "ok":
+                    errors.append(f"SQLite integrity_check failed: {status}")
+            else:
+                conn.execute("SELECT MAX(id) FROM findings;").fetchone()
         finally:
             conn.close()
     except sqlite3.Error as exc:
@@ -193,6 +210,7 @@ def run_self_test(
     db_path: Path = DEFAULT_DB_PATH,
     offline: bool = False,
     config_result: dict[str, Any] | None = None,
+    deep: bool = True,
 ) -> dict[str, Any]:
     """Run integrity verification checks across configs, .karamazovml, .yarc, and SQLite."""
     cfg_res = config_result or _check_config_files(
@@ -203,7 +221,7 @@ def run_self_test(
     )
     ml_res = _check_models(model_dir=model_dir)
     feeds_res = _check_feeds_and_yarc(feeds_dir=feeds_dir)
-    db_res = _check_sqlite_db(db_path=db_path)
+    db_res = _check_sqlite_db(db_path, wanted=_findings_wanted(config_path), deep=deep)
 
     checks = {
         "config": cfg_res,
@@ -288,6 +306,7 @@ def run_watchdog_once(
     consecutive_failures: int = 0,
     rollback_threshold: int = 3,
     rss_mb: Callable[[], int | None] | None = None,
+    deep: bool = True,
 ) -> dict[str, Any]:
     """Run one watchdog cycle: verify integrity, log failures, and roll back ML on breach."""
     memory = check_memory_estimate(config_path, rss_mb)
@@ -302,6 +321,7 @@ def run_watchdog_once(
         feeds_dir=feeds_dir,
         db_path=db_path,
         offline=False,
+        deep=deep,
     )
     if report["ok"]:
         return {
@@ -386,7 +406,11 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGINT, _stop)
         signal.signal(signal.SIGTERM, _stop)
         consecutive = 0
+        next_deep = time.monotonic()
         while not stop:
+            deep = consecutive > 0 or time.monotonic() >= next_deep
+            if deep:
+                next_deep = time.monotonic() + DEEP_CHECK_SEC
             res = run_watchdog_once(
                 config_path=Path(args.config),
                 protected_nets_path=Path(args.protected_nets),
@@ -396,6 +420,7 @@ def main(argv: list[str] | None = None) -> int:
                 feeds_dir=Path(args.feeds_dir),
                 db_path=Path(args.db),
                 consecutive_failures=consecutive,
+                deep=deep,
             )
             consecutive = int(res["consecutive_failures"])
             # In short steps: Python goes back to sleep after a signal, and a stop must not wait for the next cycle.

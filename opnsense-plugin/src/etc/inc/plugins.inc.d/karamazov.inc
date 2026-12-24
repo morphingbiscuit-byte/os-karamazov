@@ -105,7 +105,7 @@ function karamazov_services()
         $daemons['karamazov_heuristics'] = 'Karamazov Behavioral Heuristic Engine';
     }
     if (karamazov_module_enabled('antivirusEnabled')) {
-        $daemons['karamazov_avd'] = 'Karamazov 5-Stage Active AV Engine';
+        $daemons['karamazov_avd'] = 'Karamazov 4-Stage Active AV Engine';
     }
     $daemons['karamazov_watchdog'] = 'Karamazov Health and Rollback Watchdog';
 
@@ -249,7 +249,7 @@ function karamazov_inspected_interfaces($karamazovNode)
 }
 
 /**
- * Register Karamazov pf tables, QUIC force-TCP blocks, and fail-safe hooks.
+ * Register Karamazov pf tables, and QUIC force-TCP blocks.
  *
  * Never overwrites native OPNsense or Suricata user filter rules.
  */
@@ -299,9 +299,6 @@ function karamazov_firewall($fw)
             );
         }
     }
-
-    // 3. Fail-safe divert handling: when Suricata is offline, omit divert rules so
-    // native OPNsense firewall isolation remains intact (never emit a blanket pass rule).
 }
 
 /**

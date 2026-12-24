@@ -276,7 +276,7 @@ Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant wr
 
 ## Threat feeds
 
-34 feeds are built in. 20 are on by default and 14 are opt-in; some opt-in feeds need a free account key from the provider.
+31 feeds are built in. 20 are on by default and 11 are opt-in; some opt-in feeds need a free account key from the provider.
 
 <p align="center"><sub>TABLE VI<br>BUILT-IN THREAT FEEDS</sub></p>
 
@@ -287,7 +287,7 @@ Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant wr
 | Suricata rules | 5 (ET Open, abuse.ch, OISF traffic ID) | | no |
 | YARA rules | 1 (YARA Forge core) | | no |
 | File hashes and ClamAV signatures | | 3 (MalwareBazaar, Sanesecurity, InterServer) | no |
-| Threat-intel platforms | | 2 (MISP, AlienVault OTX) | no |
+| Threat-intel platforms | | 1 (AlienVault OTX) | no |
 
 Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only to signed-in users, so those need your own key. The full list with licences is in [`feeds_manifest.json`](opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov/feeds_manifest.json).
 
@@ -337,7 +337,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.6.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.6.1.tar.gz   # on the firewall
 ```
 
 | Option | Effect |

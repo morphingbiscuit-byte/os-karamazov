@@ -29,7 +29,6 @@ const FAR: i32 = 1 << 20;
 /// The first byte of an encrypted connection.
 const TLS: u8 = 22;
 const MAX_PENDING: usize = 24;
-/// Most comparisons for one rule and packet.
 /// Expressions cost the most, and a sender can choose what they cost. So there is a limit for one packet, and one for
 /// all packets of a time, which leaves most of the processor to everything else. One step takes a few nanoseconds.
 const PACKET_STEPS: u32 = 500_000;
@@ -39,6 +38,7 @@ const MOST_STEPS: u32 = 4_000_000;
 const PACKET_UNPACKED: usize = 128 * 1024;
 const UNPACKED_PER_MS: usize = 2 * 1024;
 const MOST_UNPACKED: usize = 1024 * 1024;
+/// Most comparisons for one rule and packet.
 const MAX_TRIES: u32 = 20_000;
 const REPEAT_MS: u64 = 60_000;
 const HANDSHAKES: usize = 2048;
@@ -325,8 +325,8 @@ impl<'a> View<'a> {
         }
     }
 
-    /// `steps`: the work that expressions may still cost.
-    fn matches(&self, rule: &Rule, steps: &mut u32) -> bool {
+    /// `steps`: the work that expressions may still cost. `streams`: which rules match the stream itself, by number.
+    fn matches(&self, id: u32, rule: &Rule, steps: &mut u32, streams: &mut Vec<(u32, bool)>) -> bool {
         let way = match rule.way {
             Way::Any => true,
             Way::ToServer => !self.reply,
@@ -344,6 +344,10 @@ impl<'a> View<'a> {
             && (ends(&rule.from, &rule.from_ports, &rule.to, &rule.to_ports)
                 || (rule.both_ways && ends(&rule.to, &rule.to_ports, &rule.from, &rule.from_ports)))
             && rule.tests.iter().all(|(b, tests)| {
+                let known = streams.binary_search_by_key(&id, |s| s.0);
+                if let (Buffer::Raw, Ok(at)) = (b, known) {
+                    return streams[at].1;
+                }
                 let mut work = Work {
                     tries: MAX_TRIES,
                     steps: *steps,
@@ -352,6 +356,9 @@ impl<'a> View<'a> {
                     .get(*b)
                     .is_some_and(|(data, base)| all_match(tests, data, base, 0, &mut work));
                 *steps = work.steps;
+                if let (Buffer::Raw, Err(at)) = (b, known) {
+                    streams.insert(at, (id, all));
+                }
                 all
             })
     }
@@ -521,6 +528,9 @@ struct Matcher<'a> {
     search: &'a Search,
     tested: u64,
     steps: u32,
+    /// Whether the parts of a rule that look at the stream itself match. This holds until more of the stream is read,
+    /// however many messages are in it.
+    streams: Vec<(u32, bool)>,
     /// What may still be unpacked, and whether that was not enough.
     room: usize,
     short: bool,
@@ -541,17 +551,27 @@ impl Matcher<'_> {
 
     /// Tests the rules in `candidates` and those that were nearly complete before.
     fn test(&mut self, view: &View, mut candidates: Vec<u32>, pending: &mut Vec<u32>, fired: &mut Vec<u32>) {
+        let new = candidates.len();
         for p in pending.iter() {
             if !candidates.contains(p) {
                 candidates.push(*p);
             }
         }
-        for rule in candidates {
+        for (i, rule) in candidates.into_iter().enumerate() {
             if fired.contains(&rule) {
                 continue;
             }
-            self.tested += 1;
-            if view.matches(&self.rules[rule as usize], &mut self.steps) {
+            let known = self.streams.binary_search_by_key(&rule, |s| s.0);
+            let hopeless = known.is_ok_and(|at| !self.streams[at].1);
+            self.tested += u64::from(!hopeless);
+            if !hopeless
+                && view.matches(
+                    rule,
+                    &self.rules[rule as usize],
+                    &mut self.steps,
+                    &mut self.streams,
+                )
+            {
                 pending.retain(|p| *p != rule);
                 if fired.len() < MAX_PENDING {
                     fired.push(rule);
@@ -566,7 +586,7 @@ impl Matcher<'_> {
                     }
                 }
                 self.found.push(rule);
-            } else if !pending.contains(&rule) {
+            } else if i < new && !pending.contains(&rule) {
                 if pending.len() >= MAX_PENDING {
                     pending.remove(0);
                 }
@@ -637,6 +657,7 @@ impl Matcher<'_> {
                 _ => quiet = true,
             }
         }
+        self.streams.clear();
         let mut hits = Vec::new();
         self.scan(Buffer::Raw, raw, from, &mut hits);
         if let Some(n) = &name {
@@ -831,6 +852,7 @@ impl Matcher<'_> {
         if message.finish() == Event::Nothing {
             return;
         }
+        self.streams.clear();
         let mut hits = Vec::new();
         let view = View {
             raw,
@@ -1034,6 +1056,7 @@ impl Engine {
             search: &self.search,
             tested: 0,
             steps: PACKET_STEPS.min(self.steps),
+            streams: Vec::new(),
             room: PACKET_UNPACKED.min(self.room),
             short: false,
             found: Vec::new(),

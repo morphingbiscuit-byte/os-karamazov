@@ -6,6 +6,7 @@ from __future__ import annotations
 from bisect import bisect_left
 import concurrent.futures
 import contextlib
+import errno
 import ipaddress
 import json
 import logging
@@ -53,6 +54,8 @@ MAX_ACTIVE_BANS = 65536
 BANS_BEFORE_EVICTION = 32  # a full table gets the new address first, and then loses the oldest
 MAX_IPC_LINE_BYTES = 4096
 MAX_IPC_WORKERS = 8
+# accept() can fail this way without anything being wrong with the socket.
+PASSING_ERRORS = frozenset({errno.ECONNABORTED, errno.EINTR, errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 MAX_CONN_DEADLINE_SEC = 10.0
 MAX_REQUESTS_PER_CONN = 64
 DEFAULT_REASON = "unspecified"
@@ -92,8 +95,6 @@ IMMUTABLE_BASE_PROTECTED_NETS: frozenset[IPNetwork] = frozenset(
     )
 )
 
-# RFC 5737 / RFC 3849 documentation prefixes are marked is_private=True in
-# Python 3.12+ IANA special-purpose tables; exclude them from the generic
 # Public resolvers: a detection that names one (a DoH check, say) must not cut every client
 # off from DNS. Remove them from this list only by editing the code, deliberately.
 PUBLIC_RESOLVER_NETS: frozenset[IPNetwork] = frozenset(ipaddress.ip_network(n) for n in (
@@ -103,7 +104,7 @@ PUBLIC_RESOLVER_NETS: frozenset[IPNetwork] = frozenset(ipaddress.ip_network(n) f
     "2001:4860:4860::8888/128", "2001:4860:4860::8844/128", "2620:fe::fe/128", "2620:fe::9/128",
 ))
 
-# RFC 1918 auto-ban filter unless explicitly listed in site protected nets.
+# RFC 5737 and RFC 3849 documentation prefixes. Python counts them as private; here they are not internal addresses.
 _DOC_TEST_NETS: frozenset[IPNetwork] = frozenset(
     (
         ipaddress.ip_network("192.0.2.0/24"),
@@ -312,12 +313,6 @@ def _extract_v4_mapped(net: IPNetwork) -> ipaddress.IPv4Network | None:
     if mapped_addr is None:
         return None
     return ipaddress.IPv4Network((mapped_addr, net.prefixlen - 96), strict=False)
-
-
-def _is_non_doc_private(net: IPNetwork) -> bool:
-    if not net.is_private:
-        return False
-    return not any(net.overlaps(doc) for doc in _DOC_TEST_NETS)
 
 
 def classify_target_block(
@@ -899,15 +894,15 @@ class KaramazovEnforcer:
             return False, f"exit {rc}: {stderr.strip()}"
         return True, ""
 
-    def _sweep_expired_locked(self, now: float) -> None:
-        expired_keys = [
-            target for target, meta in self._active_bans.items() if meta["expires_at"] <= now
-        ]
-        for target in expired_keys:
+    def _sweep_expired_locked(self, now: float) -> list[str]:
+        expired: list[str] = []
+        for target in [t for t, meta in self._active_bans.items() if meta["expires_at"] <= now]:
             ok_del, _ = self._delete_target(target)
             if ok_del:
                 self._active_bans.pop(target, None)
                 self._dirty = True
+                expired.append(target)
+        return expired
 
     def _evict_if_full_locked(self, now: float) -> tuple[bool, str]:
         self._sweep_expired_locked(now)
@@ -1048,13 +1043,6 @@ class KaramazovEnforcer:
         while len(self._offenders) > MAX_OFFENDER_TARGETS:
             # Insertion order: the first key is the target recorded longest ago.
             self._offenders.pop(next(iter(self._offenders)))
-
-    def repeat_level(self, raw_target: Any, now: float | None = None) -> int:
-        """Escalation level a target is at (0 = first offence or history expired)."""
-        ts = self._time_fn() if now is None else float(now)
-        target = str(validate_target_network(raw_target))
-        with self._lock:
-            return self._level_locked(target, ts) if target in self._offenders else -1
 
     # ---- persistence -------------------------------------------------------------------
 
@@ -1234,18 +1222,8 @@ class KaramazovEnforcer:
     def expire_bans(self, now: float | None = None) -> list[str]:
         """Expire all active bans whose TTL elapsed at or before `now`."""
         ts = self._time_fn() if now is None else float(now)
-        expired: list[str] = []
         with self._lock:
-            due = [
-                target for target, meta in self._active_bans.items() if meta["expires_at"] <= ts
-            ]
-            for target in due:
-                ok_del, _ = self._delete_target(target)
-                if ok_del:
-                    self._active_bans.pop(target, None)
-                    self._dirty = True
-                    expired.append(target)
-        return expired
+            return self._sweep_expired_locked(ts)
 
     def list_bans(self) -> list[dict[str, Any]]:
         """Return a snapshot list of currently tracked active bans."""
@@ -1460,6 +1438,13 @@ class KaramazovEnforcer:
                     try:
                         conn, _ = srv.accept()
                     except TimeoutError:
+                        continue
+                    except OSError as exc:
+                        # The caller is gone already, or there is no room for another file just now.
+                        if exc.errno not in PASSING_ERRORS:
+                            raise
+                        LOGGER.warning("A request was not accepted: %s", exc)
+                        time.sleep(0.1)
                         continue
                     if not sem.acquire(blocking=False):
                         try:

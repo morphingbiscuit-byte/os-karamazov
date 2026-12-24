@@ -5,8 +5,8 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import fcntl
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -351,12 +351,7 @@ def rollback_snapshot(
         return {"ok": False, "error": "Cannot open the snapshot restore lock."}
     try:
         try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return {"ok": False, "error": "Restore lock unavailable. Retry after the current restore."}
         return _restore_locked(clean_id, config_dir, snapshots_dir)
@@ -516,9 +511,6 @@ def validate_config_bundle(
 
         inspection = cfg.get("inspection", {})
         if isinstance(inspection, dict):
-            port = inspection.get("divertPort", 8000)
-            if not isinstance(port, int) or not (1024 <= port <= 65535):
-                errors.append(f"Invalid inspection.divertPort: {port!r}")
             if inspection.get("clamdMode", "local") not in ("local", "remote"):
                 errors.append("Invalid inspection.clamdMode")
 
@@ -916,15 +908,6 @@ def main(argv: list[str] | None = None) -> int:
     p_qp = sub.add_parser("quarantine-purge")
     p_qp.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
 
-    p_exp = sub.add_parser("export-profile")
-    p_exp.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
-    p_exp.add_argument("--out", required=True)
-
-    p_imp = sub.add_parser("import-profile")
-    p_imp.add_argument("--in", dest="in_path", required=True)
-    p_imp.add_argument("--config", default=str(DEFAULT_CONFIG_PATH))
-    p_imp.add_argument("--protected-nets", default=str(DEFAULT_PROTECTED_NETS_PATH))
-
     args = parser.parse_args(argv)
 
     settings: dict[str, Any] = {}
@@ -1052,7 +1035,6 @@ def main(argv: list[str] | None = None) -> int:
             snapshot_id = None
 
         cfg_data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        global_enabled = bool(cfg_data.get("general", {}).get("enabled", False))
         dpid_conf = Path(args.dpid_conf) if args.dpid_conf else cfg_path.parent / "dpid.conf"
         wanted = wanted_services(cfg_data, dpid_conf)
         rc_conf_dir = Path(args.rc_conf_dir)
@@ -1191,58 +1173,6 @@ def main(argv: list[str] | None = None) -> int:
         vault = QuarantineVault(vault_dir=Path(args.vault_dir))
         removed = vault.purge_all()
         _print_json({"ok": True, "removed": removed})
-        return 0
-
-    if args.command == "export-profile":
-        cfg_path = Path(args.config)
-        if not cfg_path.is_file():
-            _print_json({"ok": False, "error": f"Config not found: {cfg_path}"})
-            return 1
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-        # Strip any secret fields before export.
-        if isinstance(cfg.get("antivirus"), dict):
-            cfg["antivirus"].pop("vtApiKey", None)
-        canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        bundle = {
-            "schema": "karamazov-profile-v1",
-            "sha256": hashlib.sha256(canonical).hexdigest(),
-            "config": cfg,
-        }
-        out_path = Path(args.out)
-        if not SAFE_PATH_RE.match(str(out_path)):
-            _print_json({"ok": False, "error": "Invalid output path"})
-            return 1
-        _atomic_write_json(out_path, bundle, mode=0o640)
-        _print_json({"ok": True, "out": str(out_path), "sha256": bundle["sha256"]})
-        return 0
-
-    if args.command == "import-profile":
-        in_path = Path(args.in_path)
-        if not in_path.is_file():
-            _print_json({"ok": False, "error": f"Profile not found: {in_path}"})
-            return 1
-        try:
-            bundle = json.loads(in_path.read_text(encoding="utf-8"))
-            cfg = bundle["config"]
-            expected_sha = bundle["sha256"]
-            canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            actual_sha = hashlib.sha256(canonical).hexdigest()
-            if actual_sha != expected_sha:
-                _print_json({"ok": False, "error": "Profile SHA-256 mismatch"})
-                return 1
-        except (KeyError, TypeError, ValueError, RecursionError) as exc:
-            _print_json({"ok": False, "error": f"Invalid profile bundle: {exc}"})
-            return 1
-
-        tmp_cfg = Path(args.config).with_suffix(".json.staging")
-        _atomic_write_json(tmp_cfg, cfg, mode=0o640)
-        val = validate_config_bundle(tmp_cfg, Path(args.protected_nets))
-        if not val["ok"]:
-            tmp_cfg.unlink(missing_ok=True)
-            _print_json({"ok": False, "errors": val["errors"]})
-            return 1
-        os.replace(tmp_cfg, Path(args.config))
-        _print_json({"ok": True, "sha256": actual_sha})
         return 0
 
     return 1

@@ -5,11 +5,14 @@ Offline: no services, no live malware. The one "virus" is a scanner that always 
 
 from __future__ import annotations
 
+import errno
 import io
 import json
 import random
+import socket
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -59,7 +62,7 @@ class _AlwaysMalicious:
 
     def scan_bytes(self, _data: bytes, **_kw: object) -> avscanner.ScanVerdict:
         return avscanner.ScanVerdict(malicious=True, stage="clamav", signature="Test", score=100,
-                                     sha256="cd" * 32, tlsh="", details={})
+                                     sha256="cd" * 32, details={})
 
 
 class _Crashing:
@@ -162,16 +165,43 @@ class TestFileScanningHonoursMonitorMode(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server, sent
 
+    @staticmethod
+    def _answer(server: icap_server.KaramazovICAPServer, msg: object, download: bool = True) -> bytes:
+        refusal = server._judge_respmod(msg) if download else server._judge_reqmod(msg)
+        return refusal or server._pass(msg, "res-hdr" if download else "req-hdr", msg.res_hdr if download else msg.req_hdr)
+
+    def test_a_caller_that_is_gone_does_not_end_the_proxy_scanner(self) -> None:
+        server, _ = self._proxy(True)
+        real, tries = server._sock, []
+
+        class Failing:
+            def accept(self) -> object:
+                tries.append(1)
+                if len(tries) < 3:
+                    raise OSError(errno.ECONNABORTED if len(tries) == 1 else errno.EMFILE, "test")
+                return real.accept()
+
+            def close(self) -> None:
+                real.close()
+
+        port = server.server_port
+        server._sock = Failing()  # type: ignore[assignment]
+        with self.assertLogs("karamazov-avd.icap", "WARNING"):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+                conn.sendall(b"OPTIONS icap://x/a ICAP/1.0\r\n\r\n")
+                self.assertTrue(conn.recv(100).startswith(b"ICAP/1.0 200"))
+
     def _message(self, allow: str = "204", request: bytes = b"GET /a.exe HTTP/1.1\r\nHost: a.example\r\n\r\n") -> object:
         return icap_server._ICAPMessage(
             method="RESPMOD", uri="/", version="ICAP/1.0", headers={"x-client-ip": CLIENT, "allow": allow},
-            req_hdr=request, res_hdr=b"HTTP/1.1 200 OK\r\n\r\n", body=b"bad", body_kind="res-body", saw_ieof=False)
+            req_hdr=request, res_hdr=b"HTTP/1.1 200 OK\r\n\r\n", body=b"bad", body_kind="res-body")
 
     def test_the_web_proxy_lets_a_bad_download_through_in_monitor(self) -> None:
         server, sent = self._proxy(False, scanner=_AlwaysMalicious())
         with self.assertLogs("karamazov-avd.icap", "WARNING") as log:
-            self.assertTrue(server._handle_respmod(self._message()).startswith(b"ICAP/1.0 204"))
-            echoed = server._handle_respmod(self._message(allow=""))
+            self.assertTrue(self._answer(server, self._message()).startswith(b"ICAP/1.0 204"))
+            echoed = self._answer(server, self._message(allow=""))
         self.assertIn(b"HTTP/1.1 200 OK", echoed)
         self.assertIn(b"bad", echoed)
         self.assertEqual(sent, [])
@@ -179,17 +209,17 @@ class TestFileScanningHonoursMonitorMode(unittest.TestCase):
 
     def test_the_web_proxy_blocks_it_in_enforce(self) -> None:
         server, sent = self._proxy(True, scanner=_AlwaysMalicious())
-        self.assertIn(b"403 Forbidden", server._handle_respmod(self._message()))
+        self.assertIn(b"403 Forbidden", self._answer(server, self._message()))
         self.assertEqual(sent, [{"action": "kill_state", "ip": CLIENT}])
 
     def test_exploit_requests_follow_the_mode_too(self) -> None:
         attack = self._message(request=b"GET /?q=${jndi:ldap://a.example/x} HTTP/1.1\r\nHost: a.example\r\n\r\n")
         server, sent = self._proxy(False)
         with self.assertLogs("karamazov-avd.icap", "WARNING"):
-            self.assertTrue(server._handle_reqmod(attack).startswith(b"ICAP/1.0 204"))
+            self.assertTrue(self._answer(server, attack, download=False).startswith(b"ICAP/1.0 204"))
         self.assertEqual(sent, [])
         server, sent = self._proxy(True)
-        self.assertIn(b"403 Forbidden", server._handle_reqmod(attack))
+        self.assertIn(b"403 Forbidden", self._answer(server, attack, download=False))
         self.assertEqual(len(sent), 1)
 
 

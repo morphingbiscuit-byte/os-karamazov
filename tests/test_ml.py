@@ -1,7 +1,6 @@
 import hashlib
 import math
 from pathlib import Path
-import random
 import struct
 import sys
 import tempfile
@@ -17,10 +16,8 @@ from model_manager import ModelManager  # noqa: E402
 from train_karamazov_ml import (  # noqa: E402
     build_factory_default,
     export_karamazovml,
-    fit_gbdt,
     fit_iforest,
     load_and_verify_karamazovml,
-    score_gbdt,
     score_iforest,
 )
 
@@ -36,47 +33,31 @@ class TestKaramazovML(unittest.TestCase):
             0.94, 0.96, 0.88, 0.97, 0.96, 0.03, 0.82, 0.78,
             0.92, 0.88, 0.85, 0.94, 0.86, 0.91, 1.00, 0.95,
         ]
-        self.benign_file = [
-            0.44, 0.41, 0.02, 0.00, 0.00, 0.04, 0.37, 0.00,
-            0.00, 0.00, 0.04, 0.08, 0.06, 0.00, 0.08, 0.03,
-        ]
-        # Packed executable with suspicious injection APIs + W^X sections
-        self.malicious_file = [
-            0.95, 0.91, 0.88, 0.80, 0.95, 0.40, 0.87, 0.00,
-            0.00, 0.10, 0.15, 0.00, 0.00, 0.90, 0.85, 0.82,
-        ]
 
     def test_float32_training_and_inference_boundaries(self) -> None:
         # Midpoint ties round up to the right value unless the split is adjusted.
         lo, hi = 1 + 2**-23, 1 + 2**-22
         rows = [[lo] * 16] * 4 + [[hi] * 16] * 4
-        gb = fit_gbdt(rows, [0] * 4 + [1] * 4, num_trees=1)
         forest = {"c_norm": 1.0, "trees": [[[0, 1, 2, 0, lo, 0.0],
                                              [-1, -1, -1, 0, 0.0, 2.0],
                                              [-1, -1, -1, 0, 0.0, 0.0]]]}
         with tempfile.TemporaryDirectory() as tmp:
-            path = export_karamazovml(forest, gb, Path(tmp) / "boundary.karamazovml")
+            path = export_karamazovml(forest, Path(tmp) / "boundary.karamazovml")
             model = load_and_verify_karamazovml(path)
-            self.assertLess(score_gbdt(model, rows[0]), 0.5)
-            self.assertGreater(score_gbdt(model, rows[-1]), 0.5)
-            for score in (score_gbdt, score_iforest):
-                for value in (lo + 2**-26, 1e100, 10**400):
-                    self.assertEqual(score(model, [value] * 16), score(model, rows[0]))
+            self.assertLess(score_iforest(model, rows[0]), 0.5)
+            self.assertGreater(score_iforest(model, rows[-1]), 0.5)
+            for value in (lo + 2**-26, 1e100, 10**400):
+                self.assertEqual(score_iforest(model, [value] * 16), score_iforest(model, rows[0]))
 
     def test_training_and_canary_require_valid_samples(self) -> None:
         with self.assertRaises(ValueError):
             fit_iforest([[1e100] * 16], num_trees=1)
-        with self.assertRaises(ValueError):
-            fit_gbdt([self.benign_file], [2])
-        with self.assertRaises(ValueError):
-            fit_gbdt([self.benign_file], [0], learning_rate=math.nan)
         with tempfile.TemporaryDirectory() as tmp:
             mgr = ModelManager(tmp)
             with self.assertRaises(ValueError):
-                mgr.promote_candidate(mgr.active_path, [[math.nan] * 16], [self.malicious_file])
+                mgr.promote_candidate(mgr.active_path, [[math.nan] * 16], [self.anomalous_flow])
             with self.assertRaises(ValueError):
-                mgr.promote_candidate(mgr.active_path, [self.benign_file], [self.malicious_file],
-                                      iforest_benign_vectors=[self.benign_flow])
+                mgr.promote_candidate(mgr.active_path, [self.benign_flow], [])
             self.assertFalse(mgr.previous_path.exists())
 
     def test_negative_path_length_rejected_before_publish_and_on_load(self) -> None:
@@ -84,8 +65,7 @@ class TestKaramazovML(unittest.TestCase):
             path = Path(tmp) / "active.karamazovml"
             leaf = [-1, -1, -1, 0, 0.0, 1.0]
             forest = {"c_norm": 1.0, "trees": [[leaf]]}
-            gb = {"base_score": 0.0, "trees": [[[-1, -1, -1, 0, 0.0, -1.0]]]}
-            export_karamazovml(forest, gb, path)
+            export_karamazovml(forest, path)
             original = path.read_bytes()
             raw = bytearray(original)
             struct.pack_into("<f", raw, 80 + 12, -1e30)
@@ -96,7 +76,7 @@ class TestKaramazovML(unittest.TestCase):
                 load_and_verify_karamazovml(candidate)
             leaf[-1] = -1e30
             with self.assertRaises(ValueError):
-                export_karamazovml(forest, gb, path)
+                export_karamazovml(forest, path)
             self.assertEqual(path.read_bytes(), original)
 
     def test_promotion_uses_canary_bytes_and_restart_recovers_previous(self) -> None:
@@ -104,9 +84,7 @@ class TestKaramazovML(unittest.TestCase):
             mgr = ModelManager(tmp)
             original = mgr.active_path.read_bytes()
             candidate = Path(tmp) / "candidate.karamazovml"
-            forest = fit_iforest([self.benign_flow], num_trees=2)
-            gb = fit_gbdt([self.benign_file] * 5 + [self.malicious_file] * 5, [0] * 5 + [1] * 5)
-            export_karamazovml(forest, gb, candidate)
+            export_karamazovml(fit_iforest([self.benign_flow] * 64, num_trees=2), candidate)
             verified = candidate.read_bytes()
 
             class SwappingSamples(list):
@@ -114,7 +92,7 @@ class TestKaramazovML(unittest.TestCase):
                     candidate.write_bytes(original)
                     return super().__iter__()
 
-            mgr.promote_candidate(candidate, SwappingSamples([self.benign_file]), [self.malicious_file])
+            mgr.promote_candidate(candidate, SwappingSamples([self.benign_flow]), [self.anomalous_flow])
             self.assertEqual(mgr.active_path.read_bytes(), verified)
             mgr.previous_path.write_bytes(verified)
             mgr.active_path.write_bytes(b"truncated")
@@ -166,26 +144,32 @@ class TestKaramazovML(unittest.TestCase):
             model = load_and_verify_karamazovml(model_path)
             self.assertEqual(model["header"]["num_features"], 16)
             self.assertEqual(model["header"]["iforest_max_nodes"], 511)
-            self.assertEqual(model["header"]["gbdt_max_nodes"], 63)
 
             if_benign = score_iforest(model, self.benign_flow)
             if_anom = score_iforest(model, self.anomalous_flow)
             self.assertLess(if_benign, 0.30, f"Expected benign iForest < 0.30, got {if_benign}")
             self.assertGreater(if_anom, 0.75, f"Expected anomalous iForest > 0.75, got {if_anom}")
 
-            gb_benign = score_gbdt(model, self.benign_file)
-            gb_mal = score_gbdt(model, self.malicious_file)
-            self.assertLess(gb_benign, 0.30, f"Expected benign GBDT < 0.30, got {gb_benign}")
-            self.assertGreater(gb_mal, 0.75, f"Expected malicious GBDT > 0.75, got {gb_mal}")
-
             # Non-finite input sanitization must produce valid bounded scores.
             dirty = list(self.benign_flow)
             dirty[0] = math.nan
             dirty[4] = math.inf
             s_dirty_if = score_iforest(model, dirty)
-            s_dirty_gb = score_gbdt(model, dirty)
             self.assertTrue(0.0 <= s_dirty_if <= 1.0)
-            self.assertTrue(0.0 <= s_dirty_gb <= 1.0)
+
+    def test_a_model_of_an_older_release_is_still_read(self) -> None:
+        # Up to 2.6.0 the trees of a file model followed those of the flow model.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = build_factory_default(Path(tmp) / "new.karamazovml")
+            raw = bytearray(path.read_bytes())
+            split = struct.pack("<hhhHff", 15, 1, 2, 0, 0.28, 0.0)
+            raw += (split + raw[-62 * 16:]) * 23
+            struct.pack_into("<I", raw, 24, 24)
+            struct.pack_into("<Q", raw, 40, len(raw) - 80)
+            raw[48:80] = hashlib.sha256(raw[:48] + raw[80:]).digest()
+            old = Path(tmp) / "old.karamazovml"
+            old.write_bytes(raw)
+            self.assertEqual(load_and_verify_karamazovml(old)["iforest_trees"], load_and_verify_karamazovml(path)["iforest_trees"])
 
     def test_tampered_karamazovml_rejected_by_loader_and_manager(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -208,8 +192,8 @@ class TestKaramazovML(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mgr.promote_candidate(
                     tampered_payload,
-                    [self.benign_file] * 5,
-                    [self.malicious_file] * 5,
+                    [self.benign_flow] * 5,
+                    [self.anomalous_flow] * 5,
                 )
 
             self.assertEqual(
@@ -230,54 +214,27 @@ class TestKaramazovML(unittest.TestCase):
             mgr = ModelManager(tmp)
             active_before = mgr.active_path.read_bytes()
 
-            rng = random.Random(99)
-            benign_shadow = [self.benign_file for _ in range(25)]
-            malicious_shadow = [self.malicious_file for _ in range(25)]
+            benign_shadow = [self.benign_flow for _ in range(25)]
+            anomalous_shadow = [self.anomalous_flow for _ in range(25)]
 
-            # 1) Inverted/poisoned GBDT (labels flipped) must fail shadow-canary.
-            poison_vecs = benign_shadow + malicious_shadow
-            poison_labels = [1] * len(benign_shadow) + [0] * len(malicious_shadow)
-            good_if = fit_iforest([self.benign_flow for _ in range(64)], num_trees=8, seed=7)
-            bad_gb = fit_gbdt(poison_vecs, poison_labels, num_trees=8, max_depth=3)
-            bad_path = Path(tmp) / "poisoned.karamazovml"
-            export_karamazovml(good_if, bad_gb, bad_path)
+            # 1) A model that learned the attack as normal, and 2) one that finds nothing, both fail the gate.
+            leaf = [-1, -1, -1, 0, 0.0, 8.0]
+            for name, forest in (
+                ("poisoned", fit_iforest(anomalous_shadow * 3, num_trees=8, seed=7)),
+                ("blind", {"c_norm": 1.0, "trees": [[leaf]]}),
+            ):
+                bad_path = Path(tmp) / f"{name}.karamazovml"
+                export_karamazovml(forest, bad_path)
+                with self.assertRaises(ValueError):
+                    mgr.promote_candidate(bad_path, benign_shadow, anomalous_shadow)
+                self.assertEqual(mgr.active_path.read_bytes(), active_before)
+                self.assertFalse(mgr.previous_path.exists())
 
-            with self.assertRaises(ValueError):
-                mgr.promote_candidate(bad_path, benign_shadow, malicious_shadow)
-            self.assertEqual(mgr.active_path.read_bytes(), active_before)
-            self.assertFalse(mgr.previous_path.exists())
-
-            # 2) All-benign degenerate GBDT (0% malicious recall) must also be rejected.
-            zero_recall_gb = fit_gbdt(
-                benign_shadow + [[0.45] * 16 for _ in range(25)],
-                [0] * 50,
-                num_trees=4,
-                max_depth=2,
-            )
-            zero_recall_path = Path(tmp) / "zero-recall.karamazovml"
-            export_karamazovml(good_if, zero_recall_gb, zero_recall_path)
-            with self.assertRaises(ValueError):
-                mgr.promote_candidate(zero_recall_path, benign_shadow, malicious_shadow)
-            self.assertEqual(mgr.active_path.read_bytes(), active_before)
-
-            # 3) Valid retrained candidate passes shadow-canary and backs up active -> previous.
-            valid_vecs = []
-            valid_labels = []
-            for _ in range(60):
-                valid_vecs.append(
-                    [min(1.0, max(0.0, v + rng.gauss(0.0, 0.03))) for v in self.benign_file]
-                )
-                valid_labels.append(0)
-                valid_vecs.append(
-                    [min(1.0, max(0.0, v + rng.gauss(0.0, 0.03))) for v in self.malicious_file]
-                )
-                valid_labels.append(1)
-
-            good_gb = fit_gbdt(valid_vecs, valid_labels, num_trees=16, max_depth=4)
+            # 3) A valid candidate passes, and the active model becomes the previous one.
             good_path = Path(tmp) / "good-candidate.karamazovml"
-            export_karamazovml(good_if, good_gb, good_path)
+            export_karamazovml(fit_iforest([self.benign_flow for _ in range(64)], num_trees=8, seed=7), good_path)
 
-            res = mgr.promote_candidate(good_path, benign_shadow, malicious_shadow)
+            res = mgr.promote_candidate(good_path, benign_shadow, anomalous_shadow)
             self.assertTrue(res["promoted"])
             self.assertLess(res["benign_fp_rate"], 0.05)
             self.assertGreaterEqual(res["malicious_recall"], 0.80)
@@ -297,18 +254,12 @@ class TestKaramazovML(unittest.TestCase):
 
             # Promote a distinct valid candidate so previous != active != factory-default.
             good_if = fit_iforest([self.benign_flow for _ in range(64)], num_trees=12, seed=11)
-            good_gb = fit_gbdt(
-                [self.benign_file] * 30 + [self.malicious_file] * 30,
-                [0] * 30 + [1] * 30,
-                num_trees=12,
-                max_depth=3,
-            )
             cand_path = Path(tmp) / "cand-v2.karamazovml"
-            export_karamazovml(good_if, good_gb, cand_path)
+            export_karamazovml(good_if, cand_path)
             mgr.promote_candidate(
                 cand_path,
-                [self.benign_file] * 10,
-                [self.malicious_file] * 10,
+                [self.benign_flow] * 10,
+                [self.anomalous_flow] * 10,
             )
             self.assertEqual(mgr.active_path.read_bytes(), cand_path.read_bytes())
             self.assertEqual(mgr.previous_path.read_bytes(), factory_bytes)
@@ -316,11 +267,11 @@ class TestKaramazovML(unittest.TestCase):
             # Promote a third model so previous.karamazovml == cand-v2 (distinct from factory-default).
             good_if3 = fit_iforest([self.benign_flow for _ in range(64)], num_trees=16, seed=22)
             cand3_path = Path(tmp) / "cand-v3.karamazovml"
-            export_karamazovml(good_if3, good_gb, cand3_path)
+            export_karamazovml(good_if3, cand3_path)
             mgr.promote_candidate(
                 cand3_path,
-                [self.benign_file] * 10,
-                [self.malicious_file] * 10,
+                [self.benign_flow] * 10,
+                [self.anomalous_flow] * 10,
             )
             self.assertEqual(mgr.previous_path.read_bytes(), cand_path.read_bytes())
 

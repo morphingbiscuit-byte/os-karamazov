@@ -209,7 +209,7 @@ def routers() -> None:
     rule("drop", f"tcp {IN}", "camera time server in binary messages (CVE-2024-4582 family)",
          rf'content:"<ntp_cfg ntp_srv=|22|"; pcre:"/ntp_srv=\x22[^\x22]{{0,60}}{SMUGGLED}/";', "attempted-admin")
     rule("drop", "udp any any -> any 9034", "Realtek SDK test service (CVE-2021-35394)",
-         rf'content:"orf|3b|"; startswith; pcre:"/^orf\x3b[^\n]{{0,200}}(?:wget|curl|tftp|killall|\/bin\/)/";', "attempted-admin", "")
+         r'content:"orf|3b|"; startswith; pcre:"/^orf\x3b[^\n]{0,200}(?:wget|curl|tftp|killall|\/bin\/)/";', "attempted-admin", "")
     rule("drop", "udp any any -> any 9999", "ASUS infosvr command without login (CVE-2014-9583, CVE-2018-6000)",
          'content:"|0c 15 33 00|"; startswith;', "attempted-admin", "")
     rule("drop", "udp any any -> any 53413", "Netis backdoor", 'content:"AAAAAAAAnetcore"; startswith;', "attempted-admin", "")

@@ -16,6 +16,7 @@ from typing import Any
 
 DEFAULT_VAULT_DIR = "/var/db/karamazov/quarantine"
 DEFAULT_MAX_VAULT_BYTES = 500 * 1024 * 1024
+MAX_VAULT_FILES = 10000
 QUARANTINE_XOR_KEY = 0x5A
 _XOR_TRANSLATION = bytes.maketrans(
     bytes(range(256)),
@@ -104,7 +105,7 @@ class QuarantineVault:
 
     def _payload_path(self, sha256_hex: str) -> Path:
         valid = validate_sha256_hex(sha256_hex)
-        return self.vault_dir / f"{valid}.karamazovq"
+        return self.vault_dir / f"{valid}{QUARANTINE_SUFFIX}"
 
     def _meta_path(self, sha256_hex: str) -> Path:
         valid = validate_sha256_hex(sha256_hex)
@@ -148,58 +149,41 @@ class QuarantineVault:
             q_path = self._payload_path(sha256_hex)
             m_path = self._meta_path(sha256_hex)
             _atomic_write_0600(q_path, masked)
+            os.utime(q_path, ns=(order_ns, order_ns))  # the clock of the file system is too coarse to order files
             meta_bytes = json.dumps(meta, indent=2, sort_keys=True).encode("utf-8")
             _atomic_write_0600(m_path, meta_bytes)
 
             self._evict_oldest_locked(keep_sha256=sha256_hex)
             return dict(meta)
 
-    def _collect_entries_locked(self) -> list[tuple[int, int, str, Path, Path | None, int]]:
-        entries: list[tuple[int, int, str, Path, Path | None, int]] = []
-        for entry in self.vault_dir.iterdir():
-            name = entry.name
-            if not name.endswith(".karamazovq"):
-                continue
-            digest = name[: -len(QUARANTINE_SUFFIX)]
-            if not SHA256_HEX_RE.match(digest) or not entry.is_file():
-                continue
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            m_path = self.vault_dir / f"{digest}.json"
-            order_ns = st.st_mtime_ns
-            if m_path.is_file():
+    def _evict_oldest_locked(self, keep_sha256: str) -> None:
+        """Delete the oldest files until the rest fit. Runs for every new file, so it opens none of them."""
+        entries: list[tuple[int, str, int]] = []
+        with os.scandir(self.vault_dir) as found:
+            for entry in found:
+                digest = entry.name[: -len(QUARANTINE_SUFFIX)]
+                if not entry.name.endswith(QUARANTINE_SUFFIX) or not SHA256_HEX_RE.match(digest):
+                    continue
                 try:
-                    parsed = json.loads(m_path.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict) and isinstance(parsed.get("order_ns"), int):
-                        order_ns = parsed["order_ns"]
-                except (OSError, ValueError, RecursionError):
-                    pass
-            entries.append(
-                (order_ns, st.st_mtime_ns, digest, entry, m_path if m_path.exists() else None, st.st_size)
-            )
-        entries.sort(key=lambda item: (item[0], item[1], item[2]))
-        return entries
-
-    def _evict_oldest_locked(self, keep_sha256: str | None = None) -> None:
-        entries = self._collect_entries_locked()
-        total_bytes = sum(item[5] for item in entries)
-        for _order, _mtime, digest, q_path, m_path, size_bytes in entries:
-            if total_bytes <= self.max_vault_bytes:
+                    if entry.is_file():
+                        st = entry.stat()
+                        entries.append((st.st_mtime_ns, digest, st.st_size))
+                except OSError:  # deleted by another service
+                    continue
+        entries.sort()
+        total_bytes, left = sum(size for _, _, size in entries), len(entries)
+        for _, digest, size in entries:
+            if total_bytes <= self.max_vault_bytes and left <= MAX_VAULT_FILES:
                 break
-            if keep_sha256 and digest == keep_sha256 and len(entries) > 1:
+            if digest == keep_sha256:
                 continue
-            try:
-                q_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if m_path is not None:
+            for path in (self._payload_path(digest), self._meta_path(digest)):
                 try:
-                    m_path.unlink(missing_ok=True)
+                    path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            total_bytes -= size_bytes
+            total_bytes -= size
+            left -= 1
 
     def list_items(self) -> list[dict[str, Any]]:
         """List quarantined item metadata sorted newest-first."""
@@ -239,7 +223,7 @@ class QuarantineVault:
             digests: set[str] = set()
             for entry in self.vault_dir.iterdir():
                 name = entry.name
-                if name.endswith(".karamazovq"):
+                if name.endswith(QUARANTINE_SUFFIX):
                     d = name[: -len(QUARANTINE_SUFFIX)]
                     if SHA256_HEX_RE.match(d):
                         digests.add(d)

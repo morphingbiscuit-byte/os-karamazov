@@ -281,7 +281,7 @@ static policy_action_t receive(const frame_t *f, int *local_ban) {
     if (exact == NULL) { abort(); }
     memcpy(exact, f->b, f->n);
     act = KARAMAZOV_ACT_ALLOW;
-    if (parse_l2_l3_l4(exact, f->n, &k) == 0) {
+    if (parse_frame(KARAMAZOV_LINK_ETHERNET, exact, f->n, &k) == 0) {
         flow = flow_table_get_or_insert(table, &k.key, now_ms, &fresh);
         flow->packets++;
         policy_watch_peer(table, flow, &k, exact);
@@ -477,11 +477,11 @@ int main(int argc, char **argv) {
         }
         if (kind == TRUE_FRAME) {
             build(&p, &r, &f, &t);
-            bad = parse_l2_l3_l4(f.b, f.n, &k) != 0 || !same(&k, &t);
+            bad = parse_frame(KARAMAZOV_LINK_ETHERNET, f.b, f.n, &k) != 0 || !same(&k, &t);
             (void)receive(&f, NULL);
         } else if (kind == FALSE_FRAME) {
             what = lie(&r, &p, &f, &t);
-            bad = parse_l2_l3_l4(f.b, f.n, &k) == 0;
+            bad = parse_frame(KARAMAZOV_LINK_ETHERNET, f.b, f.n, &k) == 0;
             (void)receive(&f, NULL);
         } else if (kind == ODD_FRAME) {
             uint32_t odd = below(&r, 5u); int local = 0;
@@ -491,7 +491,7 @@ int main(int argc, char **argv) {
             if (odd == 3u && p.version == 4u) { p.src[0] = (next(&r) & 1u) ? 127u : 0u; }
             if (odd == 4u) { p.flags = (uint8_t[]){ 0, 0x29, 0x03, 0xFF }[below(&r, 4u)]; p.sport = 0u; }
             build(&p, &r, &f, &t);
-            bad = parse_l2_l3_l4(f.b, f.n, &k) != 0 || !same(&k, &t);
+            bad = parse_frame(KARAMAZOV_LINK_ETHERNET, f.b, f.n, &k) != 0 || !same(&k, &t);
             (void)receive(&f, &local);
             bad |= local;
         } else if (kind == HIDDEN) {

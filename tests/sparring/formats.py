@@ -6,10 +6,8 @@ Case N is always the same. Every script ends before the marked line, programs ha
 """
 import base64
 import collections
-import io
 import random
 import struct
-import zipfile
 import zlib
 
 import files

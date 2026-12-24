@@ -35,15 +35,8 @@ from quarantine import (  # noqa: E402
 from scanner import (  # noqa: E402
     FilestoreWatcher,
     PipelineScanner,
-    compute_structural_tlsh,
-    tlsh_distance,
 )
 from icap_server import KaramazovICAPServer, _cdr_lite_reason, detect_reqmod_exploit  # noqa: E402
-from train_karamazov_ml import (  # noqa: E402
-    build_factory_default,
-    load_and_verify_karamazovml,
-    score_gbdt,
-)
 
 _EICAR_BYTES = (
     b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR"
@@ -191,32 +184,7 @@ class TestActiveAVPipeline(unittest.TestCase):
         self.assertFalse(clean.malicious)
         self.assertEqual(clean.stage, "clean")
 
-    def test_02_tlsh_fuzzy_match_on_mutated_variant(self) -> None:
-        rng = random.Random(1337)
-        base_payload = bytes(rng.randrange(256) for _ in range(2048))
-        mutated = bytearray(base_payload)
-        for idx in range(100, 124):
-            mutated[idx] ^= 0xFF
-        unrelated = bytes((i * 29 + 7) & 0xFF for i in range(2048))
-
-        base_tlsh = compute_structural_tlsh(base_payload)
-        mut_tlsh = compute_structural_tlsh(bytes(mutated))
-        unrel_tlsh = compute_structural_tlsh(unrelated)
-
-        self.assertTrue(base_tlsh)
-        self.assertLessEqual(tlsh_distance(base_tlsh, mut_tlsh), 35)
-        self.assertGreater(tlsh_distance(base_tlsh, unrel_tlsh), 35)
-
-        scanner = PipelineScanner(tlsh_cache={base_tlsh: "Trojan.Polymorphic.Gen"})
-        verdict = scanner.scan_bytes(bytes(mutated), filename="mutated.bin")
-        self.assertTrue(verdict.malicious)
-        self.assertEqual(verdict.stage, "tlsh")
-        self.assertEqual(verdict.signature, "Trojan.Polymorphic.Gen")
-
-        clean_verdict = scanner.scan_bytes(unrelated, filename="unrelated.bin")
-        self.assertFalse(clean_verdict.malicious)
-
-    def test_03_pe_high_entropy_imports_and_karamazovml_gbdt_fusion(self) -> None:
+    def test_03_pe_high_entropy_and_imports(self) -> None:
         rng = random.Random(99)
         packed_bytes = bytes(rng.randrange(256) for _ in range(8192))
         imports = b"\x00VirtualAllocEx\x00WriteProcessMemory\x00CreateRemoteThread\x00"
@@ -225,47 +193,22 @@ class TestActiveAVPipeline(unittest.TestCase):
         benign_text = (b"Karamazov benign helper binary string table.\n" * 120)
         benign_pe = _build_synthetic_pe(benign_text, extra_imports=b"\x00printf\x00exit\x00", w_exec=False)
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            model_path = Path(tmpdir) / "factory-default.karamazovml"
-            build_factory_default(model_path)
-            model = load_and_verify_karamazovml(model_path)
+        rep_mal = analyze_bytes(mal_pe, filename="svchost.exe")
+        self.assertEqual(rep_mal.detected_type, "pe")
+        self.assertGreater(rep_mal.max_section_entropy, 7.2)
+        self.assertIn("high_section_entropy", rep_mal.reasons)
+        self.assertTrue(any(r.startswith("suspicious_pe_imports") for r in rep_mal.reasons))
 
-            rep_mal = analyze_bytes(mal_pe, filename="svchost.exe")
-            self.assertEqual(rep_mal.detected_type, "pe")
-            self.assertGreater(rep_mal.max_section_entropy, 7.2)
-            self.assertIn("high_section_entropy", rep_mal.reasons)
-            self.assertTrue(any(r.startswith("suspicious_pe_imports") for r in rep_mal.reasons))
+        rep_ben = analyze_bytes(benign_pe, filename="hello.exe")
+        self.assertEqual(rep_ben.detected_type, "pe")
+        self.assertLess(rep_ben.max_section_entropy, 6.0)
 
-            rep_ben = analyze_bytes(benign_pe, filename="hello.exe")
-            self.assertEqual(rep_ben.detected_type, "pe")
-            self.assertLess(rep_ben.max_section_entropy, 6.0)
-
-            fused_mal_features = list(rep_mal.features_16)
-            fused_mal_features[15] = 0.60
-            gbdt_mal = score_gbdt(model, fused_mal_features)
-            gbdt_ben = score_gbdt(model, rep_ben.features_16)
-            self.assertGreater(gbdt_mal, 0.70)
-            self.assertLess(gbdt_ben, 0.40)
-
-            # Near-miss TLSH entry (distance > 35 so Stage 2 passes to Stage 3 fusion)
-            mal_tlsh = compute_structural_tlsh(mal_pe)
-            mutated_pe = bytearray(mal_pe)
-            for idx in range(512, 768):
-                mutated_pe[idx] ^= 0x55
-            mut_tlsh = compute_structural_tlsh(bytes(mutated_pe))
-            scanner = PipelineScanner(
-                tlsh_cache={mut_tlsh: "Packed.Variant"},
-                tlsh_threshold=0,
-                ml_gbdt_scorer=lambda feats: score_gbdt(model, feats),
-            )
-            self.assertTrue(mal_tlsh)
-            v_mal = scanner.scan_bytes(mal_pe, filename="svchost.exe")
-            v_ben = scanner.scan_bytes(benign_pe, filename="hello.exe")
-            self.assertTrue(v_mal.malicious)
-            self.assertEqual(v_mal.stage, "heuristics")
-            self.assertIn("ml_gbdt_prob", v_mal.details)
-            self.assertGreater(v_mal.details["ml_gbdt_prob"], 0.70)
-            self.assertFalse(v_ben.malicious)
+        scanner = PipelineScanner()
+        v_mal = scanner.scan_bytes(mal_pe, filename="svchost.exe")
+        v_ben = scanner.scan_bytes(benign_pe, filename="hello.exe")
+        self.assertTrue(v_mal.malicious)
+        self.assertEqual(v_mal.stage, "heuristics")
+        self.assertFalse(v_ben.malicious)
 
     def test_04_office_macro_pdf_active_actions_and_mime_masquerade(self) -> None:
         buf = io.BytesIO()
@@ -388,8 +331,8 @@ class TestActiveAVPipeline(unittest.TestCase):
                 zip_bomb_bytes,
             )
 
-    def test_06_eicar_yara_stage4_and_clamd_zinstream_tcp_stage5(self) -> None:
-        # Stage 4 YARA hit on EICAR (built-in rule + injectable YARA callback)
+    def test_06_eicar_yara_and_clamd_zinstream_tcp(self) -> None:
+        # YARA hit on EICAR (built-in rule + injectable YARA callback)
         yara_scanner = PipelineScanner(
             yara_scanner=lambda data: ["Custom_Test_Rule"] if b"MAGIC_CUSTOM_RULE" in data else []
         )
@@ -403,7 +346,7 @@ class TestActiveAVPipeline(unittest.TestCase):
         self.assertEqual(v_custom.stage, "yara")
         self.assertEqual(v_custom.signature, "Custom_Test_Rule")
 
-        # Stage 5 live loopback TCP mocked clamd zINSTREAM server
+        # Live loopback TCP mocked clamd zINSTREAM server
         clam_token = b"CLAM_MOCK_SIGNATURE_TRIGGER_9911"
         server = _MockClamdTCPServer(detect_token=clam_token, sig_name="Unix.Trojan.Mock-1")
         server.start()
@@ -438,30 +381,6 @@ class TestActiveAVPipeline(unittest.TestCase):
         self.assertTrue(parse_clamd_response(b"stream: OK\x00").clean)
         self.assertEqual(parse_clamd_response(b"stream: Win.Test.EICAR FOUND\x00").signature, "Win.Test.EICAR")
         self.assertIsNotNone(parse_clamd_response(b"stream: Size limit reached ERROR\x00").error)
-
-    def test_07_gray_zone_vt_hash_only_lookup(self) -> None:
-        # Score 55 gray-zone payload: PDF with /JavaScript + /OpenAction
-        gray_pdf = (
-            b"%PDF-1.7\n1 0 obj << /OpenAction 2 0 R >> endobj\n"
-            b"2 0 obj << /S /JavaScript /JS (1) >> endobj\n%%EOF\n"
-        )
-        expected_sha = hashlib.sha256(gray_pdf).hexdigest()
-        observed_args: list[object] = []
-
-        def fake_vt_lookup(arg: str) -> dict[str, object]:
-            observed_args.append(arg)
-            return {"malicious": True, "positives": 18}
-
-        scanner = PipelineScanner(vt_hash_lookup=fake_vt_lookup)
-        verdict = scanner.scan_bytes(gray_pdf, filename="gray.pdf", declared_mime="application/pdf")
-
-        self.assertEqual(len(observed_args), 1)
-        passed = observed_args[0]
-        self.assertIsInstance(passed, str)
-        self.assertEqual(passed, expected_sha)
-        self.assertEqual(len(str(passed)), 64)
-        self.assertTrue(verdict.malicious)
-        self.assertEqual(verdict.stage, "heuristics")
 
     def test_08_quarantine_permissions_validation_eviction_and_watcher_enforcer(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -537,6 +456,16 @@ class TestActiveAVPipeline(unittest.TestCase):
             self.assertIn(["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T", "add", "203.0.113.77/32"], calls)
             self.assertEqual(len(enforcer.list_bans()), 1)
 
+    def test_a_full_vault_drops_the_oldest_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir, patch("quarantine.MAX_VAULT_FILES", 5):
+            vault = QuarantineVault(tmpdir)
+            for n in range(8):
+                vault.quarantine_bytes(b"file %d" % n, filename=f"{n}.bin")
+            vault.quarantine_bytes(b"file 4", filename="again.bin")  # seen again: the newest once more
+            vault.quarantine_bytes(b"file 9", filename="9.bin")
+            self.assertEqual([i["display_filename"] for i in vault.list_items()], ["9.bin", "again.bin", "7.bin", "6.bin", "5.bin"])
+            self.assertEqual(len(os.listdir(tmpdir)), 10)
+
     def test_09_filestore_symlink_defense_and_oversize_cleanup(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
@@ -600,7 +529,7 @@ class TestActiveAVPipeline(unittest.TestCase):
             self.assertEqual(verdicts[0].stage, "skipped_oversize")
             self.assertFalse(big_file.exists())
 
-    def test_10_overlapping_zip_bound_tlsh_prox_and_vt_exception_resilience(self) -> None:
+    def test_10_overlapping_zip_bound(self) -> None:
         # 1) Overlapping-offset ZIP Central Directory amplification test
         inner_buf = io.BytesIO()
         with zipfile.ZipFile(inner_buf, "w", compression=zipfile.ZIP_STORED) as zf:
@@ -636,52 +565,6 @@ class TestActiveAVPipeline(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertEqual(rep.detected_type, "zip")
         self.assertLess(elapsed, 1.0)
-
-        # 2) features_16[15] alignment in PipelineScanner before ml_gbdt_scorer
-        seen_features: list[list[float]] = []
-
-        def capture_ml(feats: list[float]) -> float:
-            seen_features.append(list(feats))
-            return 0.1
-
-        rng = random.Random(77)
-        sample_a = bytes(rng.randrange(256) for _ in range(1024))
-        sample_b = bytearray(sample_a)
-        for idx in range(40, 64):
-            sample_b[idx] ^= 0xAA
-        h_a = compute_structural_tlsh(sample_a)
-        scanner_tlsh = PipelineScanner(
-            tlsh_cache={h_a: "Known.Sample"},
-            tlsh_threshold=-1,
-            ml_gbdt_scorer=capture_ml,
-        )
-        scanner_tlsh.scan_bytes(bytes(sample_b), filename="variant.bin")
-        self.assertEqual(len(seen_features), 1)
-        self.assertGreater(seen_features[0][15], 0.5)
-
-        # 3) VT exception in gray zone does not abort Stages 4-5
-        clam_token = b"VT_RESILIENCE_CLAM_SIG"
-        gray_clam_pdf = (
-            b"%PDF-1.7\n1 0 obj << /OpenAction 2 0 R >> endobj\n"
-            b"2 0 obj << /S /JavaScript /JS (1) >> endobj\n% "
-            + clam_token
-            + b"\n%%EOF\n"
-        )
-        server = _MockClamdTCPServer(detect_token=clam_token, sig_name="Pdf.Exploit.Resilience")
-        server.start()
-        try:
-            def broken_vt(_sha: str) -> dict[str, object]:
-                raise RuntimeError("VT network timeout")
-
-            client = ClamAVClient(tcp_host="127.0.0.1", tcp_port=server.port, timeout=5.0)
-            scanner = PipelineScanner(vt_hash_lookup=broken_vt, clamd_client=client)
-            verdict = scanner.scan_bytes(gray_clam_pdf, filename="gray.pdf", declared_mime="application/pdf")
-            self.assertTrue(verdict.malicious)
-            self.assertEqual(verdict.stage, "clamav")
-            self.assertEqual(verdict.signature, "Pdf.Exploit.Resilience")
-            self.assertIn("vt_error", verdict.details)
-        finally:
-            server.stop()
 
 
 def _recv_until(sock: socket.socket, delim: bytes, buf: bytearray) -> bytes:

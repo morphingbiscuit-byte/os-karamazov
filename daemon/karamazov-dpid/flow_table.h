@@ -10,8 +10,7 @@
  * Key semantics:
  *   flow_table_get_or_insert() keys deterministically on the exact flow_key_t
  *   passed by the caller (exact src/dst direction, ports, vlan_id, ip_version,
- *   and proto). For bidirectional flow aggregation, callers may normalize a key
- *   in-place with flow_key_normalize_bidirectional() prior to lookup.
+ *   and proto).
  *
  * For IPv4 (ip_version == 4), the 4-byte address occupies bytes [0..3] and
  * bytes [4..15] must be zero.
@@ -67,12 +66,6 @@ typedef struct flow_table flow_table_t;
 static inline int flow_is_dns(const flow_entry_t *flow) {
     return flow->master_proto == 5u || flow->app_proto == 5u;
 }
-
-/*
- * Normalize a flow_key_t in-place so either direction of a flow produces
- * the same canonical key: (src_ip, src_port) <= (dst_ip, dst_port).
- */
-void flow_key_normalize_bidirectional(flow_key_t *key);
 
 /*
  * Allocate a fixed-capacity flow table with pre-allocated entry pool and

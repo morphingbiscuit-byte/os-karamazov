@@ -70,7 +70,7 @@ case "$1" in
 					*[!A-Za-z0-9._:-]*) fail "invalid search" ;;
 				esac
 				[ "${#search}" -le 64 ] || fail "invalid search"
-				run_json threats --limit "$limit" --search "$search"
+				run_json threats --limit "$limit" "--search=$search"
 				;;
 			bans)
 				run_json bans

@@ -11,7 +11,7 @@
     <div class="content-box __mb">
         <div class="content-box-main">
             <h2>{{ lang._('Behaviour checks') }}</h2>
-            <p class="text-muted">{{ lang._('Ten detectors look for suspicious behaviour instead of known signatures, for example malware calling home at regular intervals, data leaving in bulk, or made-up domain names. Each finding gets a score from 0 to 100, and the score decides what happens.') }}</p>
+            <p class="text-muted">{{ lang._('These checks look for suspicious behaviour instead of known signatures, for example malware calling home at regular intervals, data leaving in bulk, or made-up domain names. Each finding gets a score from 0 to 100, and the score decides what happens.') }}</p>
             <div class="karamazov-stats __mt">
                 <div class="karamazov-stat">
                     <div class="karamazov-stat-label">{{ lang._('Score 40 to 69') }}</div>

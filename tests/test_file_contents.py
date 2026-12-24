@@ -251,7 +251,7 @@ class _Dies:
     def scan_bytes(self, data: bytes, **_kw: object) -> avscanner.ScanVerdict:
         if data == b"crash":
             os.abort()
-        return avscanner.ScanVerdict(True, "yara", "Test", 100, hashlib.sha256(data).hexdigest(), "", {})
+        return avscanner.ScanVerdict(True, "yara", "Test", 100, hashlib.sha256(data).hexdigest(), {})
 
 
 class TestScanProcesses(unittest.TestCase):

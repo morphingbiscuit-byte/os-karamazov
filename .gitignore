@@ -32,5 +32,4 @@ Thumbs.db
 # Rust build output
 rust/target/
 openwrt/karamazov-ips/files/karamazov-ipsd
-!rust/crates/karamazov-ml/tests/golden/*.karamazovml
 daemon/karamazov-dpid/karamazov-dpid

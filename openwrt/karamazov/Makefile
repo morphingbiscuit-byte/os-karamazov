@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=karamazov
-PKG_VERSION:=2.6.0
+PKG_VERSION:=2.6.1
 PKG_RELEASE:=1
 
 PKG_LICENSE:=BSD-2-Clause
@@ -97,9 +97,7 @@ if ls /tmp/dnsmasq*.d/karamazov-dnsbl.conf >/dev/null 2>&1; then
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 fi
 if [ -f /etc/crontabs/root ]; then
-	grep -v '# karamazov' /etc/crontabs/root > /tmp/karamazov.cron
-	cat /tmp/karamazov.cron > /etc/crontabs/root
-	rm -f /tmp/karamazov.cron
+	sed -i '/# karamazov/d' /etc/crontabs/root
 	/etc/init.d/cron reload >/dev/null 2>&1
 fi
 exit 0

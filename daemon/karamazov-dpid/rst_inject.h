@@ -11,25 +11,9 @@
 #define KARAMAZOV_RST_MAX_LEN (48u + QUIC_CLOSE_BYTES)
 
 /*
- * Build a 40-byte raw IPv4 + TCP RST/ACK packet (ihl=5, total_len=40, proto=6)
- * with RFC 793 / RFC 1071 IPv4 header and TCP pseudo-header checksums.
- *
- * src_ip_be / dst_ip_be are big-endian (network byte order) 32-bit IPv4 addresses.
- * src_port, dst_port, seq_num, ack_num are host byte order integers.
- *
- * Returns 0 on success and sets *out_len = 40; returns -1 on invalid arguments.
+ * Build a raw IP and TCP packet with RST and ACK for IPv4 (4) or IPv6 (6): 40 or 60 bytes. The addresses are as they are
+ * in a packet, the numbers in the byte order of the host. Returns 0 and sets *out_len, or -1 on invalid arguments.
  */
-int rst_build_ipv4_tcp(uint32_t src_ip_be,
-                       uint32_t dst_ip_be,
-                       uint16_t src_port,
-                       uint16_t dst_port,
-                       uint32_t seq_num,
-                       uint32_t ack_num,
-                       uint8_t *buf,
-                       size_t buf_cap,
-                       size_t *out_len);
-
-/* The same for IPv4 (4) or IPv6 (6), with addresses as they are in a packet: 40 or 60 bytes. */
 int rst_build_tcp(uint8_t ip_version, const uint8_t *src_ip, const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
                   uint32_t seq_num, uint32_t ack_num, uint8_t *buf, size_t buf_cap, size_t *out_len);
 

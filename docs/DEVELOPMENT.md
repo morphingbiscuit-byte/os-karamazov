@@ -10,10 +10,10 @@ os-karamazov/
 ├── README.md, LICENSE, SECURITY.md, CONTRIBUTING.md
 ├── daemon/
 │   ├── karamazov-dpid/             # C11 Active DPI daemon (nDPI + bpf(4) + Capsicum)
-│   ├── karamazov-ml/               # C11 iForest/GBDT inference, stdlib trainer, model rollback
+│   ├── karamazov-ml/               # flow and device models, trainer, model rollback
 │   ├── karamazov-enforcer/         # root, privilege-separated pfctl/cscli IPC daemon
 │   ├── karamazov-heuristics/       # behavioral detectors, dual EVE reader, SQLite WAL
-│   ├── karamazov-avd/              # 5-stage antivirus, RFC 3507 ICAP server, quarantine vault
+│   ├── karamazov-avd/              # 4-stage antivirus, RFC 3507 ICAP server, quarantine vault
 │   └── rules/                      # custom Suricata and YARA rules
 ├── opnsense-plugin/
 │   ├── Makefile                    # OPNsense Mk/plugins.mk compatible
@@ -36,7 +36,7 @@ os-karamazov/
 
 - `tests/hygiene.py`: no tracked `*.local.env` or `.hygiene-patterns.local`, no private-key headers, no em-dash characters, and none of your local patterns (one regular expression per line in the gitignored `.hygiene-patterns.local`).
 - Examples use documentation ranges only: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `2001:db8::/32`.
-- Both C suites must build and pass; the Python run fails on any error, on zero tests and on any skipped test.
+- The C suites must build and pass; the Python run fails on any error, on zero tests and on any skipped test.
 - No `shell=True` in Python, no `innerHTML`, `.html()`, `eval()` or inline handlers in JS and Volt, no unchecked `strcpy`, `sprintf` or `gets` in C.
 
 ## 4. Commands
@@ -65,9 +65,6 @@ clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-
   daemon/karamazov-dpid/flow_table.c daemon/karamazov-dpid/packet_parse.c \
   daemon/karamazov-dpid/dpi_engine.c daemon/karamazov-dpid/policy.c daemon/karamazov-dpid/rst_inject.c \
   -lm -o build/test_policy && ./build/test_policy
-
-clang -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer \
-  -Idaemon/karamazov-ml tests/test_ml.c daemon/karamazov-ml/karamazov_ml.c -lm -o build/test_ml && ./build/test_ml
 ```
 
 ### Python, PHP and shell

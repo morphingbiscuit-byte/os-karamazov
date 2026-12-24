@@ -3,8 +3,6 @@
   "general": {
     "enabled": {{ (OPNsense.Karamazov.general.enabled|default('0') == '1')|lower }},
     "mode": "{{ OPNsense.Karamazov.general.mode|default('monitor') }}",
-    "failSafeBypass": {{ (OPNsense.Karamazov.general.failSafeBypass|default('1') == '1')|lower }},
-    "mlThreshold": {{ OPNsense.Karamazov.general.mlThreshold|default('75')|int }},
     "mlAutoRollback": {{ (OPNsense.Karamazov.general.mlAutoRollback|default('1') == '1')|lower }},
     "mlAdaptive": {{ (OPNsense.Karamazov.general.mlAdaptive|default('1') == '1')|lower }},
     "mlSelfLearning": {{ (OPNsense.Karamazov.general.mlSelfLearning|default('0') == '1')|lower }},
@@ -24,31 +22,18 @@
   "default_zone_mode": "{{ OPNsense.Karamazov.zones.defaultMode|default('monitor') }}",
   "zones": {{ zones_json() }},
   "network": {
-    "internalIsolationOptIn": {{ (OPNsense.Karamazov.zones.internalIsolationOptIn|default('0') == '1')|lower }},
-    "dnsResolverIp": "{{ OPNsense.Karamazov.zones.dnsResolverIp|default('') }}",
-    "syslogServerIp": "{{ OPNsense.Karamazov.zones.syslogServerIp|default('') }}"
+    "internalIsolationOptIn": {{ (OPNsense.Karamazov.zones.internalIsolationOptIn|default('0') == '1')|lower }}
   },
   "inspection": {
-    "blockQuic": {{ (OPNsense.Karamazov.inspection.blockQuic|default('1') == '1')|lower }},
-    "divertPort": {{ OPNsense.Karamazov.inspection.divertPort|default('8000')|int }},
     "enableIcap": {{ (OPNsense.Karamazov.inspection.enableIcap|default('0') == '1')|lower }},
-    "clamdMode": "{{ OPNsense.Karamazov.inspection.clamdMode|default('local') }}",
-    "clamdHost": "{{ OPNsense.Karamazov.inspection.clamdHost|default('') }}",
-    "clamdPort": {{ OPNsense.Karamazov.inspection.clamdPort|default('3310')|int }}
+    "clamdMode": "{{ OPNsense.Karamazov.inspection.clamdMode|default('local') }}"
   },
   "antivirus": {
-    "yaraEnabled": {{ (OPNsense.Karamazov.antivirus.yaraEnabled|default('1') == '1')|lower }},
-    "clamavEnabled": {{ (OPNsense.Karamazov.antivirus.clamavEnabled|default('1') == '1')|lower }},
-    "cdrLiteEnabled": {{ (OPNsense.Karamazov.antivirus.cdrLiteEnabled|default('1') == '1')|lower }},
-    "vtEnabled": {{ (OPNsense.Karamazov.antivirus.vtEnabled|default('0') == '1')|lower }},
-    "maxFileSizeMb": {{ OPNsense.Karamazov.antivirus.maxFileSizeMb|default('25')|int }},
-    "quarantineMaxMb": {{ OPNsense.Karamazov.antivirus.quarantineMaxMb|default('500')|int }}
+    "clamavEnabled": {{ (OPNsense.Karamazov.antivirus.clamavEnabled|default('1') == '1')|lower }}
   },
   "feeds": {
-    "autoUpdate": {{ (OPNsense.Karamazov.feeds.autoUpdate|default('1') == '1')|lower }},
     "includeOptIn": {{ (OPNsense.Karamazov.feeds.includeOptIn|default('0') == '1')|lower }},
-    "crowdsecPush": {{ (OPNsense.Karamazov.feeds.crowdsecPush|default('0') == '1')|lower }},
-    "disabledFeeds": "{{ OPNsense.Karamazov.feeds.disabledFeeds|default('')|replace('\r', '')|replace('\n', '')|replace('\t', '')|replace('"', '')|replace('\\', '') }}",
+    "disabledFeeds": "{{ OPNsense.Karamazov.feeds.disabledFeeds|default('')|replace('\r', ' ')|replace('\n', ' ')|replace('\t', ' ')|replace('"', '')|replace('\\', '') }}",
     "custom": [
 {%- set fns = namespace(first=true) -%}
 {%- for feed in helpers.toList('OPNsense.Karamazov.custom.feed') if feed.enabled|default('1') == '1' and feed.name|default('') != '' and feed.url|default('') != '' %}

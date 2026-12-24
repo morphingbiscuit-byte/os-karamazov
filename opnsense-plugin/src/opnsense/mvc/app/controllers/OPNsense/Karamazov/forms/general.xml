@@ -60,12 +60,6 @@
         <help>Upper limit for the DNS block list. Each 100,000 domains uses roughly 50 MiB of memory in Unbound. Your own domains are always kept; feed domains past the limit are left out. 1000 to 1000000, default 200000.</help>
     </field>
     <field>
-        <id>karamazov.general.failSafeBypass</id>
-        <label>Fail open if Karamazov stops</label>
-        <type>checkbox</type>
-        <help>Keeps traffic flowing if an Karamazov daemon crashes. Turn off only if you prefer an outage to uninspected traffic. Recommended: on.</help>
-    </field>
-    <field>
         <id>karamazov.general.memoryCapMb</id>
         <label>Memory estimate (MiB)</label>
         <type>text</type>
@@ -82,13 +76,6 @@
     <field>
         <type>header</type>
         <label>Machine learning</label>
-    </field>
-    <field>
-        <id>karamazov.general.mlThreshold</id>
-        <label>Zero-day model threshold</label>
-        <type>text</type>
-        <help>Score (0 to 100) at which the file model reports an unknown malicious file. Lower catches more but raises more false alerts. Default 75. Unusual network flows use a cut-off measured on your own traffic instead (see self-learning below).</help>
-        <hint>75</hint>
     </field>
     <field>
         <id>karamazov.general.mlAutoRollback</id>

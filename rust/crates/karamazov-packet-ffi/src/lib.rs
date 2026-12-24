@@ -44,26 +44,17 @@ const _: () = assert!(std::mem::size_of::<ParsedPacket>() == 94 && std::mem::siz
 const _: () =
     assert!(std::mem::size_of::<NameFlow>() == 12 && std::mem::size_of::<NameReader>() == 4 + 64 * 4624);
 
-/// Returns 0 and fills `out`, or -1. Unlike the C parser it leaves `out` cleared after a failure.
-///
-/// # Safety
-/// `frame` must be null or point to `caplen` readable bytes, and `out` must be null or point to a writable
-/// `parsed_packet_t`.
-#[no_mangle]
-pub unsafe extern "C" fn parse_l2_l3_l4(frame: *const u8, caplen: u32, out: *mut ParsedPacket) -> c_int {
-    parse_frame(1, frame, caplen, out)
-}
-
 /// Whether `parse_frame` can read frames of this kind of interface.
 #[no_mangle]
 pub extern "C" fn parse_knows_link(link: c_int) -> c_int {
     c_int::from(knows_link(link))
 }
 
-/// The same for a frame that was captured on another kind of interface.
+/// Returns 0 and fills `out`, or -1. Unlike the C parser it leaves `out` cleared after a failure.
 ///
 /// # Safety
-/// As for `parse_l2_l3_l4`.
+/// `frame` must be null or point to `caplen` readable bytes, and `out` must be null or point to a writable
+/// `parsed_packet_t`.
 #[no_mangle]
 pub unsafe extern "C" fn parse_frame(
     link: c_int,

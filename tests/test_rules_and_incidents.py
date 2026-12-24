@@ -734,7 +734,7 @@ class TestIncidents(unittest.TestCase):
 
     def test_what_was_confirmed_for_one_address_blocks_no_other(self) -> None:
         """An upload to many new addresses is one finding. Only one of them is on a list."""
-        def upload(dst: str, t: float) -> Any:
+        def upload(dst: str, t: float) -> Finding:
             return finding("exfil_asymmetry", "spread_upload", dst=dst, ts=NOW + t, about="")
 
         other = "198.51.100.9"
@@ -797,9 +797,8 @@ class TestIncidents(unittest.TestCase):
         self.assertEqual(i.judge(finding("c2_beacon", "beacon", src=PC, dst=BAD), BAD).hold, "")
 
     def test_an_outside_decoy_touch_needs_a_second_kind(self) -> None:
-        for ev in ({}, {"canary_hit": True}):  # one forged packet is enough for a touch
-            i = Incidents()
-            self.assertTrue(i.judge(finding("deception_canary", "", src=BAD, dst=NAS, **ev), BAD, True).hold)
+        # One forged packet is enough for a touch.
+        self.assertTrue(Incidents().judge(finding("deception_canary", "", src=BAD, dst=NAS), BAD, True).hold)
 
     def test_evidence_of_the_day_before_does_not_count(self) -> None:
         self.i.judge(finding())
@@ -1002,7 +1001,7 @@ class TestAntivirusTellsTheEngine(unittest.TestCase):
 
         class Scanner:
             def scan_bytes(self, _data, **_kw):
-                return ScanVerdict(malicious=True, stage="clamav", signature="Test", score=100, sha256="cd" * 32, tlsh="",
+                return ScanVerdict(malicious=True, stage="clamav", signature="Test", score=100, sha256="cd" * 32,
                                    details={})
 
         verdicts: list[dict] = []

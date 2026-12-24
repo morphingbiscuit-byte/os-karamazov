@@ -174,37 +174,17 @@
     }
 
     /**
-     * Issue a GET request using OPNsense ajaxGet or fetch fallback.
+     * Issue a GET request with the helper of OPNsense.
      */
     function apiGet(url, params) {
         return new Promise(function (resolve, reject) {
-            if (typeof root.ajaxGet === "function") {
-                root.ajaxGet(url, params || {}, function (data, status) {
-                    if (status === "error") {
-                        reject(new Error("GET failed for " + url));
-                        return;
-                    }
-                    resolve(data || {});
-                });
-                return;
-            }
-            if (root.jQuery && typeof root.jQuery.ajax === "function") {
-                root.jQuery.ajax({
-                    url: url,
-                    type: "GET",
-                    data: params || {},
-                    dataType: "json"
-                }).done(resolve).fail(function (xhr, status, err) {
-                    reject(new Error(err || status || "GET failed"));
-                });
-                return;
-            }
-            var qs = params ? new URLSearchParams(params).toString() : "";
-            var fullUrl = qs ? (url + "?" + qs) : url;
-            root.fetch(fullUrl, { method: "GET", credentials: "same-origin" })
-                .then(function (resp) { return resp.json(); })
-                .then(resolve)
-                .catch(reject);
+            root.ajaxGet(url, params || {}, function (data, status) {
+                if (status === "error") {
+                    reject(new Error("GET failed for " + url));
+                    return;
+                }
+                resolve(data || {});
+            });
         });
     }
 
@@ -242,65 +222,17 @@
     }
 
     /**
-     * Read CSRF token from OPNsense meta or hidden input if available.
-     */
-    function readCsrfToken() {
-        if (typeof document === "undefined" || typeof document.querySelector !== "function") {
-            return "";
-        }
-        var meta = document.querySelector('meta[name="csrf-token"], meta[name="X-CSRFToken"]');
-        if (meta && meta.getAttribute("content")) {
-            return meta.getAttribute("content");
-        }
-        var inp = document.querySelector('input[name="X-CSRFToken"]');
-        if (inp && inp.value) {
-            return inp.value;
-        }
-        return "";
-    }
-
-    /**
-     * Issue a CSRF-compatible POST request via OPNsense ajaxCall, jQuery, or JSON fetch.
+     * Issue a POST request with the helper of OPNsense, which adds the CSRF token.
      */
     function apiPost(url, payload) {
         return new Promise(function (resolve, reject) {
-            if (typeof root.ajaxCall === "function") {
-                root.ajaxCall(url, payload || {}, function (data, status) {
-                    if (status === "error") {
-                        reject(new Error("POST failed for " + url));
-                        return;
-                    }
-                    resolve(data || {});
-                });
-                return;
-            }
-            if (root.jQuery && typeof root.jQuery.ajax === "function") {
-                root.jQuery.ajax({
-                    url: url,
-                    type: "POST",
-                    data: payload || {},
-                    dataType: "json"
-                }).done(resolve).fail(function (xhr, status, err) {
-                    reject(new Error(err || status || "POST failed"));
-                });
-                return;
-            }
-            var headers = { "Content-Type": "application/json; charset=UTF-8" };
-            var csrf = readCsrfToken();
-            if (csrf) {
-                headers["X-CSRFToken"] = csrf;
-            }
-            root.fetch(url, {
-                method: "POST",
-                credentials: "same-origin",
-                headers: headers,
-                body: JSON.stringify(payload || {})
-            }).then(function (resp) {
-                if (!resp || resp.ok === false) {
-                    throw new Error("HTTP " + String(resp ? resp.status : "error") + " for " + url);
+            root.ajaxCall(url, payload || {}, function (data, status) {
+                if (status === "error") {
+                    reject(new Error("POST failed for " + url));
+                    return;
                 }
-                return resp.json();
-            }).then(resolve).catch(reject);
+                resolve(data || {});
+            });
         });
     }
 
@@ -352,10 +284,7 @@
             } else if (res && res.status === "partial") {
                 showBanner("warning", String(res.message || "Applied, but not everything took effect."));
             } else {
-                var detail = (res && Array.isArray(res.errors) && res.errors.length > 0)
-                    ? res.errors.join("; ")
-                    : ((res && (res.message || res.error)) || "Preflight validation failed.");
-                showBanner("danger", detail);
+                showBanner("danger", formatApiError(res, "Preflight validation failed."));
             }
             return res;
         }).catch(function (err) {
@@ -493,6 +422,19 @@
         return "label label-default";
     }
 
+    /** Networks that the firewall refuses to block unless internal isolation is on. */
+    function isInternalAddress(ip) {
+        return /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) || /^(::1$|f[cd]|fe[89ab])/i.test(ip);
+    }
+
+    /** The address of a finding that a block is for: the one outside, whichever side started the connection. */
+    function blockableAddress(item) {
+        var known = [item.dst_ip, item.src_ip].filter(function (ip) {
+            return typeof ip === "string" && isValidIpOrCidr(ip);
+        });
+        return known.filter(function (ip) { return !isInternalAddress(ip); })[0] || known[0] || "";
+    }
+
     function buildThreatRow(item, withControls) {
         var tr = document.createElement("tr");
         if (item.id !== undefined) {
@@ -546,17 +488,19 @@
         if (withControls) {
             var ctrlTd = document.createElement("td");
             ctrlTd.className = "karamazov-actions";
-            var candidateIp = item.dst_ip && item.dst_ip !== "-" ? item.dst_ip : item.src_ip;
-            if (candidateIp && isValidIpOrCidr(String(candidateIp))) {
+            var candidateIp = blockableAddress(item);
+            if (candidateIp) {
                 var banBtn = el("button", "btn btn-default btn-xs karamazov-stop", "Block 15 min");
                 banBtn.type = "button";
+                banBtn.title = "Block " + candidateIp + " for 15 minutes";
                 banBtn.addEventListener("click", function () {
-                    executeBanAction(String(candidateIp), 900, "ui_finding_" + String(item.detector || "threat"));
+                    executeBanAction(candidateIp, 900, "ui_finding_" + String(item.detector || "threat"));
                 });
                 var unbanBtn = el("button", "btn btn-default btn-xs", "Unblock");
                 unbanBtn.type = "button";
+                unbanBtn.title = "Unblock " + candidateIp;
                 unbanBtn.addEventListener("click", function () {
-                    executeUnbanAction(String(candidateIp));
+                    executeUnbanAction(candidateIp);
                 });
                 ctrlTd.appendChild(banBtn);
                 ctrlTd.appendChild(unbanBtn);
@@ -1314,10 +1258,10 @@
                 toggleBtn.addEventListener("click", function () {
                     if (stream.isPaused()) {
                         stream.resume();
-                        toggleBtn.textContent = "Pause Stream";
+                        toggleBtn.textContent = "Pause live updates";
                     } else {
                         stream.pause();
-                        toggleBtn.textContent = "Resume Stream";
+                        toggleBtn.textContent = "Resume live updates";
                     }
                 });
             }
@@ -1535,18 +1479,12 @@
             refreshBtn.addEventListener("click", loadQuarantine);
         }
 
-        var purgeArmed = false;
         var purgeBtn = document.getElementById("btn-quarantine-purge");
         if (purgeBtn) {
             purgeBtn.addEventListener("click", function () {
-                if (!purgeArmed) {
-                    purgeArmed = true;
-                    purgeBtn.textContent = "Confirm Purge All";
-                    showBanner("warning", "Click 'Confirm Purge All' again to permanently clear all quarantined entries.");
+                if (!root.confirm("Delete every quarantined file? This cannot be undone.")) {
                     return;
                 }
-                purgeArmed = false;
-                purgeBtn.textContent = "Purge Vault";
                 apiPost("/api/karamazov/threats/quarantinePurge", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? ("Purged " + String(res.removed || 0) + " item(s).") : formatApiError(res, "Purge failed."));
                     loadQuarantine();
@@ -1664,7 +1602,6 @@
         stale_cached: ["label label-warning", "Last good copy"],
         failed: ["label label-danger", "Failed"],
         provided_by_opnsense_ids: ["label label-default", "Loaded by OPNsense IDS"],
-        skipped_enrichment_api: ["label label-default", "Looked up per file"],
         not_used: ["label label-default", "Not used"]
     };
 
@@ -1718,20 +1655,23 @@
 
     function initPolicyPage() {
         initSnapshots();
-        apiGet("/api/karamazov/threats/summary").then(function (res) {
-            var feeds = (res && res.feeds) || {};
-            var fCount = document.getElementById("policy-feed-count");
-            var rCount = document.getElementById("policy-rule-count");
-            if (fCount) {
-                fCount.textContent = String(Number(feeds.active_feed_count) || 0);
-            }
-            if (rCount) {
-                rCount.textContent = String(Number(feeds.suricata_rule_count) || 0);
-            }
-            renderFeedStatus(Array.isArray(feeds.catalog) ? feeds.catalog : []);
-        }).catch(function () {
-            renderFeedStatus(null);
-        });
+        function loadFeedStatus() {
+            apiGet("/api/karamazov/threats/summary").then(function (res) {
+                var feeds = (res && res.feeds) || {};
+                var fCount = document.getElementById("policy-feed-count");
+                var rCount = document.getElementById("policy-rule-count");
+                if (fCount) {
+                    fCount.textContent = String(Number(feeds.active_feed_count) || 0);
+                }
+                if (rCount) {
+                    rCount.textContent = String(Number(feeds.suricata_rule_count) || 0);
+                }
+                renderFeedStatus(Array.isArray(feeds.catalog) ? feeds.catalog : []);
+            }).catch(function () {
+                renderFeedStatus(null);
+            });
+        }
+        loadFeedStatus();
 
         function runMlRollback(target) {
             apiPost("/api/karamazov/policy/mlRollback", { target: target }).then(function (res) {
@@ -1764,6 +1704,7 @@
                 showBanner("info", "Updating threat feeds. This can take a minute...");
                 apiPost("/api/karamazov/policy/updateFeeds", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "Threat intelligence feeds updated and validated." : formatApiError(res, "Feed update failed."));
+                    loadFeedStatus();
                 }).catch(function (err) {
                     showBanner("danger", err && err.message ? err.message : "Feed update request failed.");
                 });
@@ -1775,6 +1716,7 @@
             rbFeedsBtn.addEventListener("click", function () {
                 apiPost("/api/karamazov/policy/rollbackFeeds", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "Threat feeds rolled back to previous verified snapshot." : formatApiError(res, "Feed rollback failed."));
+                    loadFeedStatus();
                 }).catch(function (err) {
                     showBanner("danger", err && err.message ? err.message : "Feed rollback request failed.");
                 });
@@ -2109,7 +2051,7 @@
         trackSeenId: trackSeenId,
         formatApiError: formatApiError,
         appendUniqueLines: appendUniqueLines,
-        apiPost: apiPost,
+        blockableAddress: blockableAddress,
         MAX_STREAM_ROWS: MAX_STREAM_ROWS,
         MAX_SEEN_IDS: MAX_SEEN_IDS
     };

@@ -80,10 +80,7 @@ class ClamAVClient:
     def connect(self) -> socket.socket:
         if self.tcp_host:
             return socket.create_connection((self.tcp_host, self.tcp_port), timeout=self.timeout)
-        af_unix = getattr(socket, "AF_UNIX", None)
-        if af_unix is None:
-            raise OSError("AF_UNIX sockets are not supported on this platform")
-        sock = socket.socket(af_unix, socket.SOCK_STREAM)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.settimeout(self.timeout)
             sock.connect(self.unix_socket)

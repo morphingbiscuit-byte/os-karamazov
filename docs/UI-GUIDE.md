@@ -15,7 +15,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Daemon Status Table:** Per-daemon status (`Running`/`Stopped`), PID, and single-service `Start` / `Restart` / `Stop` actions for `karamazov_dpid`, `karamazov_enforcer`, `karamazov_heuristics`, `karamazov_avd`, `karamazov_watchdog`, and `karamazov_icapd`.
 - **Modules (`generalForm`):** switch off application detection (`dpiEnabled`), behaviour checks (`heuristicsEnabled`) or file scanning (`antivirusEnabled`, which also covers web proxy scanning). Switched-off daemons are stopped on Apply, skipped by Start All and hidden from the services list. DPI also stays stopped until at least one DPI interface is chosen.
 - **Zones card:** read-only list of your zones with their mode and interfaces, plus `UNZONED`; **Edit zones** opens the Inspection page.
-- **General Settings (`generalForm`):** Global Enable toggle, Global mode (`monitor` by default; zones set to enforce only block when this is `enforce`), Fail-Safe Bypass, ML Anomaly Threshold (`0-100`), ML Auto-Rollback toggle, and Memory estimate (MiB, default `4096`; a sizing estimate the Setup check and watchdog compare against, not an enforced limit). **Rule priority** (`first` by default) puts Karamazov's blocks ahead of every OPNsense rule; `last` lets your own rules match first. Protected networks are exempt either way. **Block bad domains in DNS** (`off` by default; `custom` = your Rules page domains, `all` = those plus the domain feeds) makes Unbound answer NXDOMAIN for listed domains in Enforce mode; **Most domains to block in DNS** caps the list (default 200,000).
+- **General Settings (`generalForm`):** Global Enable toggle, Global mode (`monitor` by default; zones set to enforce only block when this is `enforce`), ML Auto-Rollback toggle, and Memory estimate (MiB, default `4096`; a sizing estimate the Setup check and watchdog compare against, not an enforced limit). **Rule priority** (`first` by default) puts Karamazov's blocks ahead of every OPNsense rule; `last` lets your own rules match first. Protected networks are exempt either way. **Block bad domains in DNS** (`off` by default; `custom` = your Rules page domains, `all` = those plus the domain feeds) makes Unbound answer NXDOMAIN for listed domains in Enforce mode; **Most domains to block in DNS** caps the list (default 200,000).
 
 ## 3. Unified Threat Monitor (`Services -> Karamazov NGFW -> Threats`)
 
@@ -25,7 +25,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Hint:** the device model found something unusual, and nothing else points to that device so far. Hints are listed and labelled, but the cards above do not count them.
 - **False alarm:** silences this check for this device and destination for 7 days; marked again after it ended, for 30 and then 90 days. A finding more than twice as large is shown all the same. The **Silenced** list shows what is quiet and until when, also what several marks taught, with Undo. Marks on machine-learning findings also feed the automatic rollback.
 - **Real attack:** confirms the finding. Similar behaviour is then reported earlier, on any device. This does not block anything. It ends a false alarm mark on the same finding, and can be taken back.
-- **One-Click Actions:** Ban source/destination IP (validated IP/CIDR + TTL + reason) or Unban directly from row actions via `/api/karamazov/threats/ban` and `/api/karamazov/threats/unban`.
+- **One-Click Actions:** **Block 15 min** and **Unblock** act on the address outside your networks, whichever side started the connection, via `/api/karamazov/threats/ban` and `/api/karamazov/threats/unban`.
 
 ## 4. Packet Inspection & Zones (`Services -> Karamazov NGFW -> Inspection`)
 
@@ -33,7 +33,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Traffic outside every zone** (`defaultMode`, default `monitor`): the mode for traffic that matches no zone, shown as `UNZONED`.
 - `internalIsolationOptIn` (default off, so internal RFC 1918 hosts are never auto-banned).
 - **Protected & Infrastructure Settings (`inspectionForm`):**
-  - `dpiInterface` (the interfaces `karamazov-dpid` captures on, 16 at most; no default; each further one takes about 8 MB of memory), `divertPort` (default `8000`).
+  - `dpiInterface` (the interfaces `karamazov-dpid` captures on, 16 at most; no default; each further one takes about 8 MB of memory).
   - `blockQuic`: Force-TCP Web toggle blocking outbound `UDP/443` on the interfaces of your active zones (internet-facing interfaces are skipped).
   - `enableIcap`: send web traffic from zones with web proxy scanning on through Squid to `karamazov-icapd`. Squid's ICAP rules are limited to the static networks of those zones; with none, ICAP stays off.
   - `clamdMode` (`local` Unix socket or `remote` TCP offload with `clamdHost` and `clamdPort`).
@@ -56,11 +56,11 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 ## 6. Heuristic Engine (`Services -> Karamazov NGFW -> Heuristics`)
 
 - **Threshold Controls (`heuristicsForm`):** Alert Threshold (`40`), Short Ban Threshold (`70`, 15m TTL), and Long Ban Threshold (`90`, 24h TTL).
-- **Per-Detector Enable & Sensitivity:** Independently tune Beaconing, DGA/DNS Tunneling, JA4+ Correlation, Newly Registered Domains (NRD), Data Exfiltration Asymmetry, Rogue DoH/DoT/DoQ Bypass, and optional Internal Deception Canary sensors.
+- **Per-Detector Enable & Sensitivity:** Independently tune Beaconing, DGA/DNS Tunneling, TLS checks, Domains New to the Network, Data Exfiltration Asymmetry, Rogue DoH/DoT/DoQ Bypass, and optional Internal Deception Canary sensors.
 
 ## 7. Active AV, ICAP & Quarantine (`Services -> Karamazov NGFW -> Active AV`)
 
-- **5-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`) and CDR-Lite active content blocking. Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
+- **4-Stage Scanner Settings (`antivirusForm`):** Toggle YARA (`karamazov-compiled.yarc`), ClamAV (`clamd`) and CDR-Lite active content blocking. Configure `maxFileSizeMb` (`25` MiB cap) and `quarantineMaxMb` (`500` MiB ring buffer).
 - **Quarantine Vault Table:** Displays SHA-256, filename, detection stage, heuristic score, timestamp, and file size. Supports **Delete** (single SHA-256 verified entry) and **Purge Vault**. Raw payload downloads are intentionally disabled in both UI and API.
 
 ## 8. Rules & Lists (`Services -> Karamazov NGFW -> Rules & Lists`)
@@ -73,7 +73,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 ## 9. Policy, Feed Sync & 4-Level Rollback (`Services -> Karamazov NGFW -> Policy & Rollback`)
 
 - **Level 1 (Local Zero-Day ML):** One-click rollback of `active.karamazovml` to `previous` or `factory-default`.
-- **Level 2 (threat feeds, 18 on by default and 10 opt-in):** View active feed and Suricata rule counts, trigger an HTTPS-only atomic update with **Update now** (`/api/karamazov/policy/updateFeeds`), or **Rollback Feeds** (`/api/karamazov/policy/rollbackFeeds`).
+- **Level 2 (threat feeds, 20 on by default and 11 opt-in):** View active feed and Suricata rule counts, trigger an HTTPS-only atomic update with **Update now** (`/api/karamazov/policy/updateFeeds`), or **Rollback Feeds** (`/api/karamazov/policy/rollbackFeeds`).
 - **Level 3 configuration snapshots**. Choose **Create snapshot** to save the following files when present: `karamazov.json`, `dpi-policy.conf`, `custom.yar`, `protected-nets.conf`, `pf-karamazov.conf`. Other rendered files are excluded. Only one restore can run at a time. The list keeps up to 20 entries, newest first. Select a UTC timestamp and inspect the file names before choosing **Restore files**. Cancel leaves the files unchanged. A restore checks every SHA-256 digest before replacing files individually. Files absent from the snapshot stay in place. Existing protected networks are never replaced. If their file differs, the restore stops before writing any files. Reconcile these protections before retrying.
 - **After restoring**, run **Self-Test** and check the protected networks. Restore leaves running services and OPNsense `config.xml` unchanged. Applying settings regenerates files and can overwrite the restore. Reconcile the saved settings before applying them.
 - **Level 4** is a whole-firewall restore from your hypervisor snapshot or an OPNsense configuration backup. See the [operations runbook](OPERATIONS-RUNBOOK.md).

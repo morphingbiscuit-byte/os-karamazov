@@ -1,3 +1,4 @@
+import errno
 import json
 from pathlib import Path
 import socket
@@ -31,7 +32,35 @@ class FakeCmdResult:
         self.stderr = stderr
 
 
+class FailingListener:
+    """accept() fails this way once for each error, then the service is told to stop."""
+
+    def __init__(self, stop: threading.Event, *errors: int) -> None:
+        self.stop, self.errors, self.calls = stop, list(errors), 0
+
+    def accept(self) -> tuple:
+        self.calls += 1
+        if self.errors:
+            raise OSError(self.errors.pop(0), "test")
+        self.stop.set()
+        raise TimeoutError
+
+    def listen(self, _n: int) -> None: ...
+
+    def settimeout(self, _t: float) -> None: ...
+
+    def close(self) -> None: ...
+
+
 class TestKaramazovEnforcer(unittest.TestCase):
+    def test_a_caller_that_is_gone_does_not_end_the_service(self) -> None:
+        sock, stop = Path(self.tmp_dir.name) / "none.sock", threading.Event()
+        listener = FailingListener(stop, errno.ECONNABORTED, errno.EMFILE)
+        self.enforcer.serve_unix_socket(sock, stop, listener)
+        self.assertEqual(listener.calls, 3)
+        with self.assertRaises(OSError):  # a socket that is broken for good is started again by the system
+            self.enforcer.serve_unix_socket(sock, threading.Event(), FailingListener(stop, errno.EBADF))
+
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.protected_conf = Path(self.tmp_dir.name) / "protected-nets.conf"

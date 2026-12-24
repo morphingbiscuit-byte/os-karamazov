@@ -14,7 +14,6 @@ from datetime import datetime, timezone
 import fcntl
 import hashlib
 import heapq
-import hmac
 import http.client
 import io
 import ipaddress
@@ -42,7 +41,6 @@ IPNetwork = Union[ipaddress.IPv4Network, ipaddress.IPv6Network]
 DnsResolver = Callable[[str], list[str]]
 Fetcher = Callable[..., bytes]
 CmdRunner = Callable[[list[str]], Any]
-SignatureVerifier = Callable[[bytes, bytes, dict[str, Any]], bool]
 
 _HERE = str(Path(__file__).resolve().parent)
 if _HERE not in sys.path:
@@ -83,7 +81,7 @@ _TARGET_TOKEN_RE = re.compile(r"^[0-9a-fA-F.:/]{2,49}\Z")
 _CIDR_TOKEN_RE = re.compile(r"^[0-9a-fA-F.:/]+\Z")
 _SPAMHAUS_SBL_RE = re.compile(r";\s*SBL\d+\s*\Z", re.IGNORECASE)
 _DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}\Z)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}\Z"
+    r"^(?=.{1,253}\Z)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:[a-zA-Z]{2,63}|[xX][nN]--[a-zA-Z0-9-]{1,58}[a-zA-Z0-9])\Z"
 )
 _SURI_ACTION_RE = re.compile(
     r"^(alert|drop|reject|pass)\s+(tcp|udp|icmp|ip|http|tls|dns|quic|smb|tcp-pkt)\s+"
@@ -359,20 +357,6 @@ def validate_feed_url(
         allow_local_test=allow_local_test,
     )
     return parsed
-
-
-def validate_redirect_target(
-    location: str,
-    *,
-    dns_resolver: DnsResolver | None = None,
-    allow_local_test: bool = False,
-) -> urllib.parse.ParseResult:
-    """Validate an HTTP redirect Location target against HTTPS-only and SSRF rules."""
-    return validate_feed_url(
-        location,
-        dns_resolver=dns_resolver,
-        allow_local_test=allow_local_test,
-    )
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
@@ -903,12 +887,6 @@ def _lex_yara_source(raw_yara: str) -> tuple[str, int, int]:
     return "".join(out), opens, closes
 
 
-def _count_yara_braces_outside_literals(raw_yara: str) -> tuple[int, int]:
-    """Count top-level/rule braces ignoring comments, quoted strings, and regex literals."""
-    _, opens, closes = _lex_yara_source(raw_yara)
-    return opens, closes
-
-
 def strip_yara_comments(raw_yara: str) -> str:
     """Strip // and /* */ comments outside string/regex literals in O(N) time."""
     stripped, _, _ = _lex_yara_source(raw_yara)
@@ -1030,7 +1008,7 @@ def _classify_ioc_value(
     v = val.strip()
     if not v:
         return
-    if t in {"ipv4", "ipv6", "cidr", "ip-src", "ip-dst", "ip"}:
+    if t in {"ipv4", "ipv6", "cidr", "ip"}:
         if _CIDR_TOKEN_RE.match(v):
             ips.append(v)
     elif t in {"domain", "hostname"}:
@@ -1078,51 +1056,7 @@ def parse_otx_json(raw_text: str) -> tuple[list[str], list[str], list[str]]:
     return ips, domains, hashes
 
 
-def parse_misp_json(raw_text: str) -> tuple[list[str], list[str], list[str]]:
-    """Extract IP/domain/SHA-256 IOCs from MISP OSINT event or attribute JSON."""
-    _check_not_html_or_empty(raw_text, "MISP JSON")
-    try:
-        data = json.loads(raw_text)
-    except (ValueError, RecursionError) as exc:
-        raise FeedValidationError(f"Invalid MISP JSON payload: {exc}") from exc
-
-    events: list[dict[str, Any]] = []
-    if isinstance(data, dict):
-        if isinstance(data.get("Event"), dict):
-            events.append(data["Event"])
-        elif isinstance(data.get("response"), list):
-            for item in data["response"]:
-                if isinstance(item, dict) and isinstance(item.get("Event"), dict):
-                    events.append(item["Event"])
-                elif isinstance(item, dict):
-                    events.append(item)
-        elif isinstance(data.get("Attribute"), list):
-            events.append(data)
-    elif isinstance(data, list):
-        for item in data:
-            if isinstance(item, dict):
-                events.append(item.get("Event", item) if isinstance(item.get("Event"), dict) else item)
-
-    ips: list[str] = []
-    domains: list[str] = []
-    hashes: list[str] = []
-    for ev in events:
-        attrs = ev.get("Attribute") or []
-        if not isinstance(attrs, list):
-            continue
-        for attr in attrs:
-            if isinstance(attr, dict):
-                _classify_ioc_value(
-                    str(attr.get("type", "")),
-                    str(attr.get("value", "")),
-                    ips,
-                    domains,
-                    hashes,
-                )
-    return ips, domains, hashes
-
-
-def validate_clamav_payload(payload: bytes, fmt: str) -> list[tuple[str, bytes]]:
+def validate_clamav_payload(payload: bytes) -> list[tuple[str, bytes]]:
     """Validate a ClamAV CVD or signature lines; return (file name, bytes) per ClamAV database type.
 
     ClamAV chooses the parser from the extension: MD5 hashes belong in .hdb, SHA-1 and SHA-256 in
@@ -1288,20 +1222,11 @@ def _atomic_write_bytes(target_path: Path, data: bytes, mode: int = 0o644) -> No
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        if os.name != "nt":
-            os.chmod(tmp_path, mode)
+        os.chmod(tmp_path, mode)
         os.replace(tmp_path, target_path)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
-
-
-def _parse_checksum_text(raw_text: str) -> str:
-    for line in raw_text.splitlines():
-        token = line.strip().split()[0].lower() if line.strip() else ""
-        if _SHA256_HEX_RE.match(token):
-            return token
-    raise FeedSecurityError("Invalid SHA-256 checksum file format")
 
 
 API_KEY_DIR = Path("/usr/local/etc/karamazov/keys")
@@ -1336,16 +1261,7 @@ def _resolve_feed_url(feed: dict[str, Any]) -> tuple[str, str]:
 def _build_api_auth_headers(feed: dict[str, Any]) -> dict[str, str] | None:
     if not feed.get("requires_api_key") or AUTH_KEY_PLACEHOLDER in str(feed.get("url", "")):
         return None
-    env_name = str(feed.get("api_key_env") or "").strip()
-    if not env_name:
-        return None
-    api_key = os.environ.get(env_name, "")
-    if not api_key:
-        raise FeedSecurityError(f"Opt-in feed {feed['id']} requires env var {env_name}")
-    auth_header = str(feed.get("auth_header") or "Bearer").strip()
-    if auth_header.lower() == "bearer":
-        return {"Authorization": f"Bearer {api_key}"}
-    return {auth_header: api_key}
+    return {str(feed["auth_header"]): _load_api_key(feed)}
 
 
 ENFORCER_SOCKET_PATH = "/var/run/karamazov/enforcer.sock"
@@ -1353,8 +1269,6 @@ ENFORCER_SOCKET_PATH = "/var/run/karamazov/enforcer.sock"
 
 def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_sec: float = 150.0) -> dict[str, Any]:
     """Best-effort IPC to karamazov-enforcer (the only pfctl caller) to reload <karamazov_feed_ban>."""
-    if not hasattr(socket, "AF_UNIX"):
-        return {"ok": False, "error": "unix sockets unavailable"}
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
             sock.settimeout(timeout_sec)
@@ -1370,7 +1284,6 @@ def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_s
     return parsed if isinstance(parsed, dict) else {"ok": False, "error": "invalid enforcer reply"}
 
 
-# Targets whose parsed entries are merged into one list and kept per feed as a last good copy.
 class MergedList:
     """One list made of the entries of many feeds, kept in files: a router has little memory."""
 
@@ -1407,6 +1320,7 @@ class MergedList:
         return count
 
 
+# Targets whose parsed entries are merged into one list and kept per feed as a last good copy.
 CACHED_TARGETS: dict[str, Callable[[MergedList, MergedList, MergedList], MergedList]] = {
     "pf_blocklist": lambda ips, _doms, _hashes: ips,
     "domain_list": lambda _ips, doms, _hashes: doms,
@@ -1462,7 +1376,6 @@ class FeedUpdater:
         fetcher: Fetcher | None = None,
         cmd_runner: CmdRunner | None = None,
         dns_resolver: DnsResolver | None = None,
-        signature_verifier: SignatureVerifier | None = None,
         enforcer_notifier: Callable[[], dict[str, Any]] | None = None,
         opnsense_rules_dir: str | os.PathLike[str] = DEFAULT_OPNSENSE_RULES_DIR,
         allow_local_test: bool = False,
@@ -1485,7 +1398,6 @@ class FeedUpdater:
         self.fetcher = fetcher
         self.cmd_runner = cmd_runner or default_cmd_runner
         self.dns_resolver = dns_resolver
-        self.signature_verifier = signature_verifier
         self.enforcer_notifier = enforcer_notifier or notify_enforcer_feed_reload
         self.opnsense_rules_dir = Path(opnsense_rules_dir)
         self.allow_local_test = bool(allow_local_test)
@@ -1554,41 +1466,6 @@ class FeedUpdater:
             return proc.stdout
 
         return self._apart(work)
-
-    def _verify_integrity(self, feed: dict[str, Any], payload: bytes, stage_dir: Path) -> str:
-        actual_sha256 = hashlib.sha256(payload).hexdigest()
-        expected_sha = str(feed.get("sha256") or "").strip().lower()
-
-        if feed.get("checksum_url"):
-            csum_bytes = self._apart(lambda: self._download(str(feed["checksum_url"]), 65536), 65536)
-            expected_sha = _parse_checksum_text(csum_bytes.decode("utf-8", errors="replace"))
-
-        if expected_sha:
-            if not _SHA256_HEX_RE.match(expected_sha) or not hmac.compare_digest(actual_sha256, expected_sha):
-                raise FeedSecurityError(
-                    f"SHA-256 verification failed for {feed['id']}: got {actual_sha256}"
-                )
-
-        if feed.get("signature_url"):
-            sig_bytes = self._apart(lambda: self._download(str(feed["signature_url"]), 65536), 65536)
-            if self.signature_verifier is not None:
-                if not self.signature_verifier(payload, sig_bytes, feed):
-                    raise FeedSecurityError(f"Signature verification failed for {feed['id']}")
-            elif feed.get("minisign_pubkey"):
-                payload_tmp = stage_dir / f"{feed['id']}.payload"
-                sig_tmp = stage_dir / f"{feed['id']}.minisig"
-                payload_tmp.write_bytes(payload)
-                sig_tmp.write_bytes(sig_bytes)
-                proc = self.cmd_runner(
-                    ["minisign", "-V", "-P", str(feed["minisign_pubkey"]), "-x", str(sig_tmp), "-m", str(payload_tmp)]
-                )
-                if getattr(proc, "returncode", 1) != 0:
-                    raise FeedSecurityError(f"minisign verification failed for {feed['id']}")
-            else:
-                raise FeedSecurityError(
-                    f"Signature URL configured for {feed['id']} without verifier or public key"
-                )
-        return actual_sha256
 
     def _run_preflight_validators(
         self,
@@ -1694,8 +1571,7 @@ class FeedUpdater:
         self.suricata_rules_dir.mkdir(parents=True, exist_ok=True)
 
         stage_dir = Path(tempfile.mkdtemp(prefix="karamazov-stage-", dir=str(self.staging_root)))
-        if os.name != "nt":
-            os.chmod(stage_dir, 0o700)
+        os.chmod(stage_dir, 0o700)
 
         try:
             manifest_feeds = self.load_manifest() + list(custom_feeds or [])
@@ -1740,21 +1616,13 @@ class FeedUpdater:
                     feed_records[fid] = {"status": "provided_by_opnsense_ids", "target": target}
                     continue
 
-                if target == "enrichment_api":
-                    LOGGER.info("Skipping per-hash enrichment_api feed %s during bulk sync", fid)
-                    feed_records[fid] = {
-                        "status": "skipped_enrichment_api",
-                        "target": target,
-                    }
-                    continue
-
                 try:
                     max_bytes = min(
                         int(feed.get("max_bytes", DEFAULT_MAX_FEED_BYTES)),
                         MAX_ALLOWED_FEED_BYTES,
                     )
                     payload = self._fetch_feed(feed, max_bytes)
-                    payload_sha = self._verify_integrity(feed, payload, stage_dir)
+                    payload_sha = hashlib.sha256(payload).hexdigest()
                     payload_size = len(payload)
 
                     if target in CACHED_TARGETS:
@@ -1807,8 +1675,6 @@ class FeedUpdater:
                         text = payload.decode("utf-8", errors="replace")
                         if fmt == "otx_json":
                             raw_ips, doms, hlist = _unpack_iocs(self._apart(lambda: _pack_iocs(parse_otx_json(text))))
-                        elif fmt == "misp_json":
-                            raw_ips, doms, hlist = _unpack_iocs(self._apart(lambda: _pack_iocs(parse_misp_json(text))))
                         else:
                             raise FeedValidationError(f"Unsupported ioc_feed format {fmt!r} for {fid}")
                         if raw_ips:
@@ -1822,7 +1688,7 @@ class FeedUpdater:
                         pending_cache[fid] = ([f"ip {e}" for e in (cidrs if raw_ips else ())] + [f"domain {e}" for e in doms]
                                               + [f"sha256 {e}" for e in hlist], target)
                     elif target == "clamav_db":
-                        parts = validate_clamav_payload(payload, fmt)
+                        parts = validate_clamav_payload(payload)
                         for clam_name, clam_bytes in parts:
                             # Several feeds may produce the same database type: append, do not overwrite.
                             clamav_artifacts[clam_name] = clamav_artifacts.get(clam_name, b"") + clam_bytes
@@ -1874,7 +1740,7 @@ class FeedUpdater:
 
             # A list whose feeds are all switched off becomes empty. One whose feed failed stays as it is.
             wanted = {str(r.get("target", "")) for r in feed_records.values()
-                      if r.get("status") not in ("provided_by_opnsense_ids", "skipped_enrichment_api")}
+                      if r.get("status") != "provided_by_opnsense_ids"}
 
             def emptied(target: str, active: Path) -> bool:
                 in_scope = targets is None or target in targets

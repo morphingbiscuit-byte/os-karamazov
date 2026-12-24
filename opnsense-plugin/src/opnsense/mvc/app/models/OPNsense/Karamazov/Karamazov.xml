@@ -56,16 +56,6 @@
                 <MaximumValue>1000000</MaximumValue>
                 <Required>Y</Required>
             </dnsBlockMax>
-            <failSafeBypass type="BooleanField">
-                <Default>1</Default>
-                <Required>Y</Required>
-            </failSafeBypass>
-            <mlThreshold type="IntegerField">
-                <Default>75</Default>
-                <MinimumValue>1</MinimumValue>
-                <MaximumValue>99</MaximumValue>
-                <Required>Y</Required>
-            </mlThreshold>
             <mlAutoRollback type="BooleanField">
                 <Default>1</Default>
                 <Required>Y</Required>
@@ -172,12 +162,6 @@
                 <Default>1</Default>
                 <Required>Y</Required>
             </blockQuic>
-            <divertPort type="IntegerField">
-                <Default>8000</Default>
-                <MinimumValue>1024</MinimumValue>
-                <MaximumValue>65535</MaximumValue>
-                <Required>Y</Required>
-            </divertPort>
             <enableIcap type="BooleanField">
                 <Default>0</Default>
                 <Required>Y</Required>
@@ -437,16 +421,6 @@
                 <Default>1</Default>
                 <Required>Y</Required>
             </cdrLiteEnabled>
-            <vtEnabled type="BooleanField">
-                <Default>0</Default>
-                <Required>Y</Required>
-            </vtEnabled>
-            <!-- Optional VirusTotal API key (hash-only gray-zone enrichment); keep empty by default -->
-            <vtApiKey type="TextField">
-                <Default></Default>
-                <Required>N</Required>
-                <Mask>/^[a-fA-F0-9]{0,128}$/D</Mask>
-            </vtApiKey>
             <maxFileSizeMb type="IntegerField">
                 <Default>25</Default>
                 <MinimumValue>1</MinimumValue>

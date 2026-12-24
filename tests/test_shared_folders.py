@@ -161,6 +161,8 @@ class TestServiceScripts(unittest.TestCase):
     def test_openwrt_uses_no_predictable_name_in_tmp(self) -> None:
         self.assertNotIn("/tmp/karamazov.cron.$$", INIT)
         self.assertIn("mktemp /tmp/", INIT)
+        for makefile in (REPO_ROOT / "openwrt").glob("*/Makefile"):
+            self.assertNotRegex(makefile.read_text(encoding="utf-8"), r"> */tmp/", makefile.parent.name)
         rpcd = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")
         self.assertRegex(rpcd, r"FEEDS_PID=/var/run/karamazov-[\w-]+\.pid")
 

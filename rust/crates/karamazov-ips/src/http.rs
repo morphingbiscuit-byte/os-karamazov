@@ -205,7 +205,12 @@ impl Message {
     /// A message that is over is replaced by the next one on the same connection.
     pub fn read(&mut self, data: &[u8]) -> (usize, Event) {
         let mut at = 0;
+        // Where the contents of the chunks that were just read begin.
+        let mut new = None;
         while at < data.len() {
+            if new.is_some() && matches!(self.state, State::Head | State::Rest) {
+                break;
+            }
             let rest = &data[at..];
             match self.state {
                 State::Head => {
@@ -272,13 +277,18 @@ impl Message {
                         .unwrap_or(usize::MAX)
                         .min(rest.len())
                         .min(MAX_BODY / 2);
+                    // Tiny chunks are looked at together. One by one, each would cost as much as a whole packet.
+                    if new.is_some() && self.body.len() + n > MAX_BODY {
+                        break;
+                    }
                     let from = self.keep(&rest[..n]);
+                    new.get_or_insert(from);
                     self.state = if left == n as u64 {
                         State::ChunkEnd
                     } else {
                         State::Chunk(left - n as u64)
                     };
-                    return (at + n, Event::Body(from));
+                    at += n;
                 }
                 State::ChunkSize | State::ChunkEnd | State::Trailer => {
                     let end = rest.iter().position(|&b| b == b'\n');
@@ -286,7 +296,7 @@ impl Message {
                     self.line.extend_from_slice(&rest[..n]);
                     at += n;
                     if end.is_none() && self.line.len() <= 256 {
-                        return (data.len(), Event::Nothing);
+                        break;
                     }
                     let line = std::mem::take(&mut self.line);
                     let text = line.trim_ascii_both();
@@ -307,14 +317,24 @@ impl Message {
                 }
             }
         }
-        (data.len(), Event::Nothing)
+        (at, new.map_or(Event::Nothing, Event::Body))
     }
 
     /// Of a long head, keeps the first line and the end.
     fn shorten(&mut self) {
         let mut head = self.head[self.first_line.0..self.first_line.1].to_vec();
         head.extend_from_slice(b"\r\n");
+        let line = self.first_line.1 - self.first_line.0;
+        let rest = head.len();
         head.extend_from_slice(&self.head[MAX_HEAD - MAX_HEAD / 8..]);
+        // What was found before now lies elsewhere, or is gone.
+        let from = self.first_line.0;
+        for span in [&mut self.method, &mut self.target, &mut self.status] {
+            *span = (span.0.saturating_sub(from), span.1.saturating_sub(from));
+        }
+        self.first_line = (0, line);
+        self.headers = (rest, head.len());
+        (self.host, self.agent, self.cookie) = ((0, 0), (0, 0), (0, 0));
         self.head = head;
         self.scanned = self.head.len();
     }

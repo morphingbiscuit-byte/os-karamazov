@@ -20,32 +20,18 @@ from typing import Any, Callable
 import urllib.parse
 import zlib
 
-try:
-    from file_heuristics import only_text
-    from quarantine import QuarantineVault
-    from scan_load import ScanProcesses, Shares, client_key, physical_memory
-    from scanner import (
-        DEFAULT_AVD_CONFIG,
-        PipelineScanner,
-        ScanVerdict,
-        build_scanner_from_config,
-        default_enforcer_sender,
-        enforcing,
-        load_avd_config,
-    )
-except ImportError:  # pragma: no cover
-    from .file_heuristics import only_text
-    from .quarantine import QuarantineVault
-    from .scan_load import ScanProcesses, Shares, client_key, physical_memory
-    from .scanner import (
-        DEFAULT_AVD_CONFIG,
-        PipelineScanner,
-        ScanVerdict,
-        build_scanner_from_config,
-        default_enforcer_sender,
-        enforcing,
-        load_avd_config,
-    )
+from file_heuristics import only_text
+from quarantine import QuarantineVault
+from scan_load import ScanProcesses, Shares, client_key, physical_memory
+from scanner import (
+    DEFAULT_AVD_CONFIG,
+    PipelineScanner,
+    ScanVerdict,
+    build_scanner_from_config,
+    default_enforcer_sender,
+    enforcing,
+    load_avd_config,
+)
 
 LOGGER = logging.getLogger("karamazov-avd.icap")
 
@@ -186,9 +172,6 @@ class ICAPClientError(Exception):
     """Raised on malformed RFC 3507 framing, headers, or bounds violations."""
 
 
-_ProtocolError = ICAPClientError
-
-
 class _Unscannable(Exception):
     """The body cannot be read or scanned as a whole; the text says why, for the person who wanted it."""
 
@@ -214,7 +197,6 @@ class _ICAPMessage:
     res_hdr: bytes
     body: bytes | bytearray
     body_kind: str
-    saw_ieof: bool
     rest: _ChunkedBody | None = None  # what has not been read yet
 
 
@@ -755,9 +737,6 @@ class KaramazovICAPServer:
         body_memory: int | None = None,
         scans_at_once: int | None = None,
     ) -> None:
-        if not isinstance(host, str):
-            scanner = host  # type: ignore[assignment]
-            host = "127.0.0.1"
         self.host = host
         self.port = int(port)
         self.scanner = scanner if scanner is not None else PipelineScanner()
@@ -843,7 +822,6 @@ class KaramazovICAPServer:
                 res_hdr=b"",
                 body=b"",
                 body_kind="null-body",
-                saw_ieof=False,
             )
 
         sections = _parse_encapsulated_header(headers.get("encapsulated", ""))
@@ -874,7 +852,6 @@ class KaramazovICAPServer:
                 res_hdr=res_hdr,
                 body=b"",
                 body_kind="null-body",
-                saw_ieof=False,
             )
 
         return _ICAPMessage(
@@ -886,7 +863,6 @@ class KaramazovICAPServer:
             res_hdr=res_hdr,
             body=bytearray(),
             body_kind=body_kind,
-            saw_ieof=False,
             rest=_ChunkedBody(reader, "preview" in headers),
         )
 
@@ -1016,9 +992,6 @@ class KaramazovICAPServer:
         return self._refuse(msg, "req-hdr", msg.req_hdr, filename or msg.uri, rule_hit,
                             f"Blocked by Karamazov REQMOD ({rule_hit})")
 
-    def _handle_reqmod(self, msg: _ICAPMessage) -> bytes:
-        return self._judge_reqmod(msg) or self._pass(msg, "req-hdr", msg.req_hdr)
-
     def _judge_respmod(self, msg: _ICAPMessage) -> bytes | None:
         """The answer that refuses this download, or None."""
         filename, declared_mime = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
@@ -1050,9 +1023,6 @@ class KaramazovICAPServer:
             for conn in connections:
                 conn.close()
             shares.give(who, 1)
-
-    def _handle_respmod(self, msg: _ICAPMessage) -> bytes:
-        return self._judge_respmod(msg) or self._pass(msg, "res-hdr", msg.res_hdr)
 
     def _respmod_answer(self, msg: _ICAPMessage, filename: str, found: dict[str, Any] | None, body: bytes) -> bytes | None:
         """body: the harmful file."""
@@ -1227,8 +1197,13 @@ class KaramazovICAPServer:
                 conn, _addr = self._sock.accept()
             except TimeoutError:
                 continue
-            except OSError:
-                break
+            except OSError as exc:
+                if self._stop_event.is_set():
+                    break
+                # A client that is gone already, or too many open files. Without a server Squid lets everything pass.
+                LOGGER.warning("A connection was not accepted: %s", exc)
+                self._stop_event.wait(0.1)
+                continue
 
             if not self._wait_for_place():
                 conn.close()

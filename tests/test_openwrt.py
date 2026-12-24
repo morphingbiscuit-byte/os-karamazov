@@ -19,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -526,16 +527,25 @@ class TestUciAndRenderers(unittest.TestCase):
     def test_status_reports_services_and_learning_switch(self) -> None:
         svc = {"karamazov": {"instances": {"enforcer": {"running": True}, "heuristics": {"running": False}}}}
 
+        calls: list[list[str]] = []
+
         def run(argv: list[str]) -> str:
+            calls.append(argv)
             if argv[:2] == ["uci", "-q"]:
                 return UCI_SHOW
             if argv[:3] == ["ubus", "call", "service"]:
                 return json.dumps(svc)
             if argv[:1] == ["nft"]:
+                # The page asks every ten seconds, and the feeds can hold tens of thousands of addresses.
+                self.assertIn("chain", argv)
                 return "table inet karamazov {\n}\n"
             return ""
 
+        with patch.object(kow, "enforcer_call", return_value={"ok": True, "active_bans": 3}):
+            self.assertEqual(kow.cmd_status(run=run)["active_bans"], 3)
+        calls.clear()
         st = kow.cmd_status(run=run)
+        self.assertEqual(sum(c[:4] == ["ubus", "call", "service", "list"] for c in calls), 1)
         self.assertTrue(st["services"]["enforcer"])
         self.assertFalse(st["services"]["heuristics"])
         self.assertTrue(st["firewall_table_loaded"])
@@ -856,6 +866,7 @@ class TestPackageFiles(unittest.TestCase):
         text = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")
         self.assertIn("*[!0-9A-Fa-f.:/]*", text)  # unban target
         self.assertIn("*[!A-Za-z0-9._:-]*", text)  # search text
+        self.assertIn('"--search=$search"', text)  # a search may begin with "-"
         self.assertNotIn("eval ", text)
         # Each method the ACL grants exists in the plugin, and nothing more is exposed.
         acl = json.loads((LUCI / "root" / "usr" / "share" / "rpcd" / "acl.d" /

@@ -442,7 +442,7 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         sha = ""
     learning = general.get("mlSelfLearning") is True
     if not sha:
-        rep.add("ml", "Anomaly model", "warn", "No valid model is installed, so unusual traffic and files are not scored.",
+        rep.add("ml", "Anomaly model", "warn", "No valid model is installed, so unusual traffic is not scored.",
                 "Settings: Machine learning, Roll back to factory default.")
     else:
         calibrated = sha in _load_service_json(p["model_dir"] / "calibration.json")
@@ -453,7 +453,7 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
         if calibrated:
             detail = "Learned from this network's traffic; unusual flows are judged against it."
         else:
-            detail = "Factory model: it scores files, and only very unusual flows (it has not seen this network)."
+            detail = "Factory model: it reports only very unusual flows, because it has not seen this network."
         if learning:
             if last.get("status") == "rejected":
                 detail += " The last learning attempt was not used: " + str(last.get("reason", ""))[:120]

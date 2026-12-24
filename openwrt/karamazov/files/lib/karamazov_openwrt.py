@@ -41,7 +41,7 @@ FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 DPI_STATS = Path("/var/run/karamazov/dpi-stats.json")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
-VERSION = "2.6.0"
+VERSION = "2.6.1"
 
 Runner = Callable[[list[str]], str]
 
@@ -247,7 +247,7 @@ def interface_networks(ifaces: list[dict[str, Any]]) -> dict[str, dict[str, list
     out: dict[str, dict[str, list[str]]] = {}
     for iface in ifaces:
         name = str(iface.get("interface") or "")
-        upstream = any(isinstance(r, dict) and r.get("mask") == 0 for r in iface.get("route", []) or [])
+        upstream = _default_route(iface)
         nets = []
         for key in ("ipv4-address", "ipv6-address", "ipv6-prefix-assignment"):
             for entry in iface.get(key, []) or []:
@@ -258,9 +258,13 @@ def interface_networks(ifaces: list[dict[str, Any]]) -> dict[str, dict[str, list
                 if not upstream or _is_private(net):
                     nets.append(str(net))
         if name:
-            out[name] = {"devices": device_names([str(iface.get("l3_device") or iface.get("device") or "")]),
+            out[name] = {"devices": device_names([_device(iface)]),
                          "networks": sorted(set(nets))}
     return out
+
+
+def _device(iface: dict[str, Any]) -> str:
+    return str(iface.get("l3_device") or iface.get("device") or "")
 
 
 def _default_route(iface: dict[str, Any]) -> bool:
@@ -277,8 +281,7 @@ def _net(address: Any, mask: Any) -> str:
 
 def wan_devices(ifaces: list[dict[str, Any]]) -> list[str]:
     """The devices that lead to the internet."""
-    names = {str(i.get("l3_device") or i.get("device") or "") for i in ifaces if _default_route(i)}
-    return sorted(n for n in names if re.fullmatch(r"[A-Za-z0-9_.@-]{1,15}", n))
+    return sorted({n for n in (_device(i) for i in ifaces if _default_route(i)) if _DEVICE_RE.fullmatch(n)})
 
 
 def home_networks(ifaces: list[dict[str, Any]]) -> list[str]:
@@ -709,7 +712,7 @@ def ips_status(opts: dict[str, Any], run: Runner = _run) -> dict[str, Any]:
             out.update({k: v for k, v in stats.items() if isinstance(v, (int, bool))})
     except (OSError, ValueError, AttributeError, KeyError, TypeError):
         pass
-    out["chains_loaded"] = "chain ips_forward" in run(["nft", "list", "table", "inet", "karamazov"])
+    out["chains_loaded"] = "chain ips_forward" in run(["nft", "list", "chain", "inet", "karamazov", "ips_forward"])
     # Packets that fw4 offloads at once are never read.
     out["offload_hides_traffic"] = bool(offload_changes(run(["nft", "-a", "list", "chain", "inet", "fw4", "forward"]), True))
     return out
@@ -765,13 +768,13 @@ def _import(name: str) -> Any:
     return __import__(name)
 
 
-def service_running(name: str, run: Runner = _run) -> bool:
+def running_services(run: Runner = _run) -> set[str]:
     try:
         data = json.loads(run(["ubus", "call", "service", "list", json.dumps({"name": "karamazov"})]) or "{}")
     except ValueError:
-        return False
+        return set()
     inst = data.get("karamazov", {}).get("instances", {}) if isinstance(data, dict) else {}
-    return bool(isinstance(inst, dict) and inst.get(name, {}).get("running"))
+    return {name for name, i in inst.items() if i.get("running")} if isinstance(inst, dict) else set()
 
 
 def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) -> list[dict[str, Any]]:
@@ -802,12 +805,13 @@ def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) 
 def cmd_status(run: Runner = _run) -> dict[str, Any]:
     uci = parse_uci_show(run(["uci", "-q", "show", "karamazov"]))
     opts = main_options(uci)
+    running = running_services(run)
     out: dict[str, Any] = {
         "version": VERSION,
         "enabled": _bool(opts, "enabled"),
         "mode": opts["mode"],
         "dns_blocking": opts["dns_blocking"],
-        "services": {n: service_running(n, run) for n in ("enforcer", "heuristics", "collect", "dpid", "ips")},
+        "services": {n: n in running for n in ("enforcer", "heuristics", "collect", "dpid", "ips")},
         "ips": ips_status(opts, run),
     }
     out["dpi_interfaces"] = capture_status(opts, out["services"]["dpid"]) if _bool(opts, "dpi") else []
@@ -819,8 +823,7 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         out["feeds"] = qdb.query_feeds(FEEDS_DIR)
     except Exception as exc:  # noqa: BLE001
         out["summary_error"] = str(exc)[:200]
-    bans = enforcer_call({"action": "list"})
-    out["active_bans"] = len(bans.get("bans", [])) if isinstance(bans.get("bans"), list) else None
+    out["active_bans"] = enforcer_call({"action": "ping"}).get("active_bans")
     try:
         lm = _import("live_model")
         out["self_learning"] = lm.self_learning_status(MODEL_DIR)
@@ -831,8 +834,8 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         out["adaptive"] = {**_import("adaptive_model").adaptive_status(MODEL_DIR), "enabled": _bool(opts, "ml_adaptive")}
     except Exception as exc:  # noqa: BLE001
         out["adaptive_error"] = str(exc)[:200]
-    nft = run(["nft", "list", "table", "inet", "karamazov"])
-    out["firewall_table_loaded"] = "table inet karamazov" in nft
+    # Not the whole table: nft would read every address of the feeds for it.
+    out["firewall_table_loaded"] = "table inet karamazov" in run(["nft", "list", "chain", "inet", "karamazov", "input"])
     return out
 
 

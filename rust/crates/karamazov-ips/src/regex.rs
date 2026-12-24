@@ -3,6 +3,8 @@
 //!
 //! Not supported, and refused when the rule is read: back references, look-around, atomic and possessive groups.
 
+use std::cell::RefCell;
+
 /// Most instructions of one expression, after counted repetitions are written out.
 const MAX_PROGRAM: usize = 1500;
 const MAX_REPEAT: u32 = 65_000;
@@ -447,6 +449,7 @@ fn write(node: &Node, ops: &mut Vec<Op>, sets: &mut Vec<Set>) -> Parsed<()> {
 }
 
 /// The threads of one position: which instructions are waiting for a byte.
+#[derive(Default)]
 struct Threads {
     list: Vec<u32>,
     seen: Vec<u32>,
@@ -454,6 +457,39 @@ struct Threads {
     /// take more can do all that the other can, so one number is enough.
     left: Vec<u32>,
     round: u32,
+}
+
+/// The tables of a search. They are kept from one to the next: making new ones would cost more than most searches.
+#[derive(Default)]
+struct Tables {
+    now: Threads,
+    then: Threads,
+    stack: Vec<u32>,
+}
+
+impl Tables {
+    /// Makes room for this many instructions and forgets what was seen before.
+    fn prepare(&mut self, ops: usize, text: usize) {
+        self.stack.clear();
+        let round = self.now.round.max(self.then.round);
+        // Each place of the text may take two rounds.
+        let last = (round as usize).saturating_add(2 * text + 4);
+        for t in [&mut self.now, &mut self.then] {
+            t.list.clear();
+            if last >= u32::MAX as usize {
+                t.seen.fill(0);
+            }
+            if t.seen.len() < ops {
+                t.seen.resize(ops, 0);
+                t.left.resize(ops, 0);
+            }
+        }
+        self.now.round = if last >= u32::MAX as usize { 1 } else { round + 1 };
+    }
+}
+
+thread_local! {
+    static TABLES: RefCell<Tables> = RefCell::default();
 }
 
 impl Regex {
@@ -572,19 +608,23 @@ impl Regex {
         if *steps == 0 {
             return None;
         }
-        let new = || Threads {
-            list: Vec::new(),
-            seen: vec![0; self.ops.len()],
-            left: vec![0; self.ops.len()],
-            round: 0,
-        };
-        let (mut now, mut then, mut stack) = (new(), new(), Vec::new());
-        now.round = 1;
+        TABLES.with(|t| self.search(text, from, steps, &mut t.borrow_mut()))
+    }
+
+    fn search(&self, text: &[u8], from: usize, steps: &mut u32, tables: &mut Tables) -> Option<usize> {
+        tables.prepare(self.ops.len(), text.len());
+        let Tables { now, then, stack } = tables;
+        // An expression that is bound to the start of the text has no place to begin behind it.
+        let bound = self.first == Some([0; 4]);
         let mut pos = from;
         while pos <= text.len() {
             if let (true, true, Some(set)) = (now.list.is_empty(), pos > 0, &self.first) {
-                let skip = text[pos..].iter().position(|&b| has(set, b))?;
-                *steps = steps.saturating_sub(skip as u32 / 8);
+                if bound {
+                    return None;
+                }
+                let skip = text[pos..].iter().position(|&b| has(set, b));
+                *steps = steps.saturating_sub(skip.unwrap_or(text.len() - pos) as u32 / 4);
+                let skip = skip?;
                 if skip > 0 {
                     pos += skip;
                     now.round += 1; // what was seen before was seen at another place
@@ -595,7 +635,7 @@ impl Regex {
                 Some(set) if pos > 0 => byte.is_some_and(|b| has(set, b)),
                 _ => true,
             };
-            if may_begin && self.follow(0, text, pos, &mut now, &mut stack, steps) {
+            if may_begin && self.follow(0, text, pos, now, stack, steps) {
                 return Some(pos);
             }
             let b = byte?;
@@ -610,7 +650,7 @@ impl Regex {
                 let done = match self.ops[at as usize] {
                     Op::Byte(s) => {
                         has(&self.sets[usize::from(s)], b)
-                            && self.follow(at + 1, text, pos + 1, &mut then, &mut stack, steps)
+                            && self.follow(at + 1, text, pos + 1, then, stack, steps)
                     }
                     Op::UpTo(s, _) if now.left[at as usize] > 0 && has(&self.sets[usize::from(s)], b) => {
                         let left = now.left[at as usize] - 1;
@@ -622,7 +662,7 @@ impl Regex {
                             then.seen[here] = then.round;
                             then.left[here] = left;
                             then.list.push(at);
-                            self.follow(at + 1, text, pos + 1, &mut then, &mut stack, steps)
+                            self.follow(at + 1, text, pos + 1, then, stack, steps)
                         }
                     }
                     _ => false,
@@ -631,7 +671,7 @@ impl Regex {
                     return Some(pos + 1);
                 }
             }
-            std::mem::swap(&mut now, &mut then);
+            std::mem::swap(now, then);
             pos += 1;
         }
         None

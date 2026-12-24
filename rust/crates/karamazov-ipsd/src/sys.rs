@@ -34,12 +34,6 @@ mod c {
         pub filter: *const SockFilter,
     }
 
-    #[repr(C)]
-    pub struct Rlimit {
-        pub now: usize,
-        pub max: usize,
-    }
-
     extern "C" {
         pub fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
         pub fn bind(fd: i32, address: *const SockaddrNl, len: u32) -> i32;
@@ -347,9 +341,10 @@ pub fn confine() -> Result<bool> {
 /// No new rights through other programs, and no memory dump, which would hold other people's traffic.
 pub fn no_new_rights() -> Result<()> {
     extern "C" {
-        fn setrlimit(what: i32, limit: *const c::Rlimit) -> i32;
+        fn setrlimit(what: i32, limit: *const [u64; 2]) -> i32;
     }
-    let none = c::Rlimit { now: 0, max: 0 };
+    // Two numbers, of 32 or 64 bits as the C library has it. Zeros fit both.
+    let none = [0u64; 2];
     // SAFETY: `none` lives during the call; the other calls take numbers only. RLIMIT_CORE is 4.
     unsafe {
         check(setrlimit(4, &none))?;

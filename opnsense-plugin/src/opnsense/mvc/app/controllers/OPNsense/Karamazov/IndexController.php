@@ -83,7 +83,7 @@ class IndexController extends \OPNsense\Base\IndexController
     }
 
     /**
-     * 10-detector behavioral zero-day heuristic configuration.
+     * Settings of the behaviour detectors.
      */
     public function heuristicsAction()
     {
@@ -93,7 +93,7 @@ class IndexController extends \OPNsense\Base\IndexController
     }
 
     /**
-     * 5-stage Active AV, quarantine vault, and custom YARA rule editor.
+     * 4-stage Active AV, quarantine vault, and custom YARA rule editor.
      */
     public function antivirusAction()
     {

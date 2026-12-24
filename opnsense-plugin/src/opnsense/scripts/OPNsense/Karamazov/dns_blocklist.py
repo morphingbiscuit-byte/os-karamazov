@@ -43,7 +43,7 @@ MAX_SOURCE_BYTES = 64 * 1024 * 1024
 # Strict hostname check: these names are written into an Unbound config file, so nothing
 # outside letters, digits, hyphens and dots may pass (no quotes, spaces or newlines).
 _DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z"
+    r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])\Z"
 )
 # Names whose blocking would break the network for everyone.
 _NEVER_BLOCK = frozenset({"localhost", "local", "arpa", "in-addr.arpa", "ip6.arpa", "home.arpa"})

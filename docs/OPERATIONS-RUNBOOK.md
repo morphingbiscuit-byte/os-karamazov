@@ -38,7 +38,7 @@ Automatic bans start at 15 minutes (or 24 hours for high scores) and grow four t
 
 ## 4. Threat feeds
 
-- 29 HTTPS feeds are listed in `feeds_manifest.json`: 18 are on by default and 10 are opt-in (some of those need an account key you supply). Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only with an Auth-Key, so those stay opt-in.
+- 31 HTTPS feeds are listed in `feeds_manifest.json`: 20 are on by default and 11 are opt-in. MalwareBazaar, AlienVault OTX and AbuseIPDB need an account key: put it in `/usr/local/etc/karamazov/keys/abusech_auth_key`, `otx_api_key` or `abuseipdb_api_key` (owner root, mode 0600). Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only with an Auth-Key, so those stay opt-in.
 - The default domain feed is HaGeZi's Threat Intelligence Feeds (mini, about 125,000 domains). It drives the domain detector and, when enabled, DNS blocking.
 - Manual sync and rollback:
   ```sh

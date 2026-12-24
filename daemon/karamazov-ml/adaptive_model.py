@@ -9,7 +9,7 @@ own past. A new device borrows the network's average until it has a past of its 
 
 - Evidence: each number's surprise is read from a histogram of surprises seen on this network, so a
   naturally noisy number needs a larger jump. The two most surprising kinds of behaviour add up.
-- Alert budget: the cut-off is refitted so that ordinary traffic would raise about two alerts a day
+- Alert budget: the cut-off is refitted so that ordinary traffic would raise about one alert a day
   across the network. It limits how many alerts there are; it does not promise that each is right.
 - Slow attacks: a per-device running total rises while a device stays a little unusual for hours.
 - Learning: every finished window moves the baseline a little. One window counts for at most three
@@ -32,10 +32,8 @@ import ipaddress
 import json
 import logging
 import math
-import os
 from pathlib import Path
 import secrets
-import stat
 import time
 from typing import Any, Callable
 

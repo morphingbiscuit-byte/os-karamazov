@@ -12,7 +12,7 @@ documentation address: devices are 2001:db8:a0:<zone>::<number>, because the IPv
 import math
 import random
 
-from flow_sim import FlowSim, _APPS, _MIX, _SHARE, _flow, _label, _poisson, _rare_ip
+from flow_sim import FlowSim, _APPS, _flow, _label, _poisson, _rare_ip
 
 ZONES = {"OFFICE": 10, "SERVERS": 20, "VOICE": 30, "IOT": 40, "GUEST": 50, "ADMIN": 60}
 PREFIX = "2001:db8:a0:"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""10-detector behavioral zero-day heuristic engine + ML iForest fusion."""
+"""The detectors that read each event, and the fields they read."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from typing import Any, Callable, Sequence
 from flow_rules import FlowRules, plain_ping
 from login_rules import OUTSIDE_LOGINS, OpenTunnels
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
-from zones import UNZONED, ZoneMap
+from zones import ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
 
 LOGGER = logging.getLogger("karamazov-heuristics.detectors")
@@ -64,6 +64,7 @@ _KNOWN_DOH_RESOLVER_IPS = frozenset(
 )
 _DEPRECATED_TLS_VERSIONS = frozenset(
     {
+        "tlsv1",  # as Suricata writes 1.0
         "tlsv1.0",
         "tlsv1.1",
         "tls 1.0",
@@ -75,29 +76,6 @@ _DEPRECATED_TLS_VERSIONS = frozenset(
         "sslv2",
     }
 )
-_WEAK_CIPHER_TOKENS = ("RC4", "NULL", "EXPORT", "DES", "MD5")
-
-_NON_BROWSER_UA_TOKENS = (
-    "python-requests",
-    "python-urllib",
-    "curl/",
-    "go-http-client",
-    "wget/",
-    "powershell",
-    "libwww-perl",
-    "okhttp",
-    "aiohttp",
-    "httpx",
-    "java/",
-)
-_BROWSER_UA_TOKENS = (
-    "mozilla/5.0",
-    "chrome/",
-    "firefox/",
-    "safari/",
-    "edg/",
-)
-
 _DEFAULT_DOH_PROVIDERS = frozenset(
     {
         "dns.google",
@@ -482,61 +460,18 @@ class Finding:
 
 ML_UNCALIBRATED_CUTOFF = 0.78
 
-_rust_log = logging.getLogger("karamazov.ml.rust")
-
-
-def load_karamazovml_iforest_scorer(model_path: str) -> Callable[[Sequence[float]], float]:
-    """Load a verified .karamazovml file and return an iForest flow scoring callback."""
-    from train_karamazov_ml import load_and_verify_karamazovml, score_iforest
-
-    model = load_and_verify_karamazovml(model_path)
-
-    def python_scorer(features_16: Sequence[float]) -> float:
-        return score_iforest(model, features_16)
-
-    # The Python loader above always verifies the file first. The Rust scorer is opt-in
-    # (KARAMAZOV_ML_BACKEND=rust|auto) and any failure keeps the Python scorer.
-    try:
-        from rust_backend import RustModel, requested_backend
-
-        if requested_backend() == "python":
-            return python_scorer
-        rust_model = RustModel.from_file(model_path)
-    except Exception:
-        _rust_log.warning("Rust backend requested but could not start; using the Python scorer", exc_info=True)
-        return python_scorer
-    if rust_model is None:
-        _rust_log.warning("Rust backend requested but the library or model was not usable; using the Python scorer")
-        return python_scorer
-
-    warned = False
-
-    def rust_scorer(features_16: Sequence[float]) -> float:
-        nonlocal warned
-        try:
-            return rust_model.score_iforest(features_16)
-        except Exception:
-            if not warned:
-                warned = True
-                _rust_log.warning("Rust scorer failed; using the Python scorer", exc_info=True)
-            return python_scorer(features_16)
-
-    return rust_scorer
-
 # The optional part of an event, and what its fields are when none of it is there.
 _DETAIL_KEYS = frozenset({
     "tls", "http", "dns", "sni", "http_host", "http_uri", "uri", "url", "http_status", "http_content_type", "content_type",
-    "user_agent", "http_method", "dns_query", "dns_rrtype", "dns_rcode", "ja4", "ja4s", "ja4h", "ja4x", "ja4l",
-    "ja4l_rtt_ms", "ja4ssh", "tls_version", "tls_cipher", "tls_subject", "self_signed", "ech_present", "is_nrd", "canary_hit", "alert", "av", "dpi", "ml_features", "ndpi_risk_score",
+    "user_agent", "http_method", "dns_query", "dns_rrtype", "dns_rcode", "ja4",
+    "tls_version", "alert", "av", "dpi", "ndpi_risk_score",
 })
 WITHOUT_DETAILS = frozenset({"port_proto_mismatch", "rogue_doh_dot", "deception_canary", "ml_zeroday_flow", "verdict"})
 _NO_DETAILS: dict[str, Any] = {
     **dict.fromkeys((
         "sni", "http_host", "http_uri", "http_content_type", "user_agent", "http_method", "dns_query", "dns_rrtype",
-        "dns_rcode", "ja4", "ja4s", "ja4h", "ja4x", "ja4ssh", "tls_version", "tls_cipher", "tls_subject",
-        "dns_type"), ""),
-    "http_status": 0, "ja4l": None, "self_signed": False, "ech_present": False, "is_nrd": False, "canary_hit": False,
-    "verdict": {}, "ml_features": None, "ndpi_risk_score": 0.0,
+        "dns_rcode", "ja4", "tls_version", "tls_subject", "tls_issuer", "dns_type"), ""),
+    "http_status": 0, "verdict": {}, "ndpi_risk_score": 0.0,
 }
 
 
@@ -556,20 +491,14 @@ class HeuristicDetectors:
         self,
         configured_dns_ips: Sequence[str] | set[str] | None = None,
         canary_ports: Sequence[int] | set[int] | None = None,
-        nrd_domains: Sequence[str] | set[str] | None = None,
         dns_allowlist: Sequence[str] | set[str] | None = None,
         doh_providers: Sequence[str] | set[str] | None = None,
-        suspicious_ja4x: Sequence[str] | set[str] | None = None,
-        browser_ja4s: Sequence[str] | set[str] | None = None,
-        non_browser_ja4s: Sequence[str] | set[str] | None = None,
         ml_scorer: Callable[[Sequence[float]], Any] | None = None,
         ml_sample_sink: Callable[[Sequence[float], str], Any] | None = None,
         adaptive: Any = None,
         exfil_threshold_bytes: int = 10 * 1024 * 1024,
         nod_novelty_window_sec: float = 3600.0,
-        max_tracked_flows: int = 16384,
         max_tracked_hosts: int = 8192,
-        max_nod_cache: int = 32768,
         disabled_groups: Sequence[str] | set[str] | None = None,
         group_sensitivity: dict[str, int] | None = None,
         beacon_min_callbacks: int = 10,
@@ -623,16 +552,12 @@ class HeuristicDetectors:
         self.canary_ports: frozenset[int] = frozenset(
             canary_ports if canary_ports is not None else _DEFAULT_CANARY_PORTS
         )
-        self.nrd_domains: set[str] = {_normalize_domain(d) for d in (nrd_domains or ())}
         self.dns_allowlist: frozenset[str] = _DEFAULT_DNS_ALLOWLIST | frozenset(
             _normalize_domain(d) for d in (dns_allowlist or ())
         )
         self.doh_providers: frozenset[str] = _DEFAULT_DOH_PROVIDERS | frozenset(
             _normalize_domain(d) for d in (doh_providers or ())
         )
-        self.suspicious_ja4x: frozenset[str] = frozenset(suspicious_ja4x or ())
-        self.browser_ja4s: frozenset[str] = frozenset(browser_ja4s or ())
-        self.non_browser_ja4s: frozenset[str] = frozenset(non_browser_ja4s or ())
         self.ml_scorer = ml_scorer
         self.ml_sample_sink = ml_sample_sink
         self.adaptive = adaptive  # AdaptiveModel, or None when it is off
@@ -655,9 +580,7 @@ class HeuristicDetectors:
         self._nxdomain_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._dga_names: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._txt_null_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._nod_seen_cache: _BoundedLRU = _BoundedLRU(max_nod_cache)
         self._http_post_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
-        self._ja4l_baselines: _BoundedLRU = _BoundedLRU(max_tracked_flows)
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._automated_ja4_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
@@ -733,22 +656,12 @@ class HeuristicDetectors:
             "dns_rrtype": str(get("dns_rrtype") or dns_obj.get("rrtype") or "")[:16].upper(),
             "dns_rcode": str(get("dns_rcode") or dns_obj.get("rcode") or "")[:16].upper(),
             "ja4": str(get("ja4") or tls_obj.get("ja4") or "")[:64],
-            "ja4s": str(get("ja4s") or tls_obj.get("ja4s") or "")[:64],
-            "ja4h": str(get("ja4h") or http_obj.get("ja4h") or "")[:64],
-            "ja4x": str(get("ja4x") or tls_obj.get("ja4x") or "")[:64],
-            "ja4l": get("ja4l") if "ja4l" in event else get("ja4l_rtt_ms"),
-            "ja4ssh": str(get("ja4ssh") or "")[:64],
             "tls_version": str(get("tls_version") or tls_obj.get("version") or "")[:32],
-            "tls_cipher": str(get("tls_cipher") or tls_obj.get("cipher") or "")[:128],
-            "tls_subject": str(get("tls_subject") or tls_obj.get("subject") or "")[:256],
-            "self_signed": bool(get("self_signed") or tls_obj.get("self_signed", False)),
-            "ech_present": bool(get("ech_present") or tls_obj.get("ech_present", False)),
+            "tls_subject": str(tls_obj.get("subject") or "")[:256],
+            "tls_issuer": str(tls_obj.get("issuerdn") or "")[:256],
             "dns_type": str(dns_obj.get("type") or "")[:16].lower(),
-            "is_nrd": bool(get("is_nrd", False)),
-            "canary_hit": bool(get("canary_hit", False)),
             # Verdicts other parts of the system already reached; only the matching event types carry them.
             "verdict": next((event[k] for k in ("alert", "av", "dpi") if isinstance(get(k), dict)), {}),
-            "ml_features": get("ml_features"),
             "ndpi_risk_score": ndpi_risk,
         })
 
@@ -837,7 +750,7 @@ class HeuristicDetectors:
         """A DNS name, TLS SNI or HTTP host on a threat feed or on the admin's own domain list."""
         if self.domain_intel is None:
             return None
-        for field, value in (("sni", f["sni"]), ("http_host", f["http_host"]), ("dns_query", f["dns_query"])):
+        for seen_in, value in (("sni", f["sni"]), ("http_host", f["http_host"]), ("dns_query", f["dns_query"])):
             domain = _normalize_domain(value)
             if not domain or _is_domain_allowlisted(domain, self.dns_allowlist):
                 continue
@@ -847,14 +760,14 @@ class HeuristicDetectors:
             source, listed = hit
             # A DNS answer's peer is the resolver, never the threat: keep it out of the ban target
             # so a public resolver is not banned. The connection that follows carries the real server.
-            target = f if field != "dns_query" or f["sni"] or f["http_host"] else dict(f, dst_ip="")
+            target = f if seen_in != "dns_query" or f["sni"] or f["http_host"] else dict(f, dst_ip="")
             return self._mk_finding(
                 target,
                 detector="threat_intel_domain",
                 mitre_id="T1071",
                 score=95 if source == SOURCE_CUSTOM else 88,
-                summary=f"{domain} is on the {'custom' if source == SOURCE_CUSTOM else 'threat feed'} domain list ({listed}) via {field}",
-                evidence={"domain": domain, "listed": listed, "source": source, "field": field},
+                summary=f"{domain} is on the {'custom' if source == SOURCE_CUSTOM else 'threat feed'} domain list ({listed}) via {seen_in}",
+                evidence={"domain": domain, "listed": listed, "source": source, "field": seen_in},
             )
         return None
 
@@ -946,6 +859,7 @@ class HeuristicDetectors:
         )
 
     def _detect_nrd_nod(self, f: dict[str, Any]) -> Finding | None:
+        """A domain nobody here has used before, visited by something other than a browser or sent data right away."""
         raw_dom = f["sni"] or f["http_host"] or f["dns_query"]
         if not raw_dom:
             return None
@@ -953,27 +867,10 @@ class HeuristicDetectors:
         if not domain or _is_domain_allowlisted(domain, self.dns_allowlist):
             return None
         apex = _extract_apex(domain)
-
-        is_nrd = f["is_nrd"] or (domain in self.nrd_domains) or (apex in self.nrd_domains)
-        ts = f["ts"]
-        first_seen_ts = self._nod_seen_cache.get(apex)
-        if first_seen_ts is None:
-            self._nod_seen_cache.touch(apex, ts)
-            is_nod = True
-        else:
-            self._nod_seen_cache.touch(apex, first_seen_ts)
-            is_nod = 0.0 <= (ts - float(first_seen_ts)) <= self.nod_novelty_window_sec
-
-        if not (is_nrd or is_nod):
+        if not self.flow_rules.new_name(apex, self.nod_novelty_window_sec):
             return None
 
-        non_browser_ja4 = False
-        if f["ja4"]:
-            if f["ja4"] in self.non_browser_ja4s:
-                non_browser_ja4 = True
-            elif f["ja4"] not in self.browser_ja4s and _classify_ja4_browser(f["ja4"]) == "non_browser":
-                non_browser_ja4 = True
-
+        non_browser_ja4 = _classify_ja4_browser(f["ja4"]) == "non_browser"
         post_burst = False
         if f["http_method"] == "POST" and f["src_ip"]:
             ts = f["ts"]
@@ -983,140 +880,51 @@ class HeuristicDetectors:
             post_win.append(ts)
             while post_win and (ts - post_win[0]) > 60.0:
                 post_win.popleft()
-            if len(post_win) >= 3 or is_nrd:
-                post_burst = True
+            post_burst = len(post_win) >= 3
 
         if not (non_browser_ja4 or post_burst):
             return None
 
-        score = 68 if is_nrd else 58
-        if non_browser_ja4 and post_burst:
-            score += 10
-        score = max(55, min(80, score))
-        tag = "NRD" if is_nrd else "NOD"
+        score = 68 if non_browser_ja4 and post_burst else 58
         return self._mk_finding(
             f,
             detector="nrd_nod",
             mitre_id="T1583.001",
             score=score,
-            summary=f"{tag} domain {domain} paired with suspicious client profile",
+            summary=f"First contact with {domain}, " + (
+                "from a program that is no browser" if non_browser_ja4 else "which was sent data several times at once"),
             evidence={
                 "domain": domain,
-                "is_nrd": is_nrd,
-                "is_nod": is_nod,
                 "non_browser_ja4": non_browser_ja4,
                 "post_burst": post_burst,
             },
         )
 
     def _detect_ja4_anomaly(self, f: dict[str, Any]) -> Finding | None:
-        reasons: list[str] = []
-        mitre_id = "T1573.002"
-        score = 0
-
-        sni = _normalize_domain(f["sni"])
-        host = _normalize_domain(f["http_host"])
-        if sni and host:
-            if sni != host and not sni.endswith("." + host) and not host.endswith("." + sni):
-                reasons.append("sni_host_domain_fronting")
-                mitre_id = "T1090.004"
-                score = max(score, 82)
-
-        ua_lower = f["user_agent"].lower()
-        ja4 = f["ja4"]
-        if ja4 and ua_lower:
-            ja4_kind = (
-                "browser"
-                if ja4 in self.browser_ja4s
-                else ("non_browser" if ja4 in self.non_browser_ja4s else _classify_ja4_browser(ja4))
-            )
-            ua_is_non_browser = any(tok in ua_lower for tok in _NON_BROWSER_UA_TOKENS)
-            ua_is_browser = (not ua_is_non_browser) and any(
-                tok in ua_lower for tok in _BROWSER_UA_TOKENS
-            )
-            if (ja4_kind == "browser" and ua_is_non_browser) or (
-                ja4_kind == "non_browser" and ua_is_browser
-            ):
-                reasons.append("ja4_ua_spoofing_mismatch")
-                score = max(score, 78)
-
-        subj_lower = f["tls_subject"].lower()
-        if (f["ja4x"] and f["ja4x"] in self.suspicious_ja4x) or (
-            f["self_signed"] and "cn=localhost" in subj_lower
-        ):
-            reasons.append("suspicious_ja4x_or_self_signed_localhost")
-            score = max(score, 72)
-
-        if f["ja4l"] is not None and f["src_ip"] and f["dst_ip"]:
-            try:
-                rtt = float(f["ja4l"])
-                if math.isfinite(rtt) and rtt >= 0.0:
-                    rtt_win: deque[float] = self._ja4l_baselines.get_or_create(
-                        (f["src_ip"], f["dst_ip"]), lambda: deque(maxlen=32)
-                    )
-                    if len(rtt_win) >= 3:
-                        baseline = math.fsum(rtt_win) / len(rtt_win)
-                        if rtt > max(baseline * 3.0, baseline + 50.0):
-                            reasons.append(f"ja4l_rtt_jump={rtt:.1f}ms_vs_{baseline:.1f}ms")
-                            mitre_id = "T1090.004"
-                            score = max(score, 70)
-                    rtt_win.append(rtt)
-            except (TypeError, ValueError, OverflowError):
-                pass
-
-        if f["ja4ssh"] and f["dst_port"] not in (22, 2222):
-            reasons.append(f"ja4ssh_on_port_{f['dst_port']}")
-            score = max(score, 80)
-
-        if not reasons:
+        """Tools for remote control often ship with a certificate that names localhost and signed itself."""
+        subject = f["tls_subject"].lower()
+        if "cn=localhost" not in subject or subject != f["tls_issuer"].lower() or self.is_inside(f["dst_ip"]):
             return None
-
-        score = max(65, min(88, score + (4 if len(reasons) > 1 else 0)))
         return self._mk_finding(
             f,
             detector="ja4_anomaly",
-            mitre_id=mitre_id,
-            score=score,
-            summary=f"JA4+ correlation anomaly: {', '.join(reasons)}",
-            evidence={
-                "reasons": reasons,
-                "sni": sni,
-                "http_host": host,
-                "user_agent": f["user_agent"],
-            },
+            mitre_id="T1573.002",
+            score=72,
+            summary="An outside server showed a certificate for localhost that it signed itself",
+            evidence={"reasons": ["self_signed_localhost"], "sni": _normalize_domain(f["sni"])},
         )
 
     def _detect_ech_tls_downgrade(self, f: dict[str, Any]) -> Finding | None:
-        reasons: list[str] = []
-        score = 0
-
-        if f["ech_present"]:
-            reasons.append("ech_outer_sni_hiding")
-            score = max(score, 52)
-
-        ver_norm = f["tls_version"].strip().lower()
-        if ver_norm in _DEPRECATED_TLS_VERSIONS:
-            reasons.append(f"deprecated_tls={ver_norm}")
-            score = max(score, 64)
-
-        cipher_upper = f["tls_cipher"].upper()
-        for weak in _WEAK_CIPHER_TOKENS:
-            if weak in cipher_upper:
-                reasons.append(f"weak_cipher={weak}")
-                score = max(score, 66)
-                break
-
-        if not reasons:
+        version = f["tls_version"].strip().lower()
+        if version not in _DEPRECATED_TLS_VERSIONS:
             return None
-
-        score = max(45, min(70, score))
         return self._mk_finding(
             f,
             detector="ech_tls_downgrade",
             mitre_id="T1573",
-            score=score,
-            summary=f"TLS inspection alert: {', '.join(reasons)}",
-            evidence={"reasons": reasons, "tls_version": f["tls_version"]},
+            score=64,
+            summary=f"TLS inspection alert: deprecated_tls={version}",
+            evidence={"reasons": [f"deprecated_tls={version}"], "tls_version": f["tls_version"]},
         )
 
     def _detect_port_proto_mismatch(self, f: dict[str, Any]) -> Finding | None:
@@ -1320,7 +1128,7 @@ class HeuristicDetectors:
 
     def _detect_deception_canary(self, f: dict[str, Any]) -> Finding | None:
         # A decoy port means something on this network only; elsewhere it is somebody else's service.
-        if not f["canary_hit"] and (f["dst_port"] not in self.canary_ports or _is_external(f["dst_ip"])):
+        if f["dst_port"] not in self.canary_ports or _is_external(f["dst_ip"]):
             return None
 
         return self._mk_finding(
@@ -1329,20 +1137,12 @@ class HeuristicDetectors:
             mitre_id="T1046",
             score=95,
             summary=f"Deception canary triggered on {f['dst_ip']}:{f['dst_port']}",
-            evidence={
-                "canary_hit": f["canary_hit"],
-                "dst_port": f["dst_port"],
-            },
+            evidence={"dst_port": f["dst_port"]},
         )
 
-    def _build_default_ml_vector(self, f: dict[str, Any]) -> list[float]:
+    def _flow_vector(self, f: dict[str, Any]) -> list[float]:
         asym = f["bytes_out"] / float(max(f["bytes_out"] + f["bytes_in"], 1))
         qname_ent = min(1.0, shannon_entropy(f["dns_query"]) / 5.0) if f["dns_query"] else 0.30
-        sni_mismatch = (
-            1.0
-            if (f["sni"] and f["http_host"] and _normalize_domain(f["sni"]) != _normalize_domain(f["http_host"]))
-            else 0.0
-        )
         return [
             0.15,
             min(1.0, f["bytes_out"] / float(max(self.exfil_threshold_bytes, 1))),
@@ -1358,16 +1158,16 @@ class HeuristicDetectors:
             qname_ent,
             0.90 if f["dns_rcode"] == "NXDOMAIN" else 0.03,
             0.85 if _classify_ja4_browser(f["ja4"]) == "non_browser" else 0.05,
-            sni_mismatch,
-            min(1.0, max(0.0, f["ndpi_risk_score"])),
+            0.0,
+            min(1.0, max(0.0, f["ndpi_risk_score"] / DPI_RISK_MIN)),
         ]
 
     def _detect_ml_fusion(self, f: dict[str, Any]) -> Finding | None:
         if self.ml_scorer is None and self.ml_sample_sink is None:
             return None
-        vec = self._ml_vector(f)
+        vec = self._flow_vector(f)
         f["_ml_vector"] = vec  # offered to self-learning if no detector flags this event
-        if self.ml_scorer is None or vec is None:
+        if self.ml_scorer is None:
             return None
         try:
             raw = self.ml_scorer(vec)
@@ -1429,20 +1229,6 @@ class HeuristicDetectors:
             if errors <= 10 or errors % 1000 == 0:
                 LOGGER.exception("The adaptive model could not use an event (%d so far)", errors)
             return []
-
-    def _ml_vector(self, f: dict[str, Any]) -> list[float] | None:
-        raw_vec = f["ml_features"]
-        try:
-            if (
-                isinstance(raw_vec, Sequence)
-                and not isinstance(raw_vec, (str, bytes, bytearray))
-                and len(raw_vec) == 16
-            ):
-                vec = [float(x) for x in raw_vec]
-                return vec if all(math.isfinite(v) for v in vec) else None
-            return self._build_default_ml_vector(f)
-        except (ValueError, TypeError, KeyError):
-            return None
 
     def process_event(self, event: dict[str, Any]) -> list[Finding]:
         """Evaluate a single EVE or karamazov-dpid telemetry event across all detectors."""

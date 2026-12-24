@@ -44,6 +44,7 @@ static int arrived(int fd, int ms, int *resets) {
 }
 
 int main(void) {
+    static const uint8_t here[4] = { 192u, 0u, 2u, 1u }, there[4] = { 127u, 0u, 0u, 1u };
     static const size_t fixed[] = { 0u, 2u, 3u, 6u, 7u, 9u, 32u, 33u };
     uint8_t pkt[KARAMAZOV_RST_IPV4_TCP_LEN];
     uint8_t quic_pkt[KARAMAZOV_RST_IPV4_QUIC_LEN];
@@ -61,8 +62,7 @@ int main(void) {
 
     setvbuf(stdout, NULL, _IONBF, 0u);
     check("a packet can be built",
-          rst_build_ipv4_tcp(inet_addr("192.0.2.1"), inet_addr("127.0.0.1"), 443u, 50000u, 1u, 2u,
-                             pkt, sizeof(pkt), &len) == 0);
+          rst_build_tcp(4u, here, there, 443u, 50000u, 1u, 2u, pkt, sizeof(pkt), &len) == 0);
     check("a reset is accepted", rst_helper_accepts(pkt, len));
     check("a shorter packet is refused", !rst_helper_accepts(pkt, len - 1u));
     check("a longer packet is refused", !rst_helper_accepts(pkt, len + 1u));

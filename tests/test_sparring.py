@@ -179,7 +179,7 @@ class Records(unittest.TestCase):
 
     def test_a_number_too_long_for_a_float(self) -> None:
         records.job((0, 1))
-        records.DET.process_event({"event_type": "tls", "src_ip": "10.0.0.5", "dest_ip": "203.0.113.9", "dest_port": 443, "ja4l": 10**400})
+        records.DET.process_event({"event_type": "tls", "src_ip": "10.0.0.5", "dest_ip": "203.0.113.9", "dest_port": 443, "ndpi_risk_score": 10**400})
 
 
 class Bots(unittest.TestCase):

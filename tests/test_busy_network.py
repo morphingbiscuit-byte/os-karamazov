@@ -14,7 +14,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
-from test_rules_and_incidents import BAD, WEB, flow, names  # noqa: E402  (sets the import path)
+from test_rules_and_incidents import BAD, flow, names  # noqa: E402  (sets the import path)
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-ml"))
 from detectors import HeuristicDetectors  # noqa: E402
 from engine import _atomic_write_text  # noqa: E402

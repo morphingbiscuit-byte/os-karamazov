@@ -23,7 +23,7 @@ MAX_FILE_BYTES = 128 * 1024 * 1024
 SOURCE_CUSTOM = "custom"
 SOURCE_FEED = "feed"
 
-_DOMAIN_RE = re.compile(r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])\Z")
 
 
 def _number(name: str) -> int:

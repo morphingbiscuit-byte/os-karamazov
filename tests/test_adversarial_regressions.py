@@ -42,6 +42,7 @@ from detectors import HeuristicDetectors  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB  # noqa: E402
 from file_heuristics import analyze_bytes  # noqa: E402
 from icap_server import detect_reqmod_exploit  # noqa: E402
+from findings_db import recent_findings  # noqa: E402
 from responder import GraduatedResponder  # noqa: E402
 from scanner import PipelineScanner  # noqa: E402
 import update_feeds  # noqa: E402
@@ -383,9 +384,9 @@ namespace {
         public function iterateItems() { foreach ($this->rows as $k => $v) { yield $k => $v; } }
     };
     $mdl->inspection = $mkNode(['enableIcap' => '1', 'clamdMode' => 'local'], 'inspection.');
-    $mdl->general = $mkNode(['mlThreshold' => '75', 'memoryCapMb' => '4096'], 'general.');
+    $mdl->general = $mkNode(['memoryCapMb' => '4096'], 'general.');
     $mdl->heuristics = $mkNode(['alertThreshold' => '40', 'banShortThreshold' => '70', 'banLongThreshold' => '90'], 'heuristics.');
-    $mdl->antivirus = $mkNode(['vtEnabled' => '0', 'customYaraRules' => $metaBypass], 'antivirus.');
+    $mdl->antivirus = $mkNode(['customYaraRules' => $metaBypass], 'antivirus.');
     $mdl->zones = $mkNode(['protectedCidrs' => '', 'zone' => $zoneList], 'zones.');
     $feedList = new class([
         'f1' => $mkNode(['enabled' => '1', 'name' => 'mylist'], 'custom.feed.f1.'),
@@ -441,12 +442,6 @@ namespace {
             self.assertTrue(res_huge["ok"])
             self.assertEqual(res_huge["last_id"], query_db.MAX_SQLITE_INT64)
             self.assertEqual(res_huge["items"], [])
-
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc = query_db.main(["stream-once", "--db", str(db_path), "--since-id", str(10**30)])
-            self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(buf.getvalue())["last_id"], query_db.MAX_SQLITE_INT64)
 
             # Lone UTF-16 surrogates (\udce2) in search/zone/detector must not raise UnicodeEncodeError
             res_surr = query_db.query_events(
@@ -519,7 +514,8 @@ namespace {
             eng.process_event(
                 {
                     "ts": 1000.0,
-                    "event_type": "http",
+                    "event_type": "tls",
+                    "tls_version": "TLSv1",
                     "src_ip": "172.16.20.44",
                     "dst_ip": "203.0.113.44",
                     "dst_port": 443,
@@ -1115,7 +1111,7 @@ class TestRound2Hardening(unittest.TestCase):
                     evidence_snippet="TA0043/T1595.002 src=172.16.20.55 ja4_5m=3 uris_15m=9",
                 )
                 db.insert_finding(finding, action="ban_short")
-                recent = db.query_recent(limit=5)
+                recent = recent_findings(db, limit=5)
             finally:
                 db.close()
 
@@ -1123,7 +1119,7 @@ class TestRound2Hardening(unittest.TestCase):
             self.assertEqual(recent[0]["evidence_snippet"], finding.evidence_snippet)
             self.assertEqual(recent[0]["evidence_hash"], finding.evidence_hash)
 
-            # Verify query_db events and stream-once return non-empty evidence_snippet & evidence_hash
+            # Verify query_db events and query_stream_once return non-empty evidence_snippet & evidence_hash
             ev_out = query_db.query_events(db_path, limit=10)
             self.assertEqual(len(ev_out["items"]), 2)
             newest = ev_out["items"][0]
@@ -1489,7 +1485,7 @@ class TestRound2Hardening(unittest.TestCase):
                 {
                     "general": {"enabled": True, "mode": "monitor", "memoryCapMb": 4096},
                     "zones": {"LAB": "enforce", "SERVERS": "monitor", "DMZ": "monitor"},
-                    "inspection": {"divertPort": 8000, "clamdMode": "local", "enableLabIcapMitm": False},
+                    "inspection": {"clamdMode": "local", "enableLabIcapMitm": False},
                 }
             )
             orig_dpi = "alert | * | * | * | * | * | 10\n"

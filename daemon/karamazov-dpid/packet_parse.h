@@ -46,11 +46,8 @@ _Static_assert(sizeof(flow_key_t) == 40 && sizeof(parsed_packet_t) == 94 && offs
 /* Whether frames of this kind of interface can be read. */
 int parse_knows_link(int link);
 
-/* As parse_l2_l3_l4(), for a frame of that kind of interface. */
-int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
-
 /*
- * Strictly bounds-checked L2/VLAN/L3/L4 parser.
+ * Strictly bounds-checked L2/VLAN/L3/L4 parser for a frame of that kind of interface.
  *
  * Parses Ethernet II + up to 2 stacked 802.1Q / 802.1ad (0x8100 / 0x88A8)
  * VLAN tags and PPPoE, IPv4 (0x0800) or IPv6 (0x86DD) with up to 8 extension headers
@@ -61,7 +58,7 @@ int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t
  * malformed header lengths, ext_depth > 8, or a fragment other than the first.
  * The first fragment of a UDP packet has only the payload that is in it.
  */
-int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
+int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
 
 /*
  * Server names in the first bytes of a TCP connection, also when a TLS ClientHello or an HTTP request comes in several

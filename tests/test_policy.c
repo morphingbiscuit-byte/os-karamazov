@@ -208,17 +208,6 @@ static void test_flow_table_lru_refresh(void) {
     CHECK(flow_table_get_or_insert(ft, &k1, 110ULL, &is_new) != NULL && is_new == 1);
     CHECK(flow_table_evictions(ft) == 2ULL);
 
-    /* Test bidirectional key normalization helper. */
-    flow_key_t fwd = make_ipv4_key(10u, 30u);
-    flow_key_t rev = fwd;
-    memcpy(rev.src_ip, fwd.dst_ip, 16u);
-    memcpy(rev.dst_ip, fwd.src_ip, 16u);
-    rev.src_port = fwd.dst_port;
-    rev.dst_port = fwd.src_port;
-    flow_key_normalize_bidirectional(&fwd);
-    flow_key_normalize_bidirectional(&rev);
-    CHECK(memcmp(&fwd, &rev, sizeof(fwd)) == 0);
-
     flow_table_destroy(ft);
 }
 
@@ -303,43 +292,43 @@ static void test_packet_parse_bounds_and_invalid(void) {
     parsed_packet_t out;
     uint8_t frame[128];
 
-    CHECK(parse_l2_l3_l4(NULL, 64u, &out) == -1);
-    CHECK(parse_l2_l3_l4(frame, 64u, NULL) == -1);
-    CHECK(parse_l2_l3_l4(frame, 65536u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, NULL, 64u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 64u, NULL) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 65536u, &out) == -1);
 
     /* Truncated L2 (0..13 bytes) */
     memset(frame, 0, sizeof(frame));
     for (uint32_t len = 0u; len <= 13u; len++) {
-        CHECK(parse_l2_l3_l4(frame, len, &out) == -1);
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, len, &out) == -1);
     }
 
     /* Truncated 802.1Q VLAN tag */
     write_be16(frame + 12u, 0x8100u);
-    CHECK(parse_l2_l3_l4(frame, 17u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 17u, &out) == -1);
 
     /* Truncated IPv4 header */
     write_be16(frame + 12u, 0x0800u);
-    CHECK(parse_l2_l3_l4(frame, 14u + 19u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 14u + 19u, &out) == -1);
 
     /* Invalid IPv4: ihl < 5 */
     build_vlan_ipv4_tcp_frame(frame, 100u, 4u, 40u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
-    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 18u + 40u, &out) == -1);
 
     /* Invalid IPv4: ihl*4 (24) > total_len (20) */
     build_vlan_ipv4_tcp_frame(frame, 100u, 6u, 20u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
-    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 18u + 40u, &out) == -1);
 
     /* Invalid IPv4: total_len > caplen - l3_offset */
     build_vlan_ipv4_tcp_frame(frame, 100u, 5u, 60u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
-    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 18u + 40u, &out) == -1);
 
     /* Invalid TCP: doff < 5 */
     build_vlan_ipv4_tcp_frame(frame, 100u, 5u, 40u, 4u, 1234u, 443u, 0x02u, NULL, 0u);
-    CHECK(parse_l2_l3_l4(frame, 18u + 40u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 18u + 40u, &out) == -1);
 
     /* Invalid TCP: truncated L4 (< 20 bytes) */
     build_vlan_ipv4_tcp_frame(frame, 100u, 5u, 30u, 5u, 1234u, 443u, 0x02u, NULL, 0u);
-    CHECK(parse_l2_l3_l4(frame, 18u + 30u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 18u + 30u, &out) == -1);
 
     /* Invalid UDP: len < 8 */
     memset(frame, 0, sizeof(frame));
@@ -350,11 +339,11 @@ static void test_packet_parse_bounds_and_invalid(void) {
     write_be16(frame + 34u, 5353u);
     write_be16(frame + 36u, 53u);
     write_be16(frame + 38u, 4u); /* invalid UDP len < 8 */
-    CHECK(parse_l2_l3_l4(frame, 42u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 42u, &out) == -1);
 
     /* Invalid UDP: len > l4_avail */
     write_be16(frame + 38u, 20u);
-    CHECK(parse_l2_l3_l4(frame, 42u, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 42u, &out) == -1);
 }
 
 static void test_packet_parse_valid_vlan_ipv4_tcp(void) {
@@ -365,7 +354,7 @@ static void test_packet_parse_valid_vlan_ipv4_tcp(void) {
     size_t frame_len = build_vlan_ipv4_tcp_frame(
         frame, 42u, 5u, 45u, 5u, 51500u, 443u, 0x18u, payload, 5u);
 
-    CHECK(parse_l2_l3_l4(frame, (uint32_t)frame_len, &out) == 0);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)frame_len, &out) == 0);
     CHECK(out.vlan_id == 42u);
     CHECK(out.ethertype == 0x0800u);
     CHECK(out.ip_version == 4u);
@@ -443,7 +432,7 @@ static void test_packet_parse_ipv6_ext_depth(void) {
 
     /* 8 extension headers -> valid (ext_depth == 8) */
     size_t len8 = build_ipv6_ext_chain(frame, 8u, 40000u, 53u);
-    CHECK(parse_l2_l3_l4(frame, (uint32_t)len8, &out) == 0);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)len8, &out) == 0);
     CHECK(out.ip_version == 6u);
     CHECK(out.l4_proto == 17u);
     CHECK(out.src_port == 40000u);
@@ -452,10 +441,10 @@ static void test_packet_parse_ipv6_ext_depth(void) {
 
     /* 9 extension headers -> rejected (ext_depth > 8) */
     size_t len9 = build_ipv6_ext_chain(frame, 9u, 40000u, 53u);
-    CHECK(parse_l2_l3_l4(frame, (uint32_t)len9, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)len9, &out) == -1);
 
     /* Truncated IPv6 extension header */
-    CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 40u + 4u), &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)(14u + 40u + 4u), &out) == -1);
 }
 
 static void run_flow_table_benchmark(void) {
@@ -562,7 +551,7 @@ static void test_task1_reviewer_edge_cases(void) {
         write_be16(frame + 42u, 53000u);
         write_be16(frame + 44u, 53u);
         write_be16(frame + 46u, 8u);
-        CHECK(parse_l2_l3_l4(frame, 22u + 28u, &out) == 0);
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 22u + 28u, &out) == 0);
         CHECK(out.vlan_id == 200u);
         CHECK(out.l3_offset == 22u);
         CHECK(out.l4_proto == 17u);
@@ -581,7 +570,7 @@ static void test_task1_reviewer_edge_cases(void) {
         frame[26] = 0x45u;
         write_be16(frame + 28u, 28u);
         frame[35] = 17u;
-        CHECK(parse_l2_l3_l4(frame, 26u + 28u, &out) == -1);
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 26u + 28u, &out) == -1);
     }
 
     /* Valid UDP with payload and valid ICMP */
@@ -597,7 +586,7 @@ static void test_task1_reviewer_edge_cases(void) {
         write_be16(frame + 36u, 53u);
         write_be16(frame + 38u, 12u);
         frame[42] = 'D'; frame[43] = 'N'; frame[44] = 'S'; frame[45] = '!';
-        CHECK(parse_l2_l3_l4(frame, 46u, &out) == 0);
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 46u, &out) == 0);
         CHECK(out.l4_proto == 17u);
         CHECK(out.payload_offset == 42u);
         CHECK(out.payload_len == 4u);
@@ -608,7 +597,7 @@ static void test_task1_reviewer_edge_cases(void) {
         write_be16(frame + 16u, 28u); /* 20 IP + 4 ICMP + 4 payload */
         frame[23] = 1u; /* ICMP */
         frame[34] = 8u; /* Echo request */
-        CHECK(parse_l2_l3_l4(frame, 42u, &out) == 0);
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 42u, &out) == 0);
         CHECK(out.l4_proto == 1u);
         CHECK(out.src_port == 0u);
         CHECK(out.dst_port == 0u);
@@ -709,7 +698,7 @@ static void test_dpi_engine_inspect(void) {
     memcpy(tcp + 20u, tls_ch_sni, sizeof(tls_ch_sni));
 
     size_t frame_len = 18u + 40u + sizeof(tls_ch_sni);
-    CHECK(parse_l2_l3_l4(frame, (uint32_t)frame_len, &pkt) == 0);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)frame_len, &pkt) == 0);
 
     int is_new = 0;
     flow_entry_t *flow = flow_table_get_or_insert(ft, &pkt.key, 1000ULL, &is_new);
@@ -737,7 +726,7 @@ static void test_dpi_engine_inspect(void) {
         frame[42u + i] = (uint8_t)i;
     }
 
-    CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 28u + 256u), &pkt) == 0);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)(14u + 28u + 256u), &pkt) == 0);
     flow = flow_table_get_or_insert(ft, &pkt.key, 2000ULL, &is_new);
     CHECK(flow != NULL);
     CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 2000ULL, &res) == 0);
@@ -766,7 +755,7 @@ static void test_dpi_engine_inspect(void) {
         tcp[13] = 0x18u;
         memcpy(tcp + 20u, bad_tls, sizeof(bad_tls));
 
-        CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 40u + sizeof(bad_tls)), &pkt) == 0);
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)(14u + 40u + sizeof(bad_tls)), &pkt) == 0);
         flow = flow_table_get_or_insert(ft, &pkt.key, 3000ULL, &is_new);
         CHECK(flow != NULL);
         CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 3000ULL, &res) == 0);
@@ -798,7 +787,7 @@ static void test_dpi_engine_inspect(void) {
         tcp[13] = 0x18u;
         memcpy(tcp + 20u, xss_tls, sizeof(xss_tls));
 
-        CHECK(parse_l2_l3_l4(frame, (uint32_t)(14u + 40u + sizeof(xss_tls)), &pkt) == 0);
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)(14u + 40u + sizeof(xss_tls)), &pkt) == 0);
         flow = flow_table_get_or_insert(ft, &pkt.key, 4000ULL, &is_new);
         CHECK(flow != NULL);
         CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 4000ULL, &res) == 0);
@@ -831,7 +820,7 @@ static const char *name_seen(dpi_engine_t *eng, flow_table_t *ft, uint16_t port,
     frame[46] = 0x50u; frame[47] = flags;
     memcpy(frame + 54u, data, len);
     memset(res, 0, sizeof(*res));
-    if (parse_l2_l3_l4(frame, (uint32_t)(54u + len), &pkt) != 0) { return "not read"; }
+    if (parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)(54u + len), &pkt) != 0) { return "not read"; }
     flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
     flow->packets++;
     if (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame)) {
@@ -1097,14 +1086,8 @@ static void test_rst_build_and_enforcer_json(void) {
     size_t out_len = 0u;
     const uint8_t src_bytes[4] = {192u, 0u, 2u, 10u};
     const uint8_t dst_bytes[4] = {203u, 0u, 113u, 20u};
-    uint32_t src_be = 0u;
-    uint32_t dst_be = 0u;
-    memcpy(&src_be, src_bytes, 4u);
-    memcpy(&dst_be, dst_bytes, 4u);
 
-    CHECK(rst_build_ipv4_tcp(src_be, dst_be, 51500u, 443u,
-                             0x11223344u, 0x55667788u,
-                             pkt, sizeof(pkt), &out_len) == 0);
+    CHECK(rst_build_tcp(4u, src_bytes, dst_bytes, 51500u, 443u, 0x11223344u, 0x55667788u, pkt, sizeof(pkt), &out_len) == 0);
     CHECK(out_len == 40u);
     CHECK(pkt[0] == 0x45u);
     CHECK((((uint16_t)pkt[2] << 8) | pkt[3]) == 40u);
@@ -1396,9 +1379,9 @@ static void test_packet_parse_fragments(void) {
     v4[23] = 6u;
     v4[14u + 20u + 12u] = 0x50u;
     v4[20] = 0x20u; /* first fragment: more to come */
-    CHECK(parse_l2_l3_l4(v4, sizeof(v4), &out) == 0);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, v4, sizeof(v4), &out) == 0);
     v4[21] = 1u;    /* a later one: its data is not a TCP header */
-    CHECK(parse_l2_l3_l4(v4, sizeof(v4), &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, v4, sizeof(v4), &out) == -1);
 
     memset(v6, 0, sizeof(v6));
     v6[12] = 0x86u;
@@ -1409,9 +1392,9 @@ static void test_packet_parse_fragments(void) {
     v6[54] = 6u;
     v6[57] = 1u; /* offset 0, more fragments */
     v6[14u + 40u + 8u + 12u] = 0x50u;
-    CHECK(parse_l2_l3_l4(v6, sizeof(v6), &out) == 0);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, v6, sizeof(v6), &out) == 0);
     v6[57] = 8u;
-    CHECK(parse_l2_l3_l4(v6, sizeof(v6), &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, v6, sizeof(v6), &out) == -1);
 }
 
 /* Random and mutated frames through the whole chain; the sanitizers catch any bad access. */
@@ -1454,7 +1437,7 @@ static void test_random_frames_through_the_chain(void) {
                 frame[38] = (uint8_t)(ulen >> 8); frame[39] = (uint8_t)ulen;
             }
         }
-        if (parse_l2_l3_l4(frame, (uint32_t)len, &pkt) == 0) {
+        if (parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)len, &pkt) == 0) {
             dpi_result_t res;
             flow_entry_t *flow = flow_table_get_or_insert(ft, &pkt.key, (uint64_t)round, NULL);
             parsed++;
@@ -1490,7 +1473,7 @@ static void test_link_types(void) {
     parsed_packet_t want, got;
     size_t n = build_vlan_ipv4_tcp_frame(whole, 0u, 5u, 44u, 5u, 40000u, 443u, 0x18u, (const uint8_t *)"abcd", 4u);
 
-    CHECK(parse_l2_l3_l4(whole, (uint32_t)n, &want) == 0);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, whole, (uint32_t)n, &want) == 0);
     for (size_t i = 0u; i < sizeof(kinds) / sizeof(kinds[0]); i++) {
         uint32_t len = kinds[i].len + 44u;
         CHECK(parse_knows_link(kinds[i].link) == 1);

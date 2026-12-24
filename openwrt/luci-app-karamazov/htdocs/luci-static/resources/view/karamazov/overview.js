@@ -313,28 +313,29 @@ function bansTable(data, onUnban) {
 	return table;
 }
 
+/* Each answer starts a program on the router, so the poll asks for the list that rarely changes once a minute. */
+function ask(silenced) {
+	return Promise.all([
+		L.resolveDefault(callStatus(), {}),
+		L.resolveDefault(callThreats(50, ''), {}),
+		L.resolveDefault(callBans(), {}),
+		silenced ? L.resolveDefault(callSilenced(), {}) : null
+	]);
+}
+
 return view.extend({
 	load: function() {
-		return Promise.all([
-			L.resolveDefault(callStatus(), {}),
-			L.resolveDefault(callThreats(50, ''), {}),
-			L.resolveDefault(callBans(), {}),
-			L.resolveDefault(callSilenced(), {})
-		]);
+		return ask(true);
 	},
 
-	refresh: function() {
+	refresh: function(silenced) {
 		var self = this;
-		return Promise.all([
-			L.resolveDefault(callStatus(), {}),
-			L.resolveDefault(callThreats(50, ''), {}),
-			L.resolveDefault(callBans(), {}),
-			L.resolveDefault(callSilenced(), {})
-		]).then(function(res) {
+		return ask(silenced).then(function(res) {
 			dom.content(document.getElementById('k-status'), renderStatus(res[0]));
 			dom.content(document.getElementById('k-threats-wrap'), threatsTable(res[1], self.mark.bind(self), self.confirm.bind(self)));
 			dom.content(document.getElementById('k-bans-wrap'), bansTable(res[2], self.unban.bind(self)));
-			dom.content(document.getElementById('k-silenced-wrap'), silencedTable(res[3], self.unsilence.bind(self)));
+			if (res[3])
+				dom.content(document.getElementById('k-silenced-wrap'), silencedTable(res[3], self.unsilence.bind(self)));
 		});
 	},
 
@@ -351,7 +352,7 @@ return view.extend({
 					.concat((res.learned || []).map(function(s) {
 						return ' ' + _('Learned from %d devices: %s is quiet too.').format(s.devices, silencedWhat(s));
 					}))), 'info');
-			return self.refresh();
+			return self.refresh(true);
 		});
 	},
 
@@ -360,7 +361,7 @@ return view.extend({
 		return callUnsilence(id).then(function(res) {
 			if (!res || !res.ok)
 				ui.addNotification(null, E('p', {}, _('Could not undo it.')), 'warning');
-			return self.refresh();
+			return self.refresh(true);
 		});
 	},
 
@@ -371,7 +372,7 @@ return view.extend({
 				ui.addNotification(null, E('p', {}, _('Unblocked %s.').format(target)), 'info');
 			else
 				ui.addNotification(null, E('p', {}, _('Could not unblock %s.').format(target)), 'warning');
-			return self.refresh();
+			return self.refresh(true);
 		});
 	},
 
@@ -406,7 +407,8 @@ return view.extend({
 			E('h3', {}, _('Blocked addresses')),
 			E('div', { 'id': 'k-bans-wrap' }, bansTable(res[2], this.unban.bind(this)))
 		]);
-		poll.add(function() { return self.refresh(); }, 10);
+		var polls = 0;
+		poll.add(function() { return self.refresh(++polls % 6 === 0); }, 10);
 		return view;
 	},
 

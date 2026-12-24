@@ -755,10 +755,10 @@ class StealthRules:
             watched.past.extend([*(int(number(v)) for v in counts), *[UNKNOWN] * (len(KINDS) - len(counts))]
                                 for counts in past[-HISTORY_DAYS:] if 3 <= len(counts) <= len(KINDS))
             watched.compare()
-            for where, first, since, begun, times, sizes, hours, up, down, count in contacts:
+            for where, first, since, start, times, sizes, hours, up, down, count in contacts:
                 if len(times) != len(sizes):  # both are empty for an address that several devices already used
                     raise ValueError("bad contact")
-                contact = _Contact(min(number(first), now), number(begun))
+                contact = _Contact(min(number(first), now), number(start))
                 contact.since = min(number(since), now)
                 contact.times.extend(number(v) for v in times[-32:])
                 contact.sizes.extend(number(v) for v in sizes[-32:])

@@ -20,6 +20,7 @@ from bench_office import ZONES, real
 from adaptive_model import AdaptiveModel
 from detectors import HeuristicDetectors
 from engine import TelemetryDB, _atomic_write_text
+from findings_db import count_findings
 from flow_sim import GATEWAY
 from incidents import REPEAT_SEC, Incidents
 from year_sim import DAYS, OWN_SCANS, YearSim
@@ -131,7 +132,7 @@ def main():
             if (n + 1) % 7 == 0:
                 print(json.dumps({"day": n + 1, **month}), file=sys.stderr, flush=True)
         sizes = engine.restart()
-        findings = engine.db.count_findings()
+        findings = count_findings(engine.db)
         engine.db.close()
     ordinary = collections.Counter(" + ".join(sorted(t)) or "ordinary day" for t in sim.tags.values())
     false, true = sum(m["notices"] for m in months), sum(m["attack_notices"] for m in months)

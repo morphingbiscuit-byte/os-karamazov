@@ -2,7 +2,7 @@
 """
 Pure-stdlib trainer, serializer, verifier, and scorer for .karamazovml models.
 
-Binary layout (little-endian, shared bit-for-bit with daemon/karamazov-ml/karamazov_ml.c):
+Binary layout (little-endian):
   - Header (80 bytes):
       magic[4]            = b"AGML"
       version             = 1 (uint32)
@@ -10,10 +10,10 @@ Binary layout (little-endian, shared bit-for-bit with daemon/karamazov-ml/karama
       num_features        = 16 (uint32)
       iforest_num_trees   = 1..64 (uint32)
       iforest_max_nodes   = 511 (uint32)
-      gbdt_num_trees      = 1..64 (uint32)
-      gbdt_max_nodes      = 63 (uint32)
+      old_num_trees       = 1..64 (uint32)
+      old_max_nodes       = 63 (uint32)
       iforest_c_norm      (float32 > 0)
-      gbdt_base_score     (float32)
+      old_base_score      (float32)
       payload_size        (uint64)
       sha256[32]          SHA-256 over header[0:48] + payload
   - Node (16 bytes):
@@ -23,6 +23,9 @@ Binary layout (little-endian, shared bit-for-bit with daemon/karamazov-ml/karama
       reserved            (uint16: 0)
       threshold           (float32)
       leaf_value          (float32)
+
+After the trees of the flow model come those of a file model that releases up to 2.6.0 had. It never took part in a
+decision and is not read any more. One empty tree is written in its place, so that an older release can read the file.
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ import random
 import struct
 import sys
 import tempfile
-from typing import Iterable, Sequence
+from typing import Sequence
 
 MAGIC = b"AGML"
 VERSION = 1
@@ -46,8 +49,7 @@ NUM_FEATURES = 16
 MAX_TREES = 64
 IFOREST_MAX_NODES = 511
 IFOREST_MAX_DEPTH = 8
-GBDT_MAX_NODES = 63
-GBDT_MAX_DEPTH = 5
+OLD_MAX_NODES = 63
 HEADER_SIZE = 80
 NODE_SIZE = 16
 MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -57,45 +59,6 @@ HEADER_PREFIX_STRUCT = struct.Struct(HEADER_PREFIX_FMT)
 HEADER_STRUCT = struct.Struct("<4sIIIIIIIffQ32s")
 FLOAT32 = struct.Struct("<f")
 NODE_STRUCT = struct.Struct("<hhhHff")
-
-FLOW_FEATURE_NAMES = (
-    "pkt_rate_norm",
-    "byte_rate_norm",
-    "avg_pkt_size_norm",
-    "payload_entropy",
-    "upload_download_asym",
-    "iat_cv",
-    "syn_ratio",
-    "rst_fin_ratio",
-    "dst_port_novelty",
-    "unique_dst_ports_norm",
-    "unique_dst_ips_norm",
-    "dns_qname_entropy",
-    "dns_nxdomain_ratio",
-    "tls_ja4_rare_score",
-    "sni_host_mismatch",
-    "ndpi_risk_norm",
-)
-
-FILE_FEATURE_NAMES = (
-    "max_section_entropy",
-    "overall_entropy",
-    "suspicious_import_ratio",
-    "writable_exec_sections",
-    "packed_name_indicator",
-    "overlay_ratio",
-    "resource_entropy",
-    "has_vba_macro",
-    "pdf_active_actions",
-    "mime_magic_mismatch",
-    "script_obfuscation_score",
-    "archive_depth_norm",
-    "archive_ratio_norm",
-    "pe_timestamp_anomaly",
-    "import_table_sparsity",
-    "tlsh_suspicious_prox",
-)
-
 
 def c_factor(n: int) -> float:
     """Average unsuccessful BST search path length c(n) for Isolation Forest."""
@@ -256,131 +219,6 @@ def fit_iforest(
     }
 
 
-def _sigmoid(x: float) -> float:
-    if x >= 40.0:
-        return 1.0
-    if x <= -40.0:
-        return 0.0
-    return 1.0 / (1.0 + math.exp(-x))
-
-
-def fit_gbdt(
-    train_vectors: Sequence[Sequence[float]],
-    train_labels: Sequence[int],
-    num_trees: int = 24,
-    max_depth: int = 4,
-    learning_rate: float = 0.25,
-) -> dict:
-    """Train a compact binary Gradient Boosted Decision Tree ensemble."""
-    if not (1 <= num_trees <= MAX_TREES):
-        raise ValueError(f"num_trees must be in 1..{MAX_TREES}")
-    if not (1 <= max_depth <= GBDT_MAX_DEPTH):
-        raise ValueError(f"max_depth must be in 1..{GBDT_MAX_DEPTH}")
-    if not math.isfinite(learning_rate) or learning_rate <= 0.0:
-        raise ValueError("learning_rate must be > 0")
-
-    data = _validate_vectors(train_vectors, "train_vectors")
-    if len(train_labels) != len(data):
-        raise ValueError("train_labels length must match train_vectors length")
-
-    if any(lbl not in (0, 1) for lbl in train_labels):
-        raise ValueError("Training labels must be binary")
-    labels = [int(lbl) for lbl in train_labels]
-    n = len(data)
-    pos = sum(labels)
-    p0 = min(max(pos / float(n), 1e-4), 1.0 - 1e-4)
-    base_score = _float32(math.log(p0 / (1.0 - p0)))
-    logits = [base_score] * n
-    reg_lambda = 1.0
-    trees: list[list[list[float | int]]] = []
-
-    for _ in range(num_trees):
-        grads = []
-        hess = []
-        for i in range(n):
-            p = _sigmoid(logits[i])
-            grads.append(float(labels[i]) - p)
-            hess.append(max(p * (1.0 - p), 1e-6))
-
-        nodes: list[list[float | int]] = []
-
-        def add_node() -> int:
-            nodes.append([-1, -1, -1, 0, 0.0, 0.0])
-            return len(nodes) - 1
-
-        def build(idxs: list[int], depth: int) -> int:
-            idx = add_node()
-            sum_g = sum(grads[i] for i in idxs)
-            sum_h = sum(hess[i] for i in idxs)
-            leaf_val = max(-5.0, min(5.0, learning_rate * (sum_g / (sum_h + reg_lambda))))
-            if depth >= max_depth or len(idxs) < 4 or (len(nodes) + 2) > GBDT_MAX_NODES:
-                nodes[idx][5] = _float32(leaf_val)
-                return idx
-
-            best_gain = 1e-6
-            best_f = -1
-            best_t = 0.0
-            best_l: list[int] = []
-            best_r: list[int] = []
-            parent_score = (sum_g * sum_g) / (sum_h + reg_lambda)
-
-            for f in range(NUM_FEATURES):
-                ordered = sorted(idxs, key=lambda i: data[i][f])
-                lg = 0.0
-                lh = 0.0
-                for k in range(len(ordered) - 1):
-                    ii = ordered[k]
-                    lg += grads[ii]
-                    lh += hess[ii]
-                    v_cur = data[ii][f]
-                    v_nxt = data[ordered[k + 1]][f]
-                    if (v_nxt - v_cur) <= 1e-7:
-                        continue
-                    rg = sum_g - lg
-                    rh = sum_h - lh
-                    gain = (
-                        (lg * lg) / (lh + reg_lambda)
-                        + (rg * rg) / (rh + reg_lambda)
-                        - parent_score
-                    )
-                    if gain > best_gain:
-                        best_gain = gain
-                        best_f = f
-                        # A rounded midpoint must still keep v_nxt on the right.
-                        midpoint = _float32(0.5 * (v_cur + v_nxt))
-                        best_t = midpoint if midpoint < v_nxt else v_cur
-                        best_l = ordered[: k + 1]
-                        best_r = ordered[k + 1 :]
-
-            if best_f < 0:
-                nodes[idx][5] = _float32(leaf_val)
-                return idx
-
-            nodes[idx][0] = best_f
-            nodes[idx][4] = best_t
-            nodes[idx][1] = build(best_l, depth + 1)
-            nodes[idx][2] = build(best_r, depth + 1)
-            return idx
-
-        build(list(range(n)), 0)
-        trees.append(nodes)
-
-        for i in range(n):
-            cur = 0
-            row = data[i]
-            while int(nodes[cur][0]) >= 0:
-                f = int(nodes[cur][0])
-                cur = int(nodes[cur][1]) if row[f] <= float(nodes[cur][4]) else int(nodes[cur][2])
-            logits[i] += float(nodes[cur][5])
-
-    return {
-        "num_trees": num_trees,
-        "max_nodes": GBDT_MAX_NODES,
-        "base_score": float(base_score),
-        "trees": trees,
-    }
-
-
 def _pack_tree_nodes(tree: Sequence[Sequence[float | int]], max_nodes: int) -> bytes:
     if len(tree) == 0 or len(tree) > max_nodes:
         raise ValueError(f"Tree node count {len(tree)} out of bounds 1..{max_nodes}")
@@ -432,29 +270,21 @@ def _atomic_write_bytes(output_path: str | Path, payload: bytes) -> Path:
     return dest
 
 
-def export_karamazovml(iforest: dict, gbdt: dict, output_path: str | Path) -> Path:
-    """Serialize iForest + GBDT models into signed .karamazovml binary format."""
+def export_karamazovml(iforest: dict, output_path: str | Path) -> Path:
+    """Write an Isolation Forest as a .karamazovml file with its SHA-256."""
     if_trees = iforest["trees"]
-    gb_trees = gbdt["trees"]
     if_num = len(if_trees)
-    gb_num = len(gb_trees)
     if not (1 <= if_num <= MAX_TREES):
         raise ValueError("Invalid iforest tree count")
-    if not (1 <= gb_num <= MAX_TREES):
-        raise ValueError("Invalid gbdt tree count")
 
     c_norm = float(iforest["c_norm"])
     if not math.isfinite(c_norm) or c_norm <= 0.0:
         raise ValueError("iforest c_norm must be finite and > 0")
-    base_score = float(gbdt["base_score"])
-    if not math.isfinite(base_score):
-        raise ValueError("gbdt base_score must be finite")
 
     payload = bytearray()
     for tr in if_trees:
         payload.extend(_pack_tree_nodes(tr, IFOREST_MAX_NODES))
-    for tr in gb_trees:
-        payload.extend(_pack_tree_nodes(tr, GBDT_MAX_NODES))
+    payload.extend(_pack_tree_nodes([(-1, -1, -1, 0, 0.0, 0.0)], OLD_MAX_NODES))
 
     header_prefix = HEADER_PREFIX_STRUCT.pack(
         MAGIC,
@@ -463,10 +293,10 @@ def export_karamazovml(iforest: dict, gbdt: dict, output_path: str | Path) -> Pa
         NUM_FEATURES,
         if_num,
         IFOREST_MAX_NODES,
-        gb_num,
-        GBDT_MAX_NODES,
+        1,
+        OLD_MAX_NODES,
         c_norm,
-        base_score,
+        0.0,
         len(payload),
     )
     digest = hashlib.sha256(header_prefix + bytes(payload)).digest()
@@ -478,14 +308,14 @@ def export_karamazovml(iforest: dict, gbdt: dict, output_path: str | Path) -> Pa
     return _atomic_write_bytes(output_path, full_blob)
 
 
-def _validate_tree(nodes: list[tuple[int, int, int, int, float, float]], max_nodes: int, max_depth: int, *, iforest: bool = False) -> None:
+def _validate_tree(nodes: list[tuple[int, int, int, int, float, float]], max_nodes: int, max_depth: int) -> None:
     for idx, (f_idx, lc, rc, res, thresh, leaf_val) in enumerate(nodes):
         if res != 0:
             raise ValueError(f"Non-zero reserved field at node {idx}")
         if not (math.isfinite(thresh) and math.isfinite(leaf_val)):
             raise ValueError(f"Non-finite float at node {idx}")
         if f_idx == -1:
-            if iforest and leaf_val < 0.0:
+            if leaf_val < 0.0:
                 raise ValueError("Negative iForest path length")
             if lc != -1 or rc != -1:
                 raise ValueError(f"Leaf node {idx} has children")
@@ -554,10 +384,10 @@ def _verify_blob(raw: bytes) -> dict:
         num_features,
         if_num,
         if_max_nodes,
-        gb_num,
-        gb_max_nodes,
+        old_num,
+        old_max_nodes,
         c_norm,
-        base_score,
+        _old_base_score,
         payload_size,
         sha256_bytes,
     ) = HEADER_STRUCT.unpack_from(raw, 0)
@@ -572,12 +402,12 @@ def _verify_blob(raw: bytes) -> dict:
         raise ValueError(f"Unexpected num_features: {num_features}")
     if not (1 <= if_num <= MAX_TREES) or if_max_nodes != IFOREST_MAX_NODES:
         raise ValueError("Invalid iForest dimensions")
-    if not (1 <= gb_num <= MAX_TREES) or gb_max_nodes != GBDT_MAX_NODES:
-        raise ValueError("Invalid GBDT dimensions")
-    if not math.isfinite(c_norm) or c_norm <= 0.0 or not math.isfinite(base_score):
+    if not (1 <= old_num <= MAX_TREES) or old_max_nodes != OLD_MAX_NODES:
+        raise ValueError("Invalid dimensions of the old file model")
+    if not math.isfinite(c_norm) or c_norm <= 0.0:
         raise ValueError("Invalid header floating-point parameters")
 
-    expected_payload = (if_num * if_max_nodes + gb_num * gb_max_nodes) * NODE_SIZE
+    expected_payload = (if_num * if_max_nodes + old_num * old_max_nodes) * NODE_SIZE
     if payload_size != expected_payload or len(raw) != (HEADER_SIZE + payload_size):
         raise ValueError("Payload size mismatch")
 
@@ -592,17 +422,8 @@ def _verify_blob(raw: bytes) -> dict:
         for _ in range(if_max_nodes):
             nodes.append(NODE_STRUCT.unpack_from(raw, offset))
             offset += NODE_SIZE
-        _validate_tree(nodes, if_max_nodes, IFOREST_MAX_DEPTH, iforest=True)
+        _validate_tree(nodes, if_max_nodes, IFOREST_MAX_DEPTH)
         iforest_trees.append(nodes)
-
-    gbdt_trees = []
-    for _ in range(gb_num):
-        nodes = []
-        for _ in range(gb_max_nodes):
-            nodes.append(NODE_STRUCT.unpack_from(raw, offset))
-            offset += NODE_SIZE
-        _validate_tree(nodes, gb_max_nodes, GBDT_MAX_DEPTH)
-        gbdt_trees.append(nodes)
 
     return {
         "header": {
@@ -611,15 +432,11 @@ def _verify_blob(raw: bytes) -> dict:
             "num_features": num_features,
             "iforest_num_trees": if_num,
             "iforest_max_nodes": if_max_nodes,
-            "gbdt_num_trees": gb_num,
-            "gbdt_max_nodes": gb_max_nodes,
             "iforest_c_norm": c_norm,
-            "gbdt_base_score": base_score,
             "payload_size": payload_size,
         },
         "sha256_hex": sha256_bytes.hex(),
         "iforest_trees": iforest_trees,
-        "gbdt_trees": gbdt_trees,
     }
 
 
@@ -659,25 +476,6 @@ def score_iforest(model: dict, features: Sequence[float]) -> float:
     return _float32(min(1.0, max(0.0, score)))
 
 
-def score_gbdt(model: dict, features: Sequence[float]) -> float:
-    """Compute Compact GBDT malware probability in [0.0, 1.0]."""
-    clean = _sanitize_features(features)
-    logit = float(model["header"]["gbdt_base_score"])
-    for tree in model["gbdt_trees"]:
-        idx = 0
-        leaf_val = 0.0
-        for _ in range(GBDT_MAX_DEPTH + 1):
-            f_idx, lc, rc, _, thresh, lval = tree[idx]
-            if f_idx < 0:
-                leaf_val = lval
-                break
-            idx = lc if clean[f_idx] <= thresh else rc
-        logit += leaf_val
-    if not math.isfinite(logit):
-        return 0.0
-    return _float32(_sigmoid(logit))
-
-
 def _clamp01(x: float) -> float:
     return min(1.0, max(0.0, x))
 
@@ -706,104 +504,10 @@ def _generate_baseline_flows(rng: random.Random, count: int = 256) -> list[list[
     return vectors
 
 
-def _generate_file_dataset(rng: random.Random) -> tuple[list[list[float]], list[int]]:
-    vectors: list[list[float]] = []
-    labels: list[int] = []
-
-    for _ in range(160):
-        vectors.append([
-            _clamp01(0.45 + rng.gauss(0.0, 0.08)),  # max_section_entropy
-            _clamp01(0.42 + rng.gauss(0.0, 0.07)),  # overall_entropy
-            _clamp01(0.04 + rng.gauss(0.0, 0.03)),  # suspicious_import_ratio
-            _clamp01(0.00 + rng.gauss(0.0, 0.01)),  # writable_exec_sections
-            _clamp01(0.00 + rng.gauss(0.0, 0.01)),  # packed_name_indicator
-            _clamp01(0.05 + rng.gauss(0.0, 0.03)),  # overlay_ratio
-            _clamp01(0.38 + rng.gauss(0.0, 0.07)),  # resource_entropy
-            _clamp01(0.00 + rng.gauss(0.0, 0.01)),  # has_vba_macro
-            _clamp01(0.00 + rng.gauss(0.0, 0.01)),  # pdf_active_actions
-            _clamp01(0.00 + rng.gauss(0.0, 0.01)),  # mime_magic_mismatch
-            _clamp01(0.05 + rng.gauss(0.0, 0.03)),  # script_obfuscation_score
-            _clamp01(0.10 + rng.gauss(0.0, 0.05)),  # archive_depth_norm
-            _clamp01(0.08 + rng.gauss(0.0, 0.04)),  # archive_ratio_norm
-            _clamp01(0.02 + rng.gauss(0.0, 0.02)),  # pe_timestamp_anomaly
-            _clamp01(0.10 + rng.gauss(0.0, 0.05)),  # import_table_sparsity
-            _clamp01(0.04 + rng.gauss(0.0, 0.03)),  # tlsh_suspicious_prox
-        ])
-        labels.append(0)
-
-    for k in range(160):
-        archetype = k % 3
-        if archetype == 0:
-            # Packed / process-injecting executable
-            vec = [
-                _clamp01(0.93 + rng.gauss(0.0, 0.03)),
-                _clamp01(0.89 + rng.gauss(0.0, 0.04)),
-                _clamp01(0.82 + rng.gauss(0.0, 0.08)),
-                _clamp01(0.75 + rng.gauss(0.0, 0.10)),
-                _clamp01(0.90 + rng.gauss(0.0, 0.05)),
-                _clamp01(0.35 + rng.gauss(0.0, 0.10)),
-                _clamp01(0.85 + rng.gauss(0.0, 0.06)),
-                0.0,
-                0.0,
-                _clamp01(0.10 + rng.gauss(0.0, 0.05)),
-                _clamp01(0.15 + rng.gauss(0.0, 0.06)),
-                0.0,
-                0.0,
-                _clamp01(0.85 + rng.gauss(0.0, 0.08)),
-                _clamp01(0.80 + rng.gauss(0.0, 0.08)),
-                _clamp01(0.78 + rng.gauss(0.0, 0.09)),
-            ]
-        elif archetype == 1:
-            # Weaponized Office macro / active PDF / disguised executable
-            vec = [
-                _clamp01(0.78 + rng.gauss(0.0, 0.06)),
-                _clamp01(0.74 + rng.gauss(0.0, 0.06)),
-                _clamp01(0.20 + rng.gauss(0.0, 0.08)),
-                0.0,
-                0.0,
-                _clamp01(0.25 + rng.gauss(0.0, 0.08)),
-                _clamp01(0.60 + rng.gauss(0.0, 0.08)),
-                _clamp01(0.90 + rng.gauss(0.0, 0.05)),
-                _clamp01(0.88 + rng.gauss(0.0, 0.06)),
-                _clamp01(0.92 + rng.gauss(0.0, 0.04)),
-                _clamp01(0.82 + rng.gauss(0.0, 0.07)),
-                _clamp01(0.25 + rng.gauss(0.0, 0.08)),
-                _clamp01(0.20 + rng.gauss(0.0, 0.07)),
-                0.0,
-                0.0,
-                _clamp01(0.68 + rng.gauss(0.0, 0.10)),
-            ]
-        else:
-            # Obfuscated dropper script / archive bomb
-            vec = [
-                _clamp01(0.82 + rng.gauss(0.0, 0.05)),
-                _clamp01(0.84 + rng.gauss(0.0, 0.05)),
-                _clamp01(0.45 + rng.gauss(0.0, 0.10)),
-                0.0,
-                0.0,
-                _clamp01(0.15 + rng.gauss(0.0, 0.06)),
-                _clamp01(0.55 + rng.gauss(0.0, 0.08)),
-                0.0,
-                0.0,
-                _clamp01(0.80 + rng.gauss(0.0, 0.08)),
-                _clamp01(0.92 + rng.gauss(0.0, 0.04)),
-                _clamp01(0.88 + rng.gauss(0.0, 0.06)),
-                _clamp01(0.95 + rng.gauss(0.0, 0.03)),
-                0.0,
-                0.0,
-                _clamp01(0.75 + rng.gauss(0.0, 0.08)),
-            ]
-        vectors.append(vec)
-        labels.append(1)
-
-    return vectors, labels
-
-
 def build_factory_default(output_path: str | Path) -> Path:
-    """Train deterministic baseline iForest + GBDT models and export factory-default.karamazovml."""
+    """Fit the flow model of a new installation, always the same one, and write it."""
     rng = random.Random(42)
     normal_flows = _generate_baseline_flows(rng, count=256)
-    file_vectors, file_labels = _generate_file_dataset(rng)
 
     iforest = fit_iforest(
         normal_flows,
@@ -812,14 +516,7 @@ def build_factory_default(output_path: str | Path) -> Path:
         max_depth=8,
         seed=42,
     )
-    gbdt = fit_gbdt(
-        file_vectors,
-        file_labels,
-        num_trees=24,
-        max_depth=4,
-        learning_rate=0.25,
-    )
-    out = export_karamazovml(iforest, gbdt, output_path)
+    out = export_karamazovml(iforest, output_path)
     load_and_verify_karamazovml(out)
     return out
 
@@ -844,7 +541,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ValueError) as exc:
             print(f"Model verification failed: {exc}", file=sys.stderr)
             return 1
-        print(f"VERIFIED sha256={info['sha256_hex']} trees=({info['header']['iforest_num_trees']},{info['header']['gbdt_num_trees']})")
+        print(f"VERIFIED sha256={info['sha256_hex']} trees={info['header']['iforest_num_trees']}")
         return 0
 
     out = build_factory_default(args.output)
