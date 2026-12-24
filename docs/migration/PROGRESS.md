@@ -453,6 +453,10 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
 - Review of unusual deliveries on 2026-12-24 (damaged, repeated, late, urgent and first packets with data): in 600,000 simulated
   deliveries `prevent` let no attack through unread. On the emulated 23.05.6 router with the real nftables rules, attacks over IPv4 and
   IPv6 were cut off in both directions, also inside first packets with data while 2,000 such packets a second arrived.
+- `karamazov-ips` with the unpacker was built again in the official 25.12.6 SDK container for `aarch64_cortex-a53`. Under QEMU user
+  emulation the packaged program gives the same alerts as the x86-64 one on the attack list and on 20,121 generated requests.
+- The settings and overview pages were used in a browser on the emulated 23.05.6 router: the new lists accept addresses and rule
+  numbers, refuse other text, and reach the program after saving.
 - Not verified: ARM devices, a physical router, traffic of a real network.
 
 ## Next steps

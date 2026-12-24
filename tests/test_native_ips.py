@@ -255,6 +255,9 @@ class TestFindings(unittest.TestCase):
         self.assertNotIn("victim", self.finding(turned=True, category="trojan-activity").evidence)
         self.assertNotIn("victim", self.finding(turned=True, category="successful-admin").evidence)
 
+    def test_a_finding_shows_the_number_that_switches_the_rule_off(self) -> None:
+        self.assertTrue(self.finding(signature_id=4551529).summary.endswith(" (rule 4551529)"))
+
     def test_a_made_up_sender_is_marked(self) -> None:
         self.assertIs(self.finding(proven=False).evidence.get("unconfirmed"), True)
         self.assertNotIn("unconfirmed", self.finding(proven=True).evidence)

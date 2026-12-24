@@ -806,7 +806,7 @@ class HeuristicDetectors:
             # A device here attacks somebody outside. The other end is the victim, so nothing may be held against it.
             victim = category.lower() in ATTEMPTS and self.is_inside(f["src_ip"]) and not self.is_inside(f["dst_ip"])
             return self._mk_finding(
-                f, "ids_alert", "T1071", 75, f"Intrusion rule matched{stopped}: {str(v.get('signature') or sid)[:160]}",
+                f, "ids_alert", "T1071", 75, f"Intrusion rule matched{stopped}: {str(v.get('signature') or 'no name')[:160]} (rule {sid})",
                 {"behaviour": "signature", "signature_id": sid, "category": category, "about": f"{sid}|{f['dst_ip']}",
                  **({} if v.get("proven", True) is True else {"unconfirmed": True}), **({"victim": True} if victim else {})})
         if kind == "av":
