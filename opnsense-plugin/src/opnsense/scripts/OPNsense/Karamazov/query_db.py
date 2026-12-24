@@ -42,6 +42,8 @@ def _escape_like(term: str) -> str:
     return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
+# Leaves out mere hints of the device model. Quotes inside a value are escaped, so no name or address can look like this.
+TOLD = """evidence_json NOT LIKE '%"hint":true%'"""
 BAN_ACTIONS = ("kill_ban_short", "kill_ban_long")
 # Actions recorded by stages that block by construction (an inline drop or a pf table entry).
 DIRECT_BLOCK_ACTIONS = ("ban", "drop_rst")
@@ -133,6 +135,7 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
         else:
             blocked_sql = "COALESCE(SUM(CASE WHEN action IN (?, ?) THEN 1 ELSE 0 END), 0)"
             failed_sql = "0"
+        told = TOLD if "evidence_json" in cols else "1"
         false_sql = "COALESCE(SUM(false_alarm), 0)" if "false_alarm" in cols else "0"
         row = conn.execute(
             f"""
@@ -144,7 +147,7 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
                 {failed_sql} AS failed_cnt,
                 {false_sql} AS false_cnt,
                 COALESCE(SUM(CASE WHEN action LIKE 'monitor_would_ban%' THEN 1 ELSE 0 END), 0) AS would_cnt
-            FROM findings WHERE action != 'silenced';
+            FROM findings WHERE action != 'silenced' AND {told};
             """,
             (70, 40, 70, *DIRECT_BLOCK_ACTIONS),
         ).fetchone()
@@ -159,13 +162,13 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
             counts["would_block"] = int(row["would_cnt"])
 
         zone_rows = conn.execute(
-            "SELECT vlan_zone, COUNT(*) AS cnt FROM findings WHERE action != 'silenced' GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",
+            f"SELECT vlan_zone, COUNT(*) AS cnt FROM findings WHERE action != 'silenced' AND {told} GROUP BY vlan_zone ORDER BY cnt DESC LIMIT ?;",
             (20,),
         ).fetchall()
         counts["by_zone"] = {str(r["vlan_zone"]): int(r["cnt"]) for r in zone_rows}
 
         det_rows = conn.execute(
-            "SELECT detector, COUNT(*) AS cnt FROM findings WHERE action != 'silenced' GROUP BY detector ORDER BY cnt DESC LIMIT ?;",
+            f"SELECT detector, COUNT(*) AS cnt FROM findings WHERE action != 'silenced' AND {told} GROUP BY detector ORDER BY cnt DESC LIMIT ?;",
             (10,),
         ).fetchall()
         counts["top_detectors"] = [
@@ -247,6 +250,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         # A later sighting may have been blocked after all; the reason is about the first one.
         "block_held": "" if str(row["action"]).startswith(("kill_ban", "monitor_would_ban"))
         else _block_held(row["evidence_json"]),
+        "hint": '"hint":true' in str(row["evidence_json"]),
         **_shown_again(row["evidence_json"]),
     }
 

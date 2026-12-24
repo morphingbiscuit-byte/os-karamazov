@@ -131,6 +131,8 @@ This model watches devices, not single connections. For each device on your netw
 
 It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, then aims for about one alert a day for the whole network. That number is a target for how many alerts you get. It says nothing about how many of them are real attacks.
 
+A finding of this model without any other sign is listed as a hint: it is labelled, it does not count as a finding on the overview, and it goes to the log server as information. It becomes an ordinary finding when a different kind of finding about the same device comes within a day, when it goes on for more than a day, or when it spreads to several devices.
+
 Findings from this model only raise alerts, in every mode. They never cut a connection or ban anything by themselves. Its saved state holds salted hashes instead of addresses.
 
 The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they note which servers and ports each device uses, and afterwards they judge mainly what is new. Behaviour that points to an attack on any network is reported for the device from the first minute: scans, login attempts across many local devices, repeated remote logins, floods, data hidden in DNS names, and regular contact on TCP ports that ordinary services do not use.

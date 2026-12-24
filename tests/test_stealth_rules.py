@@ -469,6 +469,28 @@ class TestStealthRules(unittest.TestCase):
         alert["dst_port"] = 443
         self.assertEqual(d._detect_adaptive({**event, "proto": "UDP"}), ["transfer"])
 
+    def test_the_model_knows_when_the_internet_connection_was_down(self) -> None:
+        d = HeuristicDetectors()
+        alert = {"src_ip": PC, "vlan_zone": "", "dst_ip": "", "dst_port": 0, "mitre_id": "T1046", "score": 60, "summary": "x",
+                 "evidence": {"behaviour": "unanswered", "signals": ["unanswered"]}}
+
+        class Model:
+            counts: dict = {}
+
+            def observe(self, f):
+                return [alert]
+        d.adaptive = Model()
+        d._mk_finding = lambda f, **kw: "offline" in kw["evidence"]
+        event = {"dst_ip": BAD, "src_ip": PC, "ts": 5e5, "proto": "TCP"}
+        self.assertEqual(d._detect_adaptive(event), [False])
+        d.flow_rules._back_online()
+        self.assertEqual(d._detect_adaptive(event), [True])
+        alert["evidence"]["signals"] = ["local_unanswered"]
+        self.assertEqual(d._detect_adaptive(event), [False], "an outage outside does not explain trouble inside")
+        alert["evidence"]["signals"] = []
+        d.flow_rules.t += 7201
+        self.assertEqual(d._detect_adaptive(event), [False])
+
     def test_much_more_sent_to_services_in_use(self) -> None:
         def send(p, total, src=PC):
             got = during(p, 4, *(flow(p.t + i * 600, USUAL, src, up=total // 10, down=9000) for i in range(10)))

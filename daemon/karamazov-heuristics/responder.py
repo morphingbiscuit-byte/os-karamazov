@@ -175,14 +175,15 @@ def format_rfc5424_syslog(
     app_name: str = "karamazov-heuristics",
     pid: int | None = None,
 ) -> bytes:
-    """Format a Finding as an RFC 5424 structured JSON syslog message (PRI <132>, <= 8192B)."""
+    """Format a Finding as an RFC 5424 structured JSON syslog message (<= 8192B). PRI is <132>, a warning, or <134>,
+    information, for a mere hint of the device model."""
     iso_ts = datetime.fromtimestamp(finding.ts, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
     safe_host = _sanitize_syslog_ident(hostname, "opnsense", max_len=64)
     safe_app = _sanitize_syslog_ident(app_name, "karamazov-heuristics", max_len=48)
     proc_id = os.getpid() if pid is None else int(pid)
-    header = f"<132>1 {iso_ts} {safe_host} {safe_app} {proc_id} - - "
+    header = f"<{134 if finding.evidence.get('hint') is True else 132}>1 {iso_ts} {safe_host} {safe_app} {proc_id} - - "
 
     payload = {
         "ts": finding.ts,

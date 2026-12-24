@@ -591,6 +591,7 @@ class TestIncidents(unittest.TestCase):
 
     def test_transfers_to_neighbouring_addresses_are_told_again_for_others_and_when_they_grow(self) -> None:
         def news(n: int, src: str, level: float) -> str:
+            self.i.hints.put(src, {"beacon": NOW + n * DAY})  # another sign, so that the model is not alone
             return self.i.judge(finding("ml_adaptive_device", "transfer", dst=f"198.51.100.{n}", ts=NOW + n * DAY, src=src, level=level)).news
 
         self.assertEqual([news(1, PC, 5.0), news(2, PC, 6.0), news(3, "10.9.0.7", 5.0), news(5, PC, 8.0), news(7, PC, 8.0)],
@@ -620,32 +621,75 @@ class TestIncidents(unittest.TestCase):
             f.dst_port = int(str(kw.get("port", 0)))
             return self.i.judge(f).news
 
-        self.assertEqual([n for n in range(1, 20) if news(n)], [1, 2, 3, 8, 16])
-        self.assertEqual(news(30, NOW + 1.1 * DAY), "incident")  # another day
-        self.assertEqual([n for n in range(40, 50) if news(n, NOW + 5 * DAY, "repeated_login", port=80)], [40, 41, 42, 47])
+        self.assertEqual([n for n in range(1, 20) if news(n)], [3, 8, 16])  # one device alone is a hint
+        self.assertEqual([news(n, NOW + 1.1 * DAY) for n in (30, 31, 32)], ["", "", "incident"])  # another day
+        self.assertEqual([n for n in range(40, 50) if news(n, NOW + 5 * DAY, "repeated_login", port=80)], [42, 47])
         self.assertEqual(len([n for n in range(50, 60) if news(n, NOW + 9 * DAY, "repeated_login", port=22)]), 10)
 
     def test_three_noisy_devices_do_not_hide_the_others_for_good(self) -> None:
         def habit(n: int, hour: float, behaviour: str = "unanswered", dst: str = "", port: int = 0, **ev: object) -> Finding:
+            for x in (self.i, i, again):  # another sign, so that the model is not alone
+                x.hints.put(f"10.9.0.{n}", {"beacon": NOW + hour * 3600})
             f = finding("ml_adaptive_device", behaviour, dst=dst, src=f"10.9.0.{n}", ts=NOW + hour * 3600, **ev)
             f.dst_port = port
             return f
 
-        told = {}
+        told, i, again = {}, Incidents(), Incidents()
         for hour in range(72):
             for n in (1, 2, 3, *((9,) if hour >= 30 else ())):
                 if self.i.judge(habit(n, hour)).news not in ("", "repeat"):
                     told.setdefault(n, []).append(hour)
         self.assertEqual(told, {1: [0], 2: [0], 3: [0], 9: [30]}, "the day of the first three was over")
-        i = Incidents()
         for n in (1, 2, 3, 9):
             quiet = i.judge(habit(n, n))
         self.assertEqual((quiet.news, i.judge(habit(9, 20)).news), ("", "repeat"))
-        again = Incidents()
         again.restore([(habit(n, n), n, 1, f"i{n}", False, False, "", NOW + n * 3600) for n in (1, 2, 3, 9)])
         for x in (i, again):
             self.assertEqual(x.judge(habit(9, 34)).news, "incident", "it goes on after that day")
             self.assertEqual(x.judge(habit(9, 35)).news, "repeat")
+
+    def test_the_model_alone_gives_a_hint_until_something_else_agrees(self) -> None:
+        def news(i: Incidents, detector: str = "ml_adaptive_device", behaviour: str = "spread", hour: float = 0, **ev: object) -> str:
+            f = finding(detector, behaviour, dst="", ts=NOW + hour * 3600, **ev)
+            v = i.judge(f)
+            self.assertEqual(f.evidence.get("hint") is True, v.news == "" and detector == "ml_adaptive_device" and behaviour != "dns_names")
+            i.stored(f, 1)
+            rows.append((f, len(rows), 1, v.incident, False, False, "", f.ts))
+            return v.news
+
+        rows: list = []
+        i = Incidents()
+        self.assertEqual(news(i), "")
+        self.assertEqual(news(i, behaviour="transfer", hour=2), "incident", "two different kinds")
+        i = Incidents()
+        self.assertEqual([news(i), news(i, behaviour="transfer", hour=30)], ["", ""], "a day later it is no second sign")
+        i = Incidents()
+        self.assertEqual([news(i, "c2_beacon", "beacon"), news(i, hour=1)], ["incident", "escalation"], "a rule is told at once")
+        i = Incidents()
+        self.assertEqual([news(i, "c2_beacon", "beacon", since_start=True), news(i, hour=1)], ["incident", ""], "no sign of a change")
+        i = Incidents()
+        self.assertEqual([news(i, "c2_beacon", "beacon"), news(i, hour=1, offline=True)], ["incident", ""], "the line was down")
+        self.assertEqual(news(Incidents(), resembles_ts=NOW - DAY), "incident", "like a confirmed attack")
+
+        rows.clear()
+        i, again = Incidents(), Incidents()
+        news(i)
+        again.restore(rows)
+        for x in (i, again):  # it goes on, also over a restart
+            self.assertEqual([x.judge(finding("ml_adaptive_device", "spread", dst="", ts=NOW + h * 3600)).news for h in (8, 25, 26)],
+                             ["repeat", "incident", "repeat"])
+        again = Incidents()
+        again.restore(rows[:1])
+        self.assertEqual(again.judge(finding("ml_adaptive_device", "transfer", ts=NOW + 3600)).news, "incident", "the hint counts after a restart")
+
+    def test_a_hint_changes_no_block(self) -> None:
+        for detector, dst in (("threat_intel_domain", "198.51.100.7"), ("av_verdict", "198.51.100.8")):
+            i, plain = Incidents(), Incidents()
+            plain._alone = lambda *_a: False
+            holds = [[x.judge(finding(d, b, dst=dst, ts=NOW + n, **ev)).hold for n, (d, b, ev) in enumerate((
+                ("ml_adaptive_device", "transfer", {}), (detector, "", {"exact": True}), ("ml_adaptive_device", "transfer", {})))] for x in (i, plain)]
+            self.assertEqual(holds[0], holds[1])
+            self.assertEqual(holds[0][1:], ["", ""])
 
     def test_guessing_a_password_inside_and_calls_to_an_attacker_are_no_habit(self) -> None:
         def news(n: int, dst: str, port: int = 443) -> str:
@@ -654,7 +698,7 @@ class TestIncidents(unittest.TestCase):
             return self.i.judge(f).news
 
         self.i.use_attacks([finding(dst="198.51.100.1")])
-        self.assertEqual([news(n, "203.0.113.7") for n in (1, 2, 3, 4)], ["incident"] * 3 + [""])
+        self.assertEqual([news(n, "203.0.113.7") for n in (1, 2, 3, 4)], ["", "", "incident", ""])
         self.assertEqual((news(5, "10.9.0.254", 8080), news(6, "198.51.100.1")), ("incident", "incident"))
         self.assertEqual(news(7, "10.9.0.254", 53), "")  # asking a name server again and again is no login
         self.i.is_own = lambda ip: ip == "203.0.113.7"

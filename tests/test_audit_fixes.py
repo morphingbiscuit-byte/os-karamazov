@@ -27,6 +27,7 @@ import self_test  # noqa: E402
 from detectors import Finding  # noqa: E402
 from flow_rules import FlowRules  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB  # noqa: E402
+from responder import format_rfc5424_syslog  # noqa: E402
 
 
 class _Runner:
@@ -225,6 +226,18 @@ class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
         fresh = self._summary()
         self.assertNotIn("cached", fresh)
         self.assertEqual(fresh["total_findings"], 2)
+
+    def test_a_mere_hint_is_listed_but_not_counted(self) -> None:
+        hint = dataclasses.replace(_finding(score=60), evidence={"hint": True})
+        fake = dataclasses.replace(_finding(), sni='"hint":true', evidence={"name": '"hint":true'})
+        for f in (hint, fake):
+            self.db.insert_finding(f, action="alert")
+        out = self._summary()
+        self.assertEqual((out["total_findings"], sum(out["by_zone"].values()), out["top_detectors"][0]["count"]), (1, 1, 1))
+        rows = query_db.query_events(self.db_path)["items"]
+        self.assertEqual([r["hint"] for r in rows], [False, True])
+        self.assertTrue(format_rfc5424_syslog(hint, "alert", "enforce").startswith(b"<134>1 "))
+        self.assertTrue(format_rfc5424_syslog(fake, "alert", "enforce").startswith(b"<132>1 "))
 
     def test_legacy_database_without_new_columns_still_summarises(self) -> None:
         import sqlite3

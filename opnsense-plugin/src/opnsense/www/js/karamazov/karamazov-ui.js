@@ -523,6 +523,9 @@
         if (Number(item.repeats) > 1) {
             notes.push("Seen " + String(item.repeats) + " times, last " + formatUtcTimestamp(item.last_ts));
         }
+        if (item.hint) {
+            notes.push("Only a hint: unusual for this device, without any other sign so far. Not counted above");
+        }
         if (item.incident) {
             notes.push("Incident " + String(item.incident));
         }

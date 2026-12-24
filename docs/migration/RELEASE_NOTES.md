@@ -4,7 +4,18 @@
 
 ## New in 2.6.0
 
-No setting has to be changed for the upgrade, and nothing changes without the new package.
+No setting has to be changed for the upgrade.
+
+**Fewer false notices**
+
+- What only the device model finds unusual is now listed as a hint. It is labelled, does not count as a finding on the overview, and goes to a
+  log server as information (syslog severity 6) instead of a warning (4). It becomes an ordinary finding when a different kind of finding about
+  the same device comes within a day, when it goes on for more than a day, or when three devices show it.
+- Unanswered calls during an outage of the internet connection are one incident for the whole network.
+- On six simulated networks without any attack, not used for tuning, false notices fell from 1.49 to 0.71 a day. On seven simulated networks with
+  attacks, 218 of 241 attacks were told instead of 219; all of them are still listed as before. Some attacks are told later. Rules, lists,
+  signatures and antivirus are told at once as before, and nothing about blocks has changed.
+- If a rule on your log server looks for warnings of `ml_adaptive_device`, add severity 6 to it.
 
 **Intrusion detection and prevention for OpenWrt (`karamazov-ips`)**
 

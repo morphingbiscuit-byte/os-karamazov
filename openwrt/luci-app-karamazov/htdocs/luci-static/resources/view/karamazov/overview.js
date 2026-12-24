@@ -195,6 +195,7 @@ function threatsTable(data, onMark, onConfirm) {
 				r.shown_again ? E('div', {}, E('small', {}, [ (r.shown_again === 'ended'
 					? _('Marked as a false alarm on %s; that mark has ended and this still happens')
 					: _('Marked as a false alarm on %s; it is now much larger')).format(fmtTime(r.marked_before)) ])) : '',
+				r.hint ? E('div', {}, E('small', {}, [ _('Only a hint: unusual for this device, without any other sign so far. Not counted above') ])) : '',
 				r.incident ? E('div', {}, E('small', {}, [ _('Incident') + ' ' + r.incident ])) : ''
 			]),
 			E('td', { 'class': 'td' }, [

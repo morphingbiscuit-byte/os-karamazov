@@ -124,6 +124,8 @@ _DEFAULT_DNS_ALLOWLIST = frozenset(
 
 _DEFAULT_CANARY_PORTS = frozenset({31337})
 
+# Signs of trouble inside the own network, which an outage of the internet connection does not explain.
+LOCAL_SIGNALS = frozenset({"local_dsts", "local_unanswered", "admin_targets", "admin_repeats"})
 # What the adaptive model reports when addresses are new, as they all are after a change of provider.
 ADDRESS_BEHAVIOURS = frozenset({"transfer", "steady_contact", "spread", "rare_port", "connections"})
 
@@ -1405,6 +1407,7 @@ class HeuristicDetectors:
             if not alerts:
                 return []
             moved = {"widespread": True} if self.flow_rules.network_moved else {}
+            down = self.flow_rules.lately_offline(f)
             return [
                 self._mk_finding(
                     {**f, "proto": "", "sni": "", "ja4": "",
@@ -1413,7 +1416,8 @@ class HeuristicDetectors:
                     mitre_id=a["mitre_id"],
                     score=a["score"],
                     summary=a["summary"],
-                    evidence={**a["evidence"], **(moved if a["evidence"].get("behaviour") in ADDRESS_BEHAVIOURS else {})},
+                    evidence={**a["evidence"], **(moved if a["evidence"].get("behaviour") in ADDRESS_BEHAVIOURS else {}),
+                              **({"offline": True} if down and LOCAL_SIGNALS.isdisjoint(a["evidence"].get("signals", ())) else {})},
                 )
                 for a in alerts
                 # Lookups at a name server that several devices use are many and regular as a matter of course.

@@ -28,6 +28,11 @@ MANY_FOLLOW = frozenset({8, 16, 32, 64})
 # brings it for many devices within a day, so it is told in the same way. The day begins when a device is told and is not
 # prolonged, or three noisy devices would hide all others for good; what still goes on after that day is news.
 HABITS, HABIT_SEC = frozenset({"connections", "unanswered", "spread"}), 86400.0
+# The model only says that something is unusual for this device, and on a network without any attack that is what most
+# notices were about. So its finding alone is listed, and is told when a different kind of finding about the same device
+# came within a day, when it was seen HINT_TIMES and goes on after HABIT_SEC, or when it spreads to so many devices. Rules, lists and signatures are always told at once, and
+# this decides about notices only, never about blocks.
+HINT_TIMES, HINT_SPREADS = 3, frozenset({3}) | MANY_FOLLOW
 LOGIN_PORTS = frozenset({21, 22, 23, 25, 110, 139, 143, 389, 445, 465, 587, 636, 993, 995, 1433, 3306, 3389, 5432, 5555, 5900, 5985, 5986})
 # Guessing a password of the router or of a server inside is never a habit, whatever port its login page has.
 INSIDE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10")))
@@ -81,6 +86,7 @@ class _Seen:
     told: float = 0.0     # when it became a finding of its own
     size: float = 0.0     # as the stored finding says
     acted: bool = False   # a block was asked for
+    hint: bool = False    # listed as a mere hint of the model
     unsaid: float = 0.0   # a habit of many devices, listed at this time without a notice
 
 
@@ -120,6 +126,8 @@ def _group(f: Any, outside: bool) -> str:
         return "start-up"
     if ev.get("shared") is True:
         return "shared since the start"  # several devices use it: worth listing, not worth a notice
+    if ev.get("offline") is True:
+        return "network change"  # also for what goes on since the first day
     if ev.get("behaviour") == "guessed_login":
         return f.dst_ip  # about the device that may have been entered, not one more probe
     # What goes on since the first day is no change, although right after that day most addresses still count as new.
@@ -147,6 +155,8 @@ class Incidents:
         self.attacks: frozenset[tuple[str, ...]] = frozenset()  # confirmed by the administrator
         self.attackers: frozenset[str] = frozenset()            # their destinations
         self.attacker_places: frozenset[str] = frozenset()      # and what lies next to them
+        self.hints: Capped = Capped(1024)       # device -> {behaviour: last time}, see _alone
+        self.hinted: dict[str, Capped] = {}     # behaviour -> {device: last time} of the model's findings
         self.quiet: Capped = Capped(4096)       # findings kept quiet -> the same record as in seen
         self._run = f"{int(time.time()):x}"
         self._n = itertools.count(1)
@@ -180,7 +190,9 @@ class Incidents:
             old = None
             f.evidence["marked_before"] = round(mark.ts)
             f.evidence["shown_again"] = "ended" if f.ts >= mark.ends else "larger"
-        if old is not None and 0 < old.unsaid <= f.ts - HABIT_SEC and not self._many(f)[1]:
+        went_on = old is not None and 0 < old.unsaid <= f.ts - HABIT_SEC and (
+            old.count + 1 >= HINT_TIMES if old.hint else not self._many(f)[1])
+        if went_on:
             self.seen.pop(told_key, None)
             old = None
         if old is not None and -CLOCK_SLACK <= f.ts - old.last < REPEAT_SEC:
@@ -204,7 +216,10 @@ class Incidents:
         behaviour = str(f.evidence.get("behaviour") or f.detector)
         news = "" if f.evidence.get("shared") is True else "incident" if not inc.behaviours else "escalation" if (
             (behaviour not in inc.behaviours or again) and (group == f.src_ip or behaviour == "guessed_login") and f.evidence.get("slow") is not True) else ""
-        quiet = self._told_nearby(f, bool(news) and group == f.src_ip) and not again
+        alone = self._alone(f, behaviour) and bool(news) and not again and not went_on
+        quiet = self._told_nearby(f, bool(news) and not alone and group == f.src_ip) and not again or alone
+        if alone:
+            f.evidence["hint"] = True  # the pages and the log say so
         if quiet:
             news = ""  # listed, but no notice of its own
         inc.last = max(inc.last, f.ts)
@@ -212,9 +227,31 @@ class Incidents:
             inc.behaviours.add(behaviour)
         hold = self._hold(f, target)
         told = max(f.ts, mark.ts + 1.0) if mark is not None and again else f.ts  # after the mark, also for a late event
-        self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, "" if hold or "block_reason" in f.evidence else target, told, size_of(f), not hold,
-                                        f.ts if quiet and not (_place(f, self.is_own) or ("", ""))[1] else 0.0))
+        self.seen.put(told_key, _Seen(f.ts, 0, 1, f.ts, "" if hold or "block_reason" in f.evidence else target, told, size_of(f), not hold, alone,
+                                        f.ts if alone or quiet and not (_place(f, self.is_own) or ("", ""))[1] else 0.0))
         return Verdict(inc.id, news, hold)
+
+    def _alone(self, f: Any, behaviour: str) -> bool:
+        """Whether this is only a hint of the model, without a different kind of finding about the same device in the last day."""
+        ev = f.evidence
+        hints = {b: t for b, t in (self.hints.get(f.src_ip) or {}).items() if abs(f.ts - t) < QUIET_SEC}
+        others = hints.keys() - {behaviour}
+        # What was so from the start, or is so for the whole network, supports nothing.
+        if not any(ev.get(k) is True for k in ("learning", "since_start", "shared", "widespread", "offline")):
+            hints[behaviour] = f.ts
+        if hints:
+            self.hints.put(f.src_ip, hints)
+        if f.detector != MODEL or behaviour == "network_change" or "resembles_ts" in ev or f.dst_ip in self.attackers:
+            return False
+        if behaviour == "repeated_login" and f.dst_port not in SERVICE_PORTS | {445} and (f.dst_port in LOGIN_PORTS or self.is_own(f.dst_ip)):
+            return False  # guessing a password. Programs open file shares again and again
+        if ev.get("offline") is True:
+            return True
+        devices = self.hinted.setdefault(behaviour, Capped(1024))
+        fresh = not 0 <= f.ts - devices.get(f.src_ip, -HABIT_SEC) < HABIT_SEC
+        devices.put(f.src_ip, f.ts)
+        spreads = fresh and sum(abs(f.ts - t) < HABIT_SEC for t in devices.values()) in HINT_SPREADS
+        return not (others or spreads)
 
     def _told_nearby(self, f: Any, news: bool = False) -> bool:
         """Whether this contact was told for the same device, or for several others, at a neighbouring address.
@@ -293,7 +330,11 @@ class Incidents:
                 if inc is None or inc.id != incident:
                     inc = self.open.put(group, Incident(incident, f.ts))
                 inc.last = max(inc.last, f.ts)
-                if self._told_nearby(f, group == f.src_ip):
+                self._alone(f, str(f.evidence.get("behaviour") or f.detector))
+                if f.evidence.get("hint") is True:
+                    self._told_nearby(f)
+                    self.seen[_told_key(f)].hint, self.seen[_told_key(f)].unsaid = True, told[0] if told else f.ts
+                elif self._told_nearby(f, group == f.src_ip):
                     self.seen[_told_key(f)].unsaid = 0.0 if (_place(f, self.is_own) or ("", ""))[1] else told[0] if told else f.ts
                 else:
                     inc.behaviours.add(str(f.evidence.get("behaviour") or f.detector))

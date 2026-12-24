@@ -462,7 +462,12 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   emulation the packaged program gives the same alerts as the x86-64 one on the attack list and on 20,121 generated requests.
 - The settings and overview pages were used in a browser on the emulated 23.05.6 router: the new lists accept addresses and rule
   numbers, refuse other text, and reach the program after saving.
-- Not verified: ARM devices, a physical router, traffic of a real network.
+- Hints of the device model (2026-12-24): the findings of 13 simulated networks (6 of 46 days without attacks, 7 of 30 days with 241 attacks,
+  networks not used for tuning) were judged by the old and the new code. False notices without attacks: 1.49 and 0.71 a day. Attacks told: 219
+  and 218, listed: 222 and 222. With each attack judged all alone: 222 and 221; 27 are told later, 16 of them by less than an hour, the longest by 94
+  hours. In 6.3 million judged findings no block differed. A 14th network ended with a fault of the test script and is left out.
+- `bench_rules_and_model.py`, seeds 411 to 414, old and new: 52 of 52 attacks reported by both; 42 and 28 notices on 24 simulated days.
+- Not verified: ARM devices, a physical router, traffic of a real network, the label of a hint in a browser.
 
 ## Next steps
 
