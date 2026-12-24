@@ -929,6 +929,8 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
 def cmd_training(command: str, code: str = "") -> dict[str, Any]:
     """The training data that the user agreed to share. Its files belong to the service user, and so does this job."""
     _import("drop_root").drop_root("karamazov")
+    if command != "preview":  # that one contacts nobody
+        _import("update_feeds").ensure_idna()  # python3-light cannot look up any name without it
     return _import("training_share").run(command, MODEL_DIR, code)
 
 

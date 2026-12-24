@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import re
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -325,6 +326,24 @@ class TestSending(_Case):
         with self.assertRaises(ValueError):
             ts.post("http://collector.example/v1/message", b"")
         self.assertIsNone(ts._NoRedirect().redirect_request(None, None, 302, "", {}, "https://other.example"))
+
+    def test_a_router_without_the_idna_codec_gets_an_answer(self) -> None:
+        code = """
+import json, sys, types
+sys.modules["encodings.idna"] = None
+sys.path[:0] = [sys.argv[1], sys.argv[2], sys.argv[3]]
+import karamazov_openwrt as kow
+import training_share
+from pathlib import Path
+training_share.SERVER, kow.MODEL_DIR, find = "https://localhost:1/v1", Path(sys.argv[4]), kow._import
+kow._import = lambda name: types.SimpleNamespace(drop_root=lambda user: None) if name == "drop_root" else find(name)
+print(json.dumps(kow.cmd_training("join", "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA")))
+"""
+        root = Path(__file__).resolve().parent.parent
+        paths = [root / "openwrt/karamazov/files/lib", root / "daemon/karamazov-ml", root / "opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov"]
+        res = subprocess.run([sys.executable, "-B", "-c", code, *map(str, paths), str(self.dir)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(json.loads(res.stdout)["status"], "not_reached")
 
     def test_files_are_for_the_service_only(self) -> None:
         ts._identity(self.dir)
