@@ -450,6 +450,9 @@ change of internet provider. `tests/bench_office.py SEED [DEVICES]` repeats the 
   releases are built for. Under QEMU user emulation the C tests pass with the packaged nDPI 5.0 (106,527 checks), the Rust parser and
   intrusion rule tests pass, and the packaged programs start and load the 141 rules. One test of `karamazov-ipsd` that starts itself
   again could not run under that emulation.
+- Review of unusual deliveries on 2026-12-24 (damaged, repeated, late, urgent and first packets with data): in 600,000 simulated
+  deliveries `prevent` let no attack through unread. On the emulated 23.05.6 router with the real nftables rules, attacks over IPv4 and
+  IPv6 were cut off in both directions, also inside first packets with data while 2,000 such packets a second arrived.
 - Not verified: ARM devices, a physical router, traffic of a real network.
 
 ## Next steps

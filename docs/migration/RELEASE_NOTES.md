@@ -15,10 +15,12 @@ No setting has to be changed for the upgrade, and nothing changes without the ne
   kind of evidence about the same address can lead to a ban. An address that a device of yours attacks is never banned for it.
 - The program is written in Rust and runs as an ordinary user with one right, which it gives up in detect. If it is missing, stops or cannot
   keep up, packets pass.
-- Between network namespaces on one test computer it needed 7 MB of memory and forwarded 19.3 Gbit/s in prevent; Suricata 7.0.3 with the same
-  rules and every packet held needed 148 MB and forwarded 1.4 Gbit/s. A request of 10 KB took 251 microseconds instead of 109 without inspection.
+- Between network namespaces on one test computer it needed 8 MB of memory and forwarded 23.8 Gbit/s in prevent; Suricata 7.0.3 with the same
+  rules and every packet held needed 146 MB and forwarded 1.5 Gbit/s. A request of 10 KB took 351 microseconds instead of 118 without inspection.
 - Of 163 attack requests in a published list of a botnet it finds 158, and 128 with the general rules that were written before the list was
-  read. Of 16,160 harmless requests chosen to be hard, 1 was cut off.
+  read. Of 20,120 harmless requests chosen to be hard, 1 was cut off.
+- A web hook or log line from the internet that quotes an attack can be cut off when it is sent without encryption. The usual addresses of
+  common log collectors are left out. The documentation lists what to do for the others.
 - The code supports x86-64, 64-bit ARM and ARMv7 with OpenWrt 23.05 and later, not MIPS. It was not tested on a physical router.
 
 **Fewer compiled packages for OpenWrt**

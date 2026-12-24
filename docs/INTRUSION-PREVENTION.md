@@ -43,6 +43,9 @@ of the package, because their licences differ from the licence of this project.
    as read. In `prevent`, the mark for urgent data is cleared, because most programs leave such a byte out.
    Some devices do read it, so in `detect` it is searched as a second reading.
    When a packet is missing for more than a second, reading goes on behind it, and again from the gap if it comes late.
+   Packets with a wrong checksum are passed on and counted as unreadable, because the receiver throws them away.
+   A first packet that already carries data (TCP Fast Open) is read too. In `prevent`, at most 200 of these a second
+   are let in from the internet; the others are dropped, and the caller repeats the request in the ordinary way.
 3. An attack is answered with a reset in place of the packet. The device never sees the end of the request.
 
 The first 60 packets of a connection pass before fw4 may offload it. After that, flow offloading works as before. When
@@ -74,10 +77,19 @@ five minutes until connections are read from their beginning again.
   use it up, so that other packets pass unread. The status counts them (`skipped`). The other choice would be to hold up
   everybody's traffic.
 - In `prevent`, a request is held until it was read. See the measurements below.
+- Text that quotes an attack looks like the attack. Log collectors may receive such lines at the usual addresses of
+  Elasticsearch, Loki, Splunk, Graylog, OpenTelemetry, Sentry and GitLab. At other addresses, and for web hooks and build
+  servers that are called from the internet without encryption, a request that contains such a line can be cut off. Use
+  HTTPS for these, or `detect`.
+- `detect` sees copies and cannot decide which of two different versions of the same data a device used. It searches
+  the likely ones. In simulated deliveries made to confuse it, it still missed a few attacks in 60,000 cases; `prevent`,
+  which lets only one version through, missed none in 600,000.
+- When a packet is missing, up to about 24 KB behind it are kept for reading in order. What arrives beyond that is read by
+  itself, so an attack that is split exactly there can be missed in `detect`.
 
 ## Measurements
 
-Made on 2026-12-23. The attacks and the ordinary requests were replayed or generated in a test network; nothing was
+Made on 2026-12-23 and 24. The attacks and the ordinary requests were replayed or generated in a test network; nothing was
 measured on a physical router or in a real network.
 
 **Detection.** 163 attack requests that a botnet sent to honeypots, from a list published by Bitsight [1]. General rules
@@ -85,9 +97,15 @@ written before the list was read found 128 of them. After the list was read, rul
 rules of the package find 158. This second figure shows that the list is covered, not how many new attacks are found.
 The other 5 contain no attack data in the list or start harmlessly.
 
-**False alarms.** 16,160 requests and answers made of texts about commands (manuals, scripts, forum-like posts, searches
+**False alarms.** 20,120 requests and answers made of texts about commands (manuals, scripts, forum-like posts, searches
 that contain `wget` or `curl`), as the hardest case: 1 was cut off and 2 notices were written. Ordinary web traffic
 contains few such texts.
+
+Traffic between machines was generated as a second hard case: about a quarter of the log lines quote an attack, as the
+log of an attacked web server does. Of requests from the internet to servers at home, 49 of 600 deliveries of logs were
+cut off (269 before the addresses of log collectors were left out; most of the rest went to an address of their own),
+28 of 700 requests to build servers, 169 of 500 web hooks, and none of 600 requests to router pages and 300 of people.
+Nothing was cut off when the same requests went from home to the internet.
 
 **Against Suricata 7.0.3 with the same 141 rules.** Suricata accepts the rules without a warning. On the attack list it
 found 156 connections, all of them also found here. On the ordinary requests it reported 4 connections and
@@ -98,34 +116,41 @@ other, and one download of 1.5 GB:
 
 | | Time of a request, median | 99th percentile | Download | Processor time, 4.5 GB | Memory |
 | --- | --- | --- | --- | --- | --- |
-| nothing | 109 µs | 193 µs | 19.5 Gbit/s | | |
-| `karamazov-ips`, detect | 139 µs | 267 µs | 18.7 Gbit/s | 0.01 s | 7 MB |
-| `karamazov-ips`, prevent | 251 µs | 472 µs | 19.3 Gbit/s | 0.02 s | 7 MB |
-| Suricata, every packet held | 359 µs | 680 µs | 1.4 Gbit/s | 26.42 s | 148 MB |
-| Suricata, the same packets as `karamazov-ips` | 547 µs | 939 µs | 19.2 Gbit/s | 0.03 s | 147 MB |
+| nothing | 118 µs | 309 µs | 23.2 Gbit/s | | |
+| `karamazov-ips`, detect | 138 µs | 344 µs | 23.5 Gbit/s | under 0.01 s | 8 MB |
+| `karamazov-ips`, prevent | 351 µs | 805 µs | 23.8 Gbit/s | 0.01 s | 8 MB |
+| Suricata, every packet held | 397 µs | 825 µs | 1.5 Gbit/s | 24.61 s | 146 MB |
+| Suricata, the same packets as `karamazov-ips` | 667 µs | 1,202 µs | 22.5 Gbit/s | 0.02 s | 147 MB |
+
+Each figure is the middle one of three rounds. The rounds differ by up to a third, so small differences mean nothing.
+This kernel has no queue for nftables; equal iptables rules took its place here. The router below used the real rules.
 
 Suricata does more: it knows many more protocols, unpacks contents and writes detailed records. It is also faster for
 each byte of text full of command words (1.3 s against 3.5 s for the 60 MB of the false alarm test).
 
 An emulated router (official OpenWrt 23.05.6 x86-64 image in QEMU without hardware acceleration, one processor, 512 MB,
-flow offloading on), two runs of 600 requests and three downloads:
+flow offloading on), four runs of 600 requests and six downloads:
 
 | | Time of a request, median | 99th percentile | Download, Mbit/s | Memory |
 | --- | --- | --- | --- | --- |
-| off | 1.34 and 1.38 ms | 3.5 and 3.2 ms | 5,469, 5,106, 4,885 | |
-| detect | 1.73 and 1.72 ms | 5.2 and 5.0 ms | 5,396, 6,064, 6,302 | 3 MB |
-| prevent | 1.94 and 1.87 ms | 4.2 and 4.4 ms | 6,138, 5,975, 6,055 | 3 MB |
+| off | 1.4 to 1.7 ms | 3.3 to 6.8 ms | 5,092 to 6,223 | |
+| detect | 1.7 to 2.8 ms | 3.8 to 6.6 ms | 4,388 to 5,222 | 3 MB |
+| prevent | 3.7 to 4.4 ms | 8.3 to 14.2 ms | 4,442 to 5,727 | 3 MB |
 
-On the same router, with programs built for this test: attacks over IPv4 were cut off in both directions, and an attack
-over IPv6 from inside. The device got nothing of the request, and the reset it got was valid. In `detect` everything
-passed. After the program was stopped or the package removed, everything passed too. Emulated 64-bit ARM and ARMv7 routers
-(OpenWrt 23.05.6) cut off and reported the IPv4 attacks in the same way; speed was not measured there.
+On the same router, with programs built for this test, `prevent` cut off attacks over IPv4 and IPv6, from outside and from
+inside, and the harmless requests beside them passed. The device got nothing of the request, or only the part before the
+attack was complete, and the reset it got was valid. The same held for an attack in a first packet with data, also while
+2,000 such packets a second came from made-up addresses, and for attacks with a byte marked as urgent. Harmless
+first packets with data were answered during that flood too. In `detect` and when switched off, everything passed.
+In an earlier test of this version, everything also passed after the package was removed, and emulated 64-bit ARM and
+ARMv7 routers (OpenWrt 23.05.6) cut off and reported the IPv4 attacks in the same way; that was not repeated with the
+latest changes, and speed was not measured there.
 
 **Why it does not share the capture of `karamazov-dpid`.** The two need different packets. `karamazov-dpid` reads a copy
-of every packet: 0.56 s of processor time for the same 4.5 GB and 89 MB of memory, against 0.02 s here. A copy also
+of every packet: 0.56 s of processor time for the same 4.5 GB and 89 MB of memory, against 0.01 s here. A copy also
 arrives when the packet has already passed, so it cannot stop an attack.
 
-**Hostile traffic.** Requests made to be slow took at most 56 µs a packet. The engine was given 5 million damaged packets
+**Hostile traffic.** Requests made to be slow took 50 to 100 µs a packet in the worst case. The engine was given 5 million damaged packets
 and streams without a crash, and its expressions were compared with Python's `re` in 160,000 random cases without a
 difference.
 
