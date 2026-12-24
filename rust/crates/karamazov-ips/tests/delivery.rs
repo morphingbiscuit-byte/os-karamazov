@@ -466,7 +466,7 @@ fn uploads_arrive_over_bad_lines() {
             body.extend((0..size).map(|_| b'a' + dice.roll(26) as u8));
             lab.open(None);
             let mut server = Server::default();
-            let count = body.len().div_ceil(SIZE);
+            let count = (body.len() + SIZE - 1) / SIZE;
             let mut there = vec![false; count];
             // What is lost comes again after a while, later each time, and new data goes on meanwhile.
             let mut again: Vec<(u64, usize, u32)> = Vec::new();
