@@ -93,7 +93,7 @@ class Daemon:
         self.receiver = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         (run / "dpi.sock").unlink(missing_ok=True)
         self.receiver.bind(str(run / "dpi.sock"))
-        os.chmod(run / "dpi.sock", 0o666)
+        shutil.chown(run / "dpi.sock", "nobody")  # the daemon gives up root
         self.receiver.listen(4)
         self.conn: socket.socket | None = None
         argv = [program, "-p", str(policy), "-r", str(run), "-e", str(run / "enforcer.sock"), "-t", str(run / "dpi.sock"), "-u", "nobody"]
@@ -154,7 +154,7 @@ def main() -> None:
     before = run("sysctl", "-n", FORWARD)
     remove(A, B, GONE)
     try:
-        os.chmod(work, 0o777)
+        shutil.chown(work, "nobody")
         run("sysctl", f"{FORWARD}=1")
         network(A, 0)
         network(B, 16)
