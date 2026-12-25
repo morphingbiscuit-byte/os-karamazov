@@ -1539,7 +1539,8 @@ class TestFeedGuards(unittest.TestCase):
                               "enforcer_notifier": lambda _s: calls.append("table") or {"ok": True},
                               "cmd_runner": lambda _s, argv: calls.append(argv)})()
         with patch.object(update_feeds, "FeedUpdater", lambda **_kw: fake), patch("builtins.print"):
-            self.assertEqual(update_feeds.main(["--rollback", "--feeds-dir", str(self.feeds_dir)]), 0)
+            self.assertEqual(update_feeds.main(["--rollback", "--feeds-dir", str(self.feeds_dir),
+                                                "--staging-root", str(self.feeds_dir / "staging")]), 0)
         self.assertEqual(calls, ["table", ["reload"]])
 
     def test_the_built_in_yara_rules_are_where_the_package_puts_them(self) -> None:

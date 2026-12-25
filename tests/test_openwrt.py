@@ -1001,8 +1001,14 @@ class TestJobsGiveUpRoot(unittest.TestCase):
         after = self.calls[self.calls.index("drop_root"):]
         self.assertEqual(after, ["drop_root", "query_summary", "self_learning_status", "adaptive_status"])
 
-    @unittest.skipUnless(os.geteuid() == 0, "needs root")
     def test_old_files_of_root_are_handed_over(self) -> None:
+        if os.geteuid() != 0:  # another user runs it through sudo
+            if shutil.which("sudo") is None or subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode:
+                self.skipTest("needs root, or sudo without a password")
+            run = subprocess.run(["sudo", "-n", sys.executable, "-B", "-m", "unittest", self.id().replace("__main__", "test_openwrt")],
+                                 cwd=Path(__file__).parent, capture_output=True, text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return
         init = (PKG / "files/etc/init.d/karamazov").read_text()
         code = init[init.index("hand_over_models() {"):init.index("prepare_dirs() {")]
         with tempfile.TemporaryDirectory() as tmp:
