@@ -331,13 +331,16 @@ def model() -> str:
     peak = json.loads((OUT / "model-score.json").read_text(encoding="utf-8"))["peak"]
     words = {"local_unanswered": ("unanswered calls", "to neighbours"), "admin_targets": ("neighbours tried", "for file shares")}
     one, two = peak["parts"]
+    # Another attack peaks in other numbers: those are shown by their name in adaptive_model.py.
+    for part in (one, two):
+        words.setdefault(part["name"], (part["name"].replace("_", " "), "in 10 minutes"))
+    counted = " and ".join(f"{part['now']:.0f} {' '.join(words[part['name']])}" for part in (one, two))
     total, cutoff = f"{peak['score']:.1f}", f"{peak['cutoff']:.1f}"
     f = Fig(604, "How the device model works, with an example",
-            f"Five steps on the left, an example on the right: one phone in 10 minutes. 1, count: {one['now']:.0f} unanswered calls "
-            f"to neighbours and {two['now']:.0f} neighbours tried for file shares. 2, compare with its own past: usually "
-            f"{one['usual']:.0f} and {two['usual']:.0f}. 3, rate how rare that is from 0 to 8: {one['evidence']:.1f} and "
-            f"{two['evidence']:.1f}. 4, add the two rarest: {total}. 5, decide: {total} is above the cut-off of {cutoff}, so "
-            f"there is a hint.")
+            f"Five steps on the left, an example on the right: one phone in 10 minutes. 1, count: {counted}. "
+            f"2, compare with its own past: usually {one['usual']:.0f} and {two['usual']:.0f}. 3, rate how rare that is "
+            f"from 0 to 8: {one['evidence']:.1f} and {two['evidence']:.1f}. 4, add the two rarest: {total}. 5, decide: "
+            f"{total} is above the cut-off of {cutoff}, so there is a hint.")
     steps = (("1. Count", "25 numbers in 10 minutes"), ("2. Compare", "with the device's own past"),
              ("3. Rate", "how rare is it, from 0 to 8?"), ("4. Add", "the two rarest kinds"),
              ("5. Decide", "is it above the cut-off?"))
@@ -396,7 +399,8 @@ def model_score() -> str:
     f.text(px(begin - 6), py(13), "ordinary hours", italic=True)
     f.path(f"M {px(begin)} {top} V {bottom} M {px(begin + hours)} {top} V {bottom}", dash=True)
     f.text(px(begin + hours / 2), top + 28, "attack", italic=True)
-    f.text(high[0][0] + 12, high[0][1] - 4, "hint", "start")
+    for x, y in high[:1]:  # a quiet attack may never cross the cut-off
+        f.text(x + 12, y - 4, "hint", "start")
     f.text(px(begin + hours + 3), py(13), "quiet again", italic=True)
     return f.svg()
 
