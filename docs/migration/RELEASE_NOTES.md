@@ -2,11 +2,32 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
-## New in the next version
+## New in 2.6.1
+
+A release after a review of the whole code, with easier settings pages and a few new features. Settings that are gone had no
+effect, or belonged to parts that were removed; the others are kept.
+
+**New**
+
+- Notifications: a message to your phone (ntfy) or to Slack, Mattermost or Discord when something serious is found. Off until you enter an address.
+  Without a further setting the message has no addresses of your network in it.
+- OpenWrt: a setup check on the Overview page names settings that have no effect as they are.
+- OpenWrt: block an address from the Overview page or with `karamazov ban`, and see the names of your devices beside their addresses.
+
+**Easier to use**
+
+- OPNsense: Apply is now **Save and apply**. It stored nothing before, so a changed form was reported as applied while the old settings stayed in use.
+  A form that could not be loaded is never saved.
+- OPNsense: the menu entries Active DPI, Heuristics and Active AV are now called Applications, Behaviour checks and File scanning, as in the settings.
+- Findings name the check in plain words instead of its internal name, and the filter on the Threats page is a list to choose from.
+- OPNsense: the feed table shows the ID that "Skip these feeds" asks for, and why a feed failed.
+- OpenWrt: when the state cannot be read, the page says so. It showed "Off" and "Nothing found yet".
+- OpenWrt: block scores in the wrong order are refused in the settings.
+- Install steps for OpenWrt that can be copied, with a check of the files.
 
 **Security**
 
-These changes limit what an attacker could do after taking over one of the services. No way to take one over is known.
+The first four limit what an attacker could do after taking over one of the services. No way to take one over is known.
 
 - OpenWrt: the web page and the `karamazov` command give up root before they open the findings, the marks and the models. OPNsense did so
   already. Files that an earlier version made as root are handed over at the first start.
@@ -23,6 +44,8 @@ These changes limit what an attacker could do after taking over one of the servi
 - `karamazov-ips`: a body in chunks of blanks no longer takes many times the usual work.
 - Services that keep their connections to the enforcer open can no longer stop root from lifting a ban, and only root can read the bans.
 - Unpacking a feed has a limit on memory.
+- Intrusion prevention for OpenWrt (`karamazov-ips` 2.6.0): a crafted web request could end the program. It restarts by itself and packets pass in
+  the meantime, so an attacker could avoid inspection. Update if you use this package.
 
 **Blocking and finding attacks**
 
@@ -37,7 +60,6 @@ These changes limit what an attacker could do after taking over one of the servi
 - The findings are kept when another program reads the database while it is at its size limit, and a database that gets damaged is replaced without a
   restart.
 - Made-up sender addresses and very fast logs can no longer fill the memory of a router.
-
 - OpenWrt: protection stayed off when `/tmp` was full for a moment while the connection came back. The services now go on with their last files, and
   a failed start is tried again within five minutes.
 - OpenWrt: the DNS servers entered in dnsmasq can no longer be blocked by a list or a ban. Only those of the internet connection were protected.
@@ -78,35 +100,7 @@ These changes limit what an attacker could do after taking over one of the servi
 - OPNsense: installing over an earlier version starts the services again with your settings, and uninstalling removes the settings of ClamAV and the
   rule files that Karamazov made.
 
-## New in 2.6.1
-
-A release after a review of the whole code, with easier settings pages and a few new features. Settings that are gone had no
-effect, or belonged to parts that were removed; the others are kept.
-
-**New**
-
-- Notifications: a message to your phone (ntfy) or to Slack, Mattermost or Discord when something serious is found. Off until you enter an address.
-  Without a further setting the message has no addresses of your network in it.
-- OpenWrt: a setup check on the Overview page names settings that have no effect as they are.
-- OpenWrt: block an address from the Overview page or with `karamazov ban`, and see the names of your devices beside their addresses.
-
-**Easier to use**
-
-- OPNsense: Apply is now **Save and apply**. It stored nothing before, so a changed form was reported as applied while the old settings stayed in use.
-  A form that could not be loaded is never saved.
-- OPNsense: the menu entries Active DPI, Heuristics and Active AV are now called Applications, Behaviour checks and File scanning, as in the settings.
-- Findings name the check in plain words instead of its internal name, and the filter on the Threats page is a list to choose from.
-- OPNsense: the feed table shows the ID that "Skip these feeds" asks for, and why a feed failed.
-- OpenWrt: when the state cannot be read, the page says so. It showed "Off" and "Nothing found yet".
-- OpenWrt: block scores in the wrong order are refused in the settings.
-- Install steps for OpenWrt that can be copied, with a check of the files.
-
-**Security**
-
-- Intrusion prevention for OpenWrt (`karamazov-ips` 2.6.0): a crafted web request could end the program. It restarts by itself and packets pass in
-  the meantime, so an attacker could avoid inspection. Update if you use this package.
-
-**Faults that are fixed**
+**Other faults that are fixed**
 
 - The feeds of AlienVault OTX and AbuseIPDB read their keys from `/usr/local/etc/karamazov/keys/`, as documented. AbuseIPDB is asked for a plain
   list, because its usual answer could not be read.

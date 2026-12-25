@@ -36,7 +36,7 @@ set_aside_database() {
 	done
 }
 
-# Up to 2.6.1 the web page and the learning job wrote as root here. What they left is given to the service user,
+# Up to 2.6.0 the web page and the learning job wrote as root here. What they left is given to the service user,
 # as which they run now. The folder is closed meanwhile, so that no name in it can become a link.
 hand_over_models() {
 	[ -n "$(old_models)" ] || return 0
