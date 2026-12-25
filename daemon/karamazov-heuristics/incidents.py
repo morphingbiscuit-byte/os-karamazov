@@ -219,10 +219,10 @@ class Incidents:
             (behaviour not in inc.behaviours or again) and (group == f.src_ip or behaviour == "guessed_login") and f.evidence.get("slow") is not True) else ""
         alone = self._alone(f, behaviour) and bool(news) and not again and not went_on
         quiet = self._told_nearby(f, bool(news) and not alone and group == f.src_ip) and not again or alone
-        if alone:
-            f.evidence["hint"] = True  # the pages and the log say so
         if f.evidence.get("may_be_work") is True:
-            quiet = True  # listed: nothing tells it from a script of the administrator, or from file sharing
+            quiet = True  # nothing tells it from a script of the administrator, or from file sharing
+        if alone or quiet and any(f.evidence.get(k) is True for k in ("may_be_work", "since_start")):
+            f.evidence["hint"] = True  # the pages, the log and the notifications say so or leave it out
         if quiet:
             news = ""  # listed, but no notice of its own
         inc.last = max(inc.last, f.ts)
@@ -335,12 +335,14 @@ class Incidents:
                     inc = self.open.put(group, Incident(incident, f.ts))
                 inc.last = max(inc.last, f.ts)
                 self._alone(f, str(f.evidence.get("behaviour") or f.detector))
-                if f.evidence.get("hint") is True:
+                if f.evidence.get("hint") is True and f.detector != MODEL:
+                    self._told_nearby(f)
+                elif f.evidence.get("hint") is True:
                     self._told_nearby(f)
                     self.seen[_told_key(f)].hint, self.seen[_told_key(f)].unsaid = True, told[0] if told else f.ts
                 elif self._told_nearby(f, group == f.src_ip):
                     self.seen[_told_key(f)].unsaid = 0.0 if (_place(f, self.is_own) or ("", ""))[1] else told[0] if told else f.ts
-                elif f.evidence.get("may_be_work") is not True:
+                else:
                     inc.behaviours.add(str(f.evidence.get("behaviour") or f.detector))
 
     # Blocking -----------------------------------------------------------------------------------

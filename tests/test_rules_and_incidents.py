@@ -572,6 +572,15 @@ class TestIncidents(unittest.TestCase):
         later = [self.i.judge(finding(ts=NOW + DAY + s, src=f"10.9.0.{n}", since_start=True)) for s in (0, 9) for n in range(2)]
         self.assertEqual([v.news for v in (shared, *later)], ["", "incident", "", "repeat", "repeat"])  # two devices, one story
 
+    def test_a_hint_of_a_rule_stays_one_after_a_restart(self) -> None:
+        first = finding("exfil_asymmetry", "upload", may_be_work=True)
+        v = self.i.judge(first)
+        self.assertEqual((v.news, first.evidence["hint"]), ("", True))
+        again = Incidents()
+        again.restore([(first, 7, 1, v.incident, False, False, BAD, NOW)])
+        self.assertEqual({again.judge(finding("exfil_asymmetry", "upload", ts=NOW + d * DAY / 2, may_be_work=True)).news for d in range(1, 9)}, {"repeat"})
+        self.assertEqual(again.judge(finding(ts=NOW + 60)).news, "incident")
+
     def test_a_regular_contact_with_neighbouring_addresses_is_told_once(self) -> None:
         def news(i: Incidents, *a: str, **kw: object) -> str:
             return i.judge(finding(*a, **kw)).news

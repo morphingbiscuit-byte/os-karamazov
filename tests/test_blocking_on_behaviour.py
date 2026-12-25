@@ -278,6 +278,7 @@ class TestGuessingFromOutside(unittest.TestCase):
             self.assertEqual(net.guess(39, port=port, size=size, every=900), [])
             found = net.guess(1, port=port, size=size, every=900)
             self.assertEqual((found, net.last[1].news), ([("slow_outside_logins", NEEDS)], notice))
+            self.assertEqual(net.last[0].evidence.get("hint", False), not notice)  # so no page counts it and no message is sent
             net.guess(20, port=port, size=size, every=900)
             self.assertEqual(net.last[1].news, "repeat")
             self.assertEqual(net.see(flow(net.t + 60, BAD, NAS, port, 5e4, 9e6, 900)), [("guessed_login", NEEDS)])  # it may have got in
