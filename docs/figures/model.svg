@@ -1,61 +1,63 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="604" viewBox="0 0 720 604" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
-<title id="t">How the device model works</title>
-<desc id="d">Flow chart. The connections and name lookups of one device become 25 numbers for the last 10 minutes and the last 2 hours. Each number is compared with the device's own past, or with the network's average while the device is new. The rarity of each distance is looked up and the two rarest kinds are added to one score. Under the cut-off nothing is shown. Above it there is a hint, which becomes a finding after a second sign. Every window teaches the past a little.</desc>
+<title id="t">How the device model works, with an example</title>
+<desc id="d">Five steps on the left, an example on the right: one phone in 10 minutes. 1, count: 14 unanswered calls to neighbours and 13 remote logins tried on neighbours. 2, compare with its own past: usually 2 and 0. 3, rate how rare that is from 0 to 8: 8.0 and 8.0. 4, add the two rarest: 16.0. 5, decide: 16.0 is above the cut-off of 9.1, so there is a hint.</desc>
 <rect width="720" height="604" stroke="none"/>
-<rect x="512" y="16" width="200" height="70" rx="0" stroke-dasharray="6 4"/>
-<rect x="8" y="136" width="200" height="70" rx="0"/>
-<rect x="260" y="136" width="200" height="70" rx="0"/>
-<rect x="512" y="136" width="200" height="70" rx="0"/>
-<path d="M 208 171 L 260 171" fill="none"/>
-<path d="M 260 171 L 250.5 167.9 L 250.5 174.1 Z" fill="#000"/>
-<path d="M 460 171 L 512 171" fill="none"/>
-<path d="M 512 171 L 502.5 167.9 L 502.5 174.1 Z" fill="#000"/>
-<path d="M 612 86 L 612 136" fill="none"/>
-<path d="M 612 136 L 615.1 126.5 L 608.9 126.5 Z" fill="#000"/>
-<path d="M 360 136 L 360 51 L 512 51" fill="none" stroke-dasharray="6 4"/>
-<path d="M 512 51 L 502.5 47.9 L 502.5 54.1 Z" fill="#000"/>
-<rect x="512" y="256" width="200" height="70" rx="0"/>
-<rect x="260" y="256" width="200" height="70" rx="0"/>
-<rect x="8" y="256" width="200" height="70" rx="0"/>
-<path d="M 612 206 L 612 256" fill="none"/>
-<path d="M 612 256 L 615.1 246.5 L 608.9 246.5 Z" fill="#000"/>
-<path d="M 512 291 L 460 291" fill="none"/>
-<path d="M 460 291 L 469.5 294.1 L 469.5 287.9 Z" fill="#000"/>
-<path d="M 260 291 L 208 291" fill="none"/>
-<path d="M 208 291 L 217.5 294.1 L 217.5 287.9 Z" fill="#000"/>
-<path d="M 108 326 L 108 376" fill="none"/>
-<path d="M 108 376 L 111.1 366.5 L 104.9 366.5 Z" fill="#000"/>
-<path d="M 108 376 L 208 440 L 108 504 L 8 440 Z" fill="none"/>
-<path d="M 208 440 L 260 440" fill="none"/>
-<path d="M 260 440 L 250.5 436.9 L 250.5 443.1 Z" fill="#000"/>
-<rect x="260" y="405" width="200" height="70" rx="0"/>
-<path d="M 460 440 L 512 440" fill="none"/>
-<path d="M 512 440 L 502.5 436.9 L 502.5 443.1 Z" fill="#000"/>
-<rect x="512" y="405" width="200" height="70" rx="0"/>
-<path d="M 108 504 L 108 548" fill="none"/>
-<path d="M 108 548 L 111.1 538.5 L 104.9 538.5 Z" fill="#000"/>
-<rect x="8" y="548" width="200" height="44" rx="0"/>
-<text stroke="none" fill="#000" x="612" y="46.5" text-anchor="middle">Memory: own past,</text>
-<text stroke="none" fill="#000" x="612" y="69.5" text-anchor="middle">or network average</text>
-<text stroke="none" fill="#000" x="108" y="166.5" text-anchor="middle">Events of</text>
-<text stroke="none" fill="#000" x="108" y="189.5" text-anchor="middle">one device</text>
-<text stroke="none" fill="#000" x="360" y="166.5" text-anchor="middle">25 numbers,</text>
-<text stroke="none" fill="#000" x="360" y="189.5" text-anchor="middle">10 min and 2 h</text>
-<text stroke="none" fill="#000" x="612" y="166.5" text-anchor="middle">Distance from</text>
-<text stroke="none" fill="#000" x="612" y="189.5" text-anchor="middle">what is usual</text>
-<text stroke="none" fill="#000" x="436" y="41" text-anchor="middle" font-style="italic">learns</text>
-<text stroke="none" fill="#000" x="612" y="286.5" text-anchor="middle">How rare is</text>
-<text stroke="none" fill="#000" x="612" y="309.5" text-anchor="middle">each distance?</text>
-<text stroke="none" fill="#000" x="360" y="286.5" text-anchor="middle">Add the two</text>
-<text stroke="none" fill="#000" x="360" y="309.5" text-anchor="middle">rarest kinds</text>
-<text stroke="none" fill="#000" x="108" y="298" text-anchor="middle">Score</text>
-<text stroke="none" fill="#000" x="108" y="435.5" text-anchor="middle">Above the</text>
-<text stroke="none" fill="#000" x="108" y="458.5" text-anchor="middle">cut-off?</text>
-<text stroke="none" fill="#000" x="234" y="431" text-anchor="middle" font-style="italic">yes</text>
-<text stroke="none" fill="#000" x="360" y="435.5" text-anchor="middle">Hint</text>
-<text stroke="none" fill="#000" x="360" y="458.5" text-anchor="middle">(no alarm)</text>
-<text stroke="none" fill="#000" x="612" y="435.5" text-anchor="middle">Finding, after</text>
-<text stroke="none" fill="#000" x="612" y="458.5" text-anchor="middle">a second sign</text>
-<text stroke="none" fill="#000" x="120" y="533" text-anchor="start" font-style="italic">no</text>
-<text stroke="none" fill="#000" x="108" y="577" text-anchor="middle">Nothing shown</text>
+<rect x="8" y="50" width="250" height="80" rx="0"/>
+<path d="M 133 130 L 133 162" fill="none"/>
+<path d="M 133 162 L 136.1 152.5 L 129.9 152.5 Z" fill="#000"/>
+<rect x="8" y="162" width="250" height="80" rx="0"/>
+<path d="M 133 242 L 133 274" fill="none"/>
+<path d="M 133 274 L 136.1 264.5 L 129.9 264.5 Z" fill="#000"/>
+<rect x="8" y="274" width="250" height="80" rx="0"/>
+<path d="M 133 354 L 133 386" fill="none"/>
+<path d="M 133 386 L 136.1 376.5 L 129.9 376.5 Z" fill="#000"/>
+<rect x="8" y="386" width="250" height="80" rx="0"/>
+<path d="M 133 466 L 133 498" fill="none"/>
+<path d="M 133 498 L 136.1 488.5 L 129.9 488.5 Z" fill="#000"/>
+<rect x="8" y="498" width="250" height="80" rx="0"/>
+<rect x="292" y="50" width="204" height="80" rx="0"/>
+<rect x="292" y="162" width="204" height="80" rx="0"/>
+<rect x="292" y="274" width="204" height="80" rx="0"/>
+<path d="M 394 130 L 394 162" fill="none"/>
+<path d="M 394 162 L 397.1 152.5 L 390.9 152.5 Z" fill="#000"/>
+<path d="M 394 242 L 394 274" fill="none"/>
+<path d="M 394 274 L 397.1 264.5 L 390.9 264.5 Z" fill="#000"/>
+<path d="M 394 354 L 394 386" fill="none"/>
+<path d="M 394 386 L 397.1 376.5 L 390.9 376.5 Z" fill="#000"/>
+<rect x="508" y="50" width="204" height="80" rx="0"/>
+<rect x="508" y="162" width="204" height="80" rx="0"/>
+<rect x="508" y="274" width="204" height="80" rx="0"/>
+<path d="M 610 130 L 610 162" fill="none"/>
+<path d="M 610 162 L 613.1 152.5 L 606.9 152.5 Z" fill="#000"/>
+<path d="M 610 242 L 610 274" fill="none"/>
+<path d="M 610 274 L 613.1 264.5 L 606.9 264.5 Z" fill="#000"/>
+<path d="M 610 354 L 610 386" fill="none"/>
+<path d="M 610 386 L 613.1 376.5 L 606.9 376.5 Z" fill="#000"/>
+<rect x="292" y="386" width="420" height="80" rx="0"/>
+<path d="M 502 466 L 502 498" fill="none"/>
+<path d="M 502 498 L 505.1 488.5 L 498.9 488.5 Z" fill="#000"/>
+<rect x="292" y="498" width="420" height="80" rx="0"/>
+<text stroke="none" fill="#000" x="133" y="30" text-anchor="middle" font-style="italic">What the model does</text>
+<text stroke="none" fill="#000" x="502" y="30" text-anchor="middle" font-style="italic">Example: one phone, two of its numbers</text>
+<text stroke="none" fill="#000" x="133" y="85.5" text-anchor="middle">1. Count</text>
+<text stroke="none" fill="#000" x="133" y="108.5" text-anchor="middle">25 numbers in 10 minutes</text>
+<text stroke="none" fill="#000" x="133" y="197.5" text-anchor="middle">2. Compare</text>
+<text stroke="none" fill="#000" x="133" y="220.5" text-anchor="middle">with the device's own past</text>
+<text stroke="none" fill="#000" x="133" y="309.5" text-anchor="middle">3. Rate</text>
+<text stroke="none" fill="#000" x="133" y="332.5" text-anchor="middle">how rare is it, from 0 to 8?</text>
+<text stroke="none" fill="#000" x="133" y="421.5" text-anchor="middle">4. Add</text>
+<text stroke="none" fill="#000" x="133" y="444.5" text-anchor="middle">the two rarest kinds</text>
+<text stroke="none" fill="#000" x="133" y="533.5" text-anchor="middle">5. Decide</text>
+<text stroke="none" fill="#000" x="133" y="556.5" text-anchor="middle">is it above the cut-off?</text>
+<text stroke="none" fill="#000" x="394" y="85.5" text-anchor="middle">14 unanswered calls</text>
+<text stroke="none" fill="#000" x="394" y="108.5" text-anchor="middle">to neighbours</text>
+<text stroke="none" fill="#000" x="394" y="209" text-anchor="middle">usually 2</text>
+<text stroke="none" fill="#000" x="394" y="321" text-anchor="middle">rarity 8.0</text>
+<text stroke="none" fill="#000" x="610" y="85.5" text-anchor="middle">13 remote logins tried</text>
+<text stroke="none" fill="#000" x="610" y="108.5" text-anchor="middle">on neighbours</text>
+<text stroke="none" fill="#000" x="610" y="209" text-anchor="middle">usually 0</text>
+<text stroke="none" fill="#000" x="610" y="321" text-anchor="middle">rarity 8.0</text>
+<text stroke="none" fill="#000" x="502" y="433" text-anchor="middle">8.0 + 8.0 = 16.0</text>
+<text stroke="none" fill="#000" x="502" y="533.5" text-anchor="middle">16.0 is above 9.1: a hint for you</text>
+<text stroke="none" fill="#000" x="502" y="556.5" text-anchor="middle">(under it, nothing is shown)</text>
 </svg>

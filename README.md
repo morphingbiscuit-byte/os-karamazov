@@ -23,9 +23,9 @@ Karamazov tells you when a device on your network starts to behave like an infec
 All of it runs on your own firewall or router, from open-source parts, without a cloud service or a subscription.
 
 <p align="center">
-  <img src="docs/figures/system.svg" width="640" alt="Block diagram. Connections from your devices pass DNS lists, firewall lists and Suricata inside the firewall or router before the internet. A copy goes to the background checks. Findings become one incident record per device, which is reported to you, and in Enforce mode the enforcer can add a ban to the firewall lists.">
+  <img src="docs/figures/system.svg" width="640" alt="Two rows inside the firewall or router. In the upper row every connection from your devices to the internet passes DNS lists, IP lists and Suricata, which stop bad names, bad addresses and known attacks. In the lower row the rules and the model search a copy. What they find becomes one incident per device, which is reported to you. In Enforce mode the enforcer can ban an address, which adds it to the IP lists.">
   <br>
-  <sub><b>Fig. 1.</b> Where Karamazov sits. Solid lines carry the traffic. The background checks read a copy (dashed), so a slow check never slows a connection. Suricata runs on OPNsense only.</sub>
+  <sub><b>Fig. 1.</b> Where Karamazov sits. The upper row is the way of the traffic. The lower row works on a copy, so a slow check never slows a connection. Suricata runs on OPNsense only.</sub>
 </p>
 
 | I want to | Go to |
@@ -68,9 +68,9 @@ All of it runs on your own firewall or router, from open-source parts, without a
 Three kinds of check look at every device (Fig. 2). Lists, intrusion signatures and virus scans know what is bad. The heuristic rules know what an attack looks like, whoever is behind it. The model knows neither. It only knows what is normal for this one device, which is why it can point at something no list or rule describes.
 
 <p align="center">
-  <img src="docs/figures/detection.svg" width="640" alt="Block diagram. Known bad things from lists, signatures and virus scans, heuristic rules with fixed limits, and the device model with the device's own past all feed one incident per device. The incident is reported to you, and leads to a block only if it is proven.">
+  <img src="docs/figures/detection.svg" width="640" alt="Three checks ask one question each. Lists and signatures: is it known to be bad, such as an address on a threat list? Heuristic rules: does it look like an attack, such as a call every 5 minutes? Device model: is it unusual for this device, such as a camera that contacts 40 addresses? The answers become one incident per device, which is always reported to you and leads to a block only with proof.">
   <br>
-  <sub><b>Fig. 2.</b> Three sources, one incident per device. The dashed path is taken in Enforce mode only, under the conditions in Fig. 7.</sub>
+  <sub><b>Fig. 2.</b> Three questions, one incident per device. The dashed path is taken in Enforce mode only, under the conditions in Fig. 7.</sub>
 </p>
 
 What they find about one device goes into one incident, and the same finding again within a week only raises a counter. An incident closes after a day without anything new.
@@ -80,9 +80,9 @@ What they find about one device goes into one incident, and the same finding aga
 A heuristic rule is a pattern with a limit. The best known one looks for regular calls: malware asks its server for orders on a timer, and people do not click on a timer. Karamazov takes the usual gap between a device's calls to one address and measures how far the gaps stray from it. Under 35% is a timer (Fig. 3).
 
 <p align="center">
-  <img src="docs/figures/beacon.svg" width="640" alt="Two time lines of one hour with twelve connections each. A program on a timer calls every five minutes; its gaps have a spread of 4 percent, so it is reported. A person browsing connects at uneven times with a spread of 75 percent, so it is ignored.">
+  <img src="docs/figures/beacon.svg" width="640" alt="Two time lines of one hour with twelve connections each. A program on a timer calls every 5 minutes; its gaps stray by 4 percent, so it is reported. For a person browsing the gaps are between 2 and 10 minutes and stray by 50 percent, so it is ignored.">
   <br>
-  <sub><b>Fig. 3.</b> Twelve connections in an hour, two different causes. Spread is the median distance of the gaps from the median gap. The times are made up; the calculation is the one the rule uses.</sub>
+  <sub><b>Fig. 3.</b> Twelve connections in an hour, two different causes. Each number is the gap in minutes between two calls. Stray is the median distance of the gaps from the median gap. The times are made up; the calculation is the one the rule uses.</sub>
 </p>
 
 For the first 24 hours the rules note which servers and ports each device uses. After that they judge mainly what is new, so your backup or your mail server is not reported every night. Some behaviour points to an attack on any network and is reported from the first minute: scans, login attempts across many local devices, repeated remote logins, floods, data hidden in DNS names, and regular contact on TCP ports that ordinary services do not use.
@@ -104,9 +104,9 @@ For the first 24 hours the rules note which servers and ports each device uses. 
 An attacker who knows these limits can stay below them for an hour, so a second set of rules looks at whole days. They follow each new contact for up to a week and catch what comes in small pieces: 6 visits of about the same size spread over 6 hours, 2 MB sent in many small parts, 12 evenly spaced calls to addresses that never answer. Fig. 4 shows how far back each check looks.
 
 <p align="center">
-  <img src="docs/figures/windows.svg" width="640" alt="Chart with a logarithmic time axis. The flood rule looks back 1 minute, repeated logins and the short window of the device model 10 minutes, large uploads and address sweeps 1 hour, port scans and the long window of the model 2 hours, lasting contact 3 hours, regular calls 1 day, quiet contacts 7 days and the attack memory 180 days.">
+  <img src="docs/figures/windows.svg" width="640" alt="Chart that starts now and looks further back to the right. Fast attacks: flood 1 minute, repeated logins and the short window of the device model 10 minutes. Within hours: large upload and address sweep 1 hour, port scan and the long window of the model 2 hours, lasting contact 3 hours. Patient attacks: regular calls 1 day, quiet contacts 7 days, attack memory 180 days.">
   <br>
-  <sub><b>Fig. 4.</b> How far back each check looks, on a logarithmic scale. Fast attacks are caught by the short windows and patient ones by the long windows.</sub>
+  <sub><b>Fig. 4.</b> How far back each check looks, on a logarithmic scale. An attacker who is too slow for the first group can still be seen by the last one.</sub>
 </p>
 
 <details>
@@ -135,17 +135,17 @@ Anything that behaves alike is then reported with 40% of the usual evidence, for
 The model watches devices, not single connections. For each one it sums up the last 10 minutes and the last 2 hours in 25 numbers: how many places the device contacted, how many of them were new, how much it sent, how regularly it called out, and so on. It compares them with the same device's own past (Fig. 5). A camera that suddenly contacts forty addresses stands out, although a laptop does that all day.
 
 <p align="center">
-  <img src="docs/figures/model.svg" width="640" alt="Flow chart. The events of one device become 25 numbers for 10 minutes and 2 hours. Their distance from what is usual is measured against a memory of the device's own past or the network average. The model looks up how rare each distance is and adds the two rarest kinds to a score. Under the cut-off nothing is shown. Above it there is a hint, which becomes a finding after a second sign. The numbers also teach the memory.">
+  <img src="docs/figures/model.svg" width="640" alt="Five steps on the left, an example on the right: one phone in 10 minutes. Count: 14 unanswered calls to neighbours and 13 remote logins tried on neighbours. Compare with its own past: usually 2 and 0. Rate how rare that is from 0 to 8: 8.0 for both. Add the two rarest kinds: 16.0. Decide: 16.0 is above the cut-off of 9.1, so there is a hint.">
   <br>
-  <sub><b>Fig. 5.</b> What the model does with one device. A new device is compared with the network's average until it has a past of its own.</sub>
+  <sub><b>Fig. 5.</b> What the model does, with the numbers of a phone in a simulated network. The same steps run for the last 2 hours. A new device is compared with the network's average until it has a past of its own, and every window teaches that past a little.</sub>
 </p>
 
 It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, and keeps learning afterwards as your network changes. The cut-off sets itself so that ordinary traffic would cause about one alert a day for the whole network. That is a target for how many alerts you get. It says nothing about how many of them are real attacks.
 
 <p align="center">
-  <img src="docs/figures/model-score.svg" width="640" alt="Line plot of a score over 24 hours with a dashed cut-off near 9. In ordinary hours the score of a simulated phone stays below 7. After the attack begins at hour 72 it jumps above the cut-off twice, to 16 and to 15, and then falls back below it.">
+  <img src="docs/figures/model-score.svg" width="640" alt="Line plot from 12 hours before to 12 hours after the start of an attack, with a dashed cut-off near 9. In ordinary hours the score of a simulated phone stays below 7. After the attack begins it jumps above the cut-off twice, to 16 and to 15, and then falls back below it.">
   <br>
-  <sub><b>Fig. 6.</b> Score of one phone in a simulated home network of 20 devices. From hour 72 it tries remote administration on its neighbours. The first peak raises an alert. The second comes within the hour, when the same news from the same device is not told again.</sub>
+  <sub><b>Fig. 6.</b> Score of the phone from Fig. 5, in a simulated home network of 20 devices. For 6 hours it tries remote administration on its neighbours. The first peak is the example in Fig. 5 and gives a hint. The second comes within the hour, when the same news from the same device is not told again.</sub>
 </p>
 
 Fig. 6 is a loud attack. A quiet one may never reach the cut-off: in the same simulated network, a device that called home on a timer peaked at 6.7. For such cases the model keeps a running total for each device that rises while it stays a little unusual, and that total raised the alert in under two hours.
@@ -221,12 +221,12 @@ At a cut-off of 9, as in Fig. 6, one strange kind of behaviour is therefore neve
 
 ## What it takes to block
 
-Unusual behaviour alone never blocks. An automatic block needs every condition in Fig. 7. The rules and the model read the same connections, so they count as one kind of evidence and cannot confirm each other.
+Unusual behaviour alone never blocks. An automatic block needs four times yes in Fig. 7. The rules and the model read the same connections, so they count as one kind of evidence and cannot confirm each other.
 
 <p align="center">
-  <img src="docs/figures/evidence.svg" width="640" alt="Logic diagram. An automatic block needs all of these: a threat list, an exact virus match or a severe intrusion rule; another kind of evidence about the same address within 24 hours; an address that is neither protected nor long in use; and Enforce mode.">
+  <img src="docs/figures/evidence.svg" width="640" alt="Four questions, one under the other. Is it a known threat, that is on a threat list, an exact virus match or a severe intrusion rule? Does a different kind of check agree about the same address within 24 hours? Is the address neither protected nor in use for over a day? Is Enforce mode on? Only four times yes leads to a block. Any no means that it is only reported.">
   <br>
-  <sub><b>Fig. 7.</b> Conditions for an automatic block. An address counts as long in use after one day.</sub>
+  <sub><b>Fig. 7.</b> Conditions for an automatic block. One no is enough to only report.</sub>
 </p>
 
 There are three exceptions: a domain you listed yourself; if you allow blocking your own devices, one of them that touches a decoy; and on OpenWrt, if you switch it on, fast password guessing from the internet and the target of a very large flood.
@@ -234,9 +234,9 @@ There are three exceptions: a domain you listed yourself; if you allow blocking 
 An address that comes back after a ban is banned for longer (Fig. 8).
 
 <p align="center">
-  <img src="docs/figures/ban-length.svg" width="640" alt="Plot with a logarithmic time axis. With a score from 70 to 89 the first ban lasts 15 minutes and each return multiplies it by four, up to 30 days at the seventh ban. From a score of 90 it starts at 1 day and reaches 30 days at the fourth ban.">
+  <img src="docs/figures/ban-length.svg" width="640" alt="Plot of the length of a ban, from shorter to longer. With a score from 70 to 89 the first ban lasts 15 minutes and each return multiplies it by four: 1 hour, 4 hours, 16 hours, 2.7 days, 11 days and at most 30 days. From a score of 90 it starts at 1 day, then 4 days, 16 days and 30 days.">
   <br>
-  <sub><b>Fig. 8.</b> Length of an automatic ban with the default settings, for an address that returns within 30 days of its last ban.</sub>
+  <sub><b>Fig. 8.</b> Length of an automatic ban with the default settings, for an address that returns within 30 days of its last ban. The scale is logarithmic, and 30 days is the longest.</sub>
 </p>
 
 <details>
@@ -269,9 +269,9 @@ Every finding says what happened, how often, and why it was or was not blocked (
 <summary><b>The way of a connection, step by step (Fig. 10)</b></summary>
 
 <p align="center">
-  <img src="docs/figures/connection-flow.svg" width="560" alt="Flow chart. A connection on a DNS block list is answered with name not found. One on a firewall block list, or one that matches a Suricata rule, is dropped. Everything else passes at full speed and a copy goes to the background checks. A finding is only reported, unless the evidence is enough and Enforce mode is on: then the connection is cut or the address is banned.">
+  <img src="docs/figures/connection-flow.svg" width="560" alt="Flow chart in five steps. If the name is on a block list, the answer is that it does not exist. If the address is on a block list, or a Suricata rule matches, the connection is dropped. Everything else passes at full speed, and the rules and the model search a copy. With proof and Enforce mode on, the connection is cut or the address banned. Otherwise it is only reported.">
   <br>
-  <sub><b>Fig. 10.</b> Order of the checks. DNS blocking is optional, and Suricata runs on OPNsense only.</sub>
+  <sub><b>Fig. 10.</b> Order of the checks. The numbers are those of the list below. DNS blocking is optional, and Suricata runs on OPNsense only.</sub>
 </p>
 
 1. DNS (optional). If the name is on a block list, your DNS server (Unbound on OPNsense, dnsmasq on OpenWrt) says it does not exist and nothing else happens.
