@@ -715,7 +715,8 @@ def ips_status(opts: dict[str, Any], run: Runner = _run) -> dict[str, Any]:
     if opts["ips"] == "off":
         return out
     try:
-        stats = json.loads(IPS_STATS.read_text(encoding="utf-8")[:4096])
+        with _import("live_model").open_plain(IPS_STATS) as fh:  # written by the service user
+            stats = json.loads(fh.read(4096))
         # Written every ten seconds; an old file is from a program that does not run any more.
         if abs(time.time() - int(stats["time"])) < 60:
             out.update({k: v for k, v in stats.items() if isinstance(v, (int, bool))})
@@ -794,6 +795,11 @@ def _import(name: str) -> Any:
     return __import__(name)
 
 
+def _as_service() -> None:
+    """The findings, marks and models are files of the service user: root's rights are given up before they are opened."""
+    _import("drop_root").drop_root(SERVICE_USER)
+
+
 def running_services(run: Runner = _run) -> set[str]:
     try:
         data = json.loads(run(["ubus", "call", "service", "list", json.dumps({"name": "karamazov"})]) or "{}")
@@ -808,7 +814,6 @@ def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) 
     told: dict[str, dict[str, Any]] = {}
     if running:
         try:
-            # The service user writes this file and root reads it here.
             with _import("live_model").open_plain(path) as fh:
                 rows = json.loads(fh.read(65536)).get("interfaces")
             told = {r["name"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str)}
@@ -828,7 +833,8 @@ def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) 
     return out
 
 
-def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any], run: Runner = _run) -> list[dict[str, Any]]:
+def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any],
+                names_logged: bool) -> list[dict[str, Any]]:
     """Settings that do less than they seem to, and parts that do not work. The web page has a text for each id."""
     opts = main_options(uci)
     if not _bool(opts, "enabled"):
@@ -850,7 +856,7 @@ def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any
     note(dpi and not DPI_PROGRAM.exists(), "dpi_missing")
     note(opts["ips"] != "off" and not IPS_PROGRAM.exists(), "ips_missing")
     note(str(asked.get("ips")) == "prevent" and monitor, "ips_monitor")
-    note(dns and run(["uci", "-q", "get", "dhcp.@dnsmasq[0].logqueries"]).strip() != "1", "dns_log_off")
+    note(dns and not names_logged, "dns_log_off")
     note(opts["dns_blocking"] != "off" and monitor, "dns_monitor")
     note(monitor and any(z.get("mode") == "enforce" for z in uci["typed"].get("zone", [])), "zone_monitor")
     alert, short, long = (_int(opts, k, 1, 100) for k in ("alert_threshold", "ban_short_threshold", "ban_long_threshold"))
@@ -891,6 +897,10 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
     facts = gather_facts(run)
     out["zones"] = [{k: z[k] for k in ("name", "mode", "interfaces", "networks")}
                     for z in zone_list(uci, facts["interfaces"])]
+    # Not the whole table: nft would read every address of the feeds for it.
+    out["firewall_table_loaded"] = "table inet karamazov" in run(["nft", "list", "chain", "inet", "karamazov", "input"])
+    names_logged = run(["uci", "-q", "get", "dhcp.@dnsmasq[0].logqueries"]).strip() == "1"
+    _as_service()  # nothing below needs root
     try:
         qdb = _import("query_db")
         out["summary"] = qdb.query_summary(DB_PATH, FEEDS_DIR)
@@ -910,13 +920,12 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         out["adaptive"] = {**_import("adaptive_model").adaptive_status(MODEL_DIR), "enabled": _bool(opts, "ml_adaptive")}
     except Exception as exc:  # noqa: BLE001
         out["adaptive_error"] = str(exc)[:200]
-    # Not the whole table: nft would read every address of the feeds for it.
-    out["firewall_table_loaded"] = "table inet karamazov" in run(["nft", "list", "chain", "inet", "karamazov", "input"])
-    out["notes"] = setup_notes(uci, protected_networks(opts, facts), out, run)
+    out["notes"] = setup_notes(uci, protected_networks(opts, facts), out, names_logged)
     return out
 
 
 def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
+    _as_service()
     qdb = _import("query_db")
     return qdb.query_events(DB_PATH, limit=limit, offset=0, search=search)
 
@@ -928,6 +937,7 @@ def cmd_overview(with_silenced: bool = False) -> dict[str, Any]:
     if with_silenced:
         parts["silenced"] = cmd_silenced
     out: dict[str, Any] = {"ok": True}
+    # status comes first: it gives up root when its own part is done.
     for name, ask in parts.items():
         try:
             out[name] = ask()
@@ -963,20 +973,24 @@ def cmd_notify(test: bool = False, run: Runner = _run) -> dict[str, Any]:
 
 
 def cmd_false_alarm(finding_id: int, value: bool) -> dict[str, Any]:
+    _as_service()
     return _import("false_alarms").mark(DB_PATH, finding_id, value, model_dir=MODEL_DIR)
 
 
 def cmd_silenced() -> dict[str, Any]:
+    _as_service()
     return _import("false_alarms").silenced(DB_PATH, model_dir=MODEL_DIR)
 
 
 def cmd_unsilence(silence_id: str) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{16}", silence_id):
         return {"ok": False, "error": "Invalid id"}
+    _as_service()
     return _import("false_alarms").unsilence(DB_PATH, silence_id, model_dir=MODEL_DIR)
 
 
 def cmd_confirm_attack(finding_id: int, value: bool) -> dict[str, Any]:
+    _as_service()
     return _import("false_alarms").confirm(DB_PATH, finding_id, value, model_dir=MODEL_DIR)
 
 
@@ -1009,6 +1023,7 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
 
 
 def cmd_learn() -> dict[str, Any]:
+    _as_service()
     lm = _import("live_model")
     try:
         return lm.self_learn(MODEL_DIR)

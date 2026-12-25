@@ -16,6 +16,7 @@ from pathlib import Path
 import re
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -70,6 +71,8 @@ MAX_OFFENDER_TARGETS = 65536
 
 ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table", "ping",
                              "drop_stored", "drop_unfinished"})
+# What the services ask for. The rest is for root: the web page, the command line and the feed update.
+SERVICE_ACTIONS = frozenset({"ban", "kill_state", "list", "ping", "drop_stored", "drop_unfinished"})
 # Suricata's file store. It belongs to root; the file scanner asks for the removal of what it has scanned.
 FILESTORE_DIR = "/var/spool/karamazov/filestore"
 UNFINISHED_KEEP_SEC = 6 * 3600.0
@@ -247,6 +250,27 @@ def load_protected_nets(
                 )
             loaded.append(ipaddress.ip_network(stripped, strict=False))
     return frozenset(loaded)
+
+
+def may_ban_inside(path: str | os.PathLike[str] | None) -> bool:
+    """Whether the user allowed automatic bans of devices of their own. The services say so too, but they read hostile data."""
+    if path is None:
+        return True
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8")).get("allow_internal_ban") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return False
+
+
+def peer_is_root(conn: socket.socket) -> bool:
+    """Who opened the connection, as the kernel tells it. True as well where it cannot tell."""
+    try:
+        if hasattr(socket, "SO_PEERCRED"):  # Linux: pid, uid, gid
+            return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == 0
+        # FreeBSD: struct xucred begins with a version and the uid; LOCAL_PEERCRED is 1 at level 0.
+        return struct.unpack_from("2I", conn.getsockopt(0, 1, 256))[1] == 0
+    except (OSError, struct.error):
+        return True
 
 
 def load_own_nets(path: str | os.PathLike[str] = DEFAULT_ZONES_PATH) -> frozenset[IPNetwork]:
@@ -781,6 +805,7 @@ class KaramazovEnforcer:
         self._backend = backend if backend is not None else PfBackend(pf_anchor, ban_table)
         self._site_protected_nets: frozenset[IPNetwork] = load_protected_nets(protected_nets_path)
         self._own_nets = load_own_nets(zones_path) if zones_path is not None else frozenset()
+        self._zones_path = zones_path
         self._protected_nets: frozenset[IPNetwork] = (
             IMMUTABLE_BASE_PROTECTED_NETS | PUBLIC_RESOLVER_NETS | self._site_protected_nets
         )
@@ -1288,21 +1313,24 @@ class KaramazovEnforcer:
         """Refresh <karamazov_custom_ban> from the admin's checked custom blocklist."""
         return self._reload_table("custom", CUSTOM_BLOCKLIST_PATH, "custom_table_reloaded")
 
-    def handle_command(self, cmd: Any, now: float | None = None) -> dict[str, Any]:
-        """Dispatch a parsed IPC command dictionary."""
+    def handle_command(self, cmd: Any, now: float | None = None, root: bool = True) -> dict[str, Any]:
+        """Dispatch a parsed IPC command dictionary. root: whether root sent it, not one of the services."""
         if not isinstance(cmd, dict):
             return {"ok": False, "status": "invalid_command", "error": "Command must be an object"}
 
         action = cmd.get("action")
         if not isinstance(action, str) or action not in ALLOWED_ACTIONS:
             return {"ok": False, "status": "unsupported_action"}
+        if not root and action not in SERVICE_ACTIONS:
+            LOGGER.warning("A service asked for %s, which only root may", action)
+            return {"ok": False, "status": "not_permitted"}
 
         if action == "ban":
             return self.ban(
                 raw_target=cmd.get("ip"),
                 ttl=cmd.get("ttl", DEFAULT_TTL_SEC),
                 reason=cmd.get("reason", DEFAULT_REASON),
-                allow_internal=bool(cmd.get("allow_internal", False)),
+                allow_internal=bool(cmd.get("allow_internal", False)) and (root or may_ban_inside(self._zones_path)),
                 crowdsec_sync=bool(cmd.get("crowdsec_sync", False)),
                 now=now,
                 escalate=cmd.get("escalate") is True,
@@ -1338,7 +1366,7 @@ class KaramazovEnforcer:
         code, out, error = self._root.ask(kind, payload)
         return json.loads(out) if code == 0 else {"ok": False, "status": "store_error", "error": error}
 
-    def handle_line(self, raw_line: bytes | str, now: float | None = None) -> dict[str, Any]:
+    def handle_line(self, raw_line: bytes | str, now: float | None = None, root: bool = True) -> dict[str, Any]:
         """Parse and dispatch a single newline-delimited JSON IPC message."""
         if isinstance(raw_line, str):
             raw_bytes = raw_line.encode("utf-8", errors="replace")
@@ -1360,7 +1388,7 @@ class KaramazovEnforcer:
         except (ValueError, RecursionError):
             return {"ok": False, "status": "invalid_json"}
 
-        return self.handle_command(parsed, now=now)
+        return self.handle_command(parsed, now=now, root=root)
 
     def _serve_client(
         self,
@@ -1370,6 +1398,7 @@ class KaramazovEnforcer:
     ) -> None:
         try:
             with conn:
+                root = peer_is_root(conn)
                 deadline = time.monotonic() + conn_deadline_sec
                 requests_handled = 0
                 buf = b""
@@ -1388,7 +1417,7 @@ class KaramazovEnforcer:
                             if len(buf) > MAX_IPC_LINE_BYTES:
                                 resp = {"ok": False, "status": "payload_too_large"}
                             else:
-                                resp = self.handle_line(buf)
+                                resp = self.handle_line(buf, root=root)
                             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                         break
 
@@ -1399,7 +1428,7 @@ class KaramazovEnforcer:
                             resp = {"ok": False, "status": "payload_too_large"}
                             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                             return
-                        resp = self.handle_line(line)
+                        resp = self.handle_line(line, root=root)
                         conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                         requests_handled += 1
                         if requests_handled >= max_requests:

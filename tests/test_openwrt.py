@@ -607,7 +607,7 @@ class TestUciAndRenderers(unittest.TestCase):
     def notes(uci: str, logqueries: str = "", feeds: dict | None = None, running: bool = True) -> dict[str, list[str]]:
         parsed = kow.parse_uci_show(uci)
         status = {"services": {"enforcer": running, "heuristics": running}, "feeds": feeds or {}}
-        got = kow.setup_notes(parsed, ["203.0.113.10/32"], status, run=lambda argv: logqueries)
+        got = kow.setup_notes(parsed, ["203.0.113.10/32"], status, names_logged=logqueries.strip() == "1")
         return {n["id"]: n["items"] for n in got}
 
     def test_setup_notes(self) -> None:
@@ -888,6 +888,79 @@ class TestCollectorGivesUpRoot(unittest.TestCase):
             # Only karamazov-ips never runs as root, so it has to be given its one right in this way.
             self.assertEqual(rights["ambient"], ["CAP_NET_ADMIN"] if name == "karamazov-ips" else [])
             self.assertLessEqual(set(rights["bounding"]), {"CAP_NET_ADMIN", "CAP_CHOWN", "CAP_SETUID", "CAP_SETGID"})
+
+
+    def test_the_filter_names_system_calls_that_no_service_makes(self) -> None:
+        rules = json.loads((PKG / "files/etc/seccomp/karamazov.json").read_text())
+        self.assertEqual(rules["defaultAction"], "SCMP_ACT_ALLOW")
+        denied, clone = rules["syscalls"]
+        self.assertTrue({"unshare", "setns", "bpf", "io_uring_setup", "ptrace", "mount", "userfaultfd"} <= set(denied["names"]))
+        # ujail starts under the filter too: it needs these to start the service and to give up its rights.
+        self.assertFalse({"execve", "clone", "fork", "vfork", "capset", "prctl", "setuid", "setgid", "setgroups",
+                          "socket"} & set(denied["names"]))
+        # A rule without a name that the router's procd knows would refuse everything, so clone stands alone.
+        self.assertEqual(clone["names"], ["clone"])
+        self.assertEqual(clone["args"][0]["value"], 0x10000000)  # CLONE_NEWUSER
+        self.assertIn("/etc/seccomp", (PKG / "Makefile").read_text())
+
+
+class TestJobsGiveUpRoot(unittest.TestCase):
+    """What opens files of the service user does so as that user; what needs root is done before."""
+
+    def setUp(self) -> None:
+        self.calls: list[str] = []
+        test = self
+
+        class Module:
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+            def __getattr__(self, attr: str) -> Any:
+                def call(*_a: Any, **_k: Any) -> dict[str, Any]:
+                    test.calls.append(attr)
+                    return {"ok": True, "feeds": {"catalog": []}}
+                return call
+
+        for name, value in (("_import", Module), ("enforcer_call", lambda *_a, **_k: {"ok": True})):
+            p = patch.object(kow, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_before_the_first_file(self) -> None:
+        for job in (lambda: kow.cmd_threats(5), kow.cmd_silenced, lambda: kow.cmd_unsilence("0" * 16),
+                    lambda: kow.cmd_false_alarm(1, True), lambda: kow.cmd_confirm_attack(1, True), kow.cmd_learn):
+            self.calls.clear()
+            job()
+            self.assertEqual(self.calls[0], "drop_root")
+            self.assertEqual(len(self.calls), 2)
+
+    def test_status_asks_the_system_first(self) -> None:
+        def run(argv: list[str], *_a: Any, **_k: Any) -> str:
+            self.assertNotIn("drop_root", self.calls, argv)
+            return ""
+
+        kow.cmd_status(run)
+        after = self.calls[self.calls.index("drop_root"):]
+        self.assertEqual(after, ["drop_root", "query_summary", "self_learning_status", "adaptive_status"])
+
+    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    def test_old_files_of_root_are_handed_over(self) -> None:
+        init = (PKG / "files/etc/init.d/karamazov").read_text()
+        code = init[init.index("hand_over_models() {"):init.index("prepare_dirs() {")]
+        with tempfile.TemporaryDirectory() as tmp:
+            models = Path(tmp) / "models"
+            models.mkdir()
+            for name in ("active.karamazovml", "factory-default.karamazovml", "false-alarms.json", "own.json", "one"):
+                (models / name).write_text("x")
+            os.chown(models / "own.json", 65534, 65534)
+            os.link(models / "one", models / "two")
+            (Path(tmp) / "secret").write_text("x")
+            (models / "link").symlink_to(Path(tmp) / "secret")
+            subprocess.run(["sh", "-c", f"STATE={tmp}; SVC_USER=65534\n{code}\nhand_over_models"], check=True)
+            self.assertEqual({p.name for p in models.iterdir() if p.lstat().st_uid},
+                             {"active.karamazovml", "false-alarms.json", "own.json"})
+            self.assertEqual((Path(tmp) / "secret").stat().st_uid, 0)
+            self.assertEqual(models.stat().st_mode & 0o777, 0o700)  # until prepare_dirs opens it again
 
 
 class TestSources(unittest.TestCase):

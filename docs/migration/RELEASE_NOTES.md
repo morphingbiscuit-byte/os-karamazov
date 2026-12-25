@@ -2,6 +2,20 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in the next version
+
+**Security**
+
+These changes limit what an attacker could do after taking over one of the services. No way to take one over is known.
+
+- OpenWrt: the web page and the `karamazov` command give up root before they open the findings, the marks and the models. OPNsense did so
+  already. Files that an earlier version made as root are handed over at the first start.
+- OpenWrt: the enforcer, the engine, the collector and `karamazov-ips` can no longer make system calls that they do not need and that attacks on
+  the kernel often begin with. This needs `procd-ujail` and `procd-seccomp`, which OpenWrt images normally include.
+- The enforcer checks which user asks. Only root can lift a ban or reload a list, and the services can ban your own devices only when that is
+  allowed in the settings.
+- OpenWrt: the default model is copied at the start without following a link that a service could have put in its place.
+
 ## New in 2.6.1
 
 A release after a review of the whole code, with easier settings pages and a few new features. Settings that are gone had no

@@ -1,17 +1,21 @@
 import errno
 import json
+import os
 from pathlib import Path
 import socket
+import struct
 import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 KARAMAZOV_ENFORCER_DIR = REPO_ROOT / "daemon" / "karamazov-enforcer"
 if str(KARAMAZOV_ENFORCER_DIR) not in sys.path:
     sys.path.insert(0, str(KARAMAZOV_ENFORCER_DIR))
 
+import karamazov_enforcer  # noqa: E402
 from karamazov_enforcer import (  # noqa: E402
     IMMUTABLE_BASE_PROTECTED_NETS,
     MAX_ACTIVE_BANS,
@@ -90,6 +94,37 @@ class TestKaramazovEnforcer(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
+
+    def test_a_service_may_ban_but_not_undo_or_reach_inside(self) -> None:
+        self.assertTrue(self.enforcer.handle_command({"action": "ban", "ip": "203.0.113.9", "ttl": 60}, root=False)["ok"])
+        for action in ("unban", "expire", "reload_feed_table", "reload_custom_table"):
+            res = self.enforcer.handle_command({"action": action, "ip": "203.0.113.9"}, root=False)
+            self.assertEqual(res["status"], "not_permitted", action)
+        self.assertTrue(self.enforcer.handle_command({"action": "unban", "ip": "203.0.113.9"})["ok"])
+
+        zones = Path(self.tmp_dir.name) / "heuristics.json"
+        enforcer = KaramazovEnforcer(self.protected_conf, cmd_runner=lambda _a: FakeCmdResult(returncode=0), zones_path=zones)
+        inside = {"action": "ban", "ip": "10.9.9.9", "ttl": 60, "allow_internal": True}
+        for setting, allowed in ((None, False), ("[]", False), ('{"allow_internal_ban": 1}', False),
+                                 ('{"allow_internal_ban": false}', False), ('{"allow_internal_ban": true}', True)):
+            if setting is not None:
+                zones.write_text(setting, encoding="utf-8")
+            self.assertEqual(enforcer.handle_command(dict(inside), root=False)["ok"], allowed, setting)
+        zones.unlink()
+        self.assertTrue(enforcer.handle_command(dict(inside))["ok"])  # by hand, as root
+
+    def test_the_kernel_says_who_asks(self) -> None:
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with ours, theirs:
+            self.assertEqual(karamazov_enforcer.peer_is_root(ours), os.geteuid() == 0)
+        for uid in (0, 1001):
+            linux, bsd = mock.Mock(), mock.Mock(spec=["getsockopt"])
+            linux.getsockopt.return_value = struct.pack("3i", 77, uid, uid)
+            with mock.patch.object(karamazov_enforcer.socket, "SO_PEERCRED", 17, create=True):
+                self.assertEqual(karamazov_enforcer.peer_is_root(linux), uid == 0)
+            bsd.getsockopt.return_value = struct.pack("2Ih16I", 0, uid, 1, *[uid] * 16)
+            with mock.patch.object(karamazov_enforcer, "socket", mock.Mock(spec=[])):
+                self.assertEqual(karamazov_enforcer.peer_is_root(bsd), uid == 0)
 
     def test_reload_feed_table_uses_fixed_path_and_ignores_payload(self) -> None:
         # persist-file tables are only read at ruleset load; the feed sync asks the

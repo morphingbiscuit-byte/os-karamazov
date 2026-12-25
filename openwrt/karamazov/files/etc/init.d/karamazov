@@ -36,6 +36,19 @@ set_aside_database() {
 	done
 }
 
+# Up to 2.6.1 the web page and the learning job wrote as root here. What they left is given to the service user,
+# as which they run now. The folder is closed meanwhile, so that no name in it can become a link.
+hand_over_models() {
+	[ -n "$(old_models)" ] || return 0
+	chown -h root:root "$STATE/models" && chmod 0700 "$STATE/models" || return 1
+	old_models | while read -r f; do chown -h "$SVC_USER:$SVC_USER" "$STATE/models/$f"; done
+}
+
+# Plain files with one name that belong to root. The factory model stays root's.
+old_models() {
+	ls -lAn "$STATE/models" | awk '/^-/ && $2 == 1 && $3 == 0 && $NF != "factory-default.karamazovml" { print $NF }'
+}
+
 prepare_dirs() {
 	local m
 	mkdir -p /var/run/karamazov /var/db/karamazov/feeds /var/db/karamazov/custom \
@@ -45,8 +58,11 @@ prepare_dirs() {
 		m="$STATE/models/$m.karamazovml"
 		[ -f "$m" ] && [ ! -L "$m" ] && continue
 		rm -f "$m"
-		cp /usr/share/karamazov/factory-default.karamazovml "$m"
+		# A file that is there by now is a link of the service user's: with -C it is not written to.
+		(set -C; cat /usr/share/karamazov/factory-default.karamazovml > "$m")
 	done
+	hand_over_models
+	rm -f /var/db/karamazov/karamazov.db.summary.json
 	# Bans are written often, so they are kept in RAM and copied to flash hourly and at stop.
 	[ -f "$RUNTIME_BANS" ] || { [ -f "$STATE/bans.json" ] && cp "$STATE/bans.json" "$RUNTIME_BANS"; }
 	# Root writes in these folders too. They belong to root and are sticky, so the service user can
@@ -161,11 +177,16 @@ offload_later() {
 
 # Take away every right of root that the open instance does not need, for good. procd honours
 # no_new_privs and a capability list only for services that it starts through ujail.
+# The filter takes away the system calls that no service here makes and that attacks on the kernel begin with, a user
+# namespace of one's own among them. ujail cannot find the library for it when a service keeps the normal file
+# system, so it is named here; it reads SECCOMP_FILE, and a kernel without filters would make it refuse the start.
 confine() {
 	[ -x /sbin/ujail ] && [ -e "/etc/capabilities/$1.json" ] || return 0
 	procd_add_jail "$1"
 	procd_set_param capabilities "/etc/capabilities/$1.json"
 	procd_set_param no_new_privs 1
+	[ -e /lib/libpreload-seccomp.so ] && grep -q "^Seccomp:" /proc/self/status || return 0
+	procd_append_param env SECCOMP_FILE=/etc/seccomp/karamazov.json LD_PRELOAD=/lib/libpreload-seccomp.so
 }
 
 start_service() {
