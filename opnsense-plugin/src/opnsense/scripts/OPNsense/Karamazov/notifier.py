@@ -186,15 +186,15 @@ def _load_state(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _save_state(path: Path, state: dict[str, Any]) -> None:
+def _write_beside(path: Path, state: dict[str, Any]) -> Path:
     fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(state, fh)
-        os.replace(tmp, path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+    return Path(tmp)
 
 
 def run(raw: Any, db_path: Path = DEFAULT_DB_PATH, state_path: Optional[Path] = None, ca_bundle: Optional[str] = None,
@@ -216,13 +216,20 @@ def run(raw: Any, db_path: Path = DEFAULT_DB_PATH, state_path: Optional[Path] = 
         fresh = [f for f in new_findings(db_path, since, cfg["min_score"]) if (int(f["id"]), float(f["ts"])) not in known]
     except sqlite3.Error as exc:
         return {"ok": False, "status": "database", "error": _clean(exc, 200), "sent": 0}
-    if fresh:
-        try:
-            send(cfg["url"], cfg["format"], message(fresh, cfg["details"]), ca_bundle)
-        except (OSError, ValueError, http.client.HTTPException) as exc:
-            return {"ok": False, "status": "not_sent", "error": _why(exc), "sent": 0}
     told += [(int(f["id"]), float(f["ts"])) for f in fresh]
-    _save_state(path, {"time": now, "told": told[-MAX_REMEMBERED:]})
+    # Written before the message goes out: with a full disk the same message would be sent again at every run.
+    try:
+        tmp = _write_beside(path, {"time": now, "told": told[-MAX_REMEMBERED:]})
+    except OSError as exc:
+        return {"ok": False, "status": "state", "error": _clean(exc.strerror or exc, 200), "sent": 0}
+    try:
+        if fresh:
+            send(cfg["url"], cfg["format"], message(fresh, cfg["details"]), ca_bundle)
+        os.replace(tmp, path)
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        return {"ok": False, "status": "not_sent", "error": _why(exc), "sent": 0}
+    finally:
+        tmp.unlink(missing_ok=True)
     return {"ok": True, "status": "sent" if fresh else "nothing_new", "sent": len(fresh)}
 
 

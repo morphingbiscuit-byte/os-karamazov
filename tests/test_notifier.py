@@ -85,6 +85,14 @@ class TestNotifier(unittest.TestCase):
         self.assertEqual((res["ok"], res["error"]), (False, "The server answered with error 403."))
         self.assertEqual(self.run_at(NOW + 300)["sent"], 1)
 
+    def test_nothing_is_sent_when_it_cannot_be_remembered(self) -> None:
+        self.add()
+        with patch.object(notifier.json, "dump", side_effect=OSError(28, "No space left on device")):
+            self.assertEqual(self.run_at()["status"], "state")
+        self.assertEqual(self.sent, [])
+        self.assertEqual(self.run_at()["sent"], 1)
+        self.assertEqual([p.name for p in self.db.parent.iterdir() if p.name.startswith(".")], [])
+
     def test_clock_set_back_and_new_database(self) -> None:
         self.add()
         self.run_at()
