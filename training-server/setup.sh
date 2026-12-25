@@ -2,11 +2,16 @@
 # Sets up the receiver on a Debian or Ubuntu server without another web server. Run as root, next to the program:
 #   CGO_ENABLED=0 go build -trimpath -o training-server .     (on your own computer)
 #   scp training-server setup.sh root@SERVER:                 and there: sh setup.sh training.example.org
+# When port 443 is taken, name another one: sh setup.sh training.example.org 8443. Port 80 must be free for the certificate.
 # Before that, the domain must point at the server. Running it again is harmless and installs a new program.
 set -eu
 DOMAIN="${1:-}"
+PORT="${2:-443}"
 case "$DOMAIN" in
-	''|*[!A-Za-z0-9.-]*) echo "use: sh setup.sh DOMAIN" >&2; exit 2 ;;
+	''|*[!A-Za-z0-9.-]*) echo "use: sh setup.sh DOMAIN [PORT]" >&2; exit 2 ;;
+esac
+case "$PORT" in
+	''|0*|*[!0-9]*) echo "not a port: $PORT" >&2; exit 2 ;;
 esac
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 2; }
 [ -f ./training-server ] || { echo "training-server is not here" >&2; exit 2; }
@@ -14,8 +19,8 @@ DATA=/var/lib/karamazov-training
 
 # Stop before anything is changed when this server already does other work.
 if [ ! -d "$DATA" ]; then
-	if ss -Hltn | awk '{print $4}' | grep -Eq ':(80|443)$'; then
-		echo "Another program uses port 80 or 443 on this server. Nothing was changed." >&2; exit 1
+	if ss -Hltn | awk '{print $4}' | grep -Eq ":(80|$PORT)\$"; then
+		echo "Another program uses port 80 or $PORT on this server. Nothing was changed." >&2; exit 1
 	fi
 	[ ! -s /etc/caddy/Caddyfile ] || { echo "Caddy is already set up on this server. Nothing was changed." >&2; exit 1; }
 fi
@@ -100,6 +105,7 @@ EOF
 # Without a "log" line Caddy keeps no list of requests, so no address of a user is stored. Errors of requests go nowhere either.
 cat > /etc/caddy/Caddyfile <<EOF
 {
+	https_port $PORT
 	log default {
 		exclude http.log.error http.handlers.reverse_proxy
 	}
@@ -112,6 +118,11 @@ cat > /etc/caddy/Caddyfile <<EOF
 	}
 }
 $DOMAIN {
+	tls {
+		issuer acme {
+			disable_tlsalpn_challenge
+		}
+	}
 	request_body {
 		max_size 16KB
 	}
@@ -127,12 +138,12 @@ EOF
 	[ -z "$port" ] || ufw allow "$port/tcp" >/dev/null
 done
 ufw allow 80/tcp >/dev/null
-ufw allow 443 >/dev/null
+ufw allow "$PORT" >/dev/null
 if ufw status | grep -q inactive; then
-	OTHER="$(ss -Hltn | awk '{print $4}' | grep -Ev '^(127\.|\[::1\])' | grep -Ev ':(22|80|443)$' || true)"
+	OTHER="$(ss -Hltn | awk '{print $4}' | grep -Ev '^(127\.|\[::1\])' | grep -Ev ":(22|80|$PORT)\$" || true)"
 	if [ -n "$OTHER" ] && [ "${FIREWALL:-}" != yes ]; then
 		echo "The firewall stays off, because these other ports are open and it would close them:"; echo "$OTHER"
-		echo "To switch it on anyway: FIREWALL=yes sh setup.sh $DOMAIN"
+		echo "To switch it on anyway: FIREWALL=yes sh setup.sh $DOMAIN $PORT"
 	else
 		ufw --force enable >/dev/null
 	fi
@@ -143,4 +154,4 @@ systemctl enable --now training-receive.service training-nightly.timer
 systemctl restart training-receive.service
 systemctl enable caddy
 systemctl restart caddy
-echo "Ready. The address for training_share.py is https://$DOMAIN/v1"
+echo "Ready. The address for training_share.py is https://$DOMAIN$([ "$PORT" = 443 ] || echo ":$PORT")/v1"
