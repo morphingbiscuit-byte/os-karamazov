@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="604" viewBox="0 0 720 604" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
 <title id="t">How the device model works, with an example</title>
-<desc id="d">Five steps on the left, an example on the right: one phone in 10 minutes. 1, count: 14 unanswered calls to neighbours and 13 remote logins tried on neighbours. 2, compare with its own past: usually 2 and 0. 3, rate how rare that is from 0 to 8: 8.0 and 8.0. 4, add the two rarest: 16.0. 5, decide: 16.0 is above the cut-off of 9.1, so there is a hint.</desc>
+<desc id="d">Five steps on the left, an example on the right: one phone in 10 minutes. 1, count: 14 unanswered calls to neighbours and 13 neighbours tried for file shares. 2, compare with its own past: usually 2 and 0. 3, rate how rare that is from 0 to 8: 8.0 and 8.0. 4, add the two rarest: 16.0. 5, decide: 16.0 is above the cut-off of 9.1, so there is a hint.</desc>
 <rect width="720" height="604" stroke="none"/>
 <rect x="8" y="50" width="250" height="80" rx="0"/>
 <path d="M 133 130 L 133 162" fill="none"/>
@@ -53,8 +53,8 @@
 <text stroke="none" fill="#000" x="394" y="108.5" text-anchor="middle">to neighbours</text>
 <text stroke="none" fill="#000" x="394" y="209" text-anchor="middle">usually 2</text>
 <text stroke="none" fill="#000" x="394" y="321" text-anchor="middle">rarity 8.0</text>
-<text stroke="none" fill="#000" x="610" y="85.5" text-anchor="middle">13 remote logins tried</text>
-<text stroke="none" fill="#000" x="610" y="108.5" text-anchor="middle">on neighbours</text>
+<text stroke="none" fill="#000" x="610" y="85.5" text-anchor="middle">13 neighbours tried</text>
+<text stroke="none" fill="#000" x="610" y="108.5" text-anchor="middle">for file shares</text>
 <text stroke="none" fill="#000" x="610" y="209" text-anchor="middle">usually 0</text>
 <text stroke="none" fill="#000" x="610" y="321" text-anchor="middle">rarity 8.0</text>
 <text stroke="none" fill="#000" x="502" y="433" text-anchor="middle">8.0 + 8.0 = 16.0</text>

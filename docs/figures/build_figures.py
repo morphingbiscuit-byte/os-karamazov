@@ -329,12 +329,12 @@ def windows() -> str:
 def model() -> str:
     """The five steps of the device model beside a real calculation, from tests/trace_model_score.py."""
     peak = json.loads((OUT / "model-score.json").read_text(encoding="utf-8"))["peak"]
-    words = {"local_unanswered": ("unanswered calls", "to neighbours"), "admin_targets": ("remote logins tried", "on neighbours")}
+    words = {"local_unanswered": ("unanswered calls", "to neighbours"), "admin_targets": ("neighbours tried", "for file shares")}
     one, two = peak["parts"]
     total, cutoff = f"{peak['score']:.1f}", f"{peak['cutoff']:.1f}"
     f = Fig(604, "How the device model works, with an example",
             f"Five steps on the left, an example on the right: one phone in 10 minutes. 1, count: {one['now']:.0f} unanswered calls "
-            f"to neighbours and {two['now']:.0f} remote logins tried on neighbours. 2, compare with its own past: usually "
+            f"to neighbours and {two['now']:.0f} neighbours tried for file shares. 2, compare with its own past: usually "
             f"{one['usual']:.0f} and {two['usual']:.0f}. 3, rate how rare that is from 0 to 8: {one['evidence']:.1f} and "
             f"{two['evidence']:.1f}. 4, add the two rarest: {total}. 5, decide: {total} is above the cut-off of {cutoff}, so "
             f"there is a hint.")

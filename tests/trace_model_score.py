@@ -3,7 +3,7 @@
 
     python3 tests/trace_model_score.py > docs/figures/model-score.json
 
-A simulated home network of 20 devices runs for 72 h without an attack. Then a device tries remote administration
+A simulated home network of 20 devices runs for 72 h without an attack. Then a device looks for file shares (port 445)
 on its neighbours for 6 h; another attack of flow_sim.py can be named as an argument. The output has one entry for each finished 10-minute window of that device from hour 60:
 the hour, its score and the cut-off at that time. "peak" explains the highest score: the two kinds of behaviour it
 is made of, each with the usual value, the value in that window and the evidence. The simulator is deterministic, so the same seed gives the same file.

@@ -135,7 +135,7 @@ Anything that behaves alike is then reported with 40% of the usual evidence, for
 The model watches devices, not single connections. For each one it sums up the last 10 minutes and the last 2 hours in 25 numbers: how many places the device contacted, how many of them were new, how much it sent, how regularly it called out, and so on. It compares them with the same device's own past (Fig. 5). A camera that suddenly contacts forty addresses stands out, although a laptop does that all day.
 
 <p align="center">
-  <img src="docs/figures/model.svg" width="640" alt="Five steps on the left, an example on the right: one phone in 10 minutes. Count: 14 unanswered calls to neighbours and 13 remote logins tried on neighbours. Compare with its own past: usually 2 and 0. Rate how rare that is from 0 to 8: 8.0 for both. Add the two rarest kinds: 16.0. Decide: 16.0 is above the cut-off of 9.1, so there is a hint.">
+  <img src="docs/figures/model.svg" width="640" alt="Five steps on the left, an example on the right: one phone in 10 minutes. Count: 14 unanswered calls to neighbours and 13 neighbours tried for file shares. Compare with its own past: usually 2 and 0. Rate how rare that is from 0 to 8: 8.0 for both. Add the two rarest kinds: 16.0. Decide: 16.0 is above the cut-off of 9.1, so there is a hint.">
   <br>
   <sub><b>Fig. 5.</b> What the model does, with the numbers of a phone in a simulated network. The same steps run for the last 2 hours. A new device is compared with the network's average until it has a past of its own, and every window teaches that past a little.</sub>
 </p>
@@ -145,7 +145,7 @@ It is on by default ("Watch every device for unusual behaviour" in the settings 
 <p align="center">
   <img src="docs/figures/model-score.svg" width="640" alt="Line plot from 12 hours before to 12 hours after the start of an attack, with a dashed cut-off near 9. In ordinary hours the score of a simulated phone stays below 7. After the attack begins it jumps above the cut-off twice, to 16 and to 15, and then falls back below it.">
   <br>
-  <sub><b>Fig. 6.</b> Score of the phone from Fig. 5, in a simulated home network of 20 devices. For 6 hours it tries remote administration on its neighbours. The first peak is the example in Fig. 5 and gives a hint. The second comes within the hour, when the same news from the same device is not told again.</sub>
+  <sub><b>Fig. 6.</b> Score of the phone from Fig. 5, in a simulated home network of 20 devices. For 6 hours it looks for file shares (port 445) on its neighbours, as a worm does. The first peak is the example in Fig. 5 and gives a hint. The second comes within the hour, when the same news from the same device is not told again.</sub>
 </p>
 
 Fig. 6 is a loud attack. A quiet one may never reach the cut-off: in the same simulated network, a device that called home on a timer peaked at 6.7. For such cases the model keeps a running total for each device that rises while it stays a little unusual, and that total raised the alert in under two hours.
