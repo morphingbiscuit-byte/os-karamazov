@@ -381,8 +381,8 @@ class TestSwitch(_Case):
         text = (REPO_ROOT / "openwrt" / "karamazov" / "Makefile").read_text(encoding="utf-8")
         self.assertIn(f"PKG_VERSION:={ts.VERSION}\n", text)
 
-    def test_no_server_until_there_is_one(self) -> None:
-        self.assertRegex(ts.SERVER, r"^(https://[a-z0-9.-]+/v1)?$")
+    def test_the_server_is_reached_over_https_only(self) -> None:
+        self.assertRegex(ts.SERVER, r"^https://[a-z0-9.-]+(:[0-9]+)?/v1$")
 
 
 if __name__ == "__main__":

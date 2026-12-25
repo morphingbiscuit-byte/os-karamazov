@@ -1,8 +1,8 @@
 # Shared training data
 
 Karamazov asks every user once whether they want to share training data. Nothing is sent until the user says yes, and the
-answer can be changed at any time. This version has no receiver yet (`SERVER` in `daemon/karamazov-ml/training_share.py` is
-empty), so it sends nothing even after a yes.
+answer can be changed at any time. Reports go over HTTPS to `training.sirkits.tech`, port 8443, a server of the maintainer
+(`SERVER` in `daemon/karamazov-ml/training_share.py`), and to nobody else.
 
 ## What is in a report
 
