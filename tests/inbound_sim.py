@@ -17,7 +17,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "daemon" / "karamazov-heuristics"))
 
 from flow_rules import Capped  # noqa: E402
-from login_rules import TRIES, LoginRules  # noqa: E402
+from login_rules import OUTSIDE_LOGINS, TRIES, LoginRules  # noqa: E402
 
 HOUR, DAY = 3600.0, 86400.0
 WHO = "203.0.113.66"
@@ -63,10 +63,40 @@ class Inbound:
         return self.calls(self.r.randrange(50, 700), self.log(1, 14), 23, 800, 2500)
 
     def guess_slowly(self):
-        """Below the limits on purpose: it stays unseen."""
+        """Below the limits for fast guessing on purpose."""
         return self.calls(300, self.log(40, 600), 22, 2600, 7600)
 
+    def guess_very_slowly(self):
+        """Fewer than 40 tries a day: it stays unseen."""
+        return self.calls(100, self.log(3600, 14400), 22, 2600, 7600)
+
+    def shared_guessing(self):
+        """Many computers, each with a few tries: too few of any one of them."""
+        return self.from_many(self.r.randrange(30, 200), self.r.randrange(3, 12), 2, 2600, 7600)
+
+    def shared_once(self):
+        """Each computer tries once or twice a day, like the search engines for devices."""
+        return self.from_many(200, self.r.randrange(1, 3), 2, 2600, 7600)
+
+    def from_many(self, computers: int, tries: int, days: int, low: float, high: float):
+        size = self.log(low, high / 1.1)  # one program with one name and list of keys
+        port = 3389 if self.r.random() < .3 else 22
+        t = [(self.r.uniform(0, days * DAY), f"2001:db8:{i:x}::{self.r.randrange(1, 255):x}") for i in range(computers) for _ in range(tries * days)]
+        for at, who in sorted(t):
+            both = size * self.r.uniform(.98, 1.1)
+            yield at, self.host, port, both * .5, both * .5, max(3, int(both * .5 / 300)), who
+
     # Honest use
+    def customers(self):
+        """A service with many users from outside: each looks often whether there is something new and gets it now and then."""
+        for *visit, who in self.from_many(self.r.randrange(25, 100), self.r.randrange(6, 30), 4, 5000, 9900):
+            up, down, n = visit[3:]
+            yield (*visit[:3], up, down * 300, n * 200, who) if self.r.random() < .15 else (*visit, who)
+
+    def index_from_many(self):
+        """Search engines for devices ask every service for its keys, each address once or twice a day."""
+        return self.from_many(self.r.randrange(5, 28), self.r.randrange(1, 3), 4, 2600, 4500)
+
     def remote_worker(self):
         return self.calls(self.r.randrange(2, 20), 1200, 22, 2e4, 3e7)
 
@@ -104,26 +134,32 @@ class Inbound:
     def restless_desktop(self):
         return self.calls(self.r.randrange(5, 60), self.log(20, 200), 3389, 2e5, 5e7)
 
+    def constant_script(self):
+        """A script that does the same small thing at a slow pace, from an address that never had more. It is listed without a notice."""
+        size = self.log(5000, 7000)
+        return self.calls(300, self.log(60, 280), 22, size * .98, size * 1.03)
+
     def script_from_new_place(self):
         """The same script from an address that never had a session with data here. It is taken for guessing."""
         return self.calls(self.r.randrange(60, 200), self.log(1, 8), 22, 6500, 9900)
 
 
 ATTACKS = ("guess_ssh", "guess_many_hosts", "guess_rdp", "guess_ftp", "guess_vnc", "guess_telnet")
+SLOW_ATTACKS = ("guess_slowly", "shared_guessing")  # reported, never blocked
 HONEST = ("remote_worker", "many_pulls", "watched_service", "index_of_devices", "forgot_password", "file_client", "nightly_copy",
-          "polling_builds", "restless_desktop")
-KNOWN_LIMITS = ("guess_slowly", "script_from_new_place")
+          "polling_builds", "restless_desktop", "customers", "index_from_many")
+KNOWN_LIMITS = ("guess_very_slowly", "shared_once", "script_from_new_place", "constant_script")
 
 
 def told(kind: str, seed: str, kernel: bool) -> str:
     """The first behaviour that can block, or the last one reported with a "?", or "". kernel: the records come from the
     connection table of the kernel and not from Suricata."""
     rules, only_told = LoginRules(Capped), ""
-    for t, ip, port, up, down, n in getattr(Inbound(f"{kind}{seed}"), kind)():
-        found = rules.observe({"src_ip": WHO, "dst_ip": ip, "dst_port": port, "proto": "TCP", "app_proto": "", "ts": 1e6 + t,
+    for t, ip, port, up, down, n, *who in getattr(Inbound(f"{kind}{seed}"), kind)():
+        found = rules.observe({"src_ip": who[0] if who else WHO, "dst_ip": ip, "dst_port": port, "proto": "TCP", "app_proto": "", "ts": 1e6 + t,
                                "bytes_out": int(up), "bytes_in": int(down), "pkts_in": n, "kernel": kernel}, False)
         if found:
-            if "unconfirmed" not in found[1] and found[1].get("connections", TRIES) >= TRIES:
+            if found[0] in OUTSIDE_LOGINS and "unconfirmed" not in found[1] and found[1].get("connections", TRIES) >= TRIES:
                 return found[0]
             only_told = found[0] + "?"
     return only_told
@@ -132,7 +168,7 @@ def told(kind: str, seed: str, kernel: bool) -> str:
 if __name__ == "__main__":
     seed, cases = sys.argv[1], int(sys.argv[2])
     for source, kernel in (("Suricata", False), ("kernel", True)):
-        for title, kinds in (("password guessing", ATTACKS), ("honest use", HONEST), ("known limits", KNOWN_LIMITS)):
+        for title, kinds in (("password guessing", ATTACKS), ("slow guessing", SLOW_ATTACKS), ("honest use", HONEST), ("known limits", KNOWN_LIMITS)):
             got = {k: collections.Counter(told(k, f"-{seed}-{i}", kernel) for i in range(cases)) for k in kinds}
             seen, block = (sum(c[x] for c in got.values() for x in c if x and not (sure and x.endswith("?"))) for sure in (False, True))
             print(f"{source}, {title}: {seen} of {cases * len(kinds)} reported, {block} blockable", {k: dict(c) for k, c in got.items()})

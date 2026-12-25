@@ -220,6 +220,8 @@ class Incidents:
         quiet = self._told_nearby(f, bool(news) and not alone and group == f.src_ip) and not again or alone
         if alone:
             f.evidence["hint"] = True  # the pages and the log say so
+        if f.evidence.get("may_be_work") is True:
+            quiet = True  # listed: nothing tells it from a script of the administrator
         if quiet:
             news = ""  # listed, but no notice of its own
         inc.last = max(inc.last, f.ts)
@@ -336,13 +338,13 @@ class Incidents:
                     self.seen[_told_key(f)].hint, self.seen[_told_key(f)].unsaid = True, told[0] if told else f.ts
                 elif self._told_nearby(f, group == f.src_ip):
                     self.seen[_told_key(f)].unsaid = 0.0 if (_place(f, self.is_own) or ("", ""))[1] else told[0] if told else f.ts
-                else:
+                elif f.evidence.get("may_be_work") is not True:
                     inc.behaviours.add(str(f.evidence.get("behaviour") or f.detector))
 
     # Blocking -----------------------------------------------------------------------------------
 
     def _note(self, target: str, source: str, f: Any) -> None:
-        if not target or any(f.evidence.get(k) is True for k in ("learning", "tunnelled", "victim")):
+        if not target or any(f.evidence.get(k) is True for k in ("learning", "tunnelled", "victim", "one_of_many")):
             return  # a tunnelled or encapsulated packet carries a source the sender outside chose
         if source == "antivirus" and f.evidence.get("exact") is not True:
             source = "file check"  # a guess from the shape of a file, not a known piece of malware
@@ -358,6 +360,8 @@ class Incidents:
             return MADE_UP
         if f.evidence.get("victim") is True:
             return VICTIM
+        if f.evidence.get("one_of_many") is True:
+            return "one of many addresses, each with a few tries"
         if f.evidence.get("behaviour") in OUTSIDE_LOGINS and f.evidence.get("since_start") is True:
             return "has done so since the first day"
         if f.evidence.get("widespread") is True or f.evidence.get("behaviour") == "network_change":

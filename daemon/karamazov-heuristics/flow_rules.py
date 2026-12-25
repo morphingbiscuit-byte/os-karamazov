@@ -528,6 +528,16 @@ class FlowRules:
                 return [self._found("lateral_recon", "T1078", 88, behaviour, f, "An outside address that was guessing passwords here "
                                     f"less than a day ago now had a {evidence['service']} session that moved {evidence['bytes'] / 1e6:.1f} MB. "
                                     f"It may have found a password{made_up}", evidence)]
+            if behaviour == "slow_outside_logins":
+                return [self._found("lateral_recon", "T1110", 72, behaviour, f, f"An outside address opened {evidence['connections']} short "
+                                    f"{evidence['service']} connections here within a day and never got more than a refused login does, as when "
+                                    f"passwords are tried slowly{'. A script of your own can look the same' if 'may_be_work' in evidence else ''}{made_up}",
+                                    evidence, about="logins")]
+            if behaviour == "shared_outside_logins":
+                return [self._found("lateral_recon", "T1110", 74, behaviour, f, f"Outside addresses from {evidence['networks']} networks each "
+                                    f"opened several short {evidence['service']} connections to this device within a day and never got more "
+                                    "than a refused login does, as when many computers share the guessing of a password. This one is the last of them",
+                                    evidence, about=f"{f['dst_ip']}|{evidence['service']}")]
             return [self._found("lateral_recon", "T1110", 82, behaviour, f, f"An outside address opened {evidence['connections']} short "
                                 f"{evidence['service']} connections here within ten minutes and altogether to {evidence['devices']} local "
                                 f"{'address' if evidence['devices'] == 1 else 'addresses'} within the hour, as when passwords are guessed{made_up}",
