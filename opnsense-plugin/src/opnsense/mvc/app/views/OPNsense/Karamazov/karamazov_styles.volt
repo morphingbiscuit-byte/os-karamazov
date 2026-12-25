@@ -7,6 +7,8 @@
  # narrow content column next to the OPNsense menu, not just to the window size.
  #}
 <style>
+    /* Results stay in view below the fixed bar of OPNsense: the buttons of a long form are far from the top. */
+    .karamazov-page #karamazov-status-banner { position: sticky; top: 60px; z-index: 20; }
     .karamazov-page .content-box { container-type: inline-size; }
     .karamazov-page .content-box-main { padding: 16px 20px 20px; }
     .karamazov-page h2, .karamazov-page h3, .karamazov-page h4 { margin: 0; text-wrap: balance; overflow-wrap: anywhere; }

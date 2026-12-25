@@ -210,6 +210,8 @@ class ServiceController extends ApiMutableServiceControllerBase
         }
 
         $backend->configdpRun('filter reload');
+        // The jobs for feeds and notifications depend on the settings (karamazov_cron).
+        $backend->configdpRun('cron restart');
 
         $warnings = (is_array($reconf['warnings'] ?? null))
             ? array_values(array_map('strval', $reconf['warnings']))
@@ -232,6 +234,27 @@ class ServiceController extends ApiMutableServiceControllerBase
             'stage' => 'completed',
             'validated' => $validate,
             'reconfigure' => $reconf,
+        ];
+    }
+
+    /**
+     * Send a test message to the notification address that was applied last.
+     *
+     * @return array<string, mixed>
+     */
+    public function testNotifyAction()
+    {
+        if (!$this->request->isPost()) {
+            return [
+                'ok' => false,
+                'error' => gettext('POST request required'),
+            ];
+        }
+        $this->throwReadOnly();
+        $decoded = $this->decodeBackendJson((new Backend())->configdpRun('karamazov testnotify'));
+        return [
+            'ok' => !empty($decoded['ok']),
+            'error' => is_string($decoded['error'] ?? null) ? $decoded['error'] : '',
         ];
     }
 

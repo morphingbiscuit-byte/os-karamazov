@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 try:
     import jinja2
@@ -19,6 +20,7 @@ except ImportError:  # pragma: no cover - CI installs jinja2
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_ROOT = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "service" / "templates"
 HEURISTICS_DIR = REPO_ROOT / "daemon" / "karamazov-heuristics"
+SCRIPTS_DIR = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "OPNsense" / "Karamazov"
 if str(HEURISTICS_DIR) not in sys.path:
     sys.path.insert(0, str(HEURISTICS_DIR))
 
@@ -143,6 +145,17 @@ class TestZoneTemplates(unittest.TestCase):
     def test_squid_icap_off_when_antivirus_module_off(self) -> None:
         out = self.render("karamazov-squid-icap.conf", _config(ZONES, antivirusEnabled="0"))
         self.assertIn("icap_enable off", out)
+
+    def test_notification_settings_render(self) -> None:
+        with patch.object(sys, "path", [str(SCRIPTS_DIR), *sys.path]):
+            import notifier  # noqa: PLC0415
+
+        cfg = _config([])
+        old = json.loads(self.render("karamazov.json", cfg))["notify"]  # saved before there were notifications
+        self.assertEqual(notifier.settings_from(old), {"url": "", "format": "text", "min_score": 70, "details": False})
+        cfg["OPNsense"]["Karamazov"]["notify"] = {"url": "https://example.com/a?b=1&c=2", "format": "json", "minScore": "85", "details": "1"}
+        self.assertEqual(notifier.settings_from(json.loads(self.render("karamazov.json", cfg))["notify"]),
+                         {"url": "https://example.com/a?b=1&c=2", "format": "json", "min_score": 85, "details": True})
 
     def test_custom_feeds_and_lists_render(self) -> None:
         cfg = _config([])

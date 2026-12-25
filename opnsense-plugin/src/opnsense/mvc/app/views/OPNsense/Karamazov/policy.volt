@@ -35,7 +35,7 @@
                     <p class="text-muted">
                         {{ lang._('Active feeds:') }} <strong class="karamazov-num" id="policy-feed-count">...</strong><br>
                         {{ lang._('Karamazov Suricata rules:') }} <strong class="karamazov-num" id="policy-rule-count">...</strong><br>
-                        {{ lang._('Feeds update daily. Each download is checked before it replaces the current set.') }}
+                        {{ lang._('Feeds update every 4 hours if Update feeds automatically is on (Dashboard). Each download is checked before it replaces the current set.') }}
                     </p>
                     <div class="karamazov-card-actions">
                         <button type="button" class="btn btn-primary btn-sm" id="btn-feeds-update">

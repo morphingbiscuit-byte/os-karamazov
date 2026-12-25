@@ -76,7 +76,7 @@ class IndexController extends \OPNsense\Base\IndexController
      */
     public function dpiAction()
     {
-        $this->view->title = gettext('Karamazov NGFW - Active DPI');
+        $this->view->title = gettext('Karamazov NGFW - Applications');
         $this->view->dpiRuleForm = $this->getForm('dpiRule');
         $this->view->formDialogDpiRule = $this->view->dpiRuleForm;
         $this->view->pick('OPNsense/Karamazov/dpi');
@@ -87,7 +87,7 @@ class IndexController extends \OPNsense\Base\IndexController
      */
     public function heuristicsAction()
     {
-        $this->view->title = gettext('Karamazov NGFW - Heuristics');
+        $this->view->title = gettext('Karamazov NGFW - Behaviour checks');
         $this->view->heuristicsForm = $this->getForm('heuristics');
         $this->view->pick('OPNsense/Karamazov/heuristics');
     }
@@ -97,7 +97,7 @@ class IndexController extends \OPNsense\Base\IndexController
      */
     public function antivirusAction()
     {
-        $this->view->title = gettext('Karamazov NGFW - Active AV');
+        $this->view->title = gettext('Karamazov NGFW - File scanning');
         $this->view->antivirusForm = $this->getForm('antivirus');
         $this->view->pick('OPNsense/Karamazov/antivirus');
     }

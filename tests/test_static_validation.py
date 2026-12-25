@@ -228,9 +228,9 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
             "Dashboard",
             "Threats",
             "Inspection",
-            "Active DPI",
-            "Heuristics",
-            "Active AV",
+            "Applications",
+            "Behaviour checks",
+            "File scanning",
             "Policy &amp; Rollback",
         ):
             self.assertIn(label, menu_text)
@@ -1269,8 +1269,19 @@ namespace {
     \OPNsense\Core\Backend::$responses['karamazov validate'] = json_encode(['ok' => true]);
     \OPNsense\Core\Backend::$responses['karamazov reconfigure'] = json_encode(['ok' => true]);
     $okReconf = $svc->reconfigureAction();
-    if (($okReconf['result'] ?? '') !== 'ok' || count(\OPNsense\Core\Backend::$calls) !== 4) {
+    if (($okReconf['result'] ?? '') !== 'ok' || count(\OPNsense\Core\Backend::$calls) !== 5
+        || \OPNsense\Core\Backend::$calls[4][0] !== 'cron restart') {
         fwrite(STDERR, "reconfigure happy path failed\n"); exit(4);
+    }
+
+    \OPNsense\Core\Backend::$calls = [];
+    \OPNsense\Core\Backend::$responses['karamazov testnotify'] = json_encode(['ok' => false, 'error' => 'no route']);
+    $told = $svc->testNotifyAction();
+    $svc->request->post = false;
+    $refused = $svc->testNotifyAction();
+    $svc->request->post = true;
+    if ($told !== ['ok' => false, 'error' => 'no route'] || !empty($refused['ok']) || count(\OPNsense\Core\Backend::$calls) !== 1) {
+        fwrite(STDERR, "test notification failed\n"); exit(97);
     }
     $badStart = $svc->startAction('evil_daemon;id');
     if (($badStart['result'] ?? '') !== 'failed') { fwrite(STDERR, "invalid service must fail\n"); exit(5); }

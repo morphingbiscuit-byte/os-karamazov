@@ -9,7 +9,7 @@
 		},
 		"write": {
 			"ubus": {
-				"luci.karamazov": [ "unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds" ]
+				"luci.karamazov": [ "ban", "unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds", "test_notify" ]
 			},
 			"uci": [ "karamazov" ]
 		}

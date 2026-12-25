@@ -1,4 +1,6 @@
 {% from 'OPNsense/Karamazov/karamazov-zones.macro' import zones_json with context %}
+{# Missing in settings that were saved by an older version. #}
+{% set notify = OPNsense.Karamazov.notify|default({}) %}
 {
   "general": {
     "enabled": {{ (OPNsense.Karamazov.general.enabled|default('0') == '1')|lower }},
@@ -30,6 +32,12 @@
   },
   "antivirus": {
     "clamavEnabled": {{ (OPNsense.Karamazov.antivirus.clamavEnabled|default('1') == '1')|lower }}
+  },
+  "notify": {
+    "url": {{ notify.url|default('')|tojson }},
+    "format": "{{ notify.format|default('text') }}",
+    "minScore": {{ notify.minScore|default('70')|int }},
+    "details": {{ (notify.details|default('0') == '1')|lower }}
   },
   "feeds": {
     "includeOptIn": {{ (OPNsense.Karamazov.feeds.includeOptIn|default('0') == '1')|lower }},

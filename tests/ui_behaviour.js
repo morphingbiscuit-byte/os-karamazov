@@ -381,6 +381,47 @@ scenario("a mark says until when it is quiet, and Undo in the list takes it back
     assert.strictEqual(env.pendingCount("/threats/query"), 1, "the findings are shown without the mark");
 });
 
+scenario("Save and apply saves what is on the screen first, and never a form that was not loaded", async () => {
+    const env = makeEnv();
+    const page = add(env.doc, env.doc.body, "div", { class: "karamazov-page", "data-karamazov-page": "heuristics" });
+    const banner = add(env.doc, page, "div", { id: "karamazov-status-banner" });
+    const save = add(env.doc, page, "button", { id: "btn-save-heuristics" });
+    const apply = add(env.doc, page, "button", { id: "btn-apply-heuristics" });
+    const saves = [];
+    let loaded = null;
+    globalThis.mapDataToFormUI = () => ({ done(fn) { loaded = fn; } });
+    globalThis.saveFormToEndpoint = (url, form, ok, _dialog, failed) => { saves.push({ url, form, ok, failed }); };
+    loadUi();
+    try {
+        apply.click();
+        loaded({});  // the settings could not be read
+        apply.click();
+        save.click();
+        assert.deepStrictEqual([saves.length, env.posts.length], [0, 0]);
+        assert.ok(/nothing is saved/.test(banner.textContent), banner.textContent);
+
+        loaded({ frm_heuristics: {} });
+        apply.click();
+        assert.deepStrictEqual([saves.length, saves[0].form, env.posts.length], [1, "frm_heuristics", 0]);
+        saves[0].failed();
+        assert.strictEqual(env.posts.length, 0, "nothing is applied when the form has a mistake");
+        apply.click();
+        saves[1].ok({});
+        assert.strictEqual(env.posts[0].url, "/api/karamazov/service/reconfigure");
+        env.posts[0].cb({ result: "ok" }, "success");
+        await flush();
+        assert.strictEqual(banner.textContent, "The settings are in use.");
+
+        save.click();
+        saves[2].ok({});
+        assert.strictEqual(env.posts.length, 1);
+        assert.ok(/not in use yet/.test(banner.textContent), banner.textContent);
+    } finally {
+        delete globalThis.mapDataToFormUI;
+        delete globalThis.saveFormToEndpoint;
+    }
+});
+
 (async () => {
     for (const s of scenarios) {
         try {

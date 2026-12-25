@@ -322,7 +322,7 @@ function karamazov_syslog()
 }
 
 /**
- * Register Karamazov periodic feed update cron task when autoUpdate is enabled.
+ * Register the periodic feed update when autoUpdate is on, and notifications when an address is set.
  */
 function karamazov_cron()
 {
@@ -337,6 +337,16 @@ function karamazov_cron()
             '/usr/local/sbin/configctl karamazov updatefeeds',
             '17',
             '*/4',
+            '*',
+            '*',
+            '*',
+        ];
+    }
+    if ($node !== null && isset($node->notify->url) && trim((string)$node->notify->url) !== '') {
+        $jobs[]['autocron'] = [
+            '/usr/local/sbin/configctl karamazov notify',
+            '*/5',
+            '*',
             '*',
             '*',
             '*',

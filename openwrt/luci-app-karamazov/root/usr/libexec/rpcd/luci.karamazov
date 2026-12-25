@@ -39,6 +39,10 @@ case "$1" in
 		json_add_object overview
 		json_add_boolean silenced 0
 		json_close_object
+		json_add_object ban
+		json_add_string target ""
+		json_add_int seconds 0
+		json_close_object
 		json_add_object unban
 		json_add_string target ""
 		json_close_object
@@ -55,6 +59,7 @@ case "$1" in
 		json_close_object
 		json_add_object feeds; json_close_object
 		json_add_object update_feeds; json_close_object
+		json_add_object test_notify; json_close_object
 		json_dump
 		;;
 	call)
@@ -66,14 +71,20 @@ case "$1" in
 				[ "$silenced" = 1 ] && set -- --silenced || set --
 				run_json overview "$@"
 				;;
-			unban)
+			ban|unban)
 				json_load "$input" 2>/dev/null
 				json_get_var target target
 				case "$target" in
 					''|*[!0-9A-Fa-f.:/]*) fail "invalid address" ;;
 				esac
 				[ "${#target}" -le 49 ] || fail "invalid address"
-				run_json unban "$target"
+				[ "$2" = unban ] && { run_json unban "$target"; exit 0; }
+				json_get_var seconds seconds
+				case "$seconds" in
+					''|*[!0-9]*) fail "invalid time" ;;
+				esac
+				[ "${#seconds}" -le 7 ] || fail "invalid time"
+				run_json ban "$target" "$seconds"
 				;;
 			false_alarm|confirm_attack)
 				json_load "$input" 2>/dev/null
@@ -103,6 +114,9 @@ case "$1" in
 				feed_field name
 				json_dump
 				rm -f "$FEEDS_TMP"
+				;;
+			test_notify)
+				run_json notify --test
 				;;
 			update_feeds)
 				pid="$(cat "$FEEDS_PID" 2>/dev/null)"

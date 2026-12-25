@@ -22,11 +22,11 @@
                 <button class="btn btn-default" id="btn-validate-yara" type="button">
                     <span class="fa fa-shield"></span> {{ lang._('Check YARA rules') }}
                 </button>
-                <button class="btn btn-primary" id="btn-save-antivirus" type="button">
-                    <span class="fa fa-save"></span> {{ lang._('Save') }}
+                <button class="btn btn-primary" id="btn-apply-antivirus" type="button">
+                    <span class="fa fa-check"></span> {{ lang._('Save and apply') }}
                 </button>
-                <button class="btn btn-default" id="btn-apply-antivirus" type="button">
-                    <span class="fa fa-check"></span> {{ lang._('Validate and apply') }}
+                <button class="btn btn-default" id="btn-save-antivirus" type="button">
+                    <span class="fa fa-save"></span> {{ lang._('Save only') }}
                 </button>
             </div>
             <div id="karamazov-yara-result" class="alert hidden __mt" role="status"></div>

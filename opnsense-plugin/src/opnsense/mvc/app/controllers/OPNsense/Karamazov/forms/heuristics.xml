@@ -1,7 +1,7 @@
 <form>
     <field>
         <type>header</type>
-        <label>How these settings work</label>
+        <label>Response thresholds</label>
     </field>
     <field>
         <id>karamazov.heuristics.alertThreshold</id>
@@ -108,9 +108,9 @@
     </field>
     <field>
         <id>karamazov.heuristics.dnsAllowlist</id>
-        <label>Never flag these domains</label>
+        <label>DNS allowlist</label>
         <type>text</type>
-        <help>Comma-separated domains that DNS checks should ignore, for example cdn.example.org. Subdomains are included.</help>
+        <help>Comma-separated domains, for example cdn.example.org, with their subdomains. The DNS checks ignore them, and DNS blocking never blocks them.</help>
     </field>
     <field>
         <id>karamazov.heuristics.dohEnabled</id>

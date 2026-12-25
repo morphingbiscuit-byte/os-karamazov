@@ -3,9 +3,19 @@
 'require form';
 'require uci';
 'require rpc';
+'require ui';
 'require tools.widgets as widgets';
 
+var callTest = rpc.declare({ object: 'luci.karamazov', method: 'test_notify', expect: { '': {} } });
 var callFeeds = rpc.declare({ object: 'luci.karamazov', method: 'feeds', expect: { '': {} } });
+
+// Each score must be at least as high as the one before it.
+function notBelow(option, other, fallback, text) {
+	option.validate = function(section_id, value) {
+		var before = this.section.formvalue(section_id, other) || fallback;
+		return +(value || this.placeholder) >= +before ? true : text;
+	};
+}
 
 return view.extend({
 	load: function() {
@@ -26,6 +36,7 @@ return view.extend({
 		s.tab('blocking', _('Blocking'));
 		s.tab('dns', _('DNS blocking'));
 		s.tab('feeds', _('Feeds and lists'));
+		s.tab('notify', _('Notifications'));
 
 		o = s.taboption('general', form.Flag, 'enabled', _('Enable'));
 		o.rmempty = false;
@@ -93,17 +104,20 @@ return view.extend({
 		o.depends('ips', 'detect');
 		o.depends('ips', 'prevent');
 
-		o = s.taboption('blocking', form.Value, 'alert_threshold', _('Alert at score'));
+		o = s.taboption('blocking', form.Value, 'alert_threshold', _('Alert at score'),
+			_('Each finding has a score from 1 to 100. The higher it is, the more certain and serious the finding.'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '40';
 
 		o = s.taboption('blocking', form.Value, 'ban_short_threshold', _('Short block at score'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '70';
+		notBelow(o, 'alert_threshold', '40', _('Must be at least the score for an alert'));
 
 		o = s.taboption('blocking', form.Value, 'ban_long_threshold', _('Long block at score'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '90';
+		notBelow(o, 'ban_short_threshold', '70', _('Must be at least the score for a short block'));
 
 		o = s.taboption('blocking', form.Value, 'short_ban_ttl', _('Short block length (seconds)'));
 		o.datatype = 'range(60,86400)';
@@ -159,6 +173,36 @@ return view.extend({
 
 		o = s.taboption('feeds', form.DynamicList, 'block_domain', _('My blocked domains'));
 		o.datatype = 'hostname';
+
+		o = s.taboption('notify', form.Value, 'notify_url', _('Send messages to'),
+			_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name.'));
+		o.placeholder = 'https://ntfy.sh/...';
+		o.validate = function(section_id, value) {
+			return !value || /^https:\/\/[^\s@\/]+\S*$/.test(value) ? true : _('Use an https:// address without a user name');
+		};
+
+		o = s.taboption('notify', form.ListValue, 'notify_format', _('Kind of message'));
+		o.value('text', _('Plain text (ntfy)'));
+		o.value('json', _('JSON (Slack, Mattermost; Discord with /slack at the end of the address)'));
+		o.default = 'text';
+
+		o = s.taboption('notify', form.Value, 'notify_score', _('From score'));
+		o.datatype = 'range(1,100)';
+		o.placeholder = '70';
+
+		o = s.taboption('notify', form.Flag, 'notify_details', _('Include addresses'),
+			_('Off: the message has only the kind and the score of each finding. On: also the device, the other address and what happened. On a public server others may be able to read it.'));
+		o.default = '0';
+
+		o = s.taboption('notify', form.Button, '_test', _('Test'),
+			_('Uses the saved settings, so choose Save & Apply first.'));
+		o.inputtitle = _('Send a test message');
+		o.onclick = function() {
+			return callTest().then(function(res) {
+				ui.addNotification(null, E('p', {}, [ res && res.ok ? _('The test message was sent.') :
+					_('The test message was not sent.') + ' ' + ((res || {}).error || '') ]), res && res.ok ? 'info' : 'warning');
+			});
+		};
 
 		s = m.section(form.GridSection, 'zone', _('Zones'),
 			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else. Choose the interfaces, or type networks, or both. A zone can block only while the mode at the top is Enforce. Off hides what is found about devices of that zone and blocks nothing because of it. The threat lists, your own block lists and intrusion prevention apply to every network.'));

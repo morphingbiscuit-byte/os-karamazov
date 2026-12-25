@@ -17,7 +17,7 @@
                 {{ lang._('Encrypted traffic is judged by its metadata (server name, TLS fingerprint, certificate, timing) in every zone. Decrypting it through the web proxy is opt-in per zone and needs the devices there to trust the proxy certificate.') }}
             </div>
             <div id="zoneChangeMessage" class="alert alert-info __mt" style="display: none;" role="alert">
-                {{ lang._('You have unapplied zone changes. Click Validate and apply to load them.') }}
+                {{ lang._('You have unapplied zone changes. Choose Save and apply to use them.') }}
             </div>
         </div>
     </div>
@@ -65,13 +65,13 @@
     <div class="content-box __mb">
         {{ partial("layout_partials/base_form", ['fields': inspectionForm, 'id': 'frm_inspection']) }}
         <div class="content-box-main karamazov-actions-row">
-            <button class="btn btn-primary" id="btn-save-inspection" type="button">
-                <span class="fa fa-save"></span> {{ lang._('Save') }}
+            <button class="btn btn-primary" id="btn-apply-inspection" type="button">
+                <span class="fa fa-check"></span> {{ lang._('Save and apply') }}
             </button>
-            <button class="btn btn-default" id="btn-apply-inspection" type="button">
-                <span class="fa fa-check"></span> {{ lang._('Validate and apply') }}
+            <button class="btn btn-default" id="btn-save-inspection" type="button">
+                <span class="fa fa-save"></span> {{ lang._('Save only') }}
             </button>
-            <span class="text-muted small">{{ lang._('Save stores the settings. Validate and apply checks them, then reloads firewall rules and daemons.') }}</span>
+            <span class="text-muted small">{{ lang._('Save and apply stores the settings, checks them and puts them into use. Save only stores them for later.') }}</span>
         </div>
     </div>
 

@@ -50,7 +50,7 @@ config karamazov 'main'
 	# Threat feeds
 	option feeds_interval_hours '12'
 	option include_opt_in '0'
-	#list disabled_feed 'spamhaus_drop'
+	#list disabled_feed 'spamhaus_drop_edrop'
 
 	# Never block these (the router, its DNS servers and gateways are added automatically).
 	#list protected_net '203.0.113.10/32'
@@ -61,6 +61,15 @@ config karamazov 'main'
 	option max_devices '0'
 	#option syslog_server '192.168.1.2'
 	#option syslog_port '514'
+
+	# A message about new serious findings, at most every five minutes, to an https address of your choice. It leaves
+	# your network. text suits ntfy (notices on a phone), json suits Slack, Mattermost and Discord.
+	#option notify_url 'https://ntfy.sh/a-long-name-that-nobody-guesses'
+	option notify_format 'text'
+	# Findings with this score or more.
+	option notify_score '70'
+	# 1: the message also has the addresses. On a public server others may be able to read them.
+	option notify_details '0'
 
 # Zones: a mode (disabled, monitor or enforce) per part of your network. Anything not in a zone uses the
 # mode at the top, and that mode is also the most any zone can do.

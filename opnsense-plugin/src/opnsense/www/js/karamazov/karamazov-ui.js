@@ -30,6 +30,46 @@
         karamazov_watchdog: "Self-test and recovery"
     };
 
+    // The same names as in notifier.py.
+    var DETECTOR_LABELS = {
+        c2_beacon: "Regular contact with one server",
+        lateral_recon: "Scanning or login attempts",
+        exfil_asymmetry: "Unusually large upload",
+        automated_recon: "Automated probing of a web server",
+        ml_adaptive_device: "Unusual for this device",
+        ml_zeroday_flow: "Unusual connection",
+        threat_intel_domain: "On a threat list",
+        nrd_nod: "New or rare domain",
+        dga_dns_tunnel: "Random-looking names or DNS tunnel",
+        rogue_doh_dot: "Encrypted DNS past your resolver",
+        ja4_anomaly: "Unusual TLS fingerprint",
+        ech_tls_downgrade: "Weak or odd TLS",
+        port_proto_mismatch: "Unexpected protocol on a port",
+        deception_canary: "Decoy port touched",
+        av_verdict: "Malware in a file",
+        ids_alert: "Known attack pattern",
+        dpi_verdict: "Application rule"
+    };
+
+    var ACTION_LABELS = {
+        alert: "Reported only",
+        silenced: "Silenced",
+        kill_ban_short: "Blocked (short)",
+        kill_ban_long: "Blocked (long)",
+        monitor_would_ban_short: "Would block (short)",
+        monitor_would_ban_long: "Would block (long)",
+        ban: "Blocked",
+        drop_rst: "Connection cut off"
+    };
+
+    var BAN_ERRORS = {
+        blocked_protected: "This address is protected (this firewall, a gateway, a DNS server or your protected networks), so it is never blocked.",
+        blocked_internal_default: "This is an address inside your own networks. Blocking those is off (Inspection page).",
+        invalid_target: "This is not an address, or the network is too large (at most /24, or /64 for IPv6).",
+        command_failed: "The firewall did not accept the block. The system log says why.",
+        enforcer_unreachable: "The blocking service (karamazov_enforcer) is not running."
+    };
+
     var SERVICE_ENDPOINTS = {
         start: "/api/karamazov/service/start",
         stop: "/api/karamazov/service/stop",
@@ -171,6 +211,13 @@
         }
         banner.className = cls;
         banner.textContent = String(message || "");
+        // The buttons of a long form are far below it.
+        if (typeof banner.getBoundingClientRect === "function" && typeof banner.scrollIntoView === "function") {
+            var box = banner.getBoundingClientRect();
+            if (box.bottom < 0 || box.top > (root.innerHeight || 0)) {
+                banner.scrollIntoView({ block: "center" });
+            }
+        }
     }
 
     /**
@@ -236,6 +283,10 @@
         });
     }
 
+    // Forms that show the stored settings. Saving any other would write empty fields over them.
+    var loadedForms = {};
+    var NOT_LOADED = "The settings could not be loaded, so nothing is saved. Reload the page and try again.";
+
     /**
      * Load a standard OPNsense Volt form via mapDataToFormUI.
      */
@@ -243,7 +294,12 @@
         if (typeof root.mapDataToFormUI === "function") {
             var map = {};
             map[formId] = "/api/karamazov/settings/get";
-            return root.mapDataToFormUI(map).done(function () {
+            loadedForms[formId] = false;
+            return root.mapDataToFormUI(map).done(function (data) {
+                loadedForms[formId] = Boolean(data && data[formId]);
+                if (!loadedForms[formId]) {
+                    showBanner("danger", NOT_LOADED);
+                }
                 if (typeof root.formatTokenizersUI === "function") {
                     root.formatTokenizersUI();
                 }
@@ -260,13 +316,18 @@
      */
     function saveForm(formId, onSaved) {
         if (typeof root.saveFormToEndpoint === "function") {
+            if (!loadedForms[formId]) {
+                showBanner("danger", NOT_LOADED);
+                return;
+            }
             root.saveFormToEndpoint("/api/karamazov/settings/set", formId, function (data) {
-                showBanner("success", "Settings saved. Click Apply to validate and reload Karamazov.");
                 if (typeof onSaved === "function") {
                     onSaved(data);
+                } else {
+                    showBanner("success", "Saved, but not in use yet. Choose Save and apply to use the settings.");
                 }
             }, false, function () {
-                showBanner("danger", "Failed to save settings; inspect highlighted validation fields.");
+                showBanner("danger", "Not saved. Correct the marked fields and try again.");
             });
             return;
         }
@@ -274,17 +335,26 @@
     }
 
     /**
+     * What is on the screen is what gets used: save the form, then apply. Nothing is applied when it cannot be saved.
+     */
+    function saveAndApply(formId, onApplied) {
+        saveForm(formId, function () {
+            triggerReconfigure().then(onApplied || function () {});
+        });
+    }
+
+    /**
      * Trigger preflight-validated reconfigure and display errors cleanly.
      */
     function triggerReconfigure() {
-        showBanner("info", "Validating templates and reconfiguring Karamazov NGFW...");
+        showBanner("info", "Checking the settings and applying them...");
         return apiPost("/api/karamazov/service/reconfigure", {}).then(function (res) {
             if (res && (res.result === "ok" || res.status === "ok")) {
-                showBanner("success", "Karamazov preflight validation passed and services reloaded.");
+                showBanner("success", "The settings are in use.");
             } else if (res && res.status === "partial") {
                 showBanner("warning", String(res.message || "Applied, but not everything took effect."));
             } else {
-                showBanner("danger", formatApiError(res, "Preflight validation failed."));
+                showBanner("danger", formatApiError(res, "The settings were not applied."));
             }
             return res;
         }).catch(function (err) {
@@ -445,7 +515,9 @@
             tr.appendChild(el("td", "karamazov-mono", formatUtcTimestamp(item.ts)));
         }
         tr.appendChild(el("td", "", item.vlan_zone || "-"));
-        tr.appendChild(el("td", "", item.detector || "-"));
+        var detTd = el("td", "", DETECTOR_LABELS[item.detector] || item.detector || "-");
+        detTd.title = String(item.detector || "");
+        tr.appendChild(detTd);
         if (withControls) {
             tr.appendChild(el("td", "", item.mitre_id || "-"));
         }
@@ -479,7 +551,7 @@
             sumTd.appendChild(el("div", "text-muted", notes.join(". ")));
         }
         tr.appendChild(sumTd);
-        var actTd = el("td", "", item.action || "-");
+        var actTd = el("td", "", ACTION_LABELS[item.action] || item.action || "-");
         if (item.block_held) {
             actTd.appendChild(el("div", "text-muted", "Not blocked: " + String(item.block_held)));
         }
@@ -695,14 +767,25 @@
         });
     }
 
+    function durationText(seconds) {
+        var units = [[86400, "day"], [3600, "hour"], [60, "minute"], [1, "second"]];
+        for (var i = 0; i < units.length; i += 1) {
+            if (seconds >= units[i][0] && seconds % units[i][0] === 0) {
+                var n = seconds / units[i][0];
+                return String(n) + " " + units[i][1] + (n === 1 ? "" : "s");
+            }
+        }
+        return String(seconds) + " seconds";
+    }
+
     function executeBanAction(ip, ttl, reason) {
         if (!isValidIpOrCidr(ip)) {
-            showBanner("danger", "Invalid IPv4/IPv6 address or bounded CIDR (/24-/32 v4, /64-/128 v6).");
+            showBanner("danger", BAN_ERRORS.invalid_target);
             return Promise.resolve(null);
         }
         var ttlNum = Number(ttl) || 900;
         if (ttlNum < 60 || ttlNum > 2592000) {
-            showBanner("danger", "Ban TTL must be between 60 and 2592000 seconds.");
+            showBanner("danger", "Block for 1 minute to 30 days.");
             return Promise.resolve(null);
         }
         var cleanReason = String(reason || "manual_ui").trim() || "manual_ui";
@@ -715,9 +798,9 @@
             reason: cleanReason
         }).then(function (res) {
             if (res && res.ok) {
-                showBanner("success", "Banned " + ip.trim() + " for " + String(ttlNum) + "s.");
+                showBanner("success", "Blocked " + ip.trim() + " for " + durationText(ttlNum) + ".");
             } else {
-                showBanner("danger", (res && (res.error || res.status)) || "Ban action failed.");
+                showBanner("danger", (res && (BAN_ERRORS[res.status] || res.error || res.status)) || "The address was not blocked.");
             }
             return res;
         }).catch(function (err) {
@@ -727,14 +810,14 @@
 
     function executeUnbanAction(ip) {
         if (!isValidIpOrCidr(ip)) {
-            showBanner("danger", "Invalid IPv4/IPv6 address or bounded CIDR.");
+            showBanner("danger", BAN_ERRORS.invalid_target);
             return Promise.resolve(null);
         }
         return apiPost("/api/karamazov/threats/unban", { ip: ip.trim() }).then(function (res) {
             if (res && res.ok) {
-                showBanner("success", "Removed ban for " + ip.trim() + ".");
+                showBanner("success", ip.trim() + " is not blocked any more.");
             } else {
-                showBanner("danger", (res && (res.error || res.status)) || "Unban action failed.");
+                showBanner("danger", (res && (BAN_ERRORS[res.status] || res.error || res.status)) || "The address could not be unblocked.");
             }
             return res;
         }).catch(function (err) {
@@ -1028,7 +1111,7 @@
             svcButtons[i].addEventListener("click", function (ev) {
                 var action = ev.currentTarget.getAttribute("data-karamazov-svc-action");
                 if (action === "reconfigure") {
-                    triggerReconfigure().then(refreshDashboard);
+                    saveAndApply("frm_general", refreshDashboard);
                     return;
                 }
                 if (action === "stop" && !root.confirm("Stop all Karamazov daemons? Inspection pauses until you start them again.")) {
@@ -1036,7 +1119,7 @@
                 }
                 if (action === "start" || action === "stop" || action === "restart") {
                     apiPost(SERVICE_ENDPOINTS[action], { service: "all" }).then(function (res) {
-                        showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? ("Service " + action + ": ok") : formatApiError(res, "Service " + action + " failed."));
+                        showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? ("All services: " + action + " done.") : formatApiError(res, "Service " + action + " failed."));
                         refreshDashboard();
                     }).catch(function (err) {
                         showBanner("danger", err && err.message ? err.message : ("Service " + action + " failed."));
@@ -1054,7 +1137,19 @@
         var applyGenBtn = document.getElementById("btn-apply-general");
         if (applyGenBtn) {
             applyGenBtn.addEventListener("click", function () {
-                triggerReconfigure().then(refreshDashboard);
+                saveAndApply("frm_general", refreshDashboard);
+            });
+        }
+        var testNotifyBtn = document.getElementById("btn-test-notify");
+        if (testNotifyBtn) {
+            testNotifyBtn.addEventListener("click", function () {
+                showBanner("info", "Sending a test message...");
+                apiPost("/api/karamazov/service/testNotify", {}).then(function (res) {
+                    showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "The test message was sent."
+                        : "The test message was not sent. " + formatApiError(res, ""));
+                }).catch(function (err) {
+                    showBanner("danger", err.message || "The test message was not sent.");
+                });
             });
         }
 
@@ -1097,6 +1192,19 @@
         });
     }
 
+    function fillDetectorFilter() {
+        var sel = document.getElementById("filter-detector");
+        if (!sel) {
+            return;
+        }
+        Object.keys(DETECTOR_LABELS).forEach(function (name) {
+            var opt = document.createElement("option");
+            opt.value = name;
+            opt.textContent = DETECTOR_LABELS[name];
+            sel.appendChild(opt);
+        });
+    }
+
     function fillZoneFilter() {
         var sel = document.getElementById("filter-zone");
         if (!sel) {
@@ -1120,6 +1228,7 @@
     function initThreatsPage() {
         loadSilenced();
         fillZoneFilter();
+        fillDetectorFilter();
         var currentOffset = 0;
         var tbody = document.getElementById("karamazov-threats-tbody");
         var pageInfo = document.getElementById("threat-page-info");
@@ -1329,7 +1438,7 @@
         var applyBtn = document.getElementById(applyBtnId);
         if (applyBtn) {
             applyBtn.addEventListener("click", function () {
-                triggerReconfigure();
+                saveAndApply(formId);
             });
         }
     }
@@ -1625,14 +1734,18 @@
             if (!f.enabled) {
                 nameTd.appendChild(el("span", "text-muted small", f.opt_in ? " (optional)" : " (off)"));
             }
+            if (f.id) {
+                // What "Skip these feeds" in the settings asks for.
+                nameTd.appendChild(el("div", "karamazov-mono text-muted small", f.id));
+            }
             tr.appendChild(nameTd);
             var state = FEED_STATES[f.status] || ["label label-default", String(f.status || "")];
             var stateTd = document.createElement("td");
             var badge = el("span", state[0], state[1]);
-            if (f.error) {
-                badge.title = String(f.error);
-            }
             stateTd.appendChild(badge);
+            if (f.error) {
+                stateTd.appendChild(el("div", "text-muted small", f.error));
+            }
             tr.appendChild(stateTd);
             tr.appendChild(el("td", "karamazov-num", typeof f.entries === "number" ? String(f.entries) : "-"));
             tr.appendChild(el("td", "text-muted", typeof f.fetched_at === "number" && f.fetched_at > 0 ? formatUtcTimestamp(f.fetched_at) : "-"));
@@ -1935,7 +2048,7 @@
                     showBanner("info", "Checking every line...");
                     apiPost("/api/karamazov/policy/checkCustomLists", {}).then(function (res) {
                         renderRulesCheck(res);
-                        showBanner("success", "Check finished. Apply to put the lists into use.");
+                        showBanner("success", "Check finished. Choose Save and apply to use the lists.");
                     }).catch(function (err) {
                         showBanner("danger", err.message || "Check failed.");
                     });
@@ -1976,7 +2089,7 @@
                     if (res && res.ok) {
                         showBanner("success", "Imported (" + mode + "): " + (res.feeds_added || 0) + " feed(s), "
                             + (res.dpi_added || 0) + " DPI rule(s), lists: " + ((res.lists || []).join(", ") || "none")
-                            + ". Click Validate and apply to use them.");
+                            + ". Choose Save and apply to use them.");
                         loadForm("frm_rules");
                         if ($ && $.fn && typeof $.fn.bootgrid === "function") {
                             $("#grid-custom-feeds").bootgrid("reload");

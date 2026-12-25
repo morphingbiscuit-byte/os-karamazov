@@ -319,8 +319,9 @@ class TestWebPageText(unittest.TestCase):
         """LuCI's E() writes a bare string as markup; inside a list it becomes a text node."""
         page = (LUCI / "htdocs" / "luci-static" / "resources" / "view" / "karamazov" / "overview.js").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"E\('\w+', \{[^{}]*\}, (?:dst|String\([^)]*\)|fmtTime\([^)]*\)|[rb]\.\w+)\)", page), [])
-        for value in ("r.detector", "r.src_ip", "dst", "b.target", "b.reason"):
-            self.assertIn(f"E('td', {{ 'class': 'td' }}, [ {value} ])", page)
+        for value in ("CHECKS[r.detector] || r.detector", "withName(r.src_ip, names)", "dst", "b.target",
+                      "/^manual_/.test(b.reason) ? _('Blocked by hand') : b.reason"):
+            self.assertRegex(page, r"E\('td', \{ 'class': 'td'[^{}]* \}, \[ " + re.escape(value) + r" \]\)")
 
 
 class TestDeviceLimit(unittest.TestCase):

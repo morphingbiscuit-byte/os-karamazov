@@ -4,8 +4,26 @@
 
 ## New in 2.6.1
 
-A maintenance release after a review of the whole code. Settings that are gone had no effect, or belonged to parts that were removed; the others
-are kept.
+A release after a review of the whole code, with easier settings pages and a few new features. Settings that are gone had no
+effect, or belonged to parts that were removed; the others are kept.
+
+**New**
+
+- Notifications: a message to your phone (ntfy) or to Slack, Mattermost or Discord when something serious is found. Off until you enter an address.
+  Without a further setting the message has no addresses of your network in it.
+- OpenWrt: a setup check on the Overview page names settings that have no effect as they are.
+- OpenWrt: block an address from the Overview page or with `karamazov ban`, and see the names of your devices beside their addresses.
+
+**Easier to use**
+
+- OPNsense: Apply is now **Save and apply**. It stored nothing before, so a changed form was reported as applied while the old settings stayed in use.
+  A form that could not be loaded is never saved.
+- OPNsense: the menu entries Active DPI, Heuristics and Active AV are now called Applications, Behaviour checks and File scanning, as in the settings.
+- Findings name the check in plain words instead of its internal name, and the filter on the Threats page is a list to choose from.
+- OPNsense: the feed table shows the ID that "Skip these feeds" asks for, and why a feed failed.
+- OpenWrt: when the state cannot be read, the page says so. It showed "Off" and "Nothing found yet".
+- OpenWrt: block scores in the wrong order are refused in the settings.
+- Install steps for OpenWrt that can be copied, with a check of the files.
 
 **Security**
 
@@ -24,7 +42,7 @@ are kept.
   device, which the firewall refuses to block.
 - The feed table shows the new state after an update, and the counts on the dashboard are at most a minute old.
 - A connection that fails while it is accepted no longer ends the enforcer or the web proxy scanner.
-
+- OPNsense: the scheduled jobs are written again after each apply, so that turning feed updates or notifications on or off counts at once.
 - Monitor blocks nothing, as documented. The threat lists and your own blocked addresses were applied in Monitor too, on OPNsense and on OpenWrt.
   **If you rely on these lists, set the mode to Enforce.** Addresses you ban by hand are blocked in both modes.
 - Messages to a log server carry the name of the machine. They all said `opnsense`, on routers too.

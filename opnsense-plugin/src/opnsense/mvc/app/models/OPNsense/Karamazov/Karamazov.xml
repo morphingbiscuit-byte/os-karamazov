@@ -493,6 +493,33 @@
                 <Required>Y</Required>
             </crowdsecPush>
         </feeds>
+        <!-- A message about serious findings to an address of the admin's choice (notifier.py). Off without one. -->
+        <notify>
+            <url type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^(https:\/\/[^\s@&lt;&gt;&quot;\\]{1,490})?$/D</Mask>
+                <ValidationMessage>Use an https:// address without a user name.</ValidationMessage>
+            </url>
+            <format type="OptionField">
+                <Required>Y</Required>
+                <Default>text</Default>
+                <OptionValues>
+                    <text>Plain text (ntfy)</text>
+                    <json>JSON (Slack, Mattermost, Discord)</json>
+                </OptionValues>
+            </format>
+            <minScore type="IntegerField">
+                <Default>70</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </minScore>
+            <details type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </details>
+        </notify>
         <custom>
             <!-- Your own lists and rules (Rules page). Checked line by line by custom_lists.py on Apply. -->
             <ipBlocklist type="TextField">

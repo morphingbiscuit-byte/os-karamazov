@@ -43,18 +43,18 @@
         {{ partial("layout_partials/base_form", ['fields': rulesForm, 'id': 'frm_rules']) }}
         <div class="content-box-main">
             <div class="karamazov-actions-row" style="margin-top: 0">
-                <button class="btn btn-primary" id="btn-save-rules" type="button">
-                    <span class="fa fa-save"></span> {{ lang._('Save') }}
+                <button class="btn btn-primary" id="btn-apply-rules" type="button">
+                    <span class="fa fa-check"></span> {{ lang._('Save and apply') }}
+                </button>
+                <button class="btn btn-default" id="btn-save-rules" type="button">
+                    <span class="fa fa-save"></span> {{ lang._('Save only') }}
                 </button>
                 <button class="btn btn-default" id="btn-check-rules" type="button">
                     <span class="fa fa-list-alt"></span> {{ lang._('Save and check') }}
                 </button>
-                <button class="btn btn-default" id="btn-apply-rules" type="button">
-                    <span class="fa fa-check"></span> {{ lang._('Validate and apply') }}
-                </button>
             </div>
             <div id="karamazov-rules-check" class="hidden __mt" role="status"></div>
-            <p class="karamazov-hint __mt">{{ lang._('Custom YARA rules are on the Active AV page.') }}</p>
+            <p class="karamazov-hint __mt">{{ lang._('Custom YARA rules are on the File scanning page.') }}</p>
         </div>
     </div>
 
@@ -99,7 +99,7 @@
     <div class="content-box __mb">
         <div class="content-box-main">
             <h3>{{ lang._('Move rules between firewalls') }}</h3>
-            <p class="text-muted">{{ lang._('One file holds your lists, custom YARA rules, feeds and Active DPI rules. Merge adds what is new; Replace swaps everything the file contains. Nothing is saved unless the whole file passes the checks. Apply afterwards.') }}</p>
+            <p class="text-muted">{{ lang._('One file holds your lists, custom YARA rules, feeds and application rules. Merge adds what is new; Replace swaps everything the file contains. Nothing is saved unless the whole file passes the checks. Apply afterwards.') }}</p>
             <div class="karamazov-actions-row">
                 <button type="button" class="btn btn-default" id="btn-bundle-export">
                     <span class="fa fa-download"></span> {{ lang._('Export rules file') }}
