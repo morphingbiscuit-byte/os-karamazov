@@ -9,20 +9,32 @@
 </p>
 
 <p align="center">
+  <a href="#heuristic-rules">Heuristics</a> ·
+  <a href="#device-behaviour-model">Model</a> ·
+  <a href="#what-it-takes-to-block">Blocking</a> ·
+  <a href="#measured-results">Results</a> ·
   <a href="#install-on-opnsense">Install on OPNsense</a> ·
   <a href="#install-on-openwrt">Install on OpenWrt</a> ·
-  <a href="#what-it-protects-against">What it does</a> ·
-  <a href="#measured-results">Results</a> ·
   <a href="#more-detail">Documentation</a>
 </p>
 
-Karamazov watches what crosses your network: which servers your devices talk to, which domains they look up, how often and how much. It blocks what is known to be bad and tells you when a device starts to behave unlike itself. Everything runs on your own firewall or router, from open-source parts, with no cloud service and no subscription.
+Karamazov tells you when a device on your network starts to behave like an infected one, and can block the address it talks to. It looks at which servers your devices contact, which domains they look up, how often and how much they send. Fixed rules catch the patterns that malware is known for. A small model learns the habits of each device and notices when one breaks with its own past.
+
+All of it runs on your own firewall or router, from open-source parts, without a cloud service or a subscription.
 
 <p align="center">
   <img src="docs/figures/system.svg" width="640" alt="Block diagram. Connections from your devices pass DNS lists, firewall lists and Suricata inside the firewall or router before the internet. A copy goes to the background checks. Findings become one incident record per device, which is reported to you, and in Enforce mode the enforcer can add a ban to the firewall lists.">
   <br>
-  <sub><b>Fig. 1.</b> Where Karamazov sits. Solid lines: checks in the path of a connection. Dashed line: a copy, so slow checks do not slow the connection. Bans happen only in Enforce mode. Suricata is used on OPNsense only.</sub>
+  <sub><b>Fig. 1.</b> Where Karamazov sits. Solid lines carry the traffic. The background checks read a copy (dashed), so a slow check never slows a connection. Suricata runs on OPNsense only.</sub>
 </p>
+
+| I want to | Go to |
+| --- | --- |
+| install it | [OPNsense](#install-on-opnsense) or [OpenWrt](#install-on-openwrt) |
+| know what gets reported, and at which limits | [Heuristic rules](#heuristic-rules) |
+| understand what the model learns | [Device behaviour model](#device-behaviour-model) |
+| be sure it will not cut off something I need | [What it takes to block](#what-it-takes-to-block) |
+| see how well it does, and where it fails | [Measured results](#measured-results) |
 
 <p align="center"><sub>TABLE I<br>SUPPORTED PLATFORMS</sub></p>
 
@@ -30,10 +42,10 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 | --- | --- | --- |
 | Versions | 26.7 (amd64) | 22.03, 23.05, 24.10 and 25.12, any CPU |
 | Where to find it | Services > Karamazov NGFW | Services > Karamazov (LuCI) |
-| What you get | Everything below | Blocking, feeds, DNS blocking, behaviour checks, the learning model and, from 23.05, app detection and intrusion prevention (optional packages). No Suricata or file scanning. |
+| What you get | Everything below | Blocking, feeds, DNS blocking, the heuristic rules, the model and, from 23.05, app detection and intrusion prevention (optional packages). No Suricata or file scanning. |
 
 > [!NOTE]
-> Karamazov installs switched off and starts in Monitor mode, where it only records what it finds. This is still a young project: it runs on real firewalls and routers, but not yet on many different setups.
+> Karamazov installs switched off and starts in Monitor mode, where it only records what it finds. The project is young: it runs on real firewalls and routers, but not yet on many different setups.
 
 ## What it protects against
 
@@ -43,116 +55,261 @@ Karamazov watches what crosses your network: which servers your devices talk to,
 | --- | --- |
 | Known attackers, botnets and scanners | Drops their traffic in both directions using 12 public IP blocklists (Spamhaus, FireHOL, DShield, blocklist.de, Feodo Tracker and others), checked before your own firewall rules. |
 | Malware, phishing and scam domains | Can make your DNS server answer "does not exist" for known-bad domains, so devices never connect. |
-| Malware calling home | Spots a device contacting the same server on a regular timer (command-and-control beaconing), once it knows which servers your network normally uses. In Enforce mode it blocks the server only when a threat list, a virus match or a severe intrusion rule points at the same address. |
-| Data smuggled out | Flags data hidden in DNS lookups, random-looking generated domain names and unusually large uploads. |
-| Attacks inside your network | Reports port scans and one device probing many others. It can also isolate an infected internal device if you allow that. |
+| Malware calling home | Spots a device that contacts the same server on a timer (command-and-control beaconing), once it knows which servers your network normally uses. |
+| Data smuggled out | Flags data hidden in DNS lookups, random-looking domain names and unusually large uploads. |
+| Attacks inside your network | Reports port scans and one device probing many others. It can also isolate an infected device if you allow that. |
 | Malicious downloads (OPNsense) | Scans files in four steps (hash lists, a static check of executables, documents and archives, YARA rules, ClamAV) and quarantines what fails. |
 | Unwanted applications | Recognises apps such as Tor, BitTorrent or remote-desktop tools even on unusual ports, and can log, reset or ban them per rule. |
-| Attackers who keep coming back | Each return makes the ban four times longer, up to 30 days (Fig. 5). |
-| Threats nobody has listed yet | One small model learns how each of your devices behaves and alerts when a device departs from its own past; see [Device behaviour model](#device-behaviour-model). A second scores every finished connection; see [Self-learning model](#self-learning-model). |
+| Attackers who keep coming back | Makes each new ban four times longer, up to 30 days (Fig. 8). |
+| Threats nobody has listed yet | Learns how each device behaves and says when one departs from its own past. |
 
-## How a connection is checked
+## How it decides
 
-Every connection goes through the steps in Fig. 2.
+Three kinds of check look at every device (Fig. 2). Lists, intrusion signatures and virus scans know what is bad. The heuristic rules know what an attack looks like, whoever is behind it. The model knows neither. It only knows what is normal for this one device, which is why it can point at something no list or rule describes.
 
 <p align="center">
-  <img src="docs/figures/connection-flow.svg" width="460" alt="Flow chart. A connection on a DNS block list is answered with name not found. One on a firewall block list, or one that matches a Suricata rule, is dropped. Everything else passes at full speed and a copy goes to the background checks. A finding is only reported, unless the evidence is enough and Enforce mode is on: then the connection is cut or the address is banned.">
+  <img src="docs/figures/detection.svg" width="640" alt="Block diagram. Known bad things from lists, signatures and virus scans, heuristic rules with fixed limits, and the device model with the device's own past all feed one incident per device. The incident is reported to you, and leads to a block only if it is proven.">
   <br>
-  <sub><b>Fig. 2.</b> Order of the checks. DNS blocking is optional, and Suricata runs on OPNsense only.</sub>
+  <sub><b>Fig. 2.</b> Three sources, one incident per device. The dashed path is taken in Enforce mode only, under the conditions in Fig. 7.</sub>
+</p>
+
+What they find about one device goes into one incident, and the same finding again within a week only raises a counter. An incident closes after a day without anything new.
+
+## Heuristic rules
+
+A heuristic rule is a pattern with a limit. The best known one looks for regular calls: malware asks its server for orders on a timer, and people do not click on a timer. Karamazov takes the usual gap between a device's calls to one address and measures how far the gaps stray from it. Under 35% is a timer (Fig. 3).
+
+<p align="center">
+  <img src="docs/figures/beacon.svg" width="640" alt="Two time lines of one hour with twelve connections each. A program on a timer calls every five minutes; its gaps have a spread of 4 percent, so it is reported. A person browsing connects at uneven times with a spread of 75 percent, so it is ignored.">
+  <br>
+  <sub><b>Fig. 3.</b> Twelve connections in an hour, two different causes. Spread is the median distance of the gaps from the median gap. The times are made up; the calculation is the one the rule uses.</sub>
+</p>
+
+For the first 24 hours the rules note which servers and ports each device uses. After that they judge mainly what is new, so your backup or your mail server is not reported every night. Some behaviour points to an attack on any network and is reported from the first minute: scans, login attempts across many local devices, repeated remote logins, floods, data hidden in DNS names, and regular contact on TCP ports that ordinary services do not use.
+
+<p align="center"><sub>TABLE III<br>MAIN HEURISTIC RULES AND THEIR DEFAULT LIMITS</sub></p>
+
+| Rule | Reports a device that |
+| --- | --- |
+| Regular calls | calls a new address at least 10 times over more than 30 minutes, with gaps of 20 seconds or more and a spread under 35% |
+| Large upload | sends a new address more than 10 MB within an hour (20 MB if in one connection) and gets back less than a fifth of it |
+| Port scan | tries 8 ports of one address within 2 hours without an answer |
+| Address sweep | tries one port on 8 addresses within an hour without an answer |
+| Repeated logins | opens a login service of one local address 10 times within 10 minutes, or 30 times if it has used that service for a day |
+| Reaching sideways | contacts 4 local addresses it has not used before for remote administration within 2 hours, or crosses from one zone to another on such a port for the first time |
+| Lasting contact | stays connected to a new address for 90 minutes out of 3 hours, almost silent, on a port that hardly any other device uses |
+| Flood | opens 64 connections to one address within a minute and gets no answer |
+| Hidden DNS data | asks for 3 long hexadecimal names under one domain, or 4 random-looking names that do not exist, within 10 minutes |
+
+An attacker who knows these limits can stay below them for an hour, so a second set of rules looks at whole days. They follow each new contact for up to a week and catch what comes in small pieces: 6 visits of about the same size spread over 6 hours, 2 MB sent in many small parts, 12 evenly spaced calls to addresses that never answer. Fig. 4 shows how far back each check looks.
+
+<p align="center">
+  <img src="docs/figures/windows.svg" width="640" alt="Chart with a logarithmic time axis. The flood rule looks back 1 minute, repeated logins and the short window of the device model 10 minutes, large uploads and address sweeps 1 hour, port scans and the long window of the model 2 hours, lasting contact 3 hours, regular calls 1 day, quiet contacts 7 days and the attack memory 180 days.">
+  <br>
+  <sub><b>Fig. 4.</b> How far back each check looks, on a logarithmic scale. Fast attacks are caught by the short windows and patient ones by the long windows.</sub>
 </p>
 
 <details>
-<summary><b>The five steps in words</b></summary>
+<summary><b>Attack memory: what a confirmed attack teaches</b></summary>
 
-1. DNS (optional). If the name is on a block list, your DNS server (Unbound on OPNsense, dnsmasq on OpenWrt) says it does not exist and nothing else happens.
-2. Firewall blocks. Banned addresses, the IP feeds and your own IP list sit at the very top: OPNsense checks them before any other rule, and OpenWrt keeps them in an nftables table of their own that runs before firewall4.
-3. Suricata (OPNsense only). Your existing intrusion detection runs inline, with Karamazov's feed rules and any rules you add.
-4. Watching. The checks look at copies of the traffic and at events (Suricata on OPNsense; finished connections and DNS lookups on OpenWrt), so a slow check never slows your connection.
-5. Response. Findings about one device are put together into one incident, and repeats only raise a counter. Depending on the evidence, the score and the zone's mode, a finding is logged, its connection is cut, or the remote address is banned. One small privileged part, the enforcer, is the only one allowed to change the firewall, and it refuses to ban anything protected.
+When you press Real attack, or when a virus match, a threat list or a severe Suricata alert agrees with a rule, Karamazov remembers how that attack behaved: the kind of behaviour, the port where it matters, and rounded sizes or intervals. It never stores an address.
+
+Anything that behaves alike is then reported with 40% of the usual evidence, for example 4 regular calls instead of 10. A record can only make a report earlier. It blocks nothing and hides nothing. There are at most 256 records, each may cause three early reports a week, and each expires 180 days after its last match.
 
 </details>
 
-## Built to stay out of your way
+<details>
+<summary><b>How the limits adapt to a busy network</b></summary>
 
-Unusual behaviour alone never blocks. An automatic block needs every condition in Fig. 3. There are three exceptions: a domain you listed yourself; if you allow blocking your own devices, one of them that touches a decoy; and on OpenWrt, if you switch it on, fast password guessing from the internet and the target of a very large flood.
+- With 50 devices or more, one upload is reported only if it is larger than what the other devices send to new addresses about once a day. That limit never goes above 1 GB.
+- An address becomes ordinary once three devices have used it, the first of them more than a day ago. An address that was reported stays suspicious for 30 days.
+- When many devices change at once, as after a new internet provider or a new program, you get one "network change" incident. It never blocks.
+- When the internet connection is down, the calls that go unanswered are one incident too.
 
-<p align="center">
-  <img src="docs/figures/evidence.svg" width="560" alt="Logic diagram. An automatic block needs all of these: a threat list, an exact virus match or a severe intrusion rule; another kind of evidence about the same address within 24 hours; an address that is neither protected nor long in use; and Enforce mode.">
-  <br>
-  <sub><b>Fig. 3.</b> Conditions for an automatic block. An address counts as long in use after one day.</sub>
-</p>
+[Architecture, section 4](docs/ARCHITECTURE.md) lists every rule with its limits.
 
-Every finding says what happened, how often, and why it was or was not blocked (Fig. 4). An address that comes back after a ban is banned for longer (Fig. 5).
-
-<p align="center">
-  <img src="docs/figures/luci-overview.png" width="100%" alt="Recent findings in the OpenWrt web interface. One device sent 40 MB to a new address, one tried 8 ports of another device, and one contacts a new address every 60 seconds. Each row says what happened, how often, why it was not blocked, and has a False alarm button.">
-  <br>
-  <sub><b>Fig. 4.</b> The findings list on OpenWrt 23.05.6, with simulated traffic and documentation addresses.</sub>
-</p>
-
-<p align="center">
-  <img src="docs/figures/ban-length.svg" width="560" alt="Plot with a logarithmic time axis. With a score from 70 to 89 the first ban lasts 15 minutes and each return multiplies it by four, up to 30 days at the seventh ban. From a score of 90 it starts at 1 day and reaches 30 days at the fourth ban.">
-  <br>
-  <sub><b>Fig. 5.</b> Length of an automatic ban with the default settings, for an address that returns within 30 days of its last ban.</sub>
-</p>
-
-- It installs switched off, and the first mode is Monitor, which blocks nothing. That includes the file scanner and the web proxy filter, which only record what they would have refused. The dashboard counts what it would have blocked, so you can judge before you switch to Enforce.
-- The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
-- Addresses that three or more of your devices use, the first for more than a day, and none has reported are not blocked automatically, and neither is anything during the first 24 hours of learning.
-- Private addresses are not banned automatically unless you turn on internal isolation.
-- Each feed keeps a last good copy. If a download fails, does not parse, or suddenly shrinks, the last good copy stays in use and the feed list marks it "Last good copy", next to its licence and when it last updated.
-- Bans survive a restart. When the enforcer starts it rebuilds the ban list from what it saved, so no ban outlives its time.
-- OPNsense has a Setup check on the Dashboard that lists anything not working (feeds missing, Suricata not logging, DNS blocking without a resolver, too little memory) with the fix for each.
-
-> [!IMPORTANT]
-> What it does not do: it does not decrypt HTTPS (OPNsense can scan files through its web proxy for zones you choose). DNS blocking only covers devices that use the firewall or router as their DNS server. It does not replace updates and antivirus on your devices; it adds a layer in front of them.
-
-## Measured results
-
-These figures compare versions. They do not predict what you will see on your network.
-
-<p align="center"><sub>TABLE III<br>MEASURED RESULTS</sub></p>
-
-| Test | Result |
-| --- | --- |
-| Simulated attacks on a home network of about 20 devices, random seeds not used for tuning | 65 of 65 reported |
-| Slower and quieter versions of the same simulated attacks | 48 of 52 reported |
-| Notices on an ordinary simulated day at home | 0 to 5 |
-| The same on a simulated company network of 200 devices | 32 of 32 attacks reported, 2 to 5 notices on an ordinary day |
-| A simulated company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, 2 to 3 false notices a day, no ordinary traffic qualified for a block |
-| First day after a simulated change of internet provider | 2 to 7 notices at home, 5 to 8 in the company of 200 |
-| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours, when it began to scan. Nothing qualified for a block. 80, 103 and 70 notices on the three days. |
-
-The recording is noisy because it covers a whole public address range with peer-to-peer programs and scans. The [release notes](docs/migration/RELEASE_NOTES.md) list all figures, and [`tests/bench_rules_and_model.py`](tests/bench_rules_and_model.py) repeats the simulated ones.
+</details>
 
 ## Device behaviour model
 
-This model watches devices, not single connections. For each device on your network it sums up the last 10 minutes and the last 2 hours: how many places the device contacted, how many of them were new, how much it sent, how regularly it called out, and so on. It compares that with the same device's own past and keeps learning as your network changes. A new device is compared with the network's average until it has a past of its own.
+The model watches devices, not single connections. For each one it sums up the last 10 minutes and the last 2 hours in 25 numbers: how many places the device contacted, how many of them were new, how much it sent, how regularly it called out, and so on. It compares them with the same device's own past (Fig. 5). A camera that suddenly contacts forty addresses stands out, although a laptop does that all day.
 
-It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, then aims for about one alert a day for the whole network. That number is a target for how many alerts you get. It says nothing about how many of them are real attacks.
+<p align="center">
+  <img src="docs/figures/model.svg" width="640" alt="Flow chart. The events of one device become 25 numbers for 10 minutes and 2 hours. Their distance from what is usual is measured against a memory of the device's own past or the network average. The model looks up how rare each distance is and adds the two rarest kinds to a score. Under the cut-off nothing is shown. Above it there is a hint, which becomes a finding after a second sign. The numbers also teach the memory.">
+  <br>
+  <sub><b>Fig. 5.</b> What the model does with one device. A new device is compared with the network's average until it has a past of its own.</sub>
+</p>
 
-A finding of this model without any other sign is listed as a hint: it is labelled, it does not count as a finding on the overview, and it goes to the log server as information. It becomes an ordinary finding when a different kind of finding about the same device comes within a day, when it goes on for more than a day, or when it spreads to several devices.
+It is on by default ("Watch every device for unusual behaviour" in the settings on both platforms). It stays silent for the first 24 hours while it learns, and keeps learning afterwards as your network changes. The cut-off sets itself so that ordinary traffic would cause about one alert a day for the whole network. That is a target for how many alerts you get. It says nothing about how many of them are real attacks.
 
-Findings from this model only raise alerts, in every mode. They never cut a connection or ban anything by themselves. Its saved state holds salted hashes instead of addresses.
+<p align="center">
+  <img src="docs/figures/model-score.svg" width="640" alt="Line plot of a score over 24 hours with a dashed cut-off near 9. In ordinary hours the score of a simulated phone stays below 7. After the attack begins at hour 72 it jumps above the cut-off twice, to 16 and to 15, and then falls back below it.">
+  <br>
+  <sub><b>Fig. 6.</b> Score of one phone in a simulated home network of 20 devices. From hour 72 it tries remote administration on its neighbours. The first peak raises an alert. The second comes within the hour, when the same news from the same device is not told again.</sub>
+</p>
 
-The fixed rules (regular calls home, large uploads, scans, repeated logins) learn as well: for 24 hours they note which servers and ports each device uses, and afterwards they judge mainly what is new. Behaviour that points to an attack on any network is reported for the device from the first minute: scans, login attempts across many local devices, repeated remote logins, floods, data hidden in DNS names, and regular contact on TCP ports that ordinary services do not use.
+Fig. 6 is a loud attack. A quiet one may never reach the cut-off: in the same simulated network, a device that called home on a timer peaked at 6.7. For such cases the model keeps a running total for each device that rises while it stays a little unusual, and that total raised the alert in under two hours.
+
+A finding of the model alone is only a hint. It is labelled, does not count as a finding on the overview, and goes to the log server as information. It becomes an ordinary finding when a different kind of finding about the same device comes within a day, when it goes on for more than a day, or when three devices show it. The model never cuts a connection or bans anything by itself, in any mode.
+
+<p align="center"><sub>TABLE IV<br>TEN KINDS OF BEHAVIOUR THE MODEL COMPARES</sub></p>
+
+| Kind | What you read in the finding | MITRE ATT&CK |
+| --- | --- | --- |
+| Connections | far more connections than usual | T1071 |
+| Spread | reaches many destinations it does not normally use | T1046 |
+| Port sweep | tries many ports on one address | T1046 |
+| Unanswered | many of its connections go unanswered | T1046 |
+| Transfer | moves an unusual amount of data | T1048 |
+| Repeated login | connects to the same service again and again | T1110 |
+| Rare port | uses ports that are rare on this network | T1571 |
+| DNS volume | asks far more DNS questions than usual | T1071.004 |
+| DNS names | asks for unusually long or odd DNS names | T1071.004 |
+| Steady contact | keeps contacting a new address that no other device uses | T1071 |
+
+<details>
+<summary><b>The arithmetic, for those who want to check it</b></summary>
+
+Each of the 25 numbers $x$ is compared with a usual value $m$ and variance $v$. Both are a mix of the device's own past and the network's average. After $n$ finished windows, the own past weighs
+
+```math
+r = \frac{n}{n + 5}
+```
+
+so a device counts mostly by its own past after a handful of windows. The surprise of one number is its distance in standard deviations, with a floor so that a number that hardly ever moves does not explode:
+
+```math
+z = \frac{x - m}{\sqrt{v + 0.16}}
+```
+
+Only "more than usual" counts. The evidence is how rarely this network has shown a surprise that large, for that number. Beyond the largest 1% it is extrapolated:
+
+```math
+e = -\log_{10} P(Z \geq z), \qquad e \leq 8
+```
+
+A number that is noisy by nature therefore needs a larger jump. Of each kind in Table IV only the strongest number counts, and the score is the sum of the two strongest kinds:
+
+```math
+S = e_{(1)} + e_{(2)}
+```
+
+At a cut-off of 9, as in Fig. 6, one strange kind of behaviour is therefore never enough. The code is [`adaptive_model.py`](daemon/karamazov-ml/adaptive_model.py), about 800 lines of Python that use the standard library only.
+
+</details>
+
+<details>
+<summary><b>How it resists being trained by an attacker</b></summary>
+
+- One window counts for at most three standard deviations, so a burst cannot redefine what is normal.
+- Within a week, the usual value of a number may move by at most three standard deviations, its variance may grow at most fourfold, and the cut-off may rise by at most 30%.
+- A device that appears later teaches only its own record for its first day. Made-up devices cannot move the cut-off.
+- The saved state holds salted hashes instead of addresses.
+
+</details>
 
 <details>
 <summary><b>What it cannot see</b></summary>
 
 - A device that was already infected during the first 24 hours looks normal to the model. Regular calls to a usual port and large uploads on that first day are listed in one "start-up" incident, because ordinary services do the same. If one goes on afterwards, that device gets one more notice, unless three or more devices use the same service. Read both.
 - A server that three infected devices use counts as known to the rules after a day, unless they reported it.
-- An attacker who changes a device's behaviour slowly enough can stay under the alarm level. Limits on how far the model may drift each week make this slower, not impossible.
+- An attacker who changes a device's behaviour slowly enough can stay under the alarm level. The weekly limits make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
 - Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.
 
 </details>
 
+## What it takes to block
+
+Unusual behaviour alone never blocks. An automatic block needs every condition in Fig. 7. The rules and the model read the same connections, so they count as one kind of evidence and cannot confirm each other.
+
+<p align="center">
+  <img src="docs/figures/evidence.svg" width="640" alt="Logic diagram. An automatic block needs all of these: a threat list, an exact virus match or a severe intrusion rule; another kind of evidence about the same address within 24 hours; an address that is neither protected nor long in use; and Enforce mode.">
+  <br>
+  <sub><b>Fig. 7.</b> Conditions for an automatic block. An address counts as long in use after one day.</sub>
+</p>
+
+There are three exceptions: a domain you listed yourself; if you allow blocking your own devices, one of them that touches a decoy; and on OpenWrt, if you switch it on, fast password guessing from the internet and the target of a very large flood.
+
+An address that comes back after a ban is banned for longer (Fig. 8).
+
+<p align="center">
+  <img src="docs/figures/ban-length.svg" width="640" alt="Plot with a logarithmic time axis. With a score from 70 to 89 the first ban lasts 15 minutes and each return multiplies it by four, up to 30 days at the seventh ban. From a score of 90 it starts at 1 day and reaches 30 days at the fourth ban.">
+  <br>
+  <sub><b>Fig. 8.</b> Length of an automatic ban with the default settings, for an address that returns within 30 days of its last ban.</sub>
+</p>
+
+<details>
+<summary><b>What can never be blocked, and other safeguards</b></summary>
+
+- The first mode is Monitor, which blocks nothing by itself. That includes the file scanner and the web proxy filter, which only record what they would have refused. The dashboard counts what would have been blocked, so you can judge before you switch to Enforce.
+- The firewall's own addresses, its DNS servers and gateways, any network you mark as protected, loopback, link-local and multicast can never be banned, whatever a feed, a rule or the model says. Feed entries that overlap them are removed before use.
+- Addresses that three or more of your devices use, the first for more than a day, and none has reported are not blocked automatically, and neither is anything during the first 24 hours of learning.
+- Private addresses are not banned automatically unless you turn on internal isolation.
+- Each feed keeps a last good copy. If a download fails, does not parse, or suddenly shrinks, that copy stays in use and the feed list marks it "Last good copy", next to its licence and when it last updated.
+- Bans survive a restart. When the enforcer starts it rebuilds the ban list from what it saved, so no ban outlives its time.
+- A Setup check lists what is not working. On the OPNsense Dashboard it covers missing feeds, Suricata not logging, DNS blocking without a resolver and too little memory, with the fix for each. On the OpenWrt Overview it names settings that have no effect as they are.
+
+</details>
+
+> [!IMPORTANT]
+> What it does not do: it does not decrypt HTTPS (OPNsense can scan files through its web proxy for zones you choose). DNS blocking only covers devices that use the firewall or router as their DNS server. It does not replace updates and antivirus on your devices; it adds a layer in front of them.
+
+## What a finding looks like
+
+Every finding says what happened, how often, and why it was or was not blocked (Fig. 9). False alarm silences that check for the device and destination.
+
+<p align="center">
+  <img src="docs/figures/luci-overview.png" width="100%" alt="Recent findings in the OpenWrt web interface. One device sent 40 MB to a new address, one tried 8 ports of another device, and one contacts a new address every 60 seconds. Each row says what happened, how often, why it was not blocked, and has a False alarm button.">
+  <br>
+  <sub><b>Fig. 9.</b> The findings list on OpenWrt 23.05.6, with simulated traffic and documentation addresses. Newer versions name the check in plain words.</sub>
+</p>
+
+<details>
+<summary><b>The way of a connection, step by step (Fig. 10)</b></summary>
+
+<p align="center">
+  <img src="docs/figures/connection-flow.svg" width="560" alt="Flow chart. A connection on a DNS block list is answered with name not found. One on a firewall block list, or one that matches a Suricata rule, is dropped. Everything else passes at full speed and a copy goes to the background checks. A finding is only reported, unless the evidence is enough and Enforce mode is on: then the connection is cut or the address is banned.">
+  <br>
+  <sub><b>Fig. 10.</b> Order of the checks. DNS blocking is optional, and Suricata runs on OPNsense only.</sub>
+</p>
+
+1. DNS (optional). If the name is on a block list, your DNS server (Unbound on OPNsense, dnsmasq on OpenWrt) says it does not exist and nothing else happens.
+2. Firewall blocks. Banned addresses, the IP feeds and your own IP list sit at the very top: OPNsense checks them before any other rule, and OpenWrt keeps them in an nftables table of their own that runs before firewall4.
+3. Suricata (OPNsense only). Your existing intrusion detection runs inline, with Karamazov's feed rules and any rules you add.
+4. Watching. The checks look at copies of the traffic and at events (Suricata on OPNsense; finished connections and DNS lookups on OpenWrt), so a slow check never slows your connection.
+5. Response. Depending on the evidence, the score and the zone's mode, a finding is logged, its connection is cut, or the remote address is banned. One small privileged part, the enforcer, is the only one allowed to change the firewall, and it refuses to ban anything protected.
+
+</details>
+
+## Measured results
+
+These figures compare versions. They do not predict what you will see on your network. All networks in Table V except the last are simulated, by the same people who wrote the rules.
+
+<p align="center"><sub>TABLE V<br>MEASURED RESULTS</sub></p>
+
+| Test | Result |
+| --- | --- |
+| Attacks on a home network of about 20 devices, random seeds not used for tuning | 65 of 65 reported |
+| Slower and quieter versions of the same attacks | 48 of 52 reported |
+| Notices on an ordinary day at home | 0 to 5 |
+| The same on a company network of 200 devices | 32 of 32 attacks reported, 2 to 5 notices on an ordinary day |
+| A company of 60 devices over 13 months (seeds 301 and 302) | 31 of 31 attacks reported, 2 to 3 false notices a day, no ordinary traffic qualified for a block |
+| First day after a change of internet provider | 2 to 7 notices at home, 5 to 8 in the company of 200 |
+| 1,440 attacks of many kinds, from cameras to servers, on networks not used for tuning (version 2.3) | 1,191 reported |
+| 744 harmless activities that resemble an attack, in the same test | 364 also reported, none would be blocked |
+| Public recording of a university network with one infected computer (CTU-13, 67 hours) | The infected computer was reported after 31 hours, when it began to scan. Nothing qualified for a block. 80, 103 and 70 notices on the three days. |
+
+> [!WARNING]
+> Most notices are false alarms. In the 13-month simulation there were about 30 for each one that concerned an attack. That is why behaviour alone only reports.
+
+The recording is noisy because it covers a whole public address range with peer-to-peer programs and scans. [How Karamazov is measured](docs/BENCHMARKS.md) explains the tests, the [release notes](docs/migration/RELEASE_NOTES.md) list all figures, and [`tests/bench_rules_and_model.py`](tests/bench_rules_and_model.py) repeats the simulated home network.
+
 ## Self-learning model
 
-Every package ships with a factory anomaly model. It was trained on fixed synthetic data and uses a cautious fixed cut-off, so it is the same on every network and is not tuned to yours. Its job is to catch connections that look unlike ordinary traffic in general.
+There is a second, simpler model: an isolation forest that scores single connections. Every package ships with one that was trained on fixed synthetic data and has a cautious fixed cut-off, so it is the same on every network. It only runs while the device behaviour model is switched off, because it adds little beside it: it reported none of 78 simulated attacks.
 
-You can let Karamazov learn what normal looks like on your network instead. It is off until you turn on "Learn what normal traffic looks like here" (on the OPNsense Dashboard under Machine learning, or in LuCI's Karamazov settings).
+It gets more useful when it learns from your own traffic. Turn on "Learn what normal traffic looks like here" (on the OPNsense Dashboard under Machine learning, or in LuCI's Karamazov settings), and it runs beside the device model.
 
 <details>
 <summary><b>How it learns, and when a new model is used</b></summary>
@@ -167,12 +324,9 @@ You can let Karamazov learn what normal looks like on your network instead. It i
 <details>
 <summary><b>Limits worth knowing</b></summary>
 
-- Findings from the connection model raise alerts only. It never bans anything on its own score.
-- On OPNsense, the file-scanning model can make a file suspicious but can block it only when the other file checks already found something.
+- Its findings raise alerts only. It never bans anything on its own score.
 - If you mark its findings as false alarms on the Threats page and they pile up, OPNsense switches back to the previous model.
 - Learning needs traffic that is mostly normal. If something on your network is already compromised while it learns, that behaviour can end up counted as normal. Keep the blocklists and behaviour checks on; the model adds to them.
-
-Before version 1.2 the model shipped but did not score live traffic. 1.2 is the first release where it does.
 
 </details>
 
@@ -188,7 +342,7 @@ sh /tmp/karamazov-install.sh          # full package
 sh /tmp/karamazov-install.sh --lite   # or the lite package
 ```
 
-<p align="center"><sub>TABLE IV<br>OPNSENSE PACKAGES</sub></p>
+<p align="center"><sub>TABLE VI<br>OPNSENSE PACKAGES</sub></p>
 
 | Package | Includes | Good for |
 | --- | --- | --- |
@@ -206,7 +360,7 @@ The script downloads the release, checks it against the published SHA-256 sums, 
 5. Back on the Dashboard, fix anything the Setup check marks as a problem.
 6. Watch Threats for a few days. When the findings look right, set the global mode and the zones you trust it with to Enforce.
 7. If you like, set Block bad domains in DNS to include the domain feeds, and add any domain that must keep working to the DNS allowlist on the Behaviour checks page.
-8. For a message on your phone when something serious is found, fill in Send messages to on the Dashboard. See "Notifications" below.
+8. For a message on your phone when something serious is found, fill in Send messages to on the Dashboard. See [Notifications](#notifications).
 
 Traffic outside every zone shows as `UNZONED` and is only monitored unless you change that.
 
@@ -214,7 +368,7 @@ Traffic outside every zone shows as `UNZONED` and is only monitored unless you c
 
 You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at least 256 MB of RAM and about 25 MB of free storage, mostly for Python. App detection (karamazov-dpid) needs OpenWrt 23.05 or later and is best on routers with 512 MB of RAM or more. Intrusion prevention ([karamazov-ips](docs/INTRUSION-PREVENTION.md)) needs OpenWrt 23.05 or later on an x86-64, 64-bit ARM or ARMv7 router; it cuts off connections that match a rule for a known attack.
 
-<p align="center"><sub>TABLE V<br>OPENWRT PACKAGES</sub></p>
+<p align="center"><sub>TABLE VII<br>OPENWRT PACKAGES</sub></p>
 
 | OpenWrt | Package type | karamazov and luci-app-karamazov | karamazov-dpid | karamazov-ips |
 | --- | --- | --- | --- | --- |
@@ -294,7 +448,7 @@ Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant wr
 
 31 feeds are built in. 20 are on by default and 11 are opt-in; some opt-in feeds need a free account key from the provider.
 
-<p align="center"><sub>TABLE VI<br>BUILT-IN THREAT FEEDS</sub></p>
+<p align="center"><sub>TABLE VIII<br>BUILT-IN THREAT FEEDS</sub></p>
 
 | Type | On by default | Opt-in | OpenWrt |
 | --- | --- | --- | --- |
@@ -311,7 +465,7 @@ Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports
 
 On OPNsense, the Rules & Lists page holds four lists you can type into or fill from a text file:
 
-<p align="center"><sub>TABLE VII<br>YOUR OWN LISTS</sub></p>
+<p align="center"><sub>TABLE IX<br>YOUR OWN LISTS</sub></p>
 
 | List | Used by |
 | --- | --- |

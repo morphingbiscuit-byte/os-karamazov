@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="478" viewBox="0 0 720 478" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
+<title id="t">How far back each check looks</title>
+<desc id="d">Chart with a logarithmic time axis. Flood: 1 min; Repeated logins: 10 min; Device model, short: 10 min; Large upload: 1 h; Address sweep: 1 h; Port scan: 2 h; Device model, long: 2 h; Lasting contact: 3 h; Regular calls: 1 day; Quiet contacts: 7 days; Attack memory: 180 days.</desc>
+<rect width="720" height="478" stroke="none"/>
+<rect x="206" y="16" width="494" height="396" rx="0"/>
+<path d="M 206 40 H 220.0" fill="none"/>
+<circle cx="220" cy="40" r="5" fill="#000"/>
+<path d="M 206 75 H 290.8" fill="none"/>
+<circle cx="290.8" cy="75" r="5" fill="#000"/>
+<path d="M 206 110 H 290.8" fill="none" stroke-dasharray="6 4"/>
+<circle cx="290.8" cy="110" r="5" fill="#FFF"/>
+<path d="M 206 145 H 346.0" fill="none"/>
+<circle cx="346" cy="145" r="5" fill="#000"/>
+<path d="M 206 180 H 346.0" fill="none"/>
+<circle cx="346" cy="180" r="5" fill="#000"/>
+<path d="M 206 215 H 367.3" fill="none"/>
+<circle cx="367.3" cy="215" r="5" fill="#000"/>
+<path d="M 206 250 H 367.3" fill="none" stroke-dasharray="6 4"/>
+<circle cx="367.3" cy="250" r="5" fill="#FFF"/>
+<path d="M 206 285 H 379.8" fill="none"/>
+<circle cx="379.8" cy="285" r="5" fill="#000"/>
+<path d="M 206 320 H 443.8" fill="none"/>
+<circle cx="443.8" cy="320" r="5" fill="#000"/>
+<path d="M 206 355 H 503.6" fill="none"/>
+<circle cx="503.6" cy="355" r="5" fill="#000"/>
+<path d="M 206 390 H 603.5" fill="none"/>
+<circle cx="603.5" cy="390" r="5" fill="#000"/>
+<circle cx="256" cy="452" r="5" fill="#000"/>
+<circle cx="476" cy="452" r="5" fill="#FFF"/>
+<text stroke="none" fill="#000" x="194" y="47" text-anchor="end">Flood</text>
+<text stroke="none" fill="#000" x="234" y="47" text-anchor="start">1 min</text>
+<text stroke="none" fill="#000" x="194" y="82" text-anchor="end">Repeated logins</text>
+<text stroke="none" fill="#000" x="304.8" y="82" text-anchor="start">10 min</text>
+<text stroke="none" fill="#000" x="194" y="117" text-anchor="end">Device model, short</text>
+<text stroke="none" fill="#000" x="304.8" y="117" text-anchor="start">10 min</text>
+<text stroke="none" fill="#000" x="194" y="152" text-anchor="end">Large upload</text>
+<text stroke="none" fill="#000" x="360" y="152" text-anchor="start">1 h</text>
+<text stroke="none" fill="#000" x="194" y="187" text-anchor="end">Address sweep</text>
+<text stroke="none" fill="#000" x="360" y="187" text-anchor="start">1 h</text>
+<text stroke="none" fill="#000" x="194" y="222" text-anchor="end">Port scan</text>
+<text stroke="none" fill="#000" x="381.3" y="222" text-anchor="start">2 h</text>
+<text stroke="none" fill="#000" x="194" y="257" text-anchor="end">Device model, long</text>
+<text stroke="none" fill="#000" x="381.3" y="257" text-anchor="start">2 h</text>
+<text stroke="none" fill="#000" x="194" y="292" text-anchor="end">Lasting contact</text>
+<text stroke="none" fill="#000" x="393.8" y="292" text-anchor="start">3 h</text>
+<text stroke="none" fill="#000" x="194" y="327" text-anchor="end">Regular calls</text>
+<text stroke="none" fill="#000" x="457.8" y="327" text-anchor="start">1 day</text>
+<text stroke="none" fill="#000" x="194" y="362" text-anchor="end">Quiet contacts</text>
+<text stroke="none" fill="#000" x="517.6" y="362" text-anchor="start">7 days</text>
+<text stroke="none" fill="#000" x="194" y="397" text-anchor="end">Attack memory</text>
+<text stroke="none" fill="#000" x="617.5" y="397" text-anchor="start">180 days</text>
+<text stroke="none" fill="#000" x="270" y="459" text-anchor="start">Heuristic rule</text>
+<text stroke="none" fill="#000" x="490" y="459" text-anchor="start">Device model</text>
+</svg>
