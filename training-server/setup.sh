@@ -27,7 +27,9 @@ fi
 
 install -d -m 0755 -o root -g root "$DATA"
 apt-get update -q
-apt-get install -y -q caddy ufw unattended-upgrades rsync
+# What is installed already is neither upgraded nor restarted.
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
+apt-get install -y -q --no-upgrade caddy ufw unattended-upgrades rsync
 
 # One user receives, another keeps. The first cannot open what the second has stored.
 getent group training-in >/dev/null || groupadd --system training-in
@@ -133,13 +135,13 @@ $DOMAIN {
 }
 EOF
 
-# Keep the way in: every port on which this server takes SSH, and the one of this login.
-{ sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; echo "${SSH_CONNECTION:-}" | awk '{print $4}'; echo 22; } | sort -u | while read -r port; do
-	[ -z "$port" ] || ufw allow "$port/tcp" >/dev/null
-done
 ufw allow 80/tcp >/dev/null
 ufw allow "$PORT" >/dev/null
 if ufw status | grep -q inactive; then
+	# Keep the way in: every port on which this server takes SSH, and the one of this login.
+	{ sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'; echo "${SSH_CONNECTION:-}" | awk '{print $4}'; echo 22; } | sort -u | while read -r port; do
+		[ -z "$port" ] || ufw allow "$port/tcp" >/dev/null
+	done
 	OTHER="$(ss -Hltn | awk '{print $4}' | grep -Ev '^(127\.|\[::1\])' | grep -Ev ":(22|80|$PORT)\$" || true)"
 	if [ -n "$OTHER" ] && [ "${FIREWALL:-}" != yes ]; then
 		echo "The firewall stays off, because these other ports are open and it would close them:"; echo "$OTHER"
