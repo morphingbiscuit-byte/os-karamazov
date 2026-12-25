@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define KARAMAZOV_MAX_POLICY_RULES 256u
+#define KARAMAZOV_MAX_POLICY_RULES 1024u
 
 typedef enum policy_action {
     KARAMAZOV_ACT_ALLOW = 0,

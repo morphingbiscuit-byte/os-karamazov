@@ -342,12 +342,13 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         self.assertIn("table <karamazov_allowlist> persist", pf_tpl)
         self.assertIn("table <karamazov_ban> persist", pf_tpl)
         self.assertIn("table <karamazov_feed_ban> persist", pf_tpl)
-        # The allowlist only exempts hosts from bans. A "pass quick" here would skip the
+        # From a listed address nothing gets through, not even to the firewall's own (protected) addresses.
+        # The allowlist only exempts connections that protected hosts begin. A "pass quick" here would skip the
         # site's own default-deny isolation rules for every protected net.
         self.assertNotRegex(pf_tpl, r"(?m)^\s*pass\b")
-        self.assertIn("block drop quick from <karamazov_ban> to ! <karamazov_allowlist>", pf_tpl)
+        self.assertIn("block drop quick from <karamazov_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_ban>", pf_tpl)
-        self.assertIn("block drop quick from <karamazov_feed_ban> to ! <karamazov_allowlist>", pf_tpl)
+        self.assertIn("block drop quick from <karamazov_feed_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_feed_ban>", pf_tpl)
 
         dpid_rc = (SRC_ROOT / "etc" / "rc.d" / "karamazov_dpid").read_text(encoding="utf-8")

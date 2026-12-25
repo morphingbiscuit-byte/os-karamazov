@@ -50,6 +50,7 @@ MAX_REQUEST_DEADLINE_SEC = 30.0
 MAX_CONN_DEADLINE_SEC = 120.0
 # A request gets more time while its body arrives at this speed at least, up to the longest time.
 MIN_BYTES_PER_SEC = 8192
+MIN_STREAM_BYTES_PER_SEC = 2048  # of a body that is only passed on; slow music needs four times as much
 LONGEST_REQUEST_SEC = 600.0
 # Text up to this size, also once unpacked, is scanned in the server itself; everything else in processes.
 LIGHT_BODY_BYTES = 64 * 1024
@@ -315,6 +316,12 @@ class _ChunkedBody:
         if self.left == 0 and self._reader.read_exact(2) != b"\r\n":
             raise ICAPClientError("Missing CRLF after chunk payload")
         return piece
+
+    def allow(self, seconds: float) -> float:
+        """Give the rest of the body this much time, from now on."""
+        ends = time.monotonic() + seconds
+        self._reader.set_request_deadline(ends)
+        return ends
 
     def _skip_trailers(self) -> None:
         trailer_lines = 0
@@ -908,13 +915,18 @@ class KaramazovICAPServer:
             return
         conn.sendall(f"ICAP/1.0 200 OK\r\nISTag: {ISTAG_VALUE}\r\nEncapsulated: {name}=0, {msg.body_kind}={len(header)}\r\n\r\n"
                      .encode("ascii") + header)
-        # As fast as the person's own connection takes it, which may be much slower than the scan.
-        ends = time.monotonic() + LONGEST_REQUEST_SEC
+        # As fast as the person's own connection takes it, which may be much slower than the scan. A large
+        # download may last for hours; one that hardly moves ends, because it holds a place others need.
+        ends = rest.allow(LONGEST_REQUEST_SEC)
+        moved = 0
         with memoryview(msg.body) as body:
             for at in range(0, len(body), 65536):
                 self._send_piece(conn, body[at : at + 65536], ends)
         while piece := rest.read():
             self._send_piece(conn, piece, ends)
+            moved += len(piece)
+            if moved >= LONGEST_REQUEST_SEC * MIN_STREAM_BYTES_PER_SEC:
+                ends, moved = rest.allow(LONGEST_REQUEST_SEC), 0
         conn.sendall(b"0\r\n\r\n")
 
     def _send_piece(self, conn: socket.socket, piece: bytes | memoryview, ends: float) -> None:

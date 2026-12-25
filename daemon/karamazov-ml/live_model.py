@@ -389,5 +389,7 @@ def self_learning_status(model_dir: str | os.PathLike[str]) -> dict[str, Any]:
     model_dir = Path(model_dir)
     state = _read_state(model_dir)
     res = FlowReservoir(model_dir / RESERVOIR_FILE)
-    return {"samples": len(res.vectors), "span_hours": round(res.span_sec() / 3600, 1),
+    # One address may fill only a small part of the sample, so a small network cannot fill it at all.
+    return {"samples": len(res.vectors), "addresses": len(res._per_source), "addresses_needed": -(-MIN_LEARN_SAMPLES // res.per_source_max),
+            "span_hours": round(res.span_sec() / 3600, 1),
             "last_attempt": state.get("last_attempt"), "last_result": state.get("last_result", {})}

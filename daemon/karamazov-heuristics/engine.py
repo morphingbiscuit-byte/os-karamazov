@@ -682,7 +682,8 @@ class TelemetryDB:
 
             # Checkpoint WAL before evaluating byte cap so uncheckpointed WAL frames
             # do not trigger premature row deletion.
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            if self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()[0]:
+                return pruned  # somebody reads: the files cannot shrink now, whatever is deleted
 
             if max_bytes > 0 and self._total_db_bytes() > max_bytes:
                 try:
@@ -701,7 +702,8 @@ class TelemetryDB:
                     pruned += batch
                     try:
                         self._conn.execute("VACUUM;")
-                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                        if self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()[0]:
+                            break
                     except sqlite3.OperationalError as exc:
                         LOGGER.warning("SQLite VACUUM skipped during pruning: %s", exc)
                         break
@@ -939,6 +941,12 @@ class HeuristicEngine:
         if self.db_errors <= 5 or self.db_errors % 1000 == 0:
             LOGGER.warning("Could not %s (%d so far): %s", what, self.db_errors, exc)
         self.db.rollback()
+        if type(exc) is sqlite3.DatabaseError and self.db_path is not None:  # damaged; run_loop opens another one
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
 
     def _trim_db(self) -> None:
         try:
@@ -1172,6 +1180,7 @@ def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
         kwargs["ml_scorer"] = None
     kwargs["flow_rules_state"] = Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent / FLOW_RULES_FILE
     kwargs["max_rule_devices"] = _cfg_int(ml_cfg, "adaptive_max_hosts", 256, 16, 1024)
+    kwargs["max_tracked_hosts"] = max(512, 8 * kwargs["max_rule_devices"])  # grows with the memory that the device limit was chosen for
     detectors = HeuristicDetectors(**kwargs)
     detectors.ml_reservoir = reservoir  # type: ignore[attr-defined]
     return detectors

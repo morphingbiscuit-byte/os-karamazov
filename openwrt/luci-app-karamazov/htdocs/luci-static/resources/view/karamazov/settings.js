@@ -150,9 +150,9 @@ return view.extend({
 		o.datatype = 'hostname';
 
 		o = s.taboption('dns', form.Value, 'dns_max_domains', _('Most domains to block'),
-			_('About 100000 suits a 256 MB router.'));
+			_('dnsmasq needs about 15 MB of memory for 200000. What is over the limit is left out.'));
 		o.datatype = 'range(1000,1000000)';
-		o.placeholder = '100000';
+		o.placeholder = '200000';
 
 		o = s.taboption('feeds', form.Value, 'feeds_interval_hours', _('Update feeds every (hours)'));
 		o.datatype = 'range(1,23)';

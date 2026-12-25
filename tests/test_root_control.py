@@ -80,11 +80,12 @@ class TestRootControl(unittest.TestCase):
 
 
 class TestAnchorRulesKeepLockoutSafety(unittest.TestCase):
-    def test_every_block_rule_exempts_protected_networks(self) -> None:
+    def test_block_rules(self) -> None:
         blocks = [line for line in PF_TPL.read_text(encoding="utf-8").splitlines() if line.startswith("block")]
         self.assertGreaterEqual(len(blocks), 4)
         for line in blocks:
-            self.assertIn("<karamazov_allowlist>", line, line)
+            # Protected addresses never get into the tables, and their own connections are left alone.
+            self.assertRegex(line, r"from (<\w+> to any|! <karamazov_allowlist> to <\w+>) label")
             self.assertIn("quick", line, line)
         # No pass rule: a quick pass in a head anchor would override the site's own rules.
         self.assertFalse([l for l in PF_TPL.read_text(encoding="utf-8").splitlines() if l.startswith("pass")])

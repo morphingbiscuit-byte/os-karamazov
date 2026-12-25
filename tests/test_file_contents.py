@@ -6,6 +6,7 @@ Offline only: harmless stand-ins, loopback sockets, no live malware.
 from __future__ import annotations
 
 import hashlib
+import io
 import os
 from pathlib import Path
 import random
@@ -15,13 +16,17 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
+from unittest.mock import patch
+import zipfile
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(REPO_ROOT / "daemon" / "karamazov-avd"), str(REPO_ROOT / "tests" / "sparring")]
 
 import file_contents as contents  # noqa: E402
 import file_heuristics  # noqa: E402
+import icap_server  # noqa: E402
 import files  # noqa: E402
 import formats  # noqa: E402
 from clamd_client import ClamAVClient  # noqa: E402
@@ -45,6 +50,20 @@ def every(table: dict, seed: int = 1):
 
 
 class TestReaders(unittest.TestCase):
+    def test_a_damaged_file_in_an_archive_does_not_hide_the_others(self) -> None:
+        box = io.BytesIO()
+        large = b"L" * (file_heuristics.MAX_MEMBER_BYTES + 1)
+        with zipfile.ZipFile(box, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in (("a.exe", b"DAMAGED " * 40), ("b.exe", b"MZ" + b"the other one" * 9), ("c1.exe", large + b"1"), ("c2.exe", large)):
+                z.writestr(name, data)
+            at = {i.filename: i.header_offset + 30 + len(i.filename) for i in z.infolist()}
+        data = bytearray(box.getvalue())
+        for name in ("a.exe", "c1.exe"):
+            data[at[name]:at[name] + 6] = b"\xff" * 6
+        unpacked = file_heuristics.unpack(bytes(data))
+        self.assertIn(b"MZ" + b"the other one" * 9, [m.data for m in unpacked.members])
+        self.assertIn(hashlib.sha256(large).hexdigest(), list(file_heuristics.member_hashes(bytes(data), unpacked)))
+
     def test_macro_source_comes_back_as_it_was(self) -> None:
         r = random.Random(3)
         for text in (b"", b"a", b"Sub A()\r\nEnd Sub\r\n" * 700, files.prose(r, 3000), b"x" * 9000):
@@ -329,6 +348,46 @@ class TestScanProcesses(unittest.TestCase):
             thread.join(5)
         self.assertEqual((verdict.stage, verdict.malicious), ("clamav", True))
         self.assertIn(b"plain words", got)
+
+    def test_a_long_transfer_goes_on_while_it_moves(self) -> None:
+        def relay(piece: bytes, pause: float, count: int) -> bytes:
+            client, server = socket.socketpair()
+            with client, server, patch.object(icap_server, "LONGEST_REQUEST_SEC", 0.4):
+                reader = icap_server._ConnReader(server, 5.0, time.monotonic() + 0.1)
+                reader.set_request_deadline(time.monotonic() + 0.1)
+                msg = types.SimpleNamespace(rest=icap_server._ChunkedBody(reader, False), method="RESPMOD", res_hdr=b"HTTP/1.1 200 OK\r\n\r\n",
+                                            body_kind="res-body", body=b"first")
+                me = types.SimpleNamespace(idle_timeout=5.0)
+                me._send_piece = lambda *a: icap_server.KaramazovICAPServer._send_piece(me, *a)
+                got = bytearray()
+
+                def feed() -> None:
+                    try:
+                        for _ in range(count):
+                            client.sendall(b"%x\r\n%b\r\n" % (len(piece), piece))
+                            time.sleep(pause)
+                        client.sendall(b"0\r\n\r\n")
+                    except OSError:
+                        pass
+
+                def take() -> None:
+                    while more := client.recv(65536):
+                        got.extend(more)
+
+                threads = [threading.Thread(target=t, daemon=True) for t in (feed, take)]
+                for thread in threads:
+                    thread.start()
+                try:
+                    icap_server.KaramazovICAPServer._relay(me, server, msg)
+                finally:
+                    server.shutdown(socket.SHUT_RDWR)
+                    for thread in threads:
+                        thread.join(5)
+                return bytes(got)
+
+        self.assertTrue(relay(b"m" * 2000, 0.05, 20).endswith(b"0\r\n\r\n"), "one second, although a request may take 0.4")
+        with self.assertRaises(TimeoutError):
+            relay(b"s", 0.05, 20)
 
 
 if __name__ == "__main__":

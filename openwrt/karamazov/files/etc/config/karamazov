@@ -44,7 +44,7 @@ config karamazov 'main'
 
 	# DNS blocking through dnsmasq: off, custom (your list only) or all (your list and feeds).
 	option dns_blocking 'off'
-	option dns_max_domains '100000'
+	option dns_max_domains '200000'
 	#list dns_allowlist 'example.com'
 
 	# Threat feeds

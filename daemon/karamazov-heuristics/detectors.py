@@ -498,7 +498,7 @@ class HeuristicDetectors:
         adaptive: Any = None,
         exfil_threshold_bytes: int = 10 * 1024 * 1024,
         nod_novelty_window_sec: float = 3600.0,
-        max_tracked_hosts: int = 8192,
+        max_tracked_hosts: int = 1024,  # each may hold many names or fingerprints, and a router has little memory
         disabled_groups: Sequence[str] | set[str] | None = None,
         group_sensitivity: dict[str, int] | None = None,
         beacon_min_callbacks: int = 10,

@@ -23,6 +23,8 @@ class Node {
   find(test) { return this.children.flatMap((c) => (c instanceof Node ? (test(c) ? [c] : []).concat(c.find(test)) : [])); }
   chosen() { const o = this.find((n) => n.attrs.selected)[0]; if (o) this.value = o.value; return this; }
   scrollIntoView() {}
+  contains(n) { return n === this || this.find((c) => c === n).length > 0; }
+  querySelector() { return this.find((n) => n.hovered)[0] || null; }
   focus() {}
 }
 // eslint-disable-next-line no-extend-native
@@ -37,10 +39,11 @@ const rpc = { declare: (d) => (...args) => {
 } };
 const ui = { createHandlerFn: (self, fn) => (typeof fn === "string" ? () => self[fn]() : fn),
   addNotification: (_t, node) => notices.push(node.text()) };
+const doc = { getElementById: (id) => byId[id], hidden: false, activeElement: null, getSelection: () => null };
 const page = vm.compileFunction(fs.readFileSync(process.argv[2], "utf8"), ["view", "rpc", "ui", "poll", "dom", "E", "L", "_", "document"])(
   { extend: (o) => o }, rpc, ui, { add() {} }, { content(node, children) { node.children = []; node.fill([children]); } },
   (tag, attrs, children) => new Node(tag, attrs, children).chosen(),
-  { resolveDefault: (p) => p, url: (u) => "/cgi-bin/luci/" + u }, (s) => s, { getElementById: (id) => byId[id] });
+  { resolveDefault: (p) => p, url: (u) => "/cgi-bin/luci/" + u }, (s) => s, doc);
 
 (async () => {
   const root = page.render(await page.load());
@@ -58,5 +61,21 @@ const page = vm.compileFunction(fs.readFileSync(process.argv[2], "utf8"), ["view
   parts();
   out.calls = calls.filter((c) => c[0] !== "overview");
   out.notices = notices;
+  // What the timer brings leaves alone what somebody is using, and a hidden page asks nothing.
+  const wrap = byId["k-threats-wrap"];
+  const before = wrap.children[0];
+  const button = wrap.find((n) => n.tag === "button")[0];
+  if (button) {
+    button.hovered = true;
+    await page.refresh(false, true);
+    out.kept = wrap.children[0] === before;
+    button.hovered = false;
+    await page.refresh(false, true);
+    out.replaced = wrap.children[0] !== before;
+  }
+  const asked = calls.length;
+  doc.hidden = true;
+  await page.refresh(false, true);
+  out.hidden_asks = calls.length - asked;
   process.stdout.write(JSON.stringify(out));
 })().catch((e) => { console.error(e); process.exit(1); });

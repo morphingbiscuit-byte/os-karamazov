@@ -226,7 +226,7 @@
     function apiGet(url, params) {
         return new Promise(function (resolve, reject) {
             root.ajaxGet(url, params || {}, function (data, status) {
-                if (status === "error") {
+                if (status !== "success") {
                     reject(new Error("GET failed for " + url));
                     return;
                 }
@@ -271,16 +271,25 @@
     /**
      * Issue a POST request with the helper of OPNsense, which adds the CSRF token.
      */
+    var underWay = {};
     function apiPost(url, payload) {
-        return new Promise(function (resolve, reject) {
+        // A second click while the first is still at work gets the same answer and does nothing twice.
+        var key = url + JSON.stringify(payload || {});
+        if (underWay[key]) {
+            return underWay[key];
+        }
+        function over() { delete underWay[key]; }
+        underWay[key] = new Promise(function (resolve, reject) {
             root.ajaxCall(url, payload || {}, function (data, status) {
-                if (status === "error") {
+                if (status !== "success") {
                     reject(new Error("POST failed for " + url));
                     return;
                 }
                 resolve(data || {});
             });
         });
+        underWay[key].then(over, over);
+        return underWay[key];
     }
 
     // Forms that show the stored settings. Saving any other would write empty fields over them.
@@ -395,7 +404,7 @@
         }
 
         function connect() {
-            if (closed || paused || typeof root.EventSource !== "function") {
+            if (closed || paused || document.visibilityState === "hidden" || typeof root.EventSource !== "function") {
                 return;
             }
             closeSource();
@@ -438,6 +447,14 @@
         }
 
         connect();
+        // Each open stream holds a worker of the firewall's web server, so a page nobody sees gives it back.
+        document.addEventListener("visibilitychange", function () {
+            if (document.visibilityState === "hidden") {
+                closeSource();
+            } else if (!source) {
+                connect();
+            }
+        });
 
         return {
             pause: function () {
@@ -876,8 +893,16 @@
     }
 
     function loadHealth() {
+        var again = document.getElementById("btn-health-refresh");
+        if (again) {
+            again.disabled = true;
+        }
         return apiGet("/api/karamazov/service/health").then(renderHealth, function () {
             renderHealth({ error: "Could not run the setup check." });
+        }).then(function () {
+            if (again) {
+                again.disabled = false;
+            }
         });
     }
 
@@ -909,6 +934,7 @@
             if (act === "stop" && !root.confirm("Stop " + svcName + "? It stays stopped until you start it or click Apply.")) {
                 return;
             }
+            showBanner("info", svcName + " " + act + ": working...");
             apiPost(ep, { service: svcName }).then(function (res) {
                 showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? (svcName + " " + act + ": ok") : formatApiError(res, svcName + " " + act + " failed."));
                 refreshDashboard();
@@ -944,6 +970,9 @@
                 return;
             }
             var services = (data && data.services) || {};
+            if (!Object.keys(services).length) {
+                throw new Error("no service states in the answer");
+            }
             var placeholder = tbody.querySelector("tr:not([data-karamazov-service])");
             if (placeholder) {
                 tbody.removeChild(placeholder);
@@ -1037,6 +1066,9 @@
         }
 
         function renderSummary(data) {
+            if (!data || data.ok === false) {
+                throw new Error("no summary in the answer");
+            }
             var mapping = {
                 "stat-total-findings": data && data.total_findings,
                 "stat-high-severity": data && data.high_severity,
@@ -1111,13 +1143,14 @@
             svcButtons[i].addEventListener("click", function (ev) {
                 var action = ev.currentTarget.getAttribute("data-karamazov-svc-action");
                 if (action === "reconfigure") {
-                    saveAndApply("frm_general", refreshDashboard);
+                    saveAndApply("frm_general", function () { refreshDashboard(); loadHealth(); });
                     return;
                 }
                 if (action === "stop" && !root.confirm("Stop all Karamazov daemons? Inspection pauses until you start them again.")) {
                     return;
                 }
                 if (action === "start" || action === "stop" || action === "restart") {
+                    showBanner("info", "All services: " + action + ", working...");
                     apiPost(SERVICE_ENDPOINTS[action], { service: "all" }).then(function (res) {
                         showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? ("All services: " + action + " done.") : formatApiError(res, "Service " + action + " failed."));
                         refreshDashboard();
@@ -1137,7 +1170,7 @@
         var applyGenBtn = document.getElementById("btn-apply-general");
         if (applyGenBtn) {
             applyGenBtn.addEventListener("click", function () {
-                saveAndApply("frm_general", refreshDashboard);
+                saveAndApply("frm_general", function () { refreshDashboard(); loadHealth(); });
             });
         }
         var testNotifyBtn = document.getElementById("btn-test-notify");
@@ -1173,13 +1206,20 @@
             }
         }
         apiGet("/api/karamazov/threats/query", { limit: String(DASHBOARD_PREVIEW_ROWS), offset: "0" }).then(function (res) {
-            var items = (res && Array.isArray(res.items)) ? res.items : [];
+            if (!res || res.ok === false) {
+                throw new Error("no findings in the answer");
+            }
+            var items = Array.isArray(res.items) ? res.items : [];
             // The query returns newest first; prepend oldest first so the newest ends on top.
             for (var i = Math.min(items.length, DASHBOARD_PREVIEW_ROWS) - 1; i >= 0; i -= 1) {
                 prependCappedRow(streamBody, buildThreatRow(items[i], false), DASHBOARD_PREVIEW_ROWS);
             }
             startDashboardStream(Number(res && res.max_id) || 0);
         }).catch(function () {
+            var empty = streamBody && streamBody.querySelector("tr.karamazov-empty-row");
+            if (empty) {
+                (empty.querySelector("td") || empty).textContent = "The findings could not be read. Reload the page to try again.";
+            }
             // No preview; the stream still starts at the newest record (server side, since_id=0).
             startDashboardStream(0);
         });
@@ -1281,6 +1321,14 @@
             }
         }
 
+        function queryFailed(message) {
+            showBanner("danger", message);
+            var empty = tbody && tbody.querySelector("tr.karamazov-empty-row");
+            if (empty) {
+                (empty.querySelector("td") || empty).textContent = "The findings could not be read. Search again to retry.";
+            }
+        }
+
         function runQuery() {
             var params = readFilters();
             var seq = ++querySeq;
@@ -1291,7 +1339,7 @@
                     return;  // a newer query was started; its reply decides what is shown
                 }
                 if (!res || res.ok === false) {
-                    showBanner("danger", formatApiError(res, "Threat query failed."));
+                    queryFailed(formatApiError(res, "Threat query failed."));
                     return;
                 }
                 var items = Array.isArray(res.items) ? res.items : [];
@@ -1336,7 +1384,7 @@
                 }
             }).catch(function (err) {
                 if (seq === querySeq) {
-                    showBanner("danger", err.message || "Threat query error.");
+                    queryFailed(err.message || "Threat query error.");
                 }
             });
         }
@@ -1347,7 +1395,8 @@
             }
             // Live rows only go straight into the unfiltered first page. Under a filter or on a
             // later page they would not match what the count says, so they are counted instead.
-            if (shown.filtered || shown.offset > 0) {
+            // The same goes while somebody is about to click: a new row would push another address under the pointer.
+            if (shown.filtered || shown.offset > 0 || tbody.querySelector("button:hover") || tbody.contains(document.activeElement)) {
                 pendingNew += 1;
                 renderNewNote();
                 return;
@@ -1379,6 +1428,14 @@
         afterUndo = runQuery;
         runQuery();
 
+        var filters = document.getElementById("frm-threat-filters");
+        if (filters) {
+            filters.addEventListener("submit", function (ev) {  // Enter in the search field
+                ev.preventDefault();
+                currentOffset = 0;
+                runQuery();
+            });
+        }
         var searchBtn = document.getElementById("btn-threat-search");
         if (searchBtn) {
             searchBtn.addEventListener("click", function () {
@@ -1531,11 +1588,11 @@
             if (!tbody) {
                 return;
             }
-            apiGet("/api/karamazov/threats/quarantineList").then(function (res) {
+            apiGet("/api/karamazov/threats/quarantineList").catch(function () { return null; }).then(function (res) {
                 var items = (res && Array.isArray(res.items)) ? res.items : [];
                 if (items.length === 0) {
                     var emptyTr = document.createElement("tr");
-                    var emptyTd = el("td", "text-muted", "Quarantine vault is empty.");
+                    var emptyTd = el("td", "text-muted", !res || res.ok === false ? "The quarantine could not be read." : "Quarantine vault is empty.");
                     emptyTd.colSpan = 8;
                     emptyTr.appendChild(emptyTd);
                     tbody.replaceChildren(emptyTr);
@@ -1787,6 +1844,7 @@
         loadFeedStatus();
 
         function runMlRollback(target) {
+            showBanner("info", "Restoring the model...");
             apiPost("/api/karamazov/policy/mlRollback", { target: target }).then(function (res) {
                 if (!res || res.ok !== true || !["previous", "factory-default"].includes(res.target_used)
                     || !isValidSha256(res.active_sha256)) {
@@ -1827,6 +1885,7 @@
         var rbFeedsBtn = document.getElementById("btn-feeds-rollback");
         if (rbFeedsBtn) {
             rbFeedsBtn.addEventListener("click", function () {
+                showBanner("info", "Going back to the previous lists...");
                 apiPost("/api/karamazov/policy/rollbackFeeds", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "Threat feeds rolled back to previous verified snapshot." : formatApiError(res, "Feed rollback failed."));
                     loadFeedStatus();
@@ -1839,6 +1898,7 @@
         var selfTestBtn = document.getElementById("btn-policy-selftest");
         if (selfTestBtn) {
             selfTestBtn.addEventListener("click", function () {
+                showBanner("info", "Running the self-tests. This can take a minute...");
                 apiPost("/api/karamazov/policy/selfTest", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "All Karamazov integrity self-tests passed." : formatApiError(res, "Self-test reported errors."));
                     var tbody = document.getElementById("karamazov-selftest-tbody");
@@ -2048,7 +2108,11 @@
                     showBanner("info", "Checking every line...");
                     apiPost("/api/karamazov/policy/checkCustomLists", {}).then(function (res) {
                         renderRulesCheck(res);
-                        showBanner("success", "Check finished. Choose Save and apply to use the lists.");
+                        if (res && res.lists) {
+                            showBanner("success", "Check finished. Choose Save and apply to use the lists.");
+                        } else {
+                            showBanner("danger", "The lists could not be checked.");
+                        }
                     }).catch(function (err) {
                         showBanner("danger", err.message || "Check failed.");
                     });

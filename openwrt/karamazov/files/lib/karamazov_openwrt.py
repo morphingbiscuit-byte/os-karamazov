@@ -67,7 +67,7 @@ DEFAULTS: dict[str, str] = {
     "enabled": "0",
     "mode": "monitor",
     "dns_blocking": "off",
-    "dns_max_domains": "100000",
+    "dns_max_domains": "200000",
     "flow_events": "1",
     "dns_events": "0",
     "dpi": "0",
@@ -343,6 +343,21 @@ def upstream_dns(paths: tuple[str, ...] = ("/tmp/resolv.conf.d/resolv.conf.auto"
     return sorted(servers)
 
 
+def dnsmasq_forwards(dhcp: dict[str, Any]) -> list[str]:
+    """The DNS servers in the settings of dnsmasq: "1.2.3.4", "1.2.3.4#53@wan" or "/example.org/1.2.3.4"."""
+    servers: set[str] = set()
+    for section in [*dhcp["typed"].get("dnsmasq", []), *dhcp["named"].values()]:
+        lines = [f"server={v}" for v in _as_list(section.get("server"))]
+        for option in ("serversfile", "resolvfile"):
+            lines += _read(Path(str(section.get(option) or "/nonexistent"))).splitlines()
+        for line in lines:
+            found = re.fullmatch(r"\s*(?:nameserver\s+|server=(?:/.*/)?)([0-9A-Fa-f.:]+)(?:[#@%].*)?\s*", line)
+            # A program on the router itself is protected anyway.
+            if found and _ip(found[1]) and not ipaddress.ip_address(_ip(found[1])).is_loopback:
+                servers.add(_ip(found[1]))
+    return sorted(servers)
+
+
 def lan_dns_ip(addresses: list[str]) -> str:
     """The router's first private IPv4 address: where LAN clients are told to send DNS."""
     for addr in addresses:
@@ -555,8 +570,8 @@ def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str],
         nets.append(str(net))
     domains = []
     for raw in _as_list(opts.get("block_domain")):
-        name = raw.strip().lower().rstrip(".")
-        if name and all(c.isalnum() or c in "-._" for c in name) and "." in name:
+        name = _import("dns_blocklist").normalize_domain(raw)
+        if name:
             domains.append(name)
     return sorted(set(nets)), sorted(set(domains))
 
@@ -661,7 +676,8 @@ def gather_facts(run: Runner = _run) -> dict[str, Any]:
         "wan_devices": wan_devices(ifaces),
         "home": home_networks(ifaces),
         "addresses": router_addresses(ifaces),
-        "dns": sorted(set(interface_dns(ifaces)) | set(upstream_dns())),
+        "dns": sorted({*interface_dns(ifaces), *upstream_dns(),
+                       *dnsmasq_forwards(parse_uci_show(run(["uci", "-q", "show", "dhcp"]), "dhcp"))}),
         "gateways": default_gateways(ifaces),
         "interfaces": interface_networks(ifaces),
     }
@@ -864,6 +880,11 @@ def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any
     left_out = [v for v in _as_list(opts.get("block_ip")) if not custom_lists({"block_ip": [v]}, protected)[0]]
     left_out += [v for v in _as_list(opts.get("block_domain")) if not custom_lists({"block_domain": [v]}, protected)[1]]
     note(left_out, "lists_left_out", left_out)
+    wrong = [v for v in _as_list(opts.get("protected_net")) if not protected_networks({"protected_net": [v]}, {})]
+    note(wrong, "protected_left_out", wrong)
+    cut = status.get("dns_left_out")
+    note(cut, "dns_list_cut", [cut])
+    note(status.get("model_missing"), "model_missing")
     feeds = status.get("feeds") or {}
     note(not feeds.get("updated_at_utc"), "feeds_never")
     failed = [str(f.get("name") or f.get("id")) for f in feeds.get("catalog") or [] if f.get("status") in ("failed", "stale_cached")]
@@ -879,6 +900,13 @@ def lease_names(path: Optional[Path] = None) -> dict[str, str]:
         if len(words) >= 4 and _ip(words[2]) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}", words[3]):
             names[_ip(words[2])] = words[3]
     return names
+
+
+def _has_content(path: Path) -> bool:
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def cmd_status(run: Runner = _run) -> dict[str, Any]:
@@ -900,6 +928,8 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
     # Not the whole table: nft would read every address of the feeds for it.
     out["firewall_table_loaded"] = "table inet karamazov" in run(["nft", "list", "chain", "inet", "karamazov", "input"])
     names_logged = run(["uci", "-q", "get", "dhcp.@dnsmasq[0].logqueries"]).strip() == "1"
+    out["dns_left_out"] = _import("dnsmasq_blocklist").left_out() if opts["dns_blocking"] == "all" else 0
+    out["model_missing"] = _bool(opts, "enabled") and not _has_content(MODEL_DIR / "active.karamazovml")
     _as_service()  # nothing below needs root
     try:
         qdb = _import("query_db")
@@ -933,11 +963,11 @@ def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
 def cmd_overview(with_silenced: bool = False) -> dict[str, Any]:
     """What the web page shows, from one program start: on a router the start takes longer than the work."""
     parts: dict[str, Callable[[], dict[str, Any]]] = {
-        "status": cmd_status, "threats": lambda: cmd_threats(50), "bans": lambda: enforcer_call({"action": "list"})}
+        "bans": lambda: enforcer_call({"action": "list"}), "status": cmd_status, "threats": lambda: cmd_threats(50)}
     if with_silenced:
         parts["silenced"] = cmd_silenced
     out: dict[str, Any] = {"ok": True}
-    # status comes first: it gives up root when its own part is done.
+    # Only root may ask for the bans, and status gives root up when its own part is done.
     for name, ask in parts.items():
         try:
             out[name] = ask()
@@ -995,7 +1025,8 @@ def cmd_confirm_attack(finding_id: int, value: bool) -> dict[str, Any]:
 
 
 def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
-                     reload: Callable[..., dict[str, Any]] = enforcer_call, out_dir: Path = RUN_ETC) -> dict[str, Any]:
+                     reload: Callable[..., dict[str, Any]] = enforcer_call, out_dir: Path = RUN_ETC,
+                     run: Runner = _run) -> dict[str, Any]:
     script = LIB_DIR / "scripts" / "update_feeds.py"
     wanted = _read(out_dir / "feeds-wanted")
     argv = [sys.executable, str(script),
@@ -1005,7 +1036,9 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
             "--protected-nets", str(RUN_ETC / "protected-nets.conf"), "--custom-yara", "",
             "--config", str(RUN_ETC / "karamazov.json"),
             "--firewall", "nft", "--targets", OPENWRT_FEED_TARGETS,
-            "--ca-bundle", CA_BUNDLE, "--dns-backend", "dnsmasq", "--leave-table"]
+            "--ca-bundle", CA_BUNDLE, "--leave-table",
+            # Stopped means not blocking. The next start puts the names into dnsmasq.
+            "--dns-backend", "dnsmasq" if running_services(run) else "none"]
     proc = run_cmd(argv, capture_output=True, text=True, timeout=1800, check=False)
     try:
         res = json.loads((proc.stdout or "").strip().splitlines()[-1])

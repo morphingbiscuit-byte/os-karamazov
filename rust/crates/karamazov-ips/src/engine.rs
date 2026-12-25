@@ -187,6 +187,7 @@ impl Half {
     /// Bytes that never came.
     fn skip(&mut self, gap: u32) {
         self.base += self.raw.len() as u64 + u64::from(gap);
+        self.decided |= gap > 0;
         self.raw.clear();
         if let Some(h) = &mut self.http {
             h.skip(u64::from(gap));
@@ -617,7 +618,7 @@ impl Matcher<'_> {
         half.raw.extend_from_slice(piece);
         let mut unread = 0..0;
         let mut quiet = false;
-        if !half.decided && half.base == 0 {
+        if !half.decided {
             if view.reply && http::is_tls(&half.raw) == Some(true) {
                 return true;
             }
@@ -1306,9 +1307,7 @@ impl Engine {
             let held = flow.halves.iter().map(Half::held).sum();
             self.flows.account(&key, held);
         }
-        while self.flows.held > self.settings.max_held && self.flows.remove_oldest() {
-            self.counters.evicted += 1;
-        }
+        self.counters.evicted += self.flows.make_room(self.settings.max_held);
         verdict
     }
 

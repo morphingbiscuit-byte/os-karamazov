@@ -610,6 +610,17 @@ class TestUciAndRenderers(unittest.TestCase):
         got = kow.setup_notes(parsed, ["203.0.113.10/32"], status, names_logged=logqueries.strip() == "1")
         return {n["id"]: n["items"] for n in got}
 
+    def test_the_servers_that_dnsmasq_asks_are_protected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            more = Path(tmp) / "servers"
+            more.write_text("# mine\nserver=9.9.9.10\nnameserver 9.9.9.11\nserver=/x.example/#\n", encoding="utf-8")
+            dhcp = kow.parse_uci_show(
+                "dhcp.@dnsmasq[0]=dnsmasq\ndhcp.@dnsmasq[0].server='45.66.77.88' '/corp.example/lan/10.9.8.7#5353' "
+                "'2001:db8::53@wan' '127.0.0.1#5053' '/ads.example/'\n"
+                f"dhcp.@dnsmasq[0].serversfile='{more}'\ndhcp.guest=dnsmasq\ndhcp.guest.server='45.66.77.89#53'\n", "dhcp")
+            self.assertEqual(kow.dnsmasq_forwards(dhcp), ["10.9.8.7", "2001:db8::53", "45.66.77.88", "45.66.77.89",
+                                                          "9.9.9.10", "9.9.9.11"])
+
     def test_setup_notes(self) -> None:
         good = "karamazov.main=karamazov\nkaramazov.main.enabled='1'\n"
         fed = {"updated_at_utc": "2026-01-01T00:00:00+00:00", "catalog": [{"id": "a", "name": "A", "status": "updated"}]}
@@ -619,13 +630,16 @@ class TestUciAndRenderers(unittest.TestCase):
         bad = good + "".join(f"karamazov.main.{k}='{v}'\n" for k, v in (
             ("dpi", 1), ("ips", "prevent"), ("dns_events", 1), ("dns_blocking", "all"), ("ban_short_threshold", 30),
             ("block_ip", "' '".join(("192.168.1.5", "198.51.100.7", "8.8.8.8", "203.0.113.10"))),
-            ("block_domain", "' '".join(("nodot", "ok.example")))))
+            ("block_domain", "' '".join(("nodot", "ok.example", "m\u00fcller.example", "my_host.example"))),
+            ("protected_net", "' '".join(("192.168.1.10-192.168.1.20", "10.0.0.0/8")))))
         bad += "karamazov.@zone[0]=zone\nkaramazov.@zone[0].name='g'\nkaramazov.@zone[0].mode='enforce'\n"
         fed["catalog"][0]["status"] = "failed"
         with patch.object(kow, "DPI_PROGRAM", Path("/nonexistent")), patch.object(kow, "IPS_PROGRAM", Path("/nonexistent")):
             notes = self.notes(bad, feeds=fed)
         self.assertEqual(set(notes), {"dpi_missing", "ips_missing", "ips_monitor", "dns_log_off", "dns_monitor", "zone_monitor",
-                                      "scores_order", "lists_left_out", "feeds_failed"})
+                                      "scores_order", "lists_left_out", "protected_left_out", "feeds_failed"})
+        self.assertEqual(notes["protected_left_out"], ["192.168.1.10-192.168.1.20"])
+        self.assertIn("my_host.example", notes["lists_left_out"])
         self.assertEqual(notes["feeds_failed"], ["A"])
         self.assertIn("192.168.1.5", notes["lists_left_out"])
         self.assertIn("nodot", notes["lists_left_out"])
@@ -635,7 +649,7 @@ class TestUciAndRenderers(unittest.TestCase):
         # The page has a text for each of them.
         source = (PKG / "files" / "lib" / "karamazov_openwrt.py").read_text(encoding="utf-8")
         page = (LUCI / "htdocs/luci-static/resources/view/karamazov/overview.js").read_text(encoding="utf-8")
-        ids = set(re.findall(r'^    note\(.*?"([a-z_]+)"(?:, [a-z_]+)?\)$', source, re.M))
+        ids = set(re.findall(r'^    note\(.*?"([a-z_]+)"(?:, [^"]+)?\)$', source, re.M))
         self.assertGreaterEqual(ids, set(notes))
         texts = page.split("var NOTES = {", 1)[1].split("};", 1)[0]
         self.assertEqual(set(re.findall(r"^\t(\w+):", texts, re.M)), ids)
@@ -722,6 +736,16 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertEqual(got["calls"], [["ban", "9.9.9.10", 86400], ["update_feeds"]])
         self.assertIn("This address is protected", got["notices"][0])
 
+        self.assertEqual((got["kept"], got["replaced"], got["hidden_asks"]), (True, True, 0))
+        self.assertIn("The firewall table is not loaded, so nothing is blocked", got["k-status"])
+
+        unread = {**answer, "status": {**answer["status"], "firewall_table_loaded": True}}
+        unread["status"].pop("summary", None)
+        got = self.page(unread)
+        self.assertIn("The findings could not be read, so the numbers below are missing", got["k-status"])
+        self.assertIn("Findings - High severity -", got["k-status"])
+        self.assertNotIn("nothing is blocked", got["k-status"])
+
         answer["status"].update(enabled=False, notes=[])
         got = self.page(answer)
         self.assertIn("Karamazov is off", got["k-status"])
@@ -747,8 +771,11 @@ class TestUciAndRenderers(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         out = Path(tmp.name)
+
+        def running(_argv: list[str]) -> str:
+            return '{"karamazov": {"instances": {"enforcer": {"running": true}}}}'
         (out / "feeds-wanted").write_text("chosen\n", encoding="utf-8")
-        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd, reload=reload, out_dir=out), {"ok": True})
+        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd, reload=reload, out_dir=out, run=running), {"ok": True})
         self.assertEqual((out / "feeds-used").read_text(encoding="utf-8"), "chosen\n")
         # The enforcer loads the list only once the updater, and its memory, is gone.
         self.assertEqual(seen[1:], [["reload_feed_table"]])
@@ -756,6 +783,7 @@ class TestUciAndRenderers(unittest.TestCase):
         failed = kow.cmd_update_feeds(run_cmd=run_cmd, reload=lambda *_a, **_k: {"ok": False, "error": "x"},
                                       out_dir=out)
         self.assertEqual(failed, {"ok": True, "firewall_error": "x"})
+        self.assertEqual(seen[-1][seen[-1].index("--dns-backend") + 1], "none")  # a stopped service blocks nothing
         argv = seen[0]
         seen.clear()
         (out / "feeds-used").unlink()
@@ -821,6 +849,17 @@ class TestDnsmasqBlocklist(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(self.out.read_text(encoding="utf-8"), before)
 
+    def test_a_failed_restart_is_tried_again(self) -> None:
+        self._apply()
+        before = self.out.read_text(encoding="utf-8")
+        self.custom.write_text("other.example\n", encoding="utf-8")
+        res = self._apply(runner=lambda argv: FakeResult(returncode=int(argv == dnsmasq_blocklist.RESTART_CMD)))
+        self.assertEqual((res["ok"], self.out.read_text(encoding="utf-8")), (False, before))
+        self.calls.clear()
+        self.assertTrue(self._apply()["changed"])
+        self.assertEqual(self.calls[-1], dnsmasq_blocklist.RESTART_CMD)
+        self.assertIn("/other.example/", self.out.read_text(encoding="utf-8"))
+
     def test_monitor_mode_removes_the_file(self) -> None:
         self._apply()
         res = self._apply(cfg={**self.cfg, "general": {"enabled": True, "mode": "monitor"}})
@@ -847,8 +886,27 @@ class TestDnsmasqBlocklist(unittest.TestCase):
         var_etc.mkdir()
         (var_etc / "dnsmasq.conf.cfg01411c").write_text("domain=lan\nconf-dir=/tmp/dnsmasq.cfg01411c.d\n",
                                                         encoding="utf-8")
-        self.assertEqual(dnsmasq_blocklist.find_confdir(str(var_etc)), Path("/tmp/dnsmasq.cfg01411c.d"))
-        self.assertEqual(dnsmasq_blocklist.find_confdir(str(self.dir / "missing")), Path("/tmp/dnsmasq.d"))
+        self.assertEqual(dnsmasq_blocklist.find_confdirs(str(var_etc)), [Path("/tmp/dnsmasq.cfg01411c.d")])
+        self.assertEqual(dnsmasq_blocklist.find_confdirs(str(self.dir / "missing")), [Path("/tmp/dnsmasq.d")])
+
+    def test_every_dnsmasq_gets_the_list_and_the_cut_is_told(self) -> None:
+        dirs = [self.dir / "main.d", self.dir / "guest.d"]
+        self.cfg["dns"]["maxDomains"] = 2
+        self.feed.write_text("a.example\nb.example\nc.example\n", encoding="utf-8")
+
+        def go(cfg: dict) -> dict:
+            with patch.object(dnsmasq_blocklist, "find_confdirs", return_value=dirs):
+                return dnsmasq_blocklist.apply(cfg, feed_path=self.feed, custom_path=self.custom, runner=self.runner)
+        res = go(self.cfg)
+        texts = {(d / dnsmasq_blocklist.FILE_NAME).read_text(encoding="utf-8") for d in dirs}
+        self.assertEqual((res["truncated"], len(texts), self.calls.count(dnsmasq_blocklist.RESTART_CMD)), (2, 1, 1))
+        self.assertEqual(dnsmasq_blocklist.left_out(dirs[0] / dnsmasq_blocklist.FILE_NAME), 2)
+        self.assertEqual(dnsmasq_blocklist.left_out(self.dir / "none"), 0)
+        self.assertFalse(go(self.cfg)["changed"])
+        (dirs[1] / dnsmasq_blocklist.FILE_NAME).unlink()
+        self.assertTrue(go(self.cfg)["changed"])  # a dnsmasq that came later
+        go({"general": {"enabled": False}})
+        self.assertEqual([list(d.iterdir()) for d in dirs], [[], []])
 
 
 class TestCollectorGivesUpRoot(unittest.TestCase):
@@ -1049,6 +1107,27 @@ def _make_var(text: str, name: str) -> str:
 
 
 class TestPackageFiles(unittest.TestCase):
+    def test_other_scheduled_jobs_survive(self) -> None:
+        text = (PKG / "files" / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+        body = text[text.index("update_cron() {"):text.index("# dnsmasq block list: written by")]
+        with tempfile.TemporaryDirectory() as tmp:
+            tab = Path(tmp) / "root"
+            body = body.replace("/etc/crontabs/", f"{tmp}/").replace("/etc/init.d/cron", "true")
+
+            def run(call: str) -> list[str]:
+                subprocess.run(["sh", "-c", f'NICE=19; CRON_TAG="# karamazov"\n{body}\n{call}'], check=True)
+                self.assertEqual([p.name for p in Path(tmp).iterdir()], ["root"])
+                return tab.read_text(encoding="utf-8").splitlines()
+            mine = ["5 5 * * * echo mine", "* * * * * date '+%H\\%M'"]
+            tab.write_text("\n".join(mine) + "\n", encoding="utf-8")
+            jobs = run('update_cron 12 ""')
+            self.assertEqual((jobs[:2], len(jobs)), (mine, 6))
+            self.assertNotIn(" notify ", "".join(jobs))  # nothing runs for notices that nobody asked for
+            self.assertEqual(len(run("update_cron 12 https://ntfy.example/x")), 7)
+            # A full disk: what was written is not what was wanted.
+            self.assertEqual(len(run('cat() { command cat "$@" | head -n 1; }; update_cron 3 "" || true')), 7)
+            self.assertEqual(run('update_cron ""'), mine)
+
     def test_makefiles_follow_sdk_conventions(self) -> None:
         versions = set()
         for mk in (PKG / "Makefile", DPID_PKG / "Makefile", LUCI / "Makefile"):
@@ -1124,14 +1203,13 @@ class TestPackageFiles(unittest.TestCase):
         self.assertIn('"$RUN_ETC/table-made"', enforcer)
         self.assertIn('> "$RUN_ETC/table-made"', text.split("load_table() {", 1)[1].split("\n}", 1)[0])
         check = text.split("\ncheck() {", 1)[1].split("\n}", 1)[0]
-        self.assertIn("running || return 0", check)
+        self.assertIn("if ! running; then", check)
         self.assertIn("/etc/init.d/karamazov check $CRON_TAG", text)
         # Stopped or switched off means not blocking: firewall table and DNS list both go.
         stopped = text.split("service_stopped() {", 1)[1].split("\n}", 1)[0]
         self.assertIn("nft delete table inet karamazov", stopped)
         self.assertIn("remove_dns", stopped)
         self.assertIn("apply_dns", text.split("start_service() {", 1)[1])
-        self.assertIn('[ -n "$notify" ] && echo', text)  # nothing runs for notices that nobody asked for
         prerm = (PKG / "Makefile").read_text(encoding="utf-8").split("define Package/karamazov/prerm", 1)[1]
         self.assertIn("karamazov-dnsbl.conf", prerm)
         self.assertIn("nft delete table inet karamazov", prerm)

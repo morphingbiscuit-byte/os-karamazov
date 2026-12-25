@@ -998,7 +998,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         self.assertNotIn("key", lower_hdrs)
         self.assertNotIn("x-apikey", lower_hdrs)
         self.assertNotIn("cookie", lower_hdrs)
-        self.assertEqual(pinned.get("cdn.other.example"), "203.0.113.20")
+        self.assertEqual(pinned.get("cdn.other.example"), ["203.0.113.20"])
 
         # 3. _PinnedHTTPSConnection connects TCP to pinned IP while preserving SNI server_hostname
         conn_targets: list[tuple[str, int]] = []
@@ -1020,7 +1020,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         pinned_conn = update_feeds._PinnedHTTPSConnection(
             "feeds.example.org",
             port=443,
-            pinned_ips={"feeds.example.org": "203.0.113.55"},
+            pinned_ips={"feeds.example.org": ["203.0.113.55"]},
             context=ssl.create_default_context(),
         )
         pinned_conn._context = _FakeCtx()  # type: ignore[assignment]
@@ -1434,6 +1434,119 @@ class TestFeedGuards(unittest.TestCase):
         self._run()
         self.assertEqual(files["suri"].read_bytes(), old, "rules that failed are not kept as a good copy")
 
+    def test_one_bad_rule_feed_does_not_hold_back_the_others(self) -> None:
+        import update_feeds  # noqa: E402
+
+        files = self._more_feeds()
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        url = "https://feeds.example.org/"
+        for kind in ("suri", "yar"):
+            manifest["feeds"].append({**next(f for f in manifest["feeds"] if f["id"] == kind), "id": kind + "_b", "url": url + kind + "_b"})
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        rule = 'alert ip any any -> any any (msg:"%s"; sid:%d; rev:1;)\n'
+        yara = 'rule %s { strings: $a = "ATOM_%s" condition: $a }\n'
+        self.payloads[url + "suri_b"] = (rule % ("OtherOld", 9200012)).encode()
+        self.payloads[url + "yar_b"] = (yara % ("OtherOld", 1)).encode()
+
+        def run() -> object:
+            def runner(argv: list[str]) -> object:
+                bad = argv[0] in ("suricata", "yarac") and any("BROKEN" in Path(a).read_text(encoding="utf-8")
+                                                              for a in argv if a.startswith(str(self.root)) and Path(a).suffix in (".rules", ".yar"))
+                if argv[0] == "yarac" and not bad:
+                    Path(argv[-1]).write_text("compiled " + Path(argv[1]).read_text(encoding="utf-8"), encoding="utf-8")
+                return type("Proc", (), {"returncode": int(bad), "stdout": "", "stderr": "bad rule"})()
+
+            with patch.object(update_feeds, "default_cmd_runner", runner):
+                return update_feeds.FeedUpdater(
+                    manifest_path=self.manifest, feeds_dir=self.feeds_dir, staging_root=self.root / "staging",
+                    suricata_rules_dir=self.root / "rules", clamav_dir=self.root / "clamav", protected_nets_path=self.root / "none.conf",
+                    custom_yara_path=None, base_yara_path=None, fetcher=lambda u, _m, **_kw: self.payloads[u], cmd_runner=runner,
+                    enforcer_notifier=lambda: {"ok": True}, dns_resolver=lambda host: ["203.0.113.10"]).run()
+
+        def state(res: object) -> dict[str, str]:
+            return {k: res.metadata["feeds"][k]["status"] for k in ("suri", "suri_b", "yar", "yar_b")}
+
+        # Without a last good copy the bad feed is left out.
+        old = {k: self.payloads[url + k] for k in ("suri_b", "yar_b")}
+        self.payloads[url + "suri_b"] = (rule % ("BROKEN", 9200012)).encode()
+        self.payloads[url + "yar_b"] = (yara % ("BROKEN", 1)).encode()
+        self.assertEqual(state(run()), {"suri": "updated", "suri_b": "failed", "yar": "updated", "yar_b": "failed"})
+        self.assertFalse((self.feeds_dir / "cache" / "yar_b.json").exists())
+        broken = dict(self.payloads)
+        self.payloads.update({url + k: v for k, v in old.items()})
+        self.assertEqual(set(state(run()).values()), {"updated"})
+        # With one, that copy stays, and the news of the other feed still arrive.
+        self.payloads = {**broken, url + "suri": (rule % ("New", 9200001)).encode(), url + "yar": (yara % ("New", 2)).encode()}
+        self.assertEqual(state(run()), {"suri": "updated", "suri_b": "stale_cached", "yar": "updated", "yar_b": "stale_cached"})
+        for path in (files["suri"], files["yar"], self.feeds_dir / "karamazov-compiled.yarc"):
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual([w in text for w in ("New", "OtherOld", "BROKEN")], [True, True, False], path)
+
+    def test_odd_entries_do_not_spoil_a_list_and_a_wrong_kind_is_told(self) -> None:
+        import update_feeds  # noqa: E402
+
+        self.assertEqual(update_feeds.parse_domain_list(
+            ",x\n0.0.0.0 bad-one.example\n127.0.0.1\tbad-two.example # why\nhttp://[bad/x\nhttps://bad-three.example/a,b\n0.0.0.0\n"),
+            ["bad-one.example", "bad-two.example", "bad-three.example"])
+        self.assertEqual(update_feeds.parse_phishtank_csv("id,url\n1,http://[bad/x\n2,http://bad-one.example/\n"), ["bad-one.example"])
+        otx = {"results": [{"indicators": [{"type": "IPv4", "indicator": "1.2.3.4:443"}, {"type": "IPv4", "indicator": "45.7.7.7"}]}]}
+        self.assertEqual(update_feeds.parse_otx_json(json.dumps(otx))[0], ["45.7.7.7"])
+        self.payloads = {"https://feeds.example.org/ips.txt": b"45.1.2.3\n", "https://feeds.example.org/doms.txt": b'{"no": "list"}\n'}
+        res = self._run()
+        self.assertIn("nothing in it could be read", res.metadata["feeds"]["doms"]["error"])
+        self.payloads["https://feeds.example.org/doms.txt"] = b"# an empty list\n"
+        self.assertEqual(self._run().metadata["feeds"]["doms"]["status"], "updated")
+
+    def test_a_download_that_ends_early_is_refused_and_every_address_is_tried(self) -> None:
+        import http.client  # noqa: E402
+        import socket  # noqa: E402
+        import threading  # noqa: E402
+        import urllib.request  # noqa: E402
+        import update_feeds  # noqa: E402
+
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n45.1.2.3\n")
+
+        threading.Thread(target=serve, daemon=True).start()
+        port = server.getsockname()[1]
+
+        class Plain(http.client.HTTPConnection):
+            _pinned_ips = {"feeds.example.org": ["127.0.0.2", "127.0.0.1"]}
+            _context = type("Ctx", (), {"wrap_socket": staticmethod(lambda sock, server_hostname="": sock)})()
+            connect = update_feeds._PinnedHTTPSConnection.connect
+
+        class Opener:
+            def open(self, _req: object, timeout: float = 5.0) -> object:
+                conn = Plain("feeds.example.org", port, timeout=5)
+                conn.request("GET", "/ips.txt")
+                return conn.getresponse()
+
+        with patch.object(urllib.request, "build_opener", lambda *_a: Opener()):
+            with self.assertRaisesRegex(update_feeds.FeedDownloadError, "991 bytes early"):
+                update_feeds.default_https_fetcher("https://feeds.example.org/ips.txt", 5000, dns_resolver=lambda _h: ["45.1.1.1"])
+
+    def test_going_back_reaches_the_programs_that_hold_the_lists(self) -> None:
+        import update_feeds  # noqa: E402
+
+        calls: list[object] = []
+        fake = type("U", (), {"rollback_feeds": lambda _s: ["karamazov-blocklist.txt", "karamazov-feeds.rules"], "reload_cmd": ["reload"],
+                              "enforcer_notifier": lambda _s: calls.append("table") or {"ok": True},
+                              "cmd_runner": lambda _s, argv: calls.append(argv)})()
+        with patch.object(update_feeds, "FeedUpdater", lambda **_kw: fake), patch("builtins.print"):
+            self.assertEqual(update_feeds.main(["--rollback", "--feeds-dir", str(self.feeds_dir)]), 0)
+        self.assertEqual(calls, ["table", ["reload"]])
+
+    def test_the_built_in_yara_rules_are_where_the_package_puts_them(self) -> None:
+        import update_feeds  # noqa: E402
+
+        self.assertIn("${STAGE_DIR}" + str(update_feeds.DEFAULT_BASE_YARA_PATH), (REPO_ROOT / "deploy" / "build_pkg.sh").read_text(encoding="utf-8"))
+
     def test_a_stale_copy_is_eventually_dropped(self) -> None:
         import feed_guard  # noqa: E402
 
@@ -1454,6 +1567,14 @@ class TestFeedGuards(unittest.TestCase):
         self.assertEqual(rec["status"], "stale_cached")
         self.assertIn("shrank from 400 to 20", rec["error"])
         self.assertEqual(len(self._ips()), 400)
+        # A list that stays short is believed once the last good copy is too old to be used.
+        path = self.feeds_dir / "cache" / "ips.json"
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        old_text = path.read_text(encoding="utf-8")
+        path.write_text(old_text.replace(str(kept["fetched_at"]), str(kept["fetched_at"] - 4 * 86400)), encoding="utf-8")
+        self.assertEqual(self._run().metadata["feeds"]["ips"]["status"], "updated")
+        self.assertEqual(len(self._ips()), 20)
+        path.write_text(old_text, encoding="utf-8")
         # Normal churn is accepted.
         self.payloads["https://feeds.example.org/ips.txt"] = self._big_ip_list(300)
         self.assertEqual(self._run().metadata["feeds"]["ips"]["status"], "updated")
@@ -1518,9 +1639,10 @@ class TestMergedList(unittest.TestCase):
                             ['],"kind":"x","count":7,"fetched_at":1}']):
                 cache.store("f", entries, "domain_list")
                 with patch.object(cache, "load", side_effect=AssertionError):
-                    self.assertEqual(cache.count("f"), len(entries))
-            (Path(tmp) / "f.json").write_text('{"count": 3, "entries": ["a", "b", "c"]}')
-            self.assertEqual((cache.count("f"), cache.count("none")), (3, 0))
+                    self.assertEqual(cache.count("f", 60), len(entries))
+                    self.assertEqual(cache.count("f", -1), 0, "too old to be used")
+            (Path(tmp) / "f.json").write_text(json.dumps({"count": 3, "fetched_at": time.time(), "entries": ["a", "b", "c"]}))
+            self.assertEqual((cache.count("f", 60), cache.count("none", 60)), (3, 0))
 
 
 class TestOneUpdateAtATime(unittest.TestCase):

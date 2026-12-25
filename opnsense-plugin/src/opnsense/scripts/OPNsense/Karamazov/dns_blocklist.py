@@ -19,7 +19,7 @@ import os
 import re
 import subprocess
 import tempfile
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Container, Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -72,27 +72,21 @@ def normalize_domain(raw: str) -> str | None:
     return name
 
 
-def load_domains(path: Path) -> list[str]:
-    """Read one domain per line (comments after #), keeping file order and dropping duplicates."""
+def load_domains(path: Path) -> Iterator[str]:
+    """One domain per line (comments after #), read bit by bit: a router has little memory."""
     try:
         if not path.is_file() or path.is_symlink():
-            return []
+            return
         if path.stat().st_size > MAX_SOURCE_BYTES:
             raise ValueError(f"{path} is larger than {MAX_SOURCE_BYTES} bytes")
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                token = line.split("#", 1)[0].split(maxsplit=1)
+                name = normalize_domain(token[0]) if token else None
+                if name:
+                    yield name
     except OSError:
-        return []
-    seen: set[str] = set()
-    out: list[str] = []
-    for line in text.splitlines():
-        token = line.split("#", 1)[0].strip()
-        if not token:
-            continue
-        name = normalize_domain(token.split()[0])
-        if name and name not in seen:
-            seen.add(name)
-            out.append(name)
-    return out
+        return
 
 
 def parse_allowlist(raw: Any) -> set[str]:
@@ -110,48 +104,52 @@ def _parents(name: str) -> Iterable[str]:
         yield ".".join(labels[i:])
 
 
-def _covered(name: str, names: set[str]) -> bool:
+def _covered(name: str, names: Container[str]) -> bool:
     return any(parent in names for parent in _parents(name))
 
 
 def build_zones(
-    custom: list[str],
-    feed: list[str],
+    custom: Iterable[str],
+    feed: Iterable[str],
     allowlist: set[str],
     max_domains: int = DEFAULT_MAX_DOMAINS,
 ) -> BuildResult:
     """Merge the lists: your entries first, then feeds, minus allowlisted names, up to the cap."""
     res = BuildResult()
     cap = max(1, min(int(max_domains), HARD_MAX_DOMAINS))
-    candidates: list[tuple[str, bool]] = [(d, True) for d in custom] + [(d, False) for d in feed]
+    allowed: set[str] = set()
 
-    chosen: dict[str, bool] = {}
-    for name, is_custom in candidates:
-        if name in chosen:
-            continue
-        if name in allowlist or _covered(name, allowlist):
-            res.allowlisted += 1
-            continue
-        chosen[name] = is_custom
+    def wanted(names: Iterable[str], known: Container[str]) -> set[str]:
+        chosen: set[str] = set()
+        for name in names:
+            if name in chosen or name in known:
+                continue
+            if name in allowlist or allowlist and _covered(name, allowlist):
+                allowed.add(name)
+                continue
+            chosen.add(name)
+        return chosen
 
-    # A blocked parent already covers its subdomains, so drop the children.
-    names = set(chosen)
-    for name in list(chosen):
-        if _covered(name, names):
-            del chosen[name]
-            res.collapsed += 1
-
-    ordered = sorted(chosen.items(), key=lambda kv: (not kv[1], kv[0]))
-    if len(ordered) > cap:
-        res.truncated = len(ordered) - cap
-        ordered = ordered[:cap]
-    res.blocked = [name for name, _ in ordered]
-    res.custom_count = sum(1 for _, is_custom in ordered if is_custom)
-    res.feed_count = len(ordered) - res.custom_count
+    yours = wanted(custom, ())
+    feeds = wanted(feed, yours)
+    # A blocked parent already covers its subdomains, so drop the children. One of yours counts as covered
+    # only by another of yours: a feed entry may still fall to the cap below.
+    first = sorted(name for name in yours if not _covered(name, yours))
+    rest = [name for name in feeds if not _covered(name, feeds) and not _covered(name, yours)]
+    res.collapsed = len(yours) + len(feeds) - len(first) - len(rest)
+    res.allowlisted = len(allowed)
+    del feeds
+    rest.sort()
+    res.truncated = max(0, len(first) + len(rest) - cap)
+    res.blocked = first[:cap]
+    res.custom_count = len(res.blocked)
+    res.blocked += rest[:cap - res.custom_count]
+    res.feed_count = len(res.blocked) - res.custom_count
 
     # An allowlisted name under a blocked parent needs its own transparent zone to resolve.
-    blocked_set = set(res.blocked)
-    res.transparent = sorted(a for a in allowlist if _covered(a, blocked_set))
+    parents = {parent for a in allowlist for parent in _parents(a)}
+    blocked_parents = parents.intersection(res.blocked)
+    res.transparent = sorted(a for a in allowlist if _covered(a, blocked_parents))
     return res
 
 
@@ -162,7 +160,8 @@ def render_conf(result: BuildResult) -> str:
         "server:",
     ]
     lines.extend(f'  local-zone: "{name}." transparent' for name in result.transparent)
-    lines.extend(f'  local-zone: "{name}." always_nxdomain' for name in result.blocked)
+    for at in range(0, len(result.blocked), 1000):  # joined in pieces: a list of all lines takes far more memory
+        lines.append("\n".join(f'  local-zone: "{name}." always_nxdomain' for name in result.blocked[at:at + 1000]))
     return "\n".join(lines) + "\n"
 
 
@@ -237,12 +236,11 @@ def apply(
         out["blocked"] = 0
     else:
         try:
-            custom = load_domains(custom_path)
-            feed = load_domains(feed_path) if mode == "all" else []
+            result = build_zones(load_domains(custom_path), load_domains(feed_path) if mode == "all" else (),
+                                 parse_allowlist(dns.get("allowlist", "")),
+                                 int(dns.get("maxDomains", DEFAULT_MAX_DOMAINS) or DEFAULT_MAX_DOMAINS))
         except ValueError as exc:
             return {"ok": False, "mode": mode, "error": str(exc)}
-        result = build_zones(custom, feed, parse_allowlist(dns.get("allowlist", "")),
-                             int(dns.get("maxDomains", DEFAULT_MAX_DOMAINS) or DEFAULT_MAX_DOMAINS))
         out.update(
             blocked=len(result.blocked), yours=result.custom_count, feeds=result.feed_count,
             allowlisted=result.allowlisted, collapsed=result.collapsed, truncated=result.truncated,

@@ -56,10 +56,12 @@ prepare_dirs() {
 	# Models and the learning sample live on flash; findings and feeds live in RAM.
 	for m in factory-default active; do
 		m="$STATE/models/$m.karamazovml"
-		[ -f "$m" ] && [ ! -L "$m" ] && continue
+		[ -s "$m" ] && [ ! -L "$m" ] && continue
 		rm -f "$m"
 		# A file that is there by now is a link of the service user's: with -C it is not written to.
-		(set -C; cat /usr/share/karamazov/factory-default.karamazovml > "$m")
+		(set -C; cat /usr/share/karamazov/factory-default.karamazovml > "$m") 2>/dev/null && continue
+		log "no room for the anomaly model in $STATE/models; it stays off until the next start"
+		rm -f "$m"
 	done
 	hand_over_models
 	rm -f /var/db/karamazov/karamazov.db.summary.json
@@ -79,29 +81,40 @@ prepare_dirs() {
 save_state() {
 	[ -f "$RUNTIME_BANS" ] || return 0
 	mkdir -p "$STATE"
-	cmp -s "$RUNTIME_BANS" "$STATE/bans.json" || cp "$RUNTIME_BANS" "$STATE/bans.json"
+	cmp -s "$RUNTIME_BANS" "$STATE/bans.json" && return 0
+	# On a full flash the older copy is worth more than half a new one.
+	if cp "$RUNTIME_BANS" "$STATE/.bans" 2>/dev/null; then
+		mv "$STATE/.bans" "$STATE/bans.json"
+	else
+		rm -f "$STATE/.bans"
+		log "no room to save the bans in $STATE"
+	fi
 }
 
 update_cron() {
-	local hours="$1" notify="$2" want="" tmp
-	tmp="$(mktemp /tmp/karamazov.cron.XXXXXX)" || return 1
-	[ -n "$hours" ] && want=1
-	touch /etc/crontabs/root
-	grep -v "$CRON_TAG" /etc/crontabs/root > "$tmp"
-	if [ -n "$want" ]; then
-		cat >> "$tmp" <<-EOF
-		11 */$hours * * * nice -n $NICE /usr/sbin/karamazov update-feeds >/dev/null 2>&1 $CRON_TAG
-		17 3 * * * nice -n $NICE /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
-		41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
-		*/5 * * * * /etc/init.d/karamazov check $CRON_TAG
-		EOF
-		[ -n "$notify" ] && echo "*/5 * * * * nice -n $NICE /usr/sbin/karamazov notify >/dev/null 2>&1 $CRON_TAG" >> "$tmp"
-	fi
-	if ! cmp -s "$tmp" /etc/crontabs/root; then
-		cat "$tmp" > /etc/crontabs/root
+	local tab=/etc/crontabs/root tmp want
+	touch "$tab"
+	want="$(grep -v "$CRON_TAG" "$tab"; cron_jobs "$@")"
+	[ "$want" = "$(cat "$tab")" ] && return 0
+	# Beside the file, and in its place only when complete: the other jobs in it must survive a full disk.
+	tmp="$(mktemp /etc/crontabs/.karamazov.XXXXXX)" || return 1
+	echo "$want" 2>/dev/null > "$tmp"
+	if [ "$(cat "$tmp")" = "$want" ]; then
+		mv "$tmp" "$tab"
 		/etc/init.d/cron reload 2>/dev/null
 	fi
 	rm -f "$tmp"
+}
+
+cron_jobs() {
+	[ -n "$1" ] || return 0
+	cat <<-EOF
+	11 */$1 * * * nice -n $NICE /usr/sbin/karamazov update-feeds >/dev/null 2>&1 $CRON_TAG
+	17 3 * * * nice -n $NICE /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
+	41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
+	*/5 * * * * /etc/init.d/karamazov check $CRON_TAG
+	EOF
+	[ -z "$2" ] || echo "*/5 * * * * nice -n $NICE /usr/sbin/karamazov notify >/dev/null 2>&1 $CRON_TAG"
 }
 
 # dnsmasq block list: written by the feed updater; applied (or removed) here when settings change.
@@ -111,9 +124,13 @@ apply_dns() {
 }
 
 remove_dns() {
-	ls /tmp/dnsmasq*.d/karamazov-dnsbl.conf >/dev/null 2>&1 || return 0
-	rm -f /tmp/dnsmasq*.d/karamazov-dnsbl.conf
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	local d found=""
+	for d in /tmp/dnsmasq*.d $(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' /var/etc/dnsmasq.conf.* 2>/dev/null); do
+		[ -f "$d/karamazov-dnsbl.conf" ] || continue
+		rm -f "$d/karamazov-dnsbl.conf"
+		found=1
+	done
+	[ -z "$found" ] || /etc/init.d/dnsmasq restart >/dev/null 2>&1
 }
 
 load_table() {
@@ -157,7 +174,11 @@ ips_offload() {
 
 # "nft flush ruleset" and "fw4 reload" typed by hand tell nobody, so cron looks every five minutes.
 check() {
-	running || return 0
+	if ! running; then
+		# A start that failed, because /tmp was full for example. Who stops the service takes this job away too.
+		[ "$(uci -q get karamazov.main.enabled)" = 1 ] && start
+		return 0
+	fi
 	if ! nft list chain inet karamazov input >/dev/null 2>&1; then
 		log "the firewall table was gone; loading it again"
 		reload
@@ -217,8 +238,12 @@ start_service() {
 
 	prepare_dirs
 	if ! /usr/sbin/karamazov render >/dev/null; then
-		log "could not write configuration; not starting"
-		return 1
+		# Whatever runs would be stopped by giving up here, so the files of the last start are better than nothing.
+		if ! [ -s "$RUN_ETC/karamazov.nft" ] || ! [ -s "$RUN_ETC/heuristics.json" ]; then
+			log "could not write configuration; not starting"
+			return 1
+		fi
+		log "could not write configuration (is /tmp full?); going on with the last one"
 	fi
 	if ! load_table; then
 		log "nftables rejected the karamazov table; not starting"
@@ -370,6 +395,7 @@ start_service() {
 
 stop_service() {
 	save_state
+	update_cron ""
 }
 
 service_stopped() {
@@ -384,7 +410,8 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "karamazov"
+	# dhcp: DNS servers that dnsmasq asks must never be blocked.
+	procd_add_reload_trigger "karamazov" "dhcp"
 	procd_open_trigger
 	procd_add_config_trigger "config.change" "firewall" /etc/init.d/karamazov offload_later
 	procd_close_trigger

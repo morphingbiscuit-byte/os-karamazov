@@ -104,6 +104,21 @@ class TestZoneTemplates(unittest.TestCase):
                 self.assertEqual(f"block drop quick from <karamazov_{table}>" in text, mode == "enforce", mode)
             self.assertIn("block drop quick from <karamazov_ban>", text)  # banned by hand
 
+    def test_packet_rules_come_in_order_and_fingerprints_in_their_column(self) -> None:
+        cfg = _config(ZONES)
+        ja4 = "t13d1516h2_8daaf6152771_b186095e22b6"
+        rule = lambda pattern, **kw: {"enabled": "1", "action": "alert", "pattern": pattern, **kw}  # noqa: E731
+        cfg["OPNsense"]["Karamazov"]["dpiRules"] = {"rule": [
+            rule("*.late.example", priority="1000"), rule(ja4, priority="90"), rule("saved-first.example"),
+            rule("*.first.example", priority="9", action="allow"), rule("saved-second.example", priority="100"),
+            rule("off.example", priority="1", enabled="0")]}
+        lines = [[c.strip() for c in line.split("|")] for line in self.render("karamazov-policy.rules", cfg).splitlines()
+                 if line.strip() and not line.startswith("#")]
+        self.assertEqual({len(line) for line in lines}, {7})
+        self.assertEqual([(line[0], line[4], line[5]) for line in lines], [
+            ("allow", "*.first.example", "*"), ("alert", "*", ja4), ("alert", "saved-first.example", "*"),
+            ("alert", "saved-second.example", "*"), ("alert", "*.late.example", "*"), ("alert", "*", "*")])
+
     def test_heuristics_json_carries_user_zones(self) -> None:
         data = json.loads(self.render("karamazov-heuristics.json", _config(ZONES)))
         self.assertEqual(data["default_zone_mode"], "monitor")

@@ -26,6 +26,13 @@ note "Stopping Karamazov services"
 if [ -x /usr/local/opnsense/scripts/OPNsense/Karamazov/karamazovctl.py ]; then
   /usr/local/opnsense/scripts/OPNsense/Karamazov/karamazovctl.py stop all || true
 fi
+# The virus scanner that Karamazov started itself; one that somebody else set up is left alone.
+for svc in clamav_clamd clamav_freshclam; do
+  if grep -q '^# managed by karamazovctl' "/etc/rc.conf.d/${svc}" 2>/dev/null; then
+    service "${svc}" onestop >/dev/null 2>&1 || true
+    rm -f -- "/etc/rc.conf.d/${svc}"
+  fi
+done
 pfctl -a karamazov -F all >/dev/null 2>&1 || true
 
 note "Removing installed files"
@@ -41,7 +48,9 @@ while IFS= read -r path; do
 done < "${LIST}"
 rm -f -- "${LIST}" /usr/local/share/karamazov/VERSION
 rm -rf -- /usr/local/libexec/karamazov /usr/local/etc/karamazov
-rm -f -- /usr/local/etc/suricata/conf.d/karamazov.yaml /etc/rc.conf.d/karamazov_*
+rm -f -- /usr/local/etc/suricata/conf.d/karamazov.yaml /etc/rc.conf.d/karamazov_* \
+  /var/db/clamav/karamazov-* \
+  /usr/local/etc/suricata/rules.d/karamazov-* /usr/local/etc/suricata/opnsense.rules/karamazov-*
 # DNS block list: remove it and restart Unbound so the blocked names resolve again.
 if [ -f /usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf ]; then
   rm -f -- /usr/local/etc/unbound.opnsense.d/karamazov-dnsbl.conf

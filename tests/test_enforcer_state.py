@@ -144,6 +144,26 @@ class TestPersistence(unittest.TestCase):
         restarted.expire_bans()
         self.assertEqual(restarted.ban(ATTACKER, ttl=900, escalate=True)["ttl"], 3600)
 
+    def test_a_ban_keeps_its_length_when_the_clock_is_set(self) -> None:
+        old = self.h.enforcer()
+        old.ban("203.0.113.5", ttl=3600)
+        old.flush_state(force=True)
+        enf = self.h.enforcer()
+        enf.restore()
+        enf.follow_clock(monotonic=0.0)
+        enf.ban("203.0.113.6", ttl=600, escalate=True)
+        ends = lambda: {b["target"]: b["expires_at"] - self.h.now for b in enf.list_bans()}  # noqa: E731
+        self.h.now += 1000  # the router started with an old time and learned the present one
+        enf.follow_clock(monotonic=1.0)
+        self.assertEqual(ends(), {"203.0.113.5/32": 2600, "203.0.113.6/32": 599})
+        for jump in (-86400 * 365, 86400 * 365):
+            self.h.now += jump
+            enf.follow_clock(monotonic=1.0)
+            self.assertEqual(ends(), {"203.0.113.5/32": 2600, "203.0.113.6/32": 599})
+        self.h.now += 30
+        enf.follow_clock(monotonic=1.0)  # small corrections are nothing
+        self.assertEqual(ends()["203.0.113.6/32"], 569)
+
     def test_restore_with_no_state_empties_the_table(self) -> None:
         res = self.h.enforcer().restore()
         self.assertTrue(res["ok"])

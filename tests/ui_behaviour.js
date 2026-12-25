@@ -75,12 +75,13 @@ class FakeNode {
     }
     focus() { this.ownerDocument.activeElement = this; }
     addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); }
-    dispatch(type) { (this.listeners[type] || []).forEach((fn) => fn({ currentTarget: this, target: this })); }
+    dispatch(type, ev) { (this.listeners[type] || []).forEach((fn) => fn(Object.assign({ currentTarget: this, target: this }, ev))); }
     click() { if (!this.disabled) { this.dispatch("click"); } }
     _all() { const out = []; const walk = (n) => { n.children.forEach((c) => { out.push(c); walk(c); }); }; walk(this); return out; }
     _matches(sel) {
         // Supports: tag, .class, [attr], [attr="v"], [attr^="v"], :not([attr]) and combinations, no descendants.
         let rest = sel.trim();
+        if (rest.endsWith(":hover")) { if (!this.hovered) { return false; } rest = rest.slice(0, -6); }
         const notM = rest.match(/:not\(\[([\w-]+)\]\)/);
         if (notM) { if (this.hasAttribute(notM[1])) { return false; } rest = rest.replace(notM[0], ""); }
         const attrRe = /\[([\w-]+)(?:(\^?=)"([^"]*)")?\]/g;
@@ -202,6 +203,7 @@ function buildThreats(env) {
     const doc = env.doc;
     const page = add(doc, doc.body, "div", { class: "karamazov-page", "data-karamazov-page": "threats" });
     add(doc, page, "span", { id: "karamazov-sse-badge", class: "label" });
+    add(doc, page, "form", { id: "frm-threat-filters" });
     const search = add(doc, page, "input", { id: "filter-search" });
     const limit = add(doc, page, "input", { id: "filter-limit" });
     limit.value = "2";
@@ -314,6 +316,43 @@ scenario("a slow earlier search never replaces a newer one", async () => {
     assert.strictEqual(env.doc.getElementById("threat-page-info").textContent, "Showing 1 to 1", "no total when the server skipped the count");
 });
 
+scenario("what cannot be read is said, and a second click does nothing twice", async () => {
+    const env = makeEnv();
+    const dom = buildDashboard(env);
+    const total = add(env.doc, dom.svc, "div", { id: "stat-total-findings" }, "...");
+    loadUi();
+    env.reply("/service/status", { ok: false });
+    env.reply("/threats/summary", { ok: false, error: "locked" });
+    env.reply("/threats/query", { ok: false });
+    await flush();
+    await flush();
+    assert.strictEqual(total.textContent, "n/a");
+    assert.ok(!dom.svc.querySelector("tr[data-karamazov-service]"), "no service is called stopped");
+    assert.ok(/could not be read/.test(dom.stream.querySelector("tr").textContent), dom.stream.querySelector("tr").textContent);
+
+    env.intervals.values().next().value();
+    env.reply("/service/status", ALL_RUNNING, "last");
+    await flush();
+    const restart = dom.svc.querySelector('button[data-karamazov-row-action="restart"]');
+    restart.click();
+    restart.click();
+    assert.strictEqual(env.posts.length, 1);
+    env.posts[0].cb({ result: "ok" }, "success");
+    await flush();
+    restart.click();
+    assert.strictEqual(env.posts.length, 2, "and afterwards it can be used again");
+    env.posts[1].cb(undefined, "timeout");
+    await flush();
+
+    const open = env.liveSources().length;
+    env.doc.visibilityState = "hidden";
+    env.doc.listeners.visibilitychange.forEach((fn) => fn());
+    assert.deepStrictEqual([open, env.liveSources().length], [1, 0], "a hidden page holds no stream");
+    env.doc.visibilityState = "visible";
+    env.doc.listeners.visibilitychange.forEach((fn) => fn());
+    assert.strictEqual(env.liveSources().length, 1);
+});
+
 scenario("live findings go straight in only on the unfiltered first page", async () => {
     const env = makeEnv();
     const dom = buildThreats(env);
@@ -329,8 +368,21 @@ scenario("live findings go straight in only on the unfiltered first page", async
     assert.strictEqual(dom.tbody.children.length, 3);
     assert.strictEqual(env.doc.getElementById("threat-page-info").textContent, "Showing 1 to 3 of 3");
 
+    // Nothing moves under the pointer or the focus of somebody who is about to click.
+    const mark = dom.tbody.querySelector("button");
+    const waiting = env.doc.getElementById("threat-new-note");
+    mark.hovered = true;
+    env.sources[0].onmessage({ data: JSON.stringify(finding(21)) });
+    mark.hovered = false;
+    mark.focus();
+    env.sources[0].onmessage({ data: JSON.stringify(finding(22)) });
+    assert.strictEqual(dom.tbody.children.length, 3);
+    assert.ok(waiting.textContent.indexOf("2 new findings") === 0, waiting.textContent);
+
     dom.search.value = "beacon";
-    env.doc.getElementById("btn-threat-search").click();
+    let stayed = false;
+    env.doc.getElementById("frm-threat-filters").dispatch("submit", { preventDefault() { stayed = true; } });
+    assert.ok(stayed, "Enter in the search field does not reload the page");
     env.reply("/threats/query", { ok: true, items: [finding(9)], total: null, has_more: false, max_id: 11 });
     await flush();
     env.sources[0].onmessage({ data: JSON.stringify(finding(12)) });

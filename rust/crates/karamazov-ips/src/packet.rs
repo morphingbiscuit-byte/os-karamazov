@@ -99,7 +99,8 @@ pub fn parse(data: &[u8]) -> Option<Packet<'_>> {
         6 => {
             let ip = data.get(..40 + usize::from(be16(data, 4)?))?;
             let (mut next, mut at) = (*ip.get(6)?, 40);
-            for _ in 0..8 {
+            loop {
+                // As many as there are, as in the kernel: each takes at least 8 bytes of the packet.
                 // Hop-by-hop options, routing, destination options; a fragment header only on a whole packet.
                 let len = match next {
                     0 | 43 | 60 => (usize::from(*ip.get(at + 1)?) + 1) * 8,
@@ -202,6 +203,12 @@ pub fn intact(data: &[u8], unfinished: bool) -> bool {
     } else {
         let len = usize::from(u16::from_be_bytes([data[2], data[3]]));
         (len, &data[12..20], u32::from(data[9]))
+    };
+    // What follows a datagram within its IP packet is cut off by the receiver.
+    let end = if p.proto == Proto::Udp {
+        p.l4 + 8 + p.payload.len()
+    } else {
+        end
     };
     let segment = &data[p.l4..end];
     let len = segment.len() as u32;

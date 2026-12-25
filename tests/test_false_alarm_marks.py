@@ -487,7 +487,8 @@ class TestInTheEngine(unittest.TestCase):
         import karamazov_openwrt as router
 
         self.feed(finding(ts=time.time()))
-        with mock.patch.multiple(router, DB_PATH=self.path, MODEL_DIR=self.path.parent, _import=lambda _n: false_alarms):
+        with mock.patch.multiple(router, DB_PATH=self.path, MODEL_DIR=self.path.parent, _import=lambda _n: false_alarms,
+                                 _as_service=lambda: None):
             s = router.cmd_false_alarm(1, True)["silence"]
             self.assertEqual(router.cmd_silenced()["items"][0]["id"], s["id"])
             self.assertFalse(router.cmd_unsilence("$(id)")["ok"])

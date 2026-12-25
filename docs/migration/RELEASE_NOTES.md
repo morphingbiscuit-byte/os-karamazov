@@ -15,6 +15,68 @@ These changes limit what an attacker could do after taking over one of the servi
 - The enforcer checks which user asks. Only root can lift a ban or reload a list, and the services can ban your own devices only when that is
   allowed in the settings.
 - OpenWrt: the default model is copied at the start without following a link that a service could have put in its place.
+- OPNsense: a banned or listed address could still reach the firewall itself, such as its VPN or web interface, because the firewall's own
+  addresses are protected. What comes from such an address is now dropped wherever it goes.
+- `karamazov-ips` could miss a known attack in requests of an unusual form that common web servers accept: kilobytes of empty lines first, a target
+  with an unknown scheme, or contradicting lengths of the body. The same was true for a UDP packet with bytes behind its end, an IPv6 packet with
+  more than eight extension headers, and a request that waited while many other connections filled the memory. These are read now.
+- `karamazov-ips`: a body in chunks of blanks no longer takes many times the usual work.
+- Services that keep their connections to the enforcer open can no longer stop root from lifting a ban, and only root can read the bans.
+- Unpacking a feed has a limit on memory.
+
+**Blocking and finding attacks**
+
+- OPNsense: the built-in YARA rules got lost with the first feed update, because the updater looked for them in the wrong folder.
+- One damaged file in a ZIP archive no longer hides the others from the scanner.
+- OPNsense: rules under Applications are used in the order of their priority, a JA4 fingerprint as the pattern works, and up to 1023 rules can be on.
+  With more than 255 none was used. Too many are now refused with a message.
+- OPNsense: a ban by hand follows the setting for devices inside the network.
+- OpenWrt: a network can be banned while an address in it is banned, and the other way round.
+- A ban lasts as long as it was meant to when the clock is set. Changes of the last seconds before a restart are no longer lost.
+- A ban holds when CrowdSec cannot be told about it.
+- The findings are kept when another program reads the database while it is at its size limit, and a database that gets damaged is replaced without a
+  restart.
+- Made-up sender addresses and very fast logs can no longer fill the memory of a router.
+
+- OpenWrt: protection stayed off when `/tmp` was full for a moment while the connection came back. The services now go on with their last files, and
+  a failed start is tried again within five minutes.
+- OpenWrt: the DNS servers entered in dnsmasq can no longer be blocked by a list or a ban. Only those of the internet connection were protected.
+- OpenWrt: a stopped Karamazov stays without effect. The regular download could put the DNS block list back.
+- OpenWrt: a full flash no longer damages the saved bans, the anomaly model or the list of scheduled jobs.
+- OpenWrt: bans, false alarm marks and what was learned are kept when the firmware is updated with "Keep settings".
+
+**Threat lists**
+
+- A download that ends early is refused. It counted as complete before, and a shorter list replaced the good one.
+- A list that really became much shorter is accepted once the last good copy is too old to be used. It was refused for ever before.
+- One feed with a broken Suricata or YARA rule no longer stops the updates of all others: it is left out, or its last good copy is used.
+- Odd lines in a list of domains are skipped, lists in the form of a hosts file work, and a list in which nothing can be read is reported.
+- Going back to the previous lists reaches the firewall and Suricata at once.
+- Building the DNS block list needs about a quarter of the memory. When dnsmasq could not be restarted, the next run tries again.
+- OpenWrt: every dnsmasq gets the DNS block list, a guest network's own one too, and the list is removed from a folder of your own (`confdir`) as well.
+- OpenWrt: up to 200,000 domains are blocked unless you set another limit (100,000 before; an existing setting stays). The setup check says how many
+  the limit leaves out, and names entries of your lists that cannot be used.
+- Downloads try the other addresses of a server when the first one does not answer.
+
+**Web pages**
+
+- Findings, services and the quarantine that cannot be read are reported. They looked like "nothing found" or "stopped" before.
+- OpenWrt: the overview warns when the firewall table is not loaded, and says when a network is too small for self-learning.
+- New findings no longer move the rows while you are about to use a button, so a click cannot block the wrong address.
+- A second click on a button does nothing twice, long actions say that they are at work, and Enter in the search field searches.
+- A page in a hidden tab asks for nothing.
+- OpenWrt: the tables name each value on a phone, and long names no longer push the buttons out of the page. OPNsense: readable in a dark theme.
+- OPNsense: a failed action shows its own error instead of "Execute error", snapshots that you made outlive the automatic ones, and the self-test no
+  longer misses YARA rules where files are not scanned.
+
+**Scanning downloads**
+
+- Large and slow downloads through the web proxy are no longer cut off after ten minutes or half a minute while data still arrives.
+
+**Installing**
+
+- OPNsense: installing over an earlier version starts the services again with your settings, and uninstalling removes the settings of ClamAV and the
+  rule files that Karamazov made.
 
 ## New in 2.6.1
 
