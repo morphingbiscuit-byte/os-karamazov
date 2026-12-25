@@ -326,6 +326,42 @@ class TestGuessingFromOutside(unittest.TestCase):
         self.assertLessEqual(len(rules.visits), 1024)
 
 
+class TestNoticesWithoutAnAttack(unittest.TestCase):
+    def upload(self, net, size, peers, port=40_000):
+        """[news] of an upload to one address while the device exchanges data with so many others."""
+        for i in range(peers):
+            net.t += 5
+            net.see(flow(net.t, PC, f"192.0.2.{i + 1}", port + i, 40_000, 60_000))
+        out = []
+        for _ in range(4):
+            net.t += 20
+            if net.see(flow(net.t, PC, BAD, 51_413, size / 4, 9000, 900)):
+                out.append(net.last[1].news)
+        return out
+
+    def test_file_sharing_is_listed_without_a_notice(self):
+        self.assertEqual(set(self.upload(Net(), 6e7, 12)), {"", "repeat"})
+        for few in (0, 5):
+            self.assertIn("incident", self.upload(Net(), 6e7, few))
+
+    def test_a_very_large_upload_among_others_is_told(self):
+        net = Net()
+        self.assertEqual(set(self.upload(net, 6e7, 12)), {"", "repeat"})
+        self.assertIn("incident", self.upload(net, 2e9, 12))  # also when a smaller one was listed before
+
+    def test_a_service_with_a_fault_is_no_dead_control_server(self):
+        for known in (True, False):
+            net = Net()
+            for i in range(2 * 96):
+                net.t += 900 + i % 7 * 60
+                net.see(flow(net.t, TV, BAD if known else USUAL, 8443, 400, 600))
+            seen = []
+            for _ in range(200):
+                net.t += 30
+                seen += net.see(flow(net.t, TV, BAD, 8443, 60, 0, 0))
+            self.assertEqual("calls_dead_address" in {b for b, _ in seen}, not known)
+
+
 class TestAttacksOnStrangers(unittest.TestCase):
     def hunt(self, net, src=TV, port=23, n=12, **kw):
         out = []

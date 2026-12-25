@@ -569,8 +569,8 @@ class TestIncidents(unittest.TestCase):
         self.assertEqual([v.news for v in (*first, attack)], ["incident", "", "", "incident"])
         self.assertIn("learning", attack.hold)
         shared = self.i.judge(finding(ts=NOW + DAY, src="10.9.0.2", since_start=True, shared=True))
-        later = [self.i.judge(finding(ts=NOW + DAY + s, src=f"10.9.0.{n}", since_start=True, widespread=True)) for s in (0, 9) for n in range(2)]
-        self.assertEqual([v.news for v in (shared, *later)], ["", "incident", "incident", "repeat", "repeat"])
+        later = [self.i.judge(finding(ts=NOW + DAY + s, src=f"10.9.0.{n}", since_start=True)) for s in (0, 9) for n in range(2)]
+        self.assertEqual([v.news for v in (shared, *later)], ["", "incident", "", "repeat", "repeat"])  # two devices, one story
 
     def test_a_regular_contact_with_neighbouring_addresses_is_told_once(self) -> None:
         def news(i: Incidents, *a: str, **kw: object) -> str:

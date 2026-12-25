@@ -112,6 +112,20 @@ Three further changes were measured for 2.3 and not made (simulated on 2026-12-2
 Not seen: calls to a service in use whose size changes every time or that rest for more than 5 hours, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 
+### Fewer notices without an attack
+
+Three changes: an upload during file sharing with many others is listed without a notice (up to 500 MB to one address), devices that have
+called the same neighbourhood since the first day are one story, and an address that answered for more than a day is no longer called one that
+never answers. Eight simulated home networks without any attack, 20 days each, with power cuts, outages and damaged files:
+
+| Networks | False notices before | After |
+| --- | --- | --- |
+| 811 to 814, used to find the causes | 64 | 49 |
+| 821 to 824, not used before | 74 | 61 |
+
+Of 978 attacks on six other networks (641, 642, 651 to 654) 817 were told and 845 listed, before and after. What is left is mostly the
+first use of file shares, large uploads and habits of a device that change.
+
 ### Harmless changes: measured for 2.4 and not made
 
 About half of the harmless changes in the scenarios of the sparring tests get a notice. Several narrower rules were tried on 2026-12-23. All
