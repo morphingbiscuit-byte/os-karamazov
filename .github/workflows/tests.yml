@@ -28,12 +28,6 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang php-cli python3-jinja2
 
-      - name: C scorer agrees with the Rust golden vectors (ASan and UBSan)
-        run: |
-          clang -std=c11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -I daemon/karamazov-ml rust/tools/c_parity.c daemon/karamazov-ml/karamazov_ml.c -lm -o /tmp/c_parity
-          /tmp/c_parity rust/crates/karamazov-ml/tests/golden
-
       - name: Hygiene, XML, PHP, shell, C11 (ASan and UBSan), JavaScript and Python suites
         run: python3 -B tests/run_all.py --strict
 
@@ -89,7 +83,7 @@ jobs:
           cargo +1.70 test --workspace --locked
 
   rust-emulated:
-    # Runs the golden-vector tests on other CPUs under QEMU user mode. These are glibc targets, not
+    # Runs the unit tests on other CPUs under QEMU user mode. These are glibc targets, not
     # the musl targets OpenWrt uses, so they check endianness, word size and alignment, not libc.
     # powerpc is the 32-bit big-endian stand-in for OpenWrt's mips_24kc.
     runs-on: ubuntu-latest
@@ -133,10 +127,8 @@ jobs:
         run: |
           target_env=$(echo "${{ matrix.target }}" | tr 'a-z-' 'A-Z_')
           export "CARGO_TARGET_${target_env}_RUNNER=${{ matrix.qemu }}"
-          cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ffi --lib
           cargo test --release --locked --target ${{ matrix.target }} -p karamazov-packet --lib
           cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ips --lib
-          cargo test --release --locked --target ${{ matrix.target }} -p karamazov-ml --lib --test golden
 
   rust-mips:
     # Tier 3 targets need nightly and a rebuilt standard library, so this job is informational:
@@ -172,8 +164,6 @@ jobs:
               env_name=$(echo "$target" | tr "a-z-" "A-Z_")
               export "CARGO_TARGET_${env_name}_LINKER=${triple}-gcc"
               export "CARGO_TARGET_${env_name}_RUNNER=${qemu}"
-              QEMU_LD_PREFIX=/usr/${triple} cargo test --locked --release -Zbuild-std=std,panic_unwind \
-                --target "$target" -p karamazov-ml --lib --test golden
               QEMU_LD_PREFIX=/usr/${triple} cargo test --locked --release -Zbuild-std=std,panic_unwind \
                 --target "$target" -p karamazov-packet --lib
             done'

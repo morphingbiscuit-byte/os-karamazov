@@ -17,7 +17,7 @@ import sys
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tests"))
-from bench_adaptive import EXTRACT, NOW, ZONES, logged  # noqa: E402  sets the import path
+from bench_adaptive import EXTRACT, ZONES, logged  # noqa: E402  sets the import path
 from flow_rules import FlowRules, Capped  # noqa: E402
 from flow_sim import FlowSim, _flow, _rare_ip  # noqa: E402
 

@@ -271,6 +271,8 @@ class FlowRules:
         self.back_at = -math.inf                   # when the last one did
         self.cleared: frozenset[str] = frozenset()  # of these, the ones the administrator released
         self.attackers: frozenset[str] = frozenset()  # destinations of confirmed attacks
+        self.names: Capped = Capped(16384)       # domain -> first seen
+        self.names_from = 0.0                    # when this table began
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
         self.logins = LoginRules(Capped)
         self.starts: Capped = Capped(256)        # (device, destination) -> (start of a minute, unanswered connections since)
@@ -314,6 +316,12 @@ class FlowRules:
     def pinged_before(self, f: dict[str, Any]) -> bool:
         dev = self.devices.get(self._id(f["src_ip"]))
         return dev is not None and len(dev.flows.get((self._id(f["dst_ip"]), f["dst_port"])) or ()) > 1
+
+    def new_name(self, name: str, window: float) -> bool:
+        """Whether a domain was seen here for the first time within the window. On the first day nothing is news."""
+        key = self._id(name)
+        first = self.names.put(key, self.names.get(key, self.t))
+        return first >= self.names_from + LEARN_SEC and self.t - first <= window
 
     def _vouched(self, users: dict[str, float]) -> bool:
         if len(users) < VOUCHERS or self.t - min(users.values()) < DAY:
@@ -957,6 +965,7 @@ class FlowRules:
             "uploads": [[k, round(first), round(last), round(size), *who] for k, (first, last, size, who) in self.told_uploads.items()],
             "reported": [[k, round(last), *who] for k, (last, who) in self.reported.items()],
             "first_day": [[k, round(v), *users] for k, (v, users) in self.first_day.items()],
+            "names_from": round(self.names_from), "names": [[k, round(v)] for k, v in self.names.items()],
             "attacks": self.memory.state(),
             "near": [[k, *(x for (a, p), v in d.near.items() for x in (a, p, round(v)))] for k, d in self.devices.items() if d.near],
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
@@ -986,6 +995,9 @@ class FlowRules:
             self.network.put(str(k), when(v))
         for zone, a, p, v in st.get("crossed", ()):  # not in the state of 1.5.0
             self.crossed.put((str(zone), str(a), int(p)), when(v))
+        self.names_from = when(st.get("names_from", self.t))  # not in the state of 2.6
+        for k, v in st.get("names", ()):
+            self.names.put(str(k), when(v))
         for name, table, kind in (("users", self.users, str), ("port_users", self.port_users, int)):
             for k, *who in st.get(name, ()):  # not in the state of 1.5
                 table.put(kind(k), {str(d): when(v) for d, v in zip(who[:2 * VOUCHERS + 4:2], who[1::2], strict=False)})

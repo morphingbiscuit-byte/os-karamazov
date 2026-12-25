@@ -29,7 +29,7 @@ flowchart LR
     H -->|ban request, escalating| E
     A -->|quarantine + ban| E
     E -->|add, kill states, restore| PF
-    F[update_feeds.py<br/>29 HTTPS feeds] --> PF
+    F[update_feeds.py<br/>31 HTTPS feeds] --> PF
     F --> S
     F --> U
     F --> A
@@ -62,11 +62,9 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 
 ## 3. Barebone Local Zero-Day ML (`karamazov-ml`)
 
-- Implemented in `daemon/karamazov-ml/karamazov_ml.c` and `daemon/karamazov-ml/karamazov_ml.h` (zero PyTorch, TensorFlow, or NumPy dependencies), accompanied by `train_karamazov_ml.py` and `model_manager.py`.
-- **Isolation Forest:** Up to 64 trees, `depth <= 8` (`KARAMAZOV_ML_IFOREST_MAX_NODES=511`, `64 * 511 * 16` bytes = `~511 KiB`), 16 `float32` flow features (`< 3 us/flow`).
-- **Compact GBDT Ensemble:** Up to 64 trees, `depth <= 5` (`KARAMAZOV_ML_GBDT_MAX_NODES=63`, `64 * 63 * 16` bytes = `~63 KiB`), 16 `float32` file features (`< 2 us/file`). Total static `karamazov_ml_model_t` footprint is `~574 KiB` (`< 1 MiB`, zero hot-path `malloc`).
-- **Welford Baseline Drift Guard:** Online running mean/variance tracks clean flows (`score < 20` only) to prevent adversarial baseline poisoning.
-- **Model Integrity:** `.karamazovml` binary files contain an 80-byte little-endian header (`AGML`, version, tree/node bounds, embedded SHA-256 over `header[0:48] + payload`). Pure-C11 SHA-256 verification runs before any model is activated.
+- Implemented in `daemon/karamazov-ml/` with the Python standard library alone: `train_karamazov_ml.py` fits, writes, checks and scores models, `model_manager.py` promotes them and rolls them back.
+- **Isolation Forest:** Up to 64 trees, `depth <= 8`, at most 511 nodes of 16 bytes each, 16 `float32` flow features.
+- **Model Integrity:** `.karamazovml` binary files contain an 80-byte little-endian header (`AGML`, version, tree/node bounds, embedded SHA-256 over `header[0:48] + payload`). The SHA-256 and the shape of every tree are checked before a model is used.
 - **Live scoring (1.2 and later):** `live_model.py` scores every finished flow with the active model. The cut-off comes from `calibration.json` for that model's SHA-256; without one, the factory default `0.78` applies. Findings (`ml_zeroday_flow`) score 50 to 65, so they alert and never ban on their own. Releases before 1.2 shipped the model without scoring live traffic. Since 1.5 this model is skipped while the device behaviour model is on and self-learning is off, because it reported none of 78 simulated attacks.
 - **Self-learning (opt-in, `ml.self_learning`):** a reservoir of up to 4,096 unflagged flow vectors, sources kept as salted SHA-256 prefixes, each source capped at 2% of the reservoir. With at least 2,000 vectors spanning 24 hours, at most once a day: shuffle and split 70/15/15, fit a 32-tree isolation forest on the first part, set the cut-off at the 99.5th percentile of the second part plus 0.01, then call `ModelManager.promote_candidate()` with the last part as benign shadow traffic and planted anomalies as canaries. Promotion needs under 5% false positives and at least 80% recall; otherwise the active model stays and the reason is recorded in `self-learn.json`.
 - **Device behaviour (`ml.adaptive`, on in the shipped OPNsense and OpenWrt settings):** `adaptive_model.py` keeps two sliding summaries per local device (600 s and 7,200 s) of 25 features in 10 families. Each value is compared with the device's own running mean and variance, shrunk towards a network baseline until the device has a history. The two most surprising families add up to the score. The cut-off is refitted continuously to a target of one alert a day, and a slow running total per device covers small departures that last for hours. Silent for 24 hours and until 200 windows are scored; the slow total also needs the device to have been seen for a day and in use for 6 hours. Findings (`ml_adaptive_device`) score 50 to 65, so they alert and never ban on their own. Repeats are muted per device and family for 1 to 6 hours, and similar alerts from many devices are folded into one, except scans.
@@ -104,9 +102,9 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 
      Each table has a cap. At most 256 devices with 512 destinations each are kept unless the settings say otherwise (`ml.adaptive_max_hosts` sets the number of devices). State goes to `flow-rules.json` in the model directory as salted hashes.
   2. DGA & DNS tunneling (random-looking names that do not exist, at least 4 in 10 minutes; at least 3 long hexadecimal names under one domain in 10 minutes; NXDOMAIN/TXT/NULL bursts).
-  3. Newly Registered / First-Seen Domain (NRD/NOD) elevation.
-  4. JA4+ multi-layer correlation (`JA4`, `JA4S`, `JA4H`, `JA4X`, `JA4L`, `JA4SSH`, SNI-vs-Host fronting).
-  5. Encrypted Client Hello (ECH) outer-SNI hiding & TLS 1.0/1.1 downgrade alerts.
+  3. First contact with a domain that nobody here has used, from a program that is no browser (by its JA4 fingerprint) or with several uploads at once. The first day only teaches which domains are ordinary, and since 2.6.1 they are remembered over a restart.
+  4. Outside servers whose certificate names localhost and is signed by itself.
+  5. Outdated encryption: TLS 1.1 and older.
   6. Port-protocol mismatch (`libndpi` classification vs destination port).
   7. Probing across zones and bursts of HTTP errors.
   8. Verdicts of the other parts: Suricata alerts of severity 1, antivirus verdicts, and nDPI risk of 150 or more.
@@ -124,17 +122,16 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 - **Graduated Responder (`responder.py`):** once the evidence allows a block, the score decides: `40-69` Alert, `70-89` State Kill + 15m External Ban, `90-100` State Kill + 24h External Ban + optional CrowdSec push. Respects per-zone `disabled`/`monitor`/`enforce` modes, capped by the global mode: nothing is blocked unless the global mode is Enforce. Its ban requests carry `escalate: true`, so the enforcer lengthens bans for repeat offenders (section 8).
 - **Storage & Forwarding:** Bounded SQLite WAL DB (`/var/db/karamazov/karamazov.db`, capped at 250 MiB with pruning) and optional structured RFC 5424 syslog export to the configured syslog server.
 
-## 5. 5-Stage Active AV & Pre-Delivery ICAP (`karamazov-avd` + `karamazov-icapd`)
+## 5. 4-Stage Active AV & Pre-Delivery ICAP (`karamazov-avd` + `karamazov-icapd`)
 
 - Installed at `/usr/local/libexec/karamazov/karamazov-avd/` (`scanner.py`, `file_heuristics.py`, `file_contents.py`, `clamd_client.py`, `quarantine.py`, `icap_server.py`, `scan_load.py`).
-- **5-Stage Pipeline (`scanner.py`, 25 MiB cap):**
+- **4-Stage Pipeline (`scanner.py`, 25 MiB cap):**
   1. SHA-256 lookup in your Rules page hash list and the hash feeds (opt-in MalwareBazaar); a hit is quarantined before any other stage runs. The files inside an archive or document are looked up too.
-  2. TLSH fuzzy structural similarity hash (with pure-Python deterministic fallback). No feed supplies a list for it yet, so this step is skipped in the released packages.
-  3. Deep static heuristics (`file_heuristics.py`): PE/ELF section entropy (`> 7.2`), suspicious API imports, OLE2/OOXML macros (`vbaProject.bin`), PDF active actions (`/JavaScript`, `/Launch`, `/OpenAction`, `/EmbeddedFile`), LNK/ISO/VHD/OneNote/HTA smuggling, script obfuscation, magic-vs-MIME mismatch, and zero-extraction ZIP/GZIP bomb guard (ratio `> 100:1` or depth `> 3`), fused with `karamazov-ml` GBDT.
+  2. Deep static heuristics (`file_heuristics.py`): PE/ELF section entropy (`> 7.2`), suspicious API imports, OLE2/OOXML macros (`vbaProject.bin`), PDF active actions (`/JavaScript`, `/Launch`, `/OpenAction`, `/EmbeddedFile`), LNK/ISO/VHD/OneNote/HTA smuggling, script obfuscation, magic-vs-MIME mismatch, and zero-extraction ZIP/GZIP bomb guard (ratio `> 100:1` or depth `> 3`), fused with `karamazov-ml` GBDT.
      Content that a format hides is read first (`file_contents.py`): the source of Office macros and what it does, old Excel macro sheets, links and fields that start something, files embedded in Office and RTF documents, PDF object streams (also with row filters, comments or misleading words in their description) and scripts, the files on ISO images, the arguments of shortcuts, and files that a web page or script carries as Base64. Embedded files are judged like files in an archive.
-  4. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows). The rules also read the files in an archive and what was packed in a document. Rules replaced by a feed update are taken up without a restart; rules that cannot be read do not replace good ones.
-  5. ClamAV `clamd` (`zINSTREAM` over `/var/run/clamav/clamd.sock` or optional remote TCP host) configured with `OLE2BlockMacros yes`, `StreamMaxLength 25M`, `HeuristicScanPrecedence yes`, `AlertBrokenExecutables yes`, `AlertBrokenMedia yes`, `AlertEncrypted yes`, and `DetectPUA yes`.
-- **RFC 3507 ICAP (`icap_server.py`):** Listens on `127.0.0.1:1344` for Squid `REQMOD` (exploit-class patterns: JNDI, SQLi, XXE, SSRF metadata, command injection, path traversal) and `RESPMOD` (5-stage AV + CDR-Lite active content blocking). Advertises `Preview: 4096` and `Allow: 204`, handles `0; ieof\r\n\r\n` without spurious `100 Continue`, drains post-`100 Continue` chunks, and computes exact `Encapsulated: res-hdr=0, res-body=<exact_len>` offsets.
+  3. YARA scanner (`karamazov-compiled.yarc`, `timeout=5`, magic-anchored rules); a match blocks, so each rule needs several signs together and none that ordinary software also shows). The rules also read the files in an archive and what was packed in a document. Rules replaced by a feed update are taken up without a restart; rules that cannot be read do not replace good ones.
+  4. ClamAV `clamd` (`zINSTREAM` over `/var/run/clamav/clamd.sock` or optional remote TCP host) configured with `OLE2BlockMacros yes`, `StreamMaxLength 25M`, `HeuristicScanPrecedence yes`, `AlertBrokenExecutables yes`, `AlertBrokenMedia yes`, `AlertEncrypted yes`, and `DetectPUA yes`.
+- **RFC 3507 ICAP (`icap_server.py`):** Listens on `127.0.0.1:1344` for Squid `REQMOD` (exploit-class patterns: JNDI, SQLi, XXE, SSRF metadata, command injection, path traversal) and `RESPMOD` (4-stage AV + CDR-Lite active content blocking). Advertises `Preview: 4096` and `Allow: 204`, handles `0; ieof\r\n\r\n` without spurious `100 Continue`, drains post-`100 Continue` chunks, and computes exact `Encapsulated: res-hdr=0, res-body=<exact_len>` offsets.
 - **Load limits (`scan_load.py`):** Up to 256 connections. One client gets at most a quarter of them, half of the memory for bodies (an eighth of the RAM, at most 512 MiB in all) and all but one of the scans at a time. Everything but plain text of up to 64 KiB is scanned in a process of its own (see `SECURITY-MODEL.md`, section 7), and small files have their own turn, so large ones do not hold them up. Of an upload the first 256 KiB are checked and the rest is passed on as it arrives. A download that is too large, too slow or cannot be scanned gets a page that says so: Squid counts ICAP errors and would stop asking the scanner after ten of them. `tests/bench_icap.py` measures all this.
 
 ## 6. Memory Budget
@@ -144,7 +141,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 | Suricata IPS (4 queues) | ~1.8 GiB | Inline `pf` divert port 8000 |
 | ClamAV `clamd` | ~1.4 GiB | Local Unix socket (or remote TCP offload) |
 | `karamazov-dpid` | < 128 MiB | 65,536-slot fixed LRU table; the oldest connections are forgotten early when nDPI's data for them exceeds a sixteenth of the memory (8 to 64 MiB, including 296 KiB for unfinished server names) |
-| `karamazov-ml` | `~574 KiB` (`< 1 MiB`) | 64-tree iForest (`~511 KiB`) + 64-tree GBDT (`~63 KiB`) |
+| `karamazov-ml` | < 1 MiB | The isolation forest; for the device behaviour model see section 3 |
 | `karamazov-avd`, `karamazov-icapd`, `karamazov-heuristics` | < 256 MiB | Combined Python daemons; large downloads through the proxy add to it, see section 5 |
 | `karamazov-enforcer` + `karamazov-watchdog` | < 64 MiB | IPC server without root and its root helper (OPNsense) + periodic self-test |
 | `/var/spool/karamazov/filestore` (`tmpfs`) | 256 MiB | Hard `tmpfs` size cap, `noexec,nosuid,nodev` |
@@ -160,7 +157,7 @@ The order a connection meets the layers: a name lookup is answered by Unbound fi
 | `daemon/karamazov-enforcer/root_helper.py` | `/usr/local/libexec/karamazov/root_helper.py` |
 | `daemon/karamazov-heuristics/*.py` | `/usr/local/libexec/karamazov/karamazov-heuristics/` |
 | `daemon/karamazov-avd/*.py` | `/usr/local/libexec/karamazov/karamazov-avd/` |
-| `daemon/karamazov-ml/*.py`, `libkaramazov_ml.so` | `/usr/local/libexec/karamazov/karamazov-ml/` |
+| `daemon/karamazov-ml/*.py` | `/usr/local/libexec/karamazov/karamazov-ml/` |
 | `daemon/rules/suricata/karamazov-custom.rules` | `/usr/local/etc/suricata/rules.d/karamazov-custom.rules` |
 | `daemon/rules/yara/karamazov-malware.yar` | `/usr/local/share/karamazov/yara/karamazov-malware.yar` |
 | `opnsense-plugin/src/etc/inc/plugins.inc.d/karamazov.inc` | `/usr/local/etc/inc/plugins.inc.d/karamazov.inc` |

@@ -44,6 +44,18 @@ class TestNames(unittest.TestCase):
         self.assertEqual(dnsbl.normalize_domain("Evil.EXAMPLE.org."), "evil.example.org")
         self.assertEqual(dnsbl.normalize_domain("*.tracker.example.net"), "tracker.example.net")
 
+    def test_international_endings_are_names_too(self) -> None:
+        sys.path.insert(0, str(SCRIPTS_DIR.parents[5] / "daemon" / "karamazov-heuristics"))
+        import custom_lists
+        import intel
+        import update_feeds
+
+        for module in (dnsbl, custom_lists, intel, update_feeds):
+            for good in ("bad.xn--p1ai", "a.b.xn--fiqs8s", "xn--80ak6aa92e.com"):
+                self.assertTrue(module._DOMAIN_RE.match(good), (module.__name__, good))
+            for bad in ("bad.xn--", "bad.xn--a-", "bad.x1", "xn--p1ai"):
+                self.assertFalse(module._DOMAIN_RE.match(bad), (module.__name__, bad))
+
     def test_allowlist_accepts_commas_spaces_and_lists(self) -> None:
         self.assertEqual(dnsbl.parse_allowlist("a.example.com, b.example.com\nc.example.com"),
                          {"a.example.com", "b.example.com", "c.example.com"})
@@ -68,6 +80,10 @@ class TestBuild(unittest.TestCase):
         res = dnsbl.build_zones(["evil.example"], ["a.evil.example", "b.c.evil.example", "other.example"], set())
         self.assertEqual(sorted(res.blocked), ["evil.example", "other.example"])
         self.assertEqual(res.collapsed, 2)
+
+    def test_a_domain_of_yours_does_not_depend_on_a_feed_entry(self) -> None:
+        res = dnsbl.build_zones(["a.evil.example", "b.a.evil.example"], ["evil.example", "aaa.example"], set(), max_domains=2)
+        self.assertEqual((res.blocked, res.custom_count, res.collapsed), (["a.evil.example", "aaa.example"], 1, 1))
 
     def test_cap_keeps_your_domains_and_drops_feed_domains(self) -> None:
         feed = [f"f{i}.example.com" for i in range(50)]

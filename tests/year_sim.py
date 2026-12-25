@@ -16,7 +16,7 @@ import datetime
 import heapq
 import math
 
-from flow_sim import _flow, _poisson, _rare_ip
+from flow_sim import _flow, _poisson
 from office_sim import ATTACKS, DAY, PREFIX, ZONES, OfficeSim
 
 START = datetime.date(2025, 12, 1)  # a Monday

@@ -105,7 +105,7 @@ function karamazov_services()
         $daemons['karamazov_heuristics'] = 'Karamazov Behavioral Heuristic Engine';
     }
     if (karamazov_module_enabled('antivirusEnabled')) {
-        $daemons['karamazov_avd'] = 'Karamazov 5-Stage Active AV Engine';
+        $daemons['karamazov_avd'] = 'Karamazov 4-Stage Active AV Engine';
     }
     $daemons['karamazov_watchdog'] = 'Karamazov Health and Rollback Watchdog';
 
@@ -249,7 +249,7 @@ function karamazov_inspected_interfaces($karamazovNode)
 }
 
 /**
- * Register Karamazov pf tables, QUIC force-TCP blocks, and fail-safe hooks.
+ * Register Karamazov pf tables, and QUIC force-TCP blocks.
  *
  * Never overwrites native OPNsense or Suricata user filter rules.
  */
@@ -299,9 +299,6 @@ function karamazov_firewall($fw)
             );
         }
     }
-
-    // 3. Fail-safe divert handling: when Suricata is offline, omit divert rules so
-    // native OPNsense firewall isolation remains intact (never emit a blanket pass rule).
 }
 
 /**
@@ -325,7 +322,7 @@ function karamazov_syslog()
 }
 
 /**
- * Register Karamazov periodic feed update cron task when autoUpdate is enabled.
+ * Register the periodic feed update when autoUpdate is on, and notifications when an address is set.
  */
 function karamazov_cron()
 {
@@ -340,6 +337,16 @@ function karamazov_cron()
             '/usr/local/sbin/configctl karamazov updatefeeds',
             '17',
             '*/4',
+            '*',
+            '*',
+            '*',
+        ];
+    }
+    if ($node !== null && isset($node->notify->url) && trim((string)$node->notify->url) !== '') {
+        $jobs[]['autocron'] = [
+            '/usr/local/sbin/configctl karamazov notify',
+            '*/5',
+            '*',
             '*',
             '*',
             '*',

@@ -56,16 +56,6 @@
                 <MaximumValue>1000000</MaximumValue>
                 <Required>Y</Required>
             </dnsBlockMax>
-            <failSafeBypass type="BooleanField">
-                <Default>1</Default>
-                <Required>Y</Required>
-            </failSafeBypass>
-            <mlThreshold type="IntegerField">
-                <Default>75</Default>
-                <MinimumValue>1</MinimumValue>
-                <MaximumValue>99</MaximumValue>
-                <Required>Y</Required>
-            </mlThreshold>
             <mlAutoRollback type="BooleanField">
                 <Default>1</Default>
                 <Required>Y</Required>
@@ -172,12 +162,6 @@
                 <Default>1</Default>
                 <Required>Y</Required>
             </blockQuic>
-            <divertPort type="IntegerField">
-                <Default>8000</Default>
-                <MinimumValue>1024</MinimumValue>
-                <MaximumValue>65535</MaximumValue>
-                <Required>Y</Required>
-            </divertPort>
             <enableIcap type="BooleanField">
                 <Default>0</Default>
                 <Required>Y</Required>
@@ -437,16 +421,6 @@
                 <Default>1</Default>
                 <Required>Y</Required>
             </cdrLiteEnabled>
-            <vtEnabled type="BooleanField">
-                <Default>0</Default>
-                <Required>Y</Required>
-            </vtEnabled>
-            <!-- Optional VirusTotal API key (hash-only gray-zone enrichment); keep empty by default -->
-            <vtApiKey type="TextField">
-                <Default></Default>
-                <Required>N</Required>
-                <Mask>/^[a-fA-F0-9]{0,128}$/D</Mask>
-            </vtApiKey>
             <maxFileSizeMb type="IntegerField">
                 <Default>25</Default>
                 <MinimumValue>1</MinimumValue>
@@ -519,6 +493,33 @@
                 <Required>Y</Required>
             </crowdsecPush>
         </feeds>
+        <!-- A message about serious findings to an address of the admin's choice (notifier.py). Off without one. -->
+        <notify>
+            <url type="TextField">
+                <Default></Default>
+                <Required>N</Required>
+                <Mask>/^(https:\/\/[^\s@&lt;&gt;&quot;\\]{1,490})?$/D</Mask>
+                <ValidationMessage>Use an https:// address without a user name.</ValidationMessage>
+            </url>
+            <format type="OptionField">
+                <Required>Y</Required>
+                <Default>text</Default>
+                <OptionValues>
+                    <text>Plain text (ntfy)</text>
+                    <json>JSON (Slack, Mattermost, Discord)</json>
+                </OptionValues>
+            </format>
+            <minScore type="IntegerField">
+                <Default>70</Default>
+                <MinimumValue>1</MinimumValue>
+                <MaximumValue>100</MaximumValue>
+                <Required>Y</Required>
+            </minScore>
+            <details type="BooleanField">
+                <Default>0</Default>
+                <Required>Y</Required>
+            </details>
+        </notify>
         <custom>
             <!-- Your own lists and rules (Rules page). Checked line by line by custom_lists.py on Apply. -->
             <ipBlocklist type="TextField">

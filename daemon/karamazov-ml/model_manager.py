@@ -20,7 +20,6 @@ from train_karamazov_ml import (
     read_verified_model,
     build_factory_default,
     load_and_verify_karamazovml,
-    score_gbdt,
     score_iforest,
 )
 
@@ -82,10 +81,7 @@ class ModelManager:
         candidate_path: str | Path,
         shadow_benign_vectors: Sequence[Sequence[float]],
         shadow_malicious_vectors: Sequence[Sequence[float]],
-        mode: str = "gbdt",
         score_threshold: float = 0.5,
-        iforest_benign_vectors: Sequence[Sequence[float]] | None = None,
-        iforest_anomalous_vectors: Sequence[Sequence[float]] | None = None,
     ) -> dict:
         """
         Verify candidate SHA-256 and shadow-canary FP/recall gates before promoting.
@@ -98,21 +94,9 @@ class ModelManager:
             raise ValueError("Expected score threshold in (0, 1]")
         shadow_benign_vectors = _validate_vectors(shadow_benign_vectors, "shadow_benign")
         shadow_malicious_vectors = _validate_vectors(shadow_malicious_vectors, "shadow_malicious")
-        if (iforest_benign_vectors is None) != (iforest_anomalous_vectors is None):
-            raise ValueError("Both iForest shadow sets are required together")
-
-        if mode == "gbdt":
-            scorer = score_gbdt
-        elif mode == "iforest":
-            scorer = score_iforest
-        elif mode == "both":
-            scorer = lambda m, v: max(score_gbdt(m, v), score_iforest(m, v))
-        else:
-            raise ValueError(f"Unsupported shadow-canary mode: {mode}")
-
-        benign_fps = sum(1 for v in shadow_benign_vectors if scorer(model, v) >= score_threshold)
+        benign_fps = sum(1 for v in shadow_benign_vectors if score_iforest(model, v) >= score_threshold)
         malicious_hits = sum(
-            1 for v in shadow_malicious_vectors if scorer(model, v) >= score_threshold
+            1 for v in shadow_malicious_vectors if score_iforest(model, v) >= score_threshold
         )
 
         benign_fp_rate = benign_fps / float(len(shadow_benign_vectors))
@@ -126,24 +110,6 @@ class ModelManager:
             raise ValueError(
                 f"Shadow-canary rejected candidate: malicious recall {malicious_recall:.3f} < 0.80"
             )
-
-        if iforest_benign_vectors is not None and iforest_anomalous_vectors is not None:
-            iforest_benign_vectors = _validate_vectors(iforest_benign_vectors, "iforest_benign")
-            iforest_anomalous_vectors = _validate_vectors(iforest_anomalous_vectors, "iforest_anomalous")
-            if_fp = sum(
-                1 for v in iforest_benign_vectors if score_iforest(model, v) >= score_threshold
-            ) / float(len(iforest_benign_vectors))
-            if_rec = sum(
-                1 for v in iforest_anomalous_vectors if score_iforest(model, v) >= score_threshold
-            ) / float(len(iforest_anomalous_vectors))
-            if if_fp >= 0.05:
-                raise ValueError(
-                    f"Shadow-canary rejected candidate: iForest FP rate {if_fp:.3f} >= 0.05"
-                )
-            if if_rec < 0.80:
-                raise ValueError(
-                    f"Shadow-canary rejected candidate: iForest recall {if_rec:.3f} < 0.80"
-                )
 
         if self.active_path.exists():
             try:

@@ -4,7 +4,7 @@
 START=95
 STOP=10
 USE_PROCD=1
-EXTRA_COMMANDS="save_state offload_later offload_check"
+EXTRA_COMMANDS="save_state offload_later check"
 EXTRA_HELP="	save_state	Copy active bans from RAM to flash"
 
 PY=/usr/bin/python3
@@ -36,6 +36,19 @@ set_aside_database() {
 	done
 }
 
+# Up to 2.6.0 the web page and the learning job wrote as root here. What they left is given to the service user,
+# as which they run now. The folder is closed meanwhile, so that no name in it can become a link.
+hand_over_models() {
+	[ -n "$(old_models)" ] || return 0
+	chown -h root:root "$STATE/models" && chmod 0700 "$STATE/models" || return 1
+	old_models | while read -r f; do chown -h "$SVC_USER:$SVC_USER" "$STATE/models/$f"; done
+}
+
+# Plain files with one name that belong to root. The factory model stays root's.
+old_models() {
+	ls -lAn "$STATE/models" | awk '/^-/ && $2 == 1 && $3 == 0 && $NF != "factory-default.karamazovml" { print $NF }'
+}
+
 prepare_dirs() {
 	local m
 	mkdir -p /var/run/karamazov /var/db/karamazov/feeds /var/db/karamazov/custom \
@@ -43,10 +56,15 @@ prepare_dirs() {
 	# Models and the learning sample live on flash; findings and feeds live in RAM.
 	for m in factory-default active; do
 		m="$STATE/models/$m.karamazovml"
-		[ -f "$m" ] && [ ! -L "$m" ] && continue
+		[ -s "$m" ] && [ ! -L "$m" ] && continue
 		rm -f "$m"
-		cp /usr/share/karamazov/factory-default.karamazovml "$m"
+		# A file that is there by now is a link of the service user's: with -C it is not written to.
+		(set -C; cat /usr/share/karamazov/factory-default.karamazovml > "$m") 2>/dev/null && continue
+		log "no room for the anomaly model in $STATE/models; it stays off until the next start"
+		rm -f "$m"
 	done
+	hand_over_models
+	rm -f /var/db/karamazov/karamazov.db.summary.json
 	# Bans are written often, so they are kept in RAM and copied to flash hourly and at stop.
 	[ -f "$RUNTIME_BANS" ] || { [ -f "$STATE/bans.json" ] && cp "$STATE/bans.json" "$RUNTIME_BANS"; }
 	# Root writes in these folders too. They belong to root and are sticky, so the service user can
@@ -63,28 +81,40 @@ prepare_dirs() {
 save_state() {
 	[ -f "$RUNTIME_BANS" ] || return 0
 	mkdir -p "$STATE"
-	cmp -s "$RUNTIME_BANS" "$STATE/bans.json" || cp "$RUNTIME_BANS" "$STATE/bans.json"
+	cmp -s "$RUNTIME_BANS" "$STATE/bans.json" && return 0
+	# On a full flash the older copy is worth more than half a new one.
+	if cp "$RUNTIME_BANS" "$STATE/.bans" 2>/dev/null; then
+		mv "$STATE/.bans" "$STATE/bans.json"
+	else
+		rm -f "$STATE/.bans"
+		log "no room to save the bans in $STATE"
+	fi
 }
 
 update_cron() {
-	local hours="$1" want="" tmp
-	tmp="$(mktemp /tmp/karamazov.cron.XXXXXX)" || return 1
-	[ -n "$hours" ] && want=1
-	touch /etc/crontabs/root
-	grep -v "$CRON_TAG" /etc/crontabs/root > "$tmp"
-	if [ -n "$want" ]; then
-		cat >> "$tmp" <<-EOF
-		11 */$hours * * * nice -n $NICE /usr/sbin/karamazov update-feeds >/dev/null 2>&1 $CRON_TAG
-		17 3 * * * nice -n $NICE /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
-		41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
-		EOF
-		[ "$2" = 1 ] && echo "*/5 * * * * /etc/init.d/karamazov offload_check $CRON_TAG" >> "$tmp"
-	fi
-	if ! cmp -s "$tmp" /etc/crontabs/root; then
-		cat "$tmp" > /etc/crontabs/root
+	local tab=/etc/crontabs/root tmp want
+	touch "$tab"
+	want="$(grep -v "$CRON_TAG" "$tab"; cron_jobs "$@")"
+	[ "$want" = "$(cat "$tab")" ] && return 0
+	# Beside the file, and in its place only when complete: the other jobs in it must survive a full disk.
+	tmp="$(mktemp /etc/crontabs/.karamazov.XXXXXX)" || return 1
+	echo "$want" 2>/dev/null > "$tmp"
+	if [ "$(cat "$tmp")" = "$want" ]; then
+		mv "$tmp" "$tab"
 		/etc/init.d/cron reload 2>/dev/null
 	fi
 	rm -f "$tmp"
+}
+
+cron_jobs() {
+	[ -n "$1" ] || return 0
+	cat <<-EOF
+	11 */$1 * * * nice -n $NICE /usr/sbin/karamazov update-feeds >/dev/null 2>&1 $CRON_TAG
+	17 3 * * * nice -n $NICE /usr/sbin/karamazov learn >/dev/null 2>&1 $CRON_TAG
+	41 * * * * /etc/init.d/karamazov save_state $CRON_TAG
+	*/5 * * * * /etc/init.d/karamazov check $CRON_TAG
+	EOF
+	[ -z "$2" ] || echo "*/5 * * * * nice -n $NICE /usr/sbin/karamazov notify >/dev/null 2>&1 $CRON_TAG"
 }
 
 # dnsmasq block list: written by the feed updater; applied (or removed) here when settings change.
@@ -94,17 +124,24 @@ apply_dns() {
 }
 
 remove_dns() {
-	ls /tmp/dnsmasq*.d/karamazov-dnsbl.conf >/dev/null 2>&1 || return 0
-	rm -f /tmp/dnsmasq*.d/karamazov-dnsbl.conf
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	local d found=""
+	for d in /tmp/dnsmasq*.d $(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' /var/etc/dnsmasq.conf.* 2>/dev/null); do
+		[ -f "$d/karamazov-dnsbl.conf" ] || continue
+		rm -f "$d/karamazov-dnsbl.conf"
+		found=1
+	done
+	[ -z "$found" ] || /etc/init.d/dnsmasq restart >/dev/null 2>&1
 }
 
 load_table() {
-	if nft list table inet karamazov >/dev/null 2>&1; then
+	# One chain stands for the table: to list that, nft reads every address of the feeds.
+	if nft list chain inet karamazov input >/dev/null 2>&1; then
 		# Keep the ban and feed sets: refresh only the addresses that must never be blocked.
 		nft -f "$RUN_ETC/protect-update.nft"
 	else
-		nft -f "$RUN_ETC/karamazov.nft"
+		nft -f "$RUN_ETC/karamazov.nft" || return 1
+		# Its sets are empty. The enforcer fills them when it starts, and a new text here makes procd start it anew.
+		date +%s > "$RUN_ETC/table-made"
 	fi
 }
 
@@ -132,11 +169,21 @@ offload_at_once() {
 
 # Flow offloading would take connections away before they were read.
 ips_offload() {
-	"$PY" "$LIB/karamazov_openwrt.py" ips-offload "$@" >/dev/null 2>&1
+	/usr/sbin/karamazov ips-offload "$@" >/dev/null 2>&1
 }
 
-# "fw4 reload" typed by hand tells nobody, so cron looks every five minutes.
-offload_check() {
+# "nft flush ruleset" and "fw4 reload" typed by hand tell nobody, so cron looks every five minutes.
+check() {
+	if ! running; then
+		# A start that failed, because /tmp was full for example. Who stops the service takes this job away too.
+		[ "$(uci -q get karamazov.main.enabled)" = 1 ] && start
+		return 0
+	fi
+	if ! nft list chain inet karamazov input >/dev/null 2>&1; then
+		log "the firewall table was gone; loading it again"
+		reload
+		return
+	fi
 	ips_loaded || return 0
 	nft list chain inet fw4 forward 2>/dev/null | grep "flow add" | grep -qv "ct packets" && ips_offload
 	return 0
@@ -151,15 +198,20 @@ offload_later() {
 
 # Take away every right of root that the open instance does not need, for good. procd honours
 # no_new_privs and a capability list only for services that it starts through ujail.
+# The filter takes away the system calls that no service here makes and that attacks on the kernel begin with, a user
+# namespace of one's own among them. ujail cannot find the library for it when a service keeps the normal file
+# system, so it is named here; it reads SECCOMP_FILE, and a kernel without filters would make it refuse the start.
 confine() {
 	[ -x /sbin/ujail ] && [ -e "/etc/capabilities/$1.json" ] || return 0
 	procd_add_jail "$1"
 	procd_set_param capabilities "/etc/capabilities/$1.json"
 	procd_set_param no_new_privs 1
+	[ -e /lib/libpreload-seccomp.so ] && grep -q "^Seccomp:" /proc/self/status || return 0
+	procd_append_param env SECCOMP_FILE=/etc/seccomp/karamazov.json LD_PRELOAD=/lib/libpreload-seccomp.so
 }
 
 start_service() {
-	local enabled flow dns dpi dpi_ifs dpi_args i hours ips mode ips_memory ips_args reading=0
+	local enabled flow dns dpi dpi_ifs dpi_args i hours notify ips mode ips_memory ips_args
 	config_load karamazov
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != 1 ]; then
@@ -182,11 +234,16 @@ start_service() {
 	case "$hours" in ''|*[!0-9]*) hours=12 ;; esac
 	[ "$hours" -lt 1 ] && hours=1
 	[ "$hours" -gt 23 ] && hours=23
+	config_get notify main notify_url ""
 
 	prepare_dirs
-	if ! "$PY" "$LIB/karamazov_openwrt.py" render >/dev/null; then
-		log "could not write configuration; not starting"
-		return 1
+	if ! /usr/sbin/karamazov render >/dev/null; then
+		# Whatever runs would be stopped by giving up here, so the files of the last start are better than nothing.
+		if ! [ -s "$RUN_ETC/karamazov.nft" ] || ! [ -s "$RUN_ETC/heuristics.json" ]; then
+			log "could not write configuration; not starting"
+			return 1
+		fi
+		log "could not write configuration (is /tmp full?); going on with the last one"
 	fi
 	if ! load_table; then
 		log "nftables rejected the karamazov table; not starting"
@@ -201,7 +258,7 @@ start_service() {
 		--protected-nets "$RUN_ETC/protected-nets.conf" --state "$RUNTIME_BANS"
 	procd_set_param env PATH="$PATH" KARAMAZOV_GROUP="$SVC_USER" KARAMAZOV_ETC_DIR="$RUN_ETC"
 	# The daemons read these files at start only: restart them when a reload changed the content.
-	procd_set_param file "$RUN_ETC/protected-nets.conf" "$RUN_ETC/heuristics.json"
+	procd_set_param file "$RUN_ETC/protected-nets.conf" "$RUN_ETC/heuristics.json" "$RUN_ETC/table-made"
 	confine karamazov-enforcer
 	# The last number is how many crashes procd accepts before it leaves a service off for good.
 	# 0 means no such end: whoever can crash a service must not be able to switch it off.
@@ -312,25 +369,33 @@ start_service() {
 			procd_set_param stderr 1
 			procd_close_instance
 			ips_offload
-			reading=1
 		fi
 	else
 		unload_ips
 	fi
 
-	# First feed download after boot, once the network is up.
+	# First feed download after boot, once the network is up, and another one when the feeds were chosen anew. The
+	# connection may need longer than the router to come back, and the next regular download is hours away.
+	i=""
 	if [ ! -s /var/db/karamazov/feeds/karamazov-blocklist.txt ]; then
+		i=60
+	elif ! cmp -s "$RUN_ETC/feeds-wanted" "$RUN_ETC/feeds-used"; then
+		i=5
+	fi
+	if [ -n "$i" ]; then
 		procd_open_instance feeds
-		procd_set_param command /bin/sh -c "sleep 60; exec /usr/sbin/karamazov update-feeds"
+		procd_set_param command /bin/sh -c "for i in $i 300 900 3600; do sleep \$i; /usr/sbin/karamazov update-feeds && exit; done"
+		procd_set_param file "$RUN_ETC/feeds-wanted"
 		procd_set_param nice "$NICE"
 		procd_set_param stderr 1
 		procd_close_instance
 	fi
-	update_cron "$hours" "$reading"
+	update_cron "$hours" "$notify"
 }
 
 stop_service() {
 	save_state
+	update_cron ""
 }
 
 service_stopped() {
@@ -345,7 +410,8 @@ reload_service() {
 }
 
 service_triggers() {
-	procd_add_reload_trigger "karamazov"
+	# dhcp: DNS servers that dnsmasq asks must never be blocked.
+	procd_add_reload_trigger "karamazov" "dhcp"
 	procd_open_trigger
 	procd_add_config_trigger "config.change" "firewall" /etc/init.d/karamazov offload_later
 	procd_close_trigger

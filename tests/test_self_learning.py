@@ -26,7 +26,6 @@ from model_manager import ModelManager  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from responder import GraduatedResponder  # noqa: E402
 import engine  # noqa: E402
-import scanner  # noqa: E402
 import self_test  # noqa: E402
 
 
@@ -157,9 +156,6 @@ class TestSelfLearn(unittest.TestCase):
         cal = live_model.load_calibration(self.dir)
         self.assertAlmostEqual(cal[out["sha256"]]["flow_cutoff"], out["flow_cutoff"], places=3)
         self.assertFalse((self.dir / live_model.CANDIDATE_FILE).exists())
-        # The file model is carried over unchanged.
-        new = live_model.load_and_verify_karamazovml(self.dir / "active.karamazovml")
-        self.assertEqual(new["gbdt_trees"], prev["gbdt_trees"])
 
         again = live_model.self_learn(self.dir, now=2e9 + 60, seed=1)
         self.assertEqual(again["status"], "not_due")
@@ -203,7 +199,6 @@ class TestLiveModel(unittest.TestCase):
         score, cutoff = live.flow_score([0.1] * 16)
         self.assertEqual(cutoff, live_model.UNCALIBRATED_FLOW_CUTOFF)
         self.assertFalse(live.calibrated)
-        self.assertTrue(0.0 <= live.file_probability([0.1] * 16) <= 1.0)
 
     def test_picks_up_a_new_model_and_its_calibration(self) -> None:
         live = live_model.LiveModel(self.path, check_interval_sec=30, clock=self.clock)
@@ -211,9 +206,7 @@ class TestLiveModel(unittest.TestCase):
         old_sha = live.model["sha256_hex"]
         rng = random.Random(9)
         forest = live_model.fit_iforest([_benign(rng) for _ in range(600)], num_trees=8, subsample_size=128, seed=3)
-        active = live.model
-        live_model.export_karamazovml(
-            forest, {"trees": active["gbdt_trees"], "base_score": active["header"]["gbdt_base_score"]}, self.path)
+        live_model.export_karamazovml(forest, self.path)
         new_sha = live_model.load_and_verify_karamazovml(self.path)["sha256_hex"]
         live_model.save_calibration(self.dir, new_sha, 0.31, 100)
         live.flow_score([0.1] * 16)
@@ -303,19 +296,10 @@ class TestWiring(unittest.TestCase):
     def test_engine_saves_the_sample(self) -> None:
         det = engine.build_detectors_from_config({"ml": {"model_path": self.model, "self_learning": True}})
         eng = engine.HeuristicEngine(detectors=det, responder=GraduatedResponder(syslog_sender=lambda *a, **k: None))
-        eng.process_event({**_flow_event(), "ml_features": [0.1] * 16})
+        eng.process_event(_flow_event())
         self.assertTrue(det.ml_reservoir.dirty)
         eng.save_ml_reservoir()
         self.assertTrue((self.dir / live_model.RESERVOIR_FILE).is_file())
-
-    def test_file_model_alone_cannot_block_a_file(self) -> None:
-        sc = scanner.PipelineScanner(ml_gbdt_scorer=lambda _f: 0.99, block_score=75)
-        verdict = sc.scan_bytes(b"plain text report, nothing executable\n" * 20, filename="notes.txt")
-        self.assertFalse(verdict.malicious)
-        self.assertEqual(verdict.score, 74)
-        self.assertTrue(verdict.details.get("ml_needs_corroboration"))
-        self.assertIsNotNone(scanner.build_scanner_from_config(
-            {"ml_model_path": self.model, "clamav_enabled": False}).ml_gbdt_scorer)
 
     def test_watchdog_learns_only_when_switched_on(self) -> None:
         cfg = self.dir / "karamazov.json"

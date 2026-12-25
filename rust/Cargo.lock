@@ -3,13 +3,6 @@
 version = 3
 
 [[package]]
-name = "karamazov-ffi"
-version = "0.1.0"
-dependencies = [
- "karamazov-ml",
-]
-
-[[package]]
 name = "karamazov-ips"
 version = "0.1.0"
 
@@ -19,10 +12,6 @@ version = "0.1.0"
 dependencies = [
  "karamazov-ips",
 ]
-
-[[package]]
-name = "karamazov-ml"
-version = "0.1.0"
 
 [[package]]
 name = "karamazov-packet"

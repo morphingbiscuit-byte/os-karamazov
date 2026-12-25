@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-import sys
 import tempfile
 import time
 from typing import Any
@@ -20,6 +19,8 @@ MAX_LIMIT = 1000
 MAX_OFFSET = 100000
 MAX_SQLITE_INT64 = 9223372036854775807
 MIN_SQLITE_INT64 = -9223372036854775808
+# Rows also change in place: a finding seen again may have been blocked by now.
+SUMMARY_CACHE_SEC = 60
 
 
 def _strip_surrogates(value: Any) -> str:
@@ -44,7 +45,6 @@ def _escape_like(term: str) -> str:
 
 # Leaves out mere hints of the device model. Quotes inside a value are escaped, so no name or address can look like this.
 TOLD = """evidence_json NOT LIKE '%"hint":true%'"""
-BAN_ACTIONS = ("kill_ban_short", "kill_ban_long")
 # Actions recorded by stages that block by construction (an inline drop or a pf table entry).
 DIRECT_BLOCK_ACTIONS = ("ban", "drop_rst")
 
@@ -68,6 +68,8 @@ def _summary_cache_path(db_path: Path) -> Path:
 
 def _read_cache(path: Path, generation: list[int]) -> dict[str, Any] | None:
     try:
+        if not 0 <= time.time() - path.stat().st_mtime < SUMMARY_CACHE_SEC:
+            return None
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
@@ -94,7 +96,7 @@ def query_summary(db_path: Path, feeds_dir: Path) -> dict[str, Any]:
     """Return high-level threat and feed summary counts using parameterized queries.
 
     The table-wide counts are cached beside the database and reused until a finding is added
-    or pruned, so several open dashboards polling every few seconds do not each rescan history.
+    or pruned, for at most a minute, so several open dashboards polling every few seconds do not each rescan history.
     """
     summary: dict[str, Any] = {
         "ok": True,
@@ -390,7 +392,7 @@ def query_stream_once(db_path: Path, since_id: int = 0, limit: int = 100) -> dic
 
 
 FEEDS_MANIFEST_PATH = Path(__file__).resolve().with_name("feeds_manifest.json")
-_CATALOG_TEXT_FIELDS = ("id", "name", "license", "homepage", "description")
+_CATALOG_TEXT_FIELDS = ("id", "name", "license", "homepage", "description", "target")
 
 
 def feed_catalog(records: dict[str, Any], manifest_path: Path = FEEDS_MANIFEST_PATH) -> list[dict[str, Any]]:
@@ -452,11 +454,6 @@ def main(argv: list[str] | None = None) -> int:
     p_ev.add_argument("--min-score", default="0")
     p_ev.add_argument("--search", default="")
 
-    p_so = sub.add_parser("stream-once")
-    p_so.add_argument("--db", default=str(DEFAULT_DB_PATH))
-    p_so.add_argument("--since-id", default="0")
-    p_so.add_argument("--limit", default="100")
-
     p_st = sub.add_parser("stream")
     p_st.add_argument("--db", default=str(DEFAULT_DB_PATH))
     p_st.add_argument("--since-id", default="0")
@@ -484,15 +481,6 @@ def main(argv: list[str] | None = None) -> int:
             detector=args.detector,
             min_score=args.min_score,
             search=args.search,
-        )
-        print(json.dumps(res, sort_keys=True))
-        return 0
-
-    if args.command == "stream-once":
-        res = query_stream_once(
-            Path(args.db),
-            since_id=_parse_int_arg(args.since_id, 0),
-            limit=_parse_int_arg(args.limit, 100),
         )
         print(json.dumps(res, sort_keys=True))
         return 0

@@ -1,6 +1,8 @@
 #!/bin/sh
-# Karamazov command line: render, status, threats, bans, unban <ip>, false-alarm <id> [yes|no],
-# confirm-attack <id> [yes|no], silenced, unsilence <id>, update-feeds, learn.
+# Karamazov command line: render, status, overview, threats, bans, ban <ip> [seconds], unban <ip>, false-alarm <id> [yes|no],
+# confirm-attack <id> [yes|no], silenced, unsilence <id>, update-feeds, learn,
+# notify [--test].
 LIB=/usr/libexec/karamazov
 export KARAMAZOV_LIBEXEC_DIR="$LIB" KARAMAZOV_ETC_DIR=/var/etc/karamazov
-exec /usr/bin/python3 "$LIB/karamazov_openwrt.py" "$@"
+# Imported, so that Python keeps the compiled file: a script is compiled anew at each start.
+exec /usr/bin/python3 -c "import sys; sys.path[0] = '$LIB'; import karamazov_openwrt as k; sys.exit(k.main())" "$@"

@@ -56,7 +56,7 @@ LOCAL_SID_MAX = 1_999_999
 
 _SHA256_RE = re.compile(r"^[a-f0-9]{64}\Z")
 _DOMAIN_RE = re.compile(
-    r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z"
+    r"^(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])\Z"
 )
 _CIDR_CHARS_RE = re.compile(r"^[0-9a-fA-F.:/]{2,49}\Z")
 _SID_RE = re.compile(r"\bsid\s*:\s*(\d+)\s*;")
@@ -259,7 +259,7 @@ def build_custom_lists(
     }
 
 
-def _allow_internal_from_config(config_path: Path) -> bool:
+def allow_internal_from_config(config_path: Path) -> bool:
     try:
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=Path(args.out_dir),
             rules_out=Path(args.rules_out),
             protected_nets_path=Path(args.protected_nets),
-            allow_internal=_allow_internal_from_config(Path(args.config)),
+            allow_internal=allow_internal_from_config(Path(args.config)),
             write=not args.check,
         )
     except (OSError, ValueError) as exc:

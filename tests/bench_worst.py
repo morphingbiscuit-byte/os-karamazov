@@ -17,6 +17,7 @@ import time
 from bench_adaptive import NOW, logged  # first: it sets the import path
 from bench_office import real
 from bench_year import Engine, rss_mb
+from findings_db import count_findings
 from year_sim import YearSim
 
 SEED = 41
@@ -91,7 +92,7 @@ def alerts(r, pc):
 def odd_types(r, pc):
     values = [None, [], {}, "", -1, 10**400, 1e308, float("nan"), True, "\0" * 100, "\ud800", [[]] * 50, {"a": {"b": {}}}]
     keys = ("src_ip", "dest_ip", "dest_port", "proto", "flow", "dns", "tls", "http", "alert", "event_type", "app_proto",
-            "vlan_zone", "in_iface", "ndpi_risk_score", "ml_features", "dpi", "av")
+            "vlan_zone", "in_iface", "ndpi_risk_score", "dpi", "av")
     while True:
         ev = flow(pc, outside(r), 443)
         for key in r.sample(keys, 3):
@@ -125,7 +126,7 @@ def run(job):
         gc.collect()
         known = dict(engine.det.flow_rules.devices)
         before, times, told, r = rss_mb(), [], 0, random.Random(7)
-        stored = engine.db.count_findings()
+        stored = count_findings(engine.db)
         pc = next(ip for ip in (real(h["ip"]) for h in sim.hosts) if ip.startswith("10.20.10."))
         source = SCENARIOS[name](r, pc)
         for _ in range(events):
@@ -140,7 +141,7 @@ def run(job):
         rules = engine.det.flow_rules
         return {"scenario": name, "mean_us": round(sum(times) / events * 1e6), "p99_us": round(times[events * 99 // 100] * 1e6),
                 "slowest_ms": round(times[-1] * 1e3, 1), "added_mb": round(rss_mb() - before), "notices": told,
-                "stored": engine.db.count_findings() - stored,
+                "stored": count_findings(engine.db) - stored,
                 "devices_forgotten": len(known.keys() - rules.devices.keys()), "learned_devices": len(rules.devices)}
 
 

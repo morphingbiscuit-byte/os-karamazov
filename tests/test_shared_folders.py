@@ -159,8 +159,9 @@ class TestServiceScripts(unittest.TestCase):
         self.assertIn("chmod 0750", block)
 
     def test_openwrt_uses_no_predictable_name_in_tmp(self) -> None:
-        self.assertNotIn("/tmp/karamazov.cron.$$", INIT)
-        self.assertIn("mktemp /tmp/", INIT)
+        self.assertNotRegex(INIT, r"> *\"?/tmp/")
+        for makefile in (REPO_ROOT / "openwrt").glob("*/Makefile"):
+            self.assertNotRegex(makefile.read_text(encoding="utf-8"), r"> */tmp/", makefile.parent.name)
         rpcd = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")
         self.assertRegex(rpcd, r"FEEDS_PID=/var/run/karamazov-[\w-]+\.pid")
 
@@ -317,8 +318,9 @@ class TestWebPageText(unittest.TestCase):
         """LuCI's E() writes a bare string as markup; inside a list it becomes a text node."""
         page = (LUCI / "htdocs" / "luci-static" / "resources" / "view" / "karamazov" / "overview.js").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"E\('\w+', \{[^{}]*\}, (?:dst|String\([^)]*\)|fmtTime\([^)]*\)|[rb]\.\w+)\)", page), [])
-        for value in ("r.detector", "r.src_ip", "dst", "b.target", "b.reason"):
-            self.assertIn(f"E('td', {{ 'class': 'td' }}, [ {value} ])", page)
+        for value in ("CHECKS[r.detector] || r.detector", "withName(r.src_ip, names)", "dst", "b.target",
+                      "/^manual_/.test(b.reason) ? _('Blocked by hand') : b.reason"):
+            self.assertRegex(page, r"E\('td', \{ 'class': 'td'[^{}]* \}, \[ " + re.escape(value) + r" \]\)")
 
 
 class TestDeviceLimit(unittest.TestCase):

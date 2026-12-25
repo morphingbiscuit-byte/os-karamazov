@@ -100,7 +100,7 @@ class Karamazov extends BaseModel
             $host = trim((string)$this->inspection->clamdHost);
             if ($host === '') {
                 $messages->appendMessage(new Message(
-                    gettext('Remote clamd host is required when clamdMode is set to remote.'),
+                    gettext('Enter the address of the ClamAV server, or choose the local ClamAV.'),
                     'inspection.clamdHost'
                 ));
             } elseif (
@@ -108,25 +108,17 @@ class Karamazov extends BaseModel
                 preg_match('/^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,126}[a-zA-Z0-9])?$/D', $host) !== 1
             ) {
                 $messages->appendMessage(new Message(
-                    gettext('Remote clamd host must be a valid IP address or hostname.'),
+                    gettext('The ClamAV server must be an IP address or a host name.'),
                     'inspection.clamdHost'
                 ));
             }
         }
 
         // 3. Numeric range and ordering invariants.
-        $mlThreshold = (int)(string)$this->general->mlThreshold;
-        if ($mlThreshold < 1 || $mlThreshold > 99) {
-            $messages->appendMessage(new Message(
-                gettext('ML threshold must be between 1 and 99.'),
-                'general.mlThreshold'
-            ));
-        }
-
         $memoryCapMb = (int)(string)$this->general->memoryCapMb;
         if ($memoryCapMb < 1024 || $memoryCapMb > 8192) {
             $messages->appendMessage(new Message(
-                gettext('Memory cap must be between 1024 and 8192 MiB.'),
+                gettext('The memory estimate must be between 1024 and 8192 MiB.'),
                 'general.memoryCapMb'
             ));
         }
@@ -136,23 +128,12 @@ class Karamazov extends BaseModel
         $longThresh = (int)(string)$this->heuristics->banLongThreshold;
         if (!($alertThresh < $shortThresh && $shortThresh <= $longThresh)) {
             $messages->appendMessage(new Message(
-                gettext('Graduated response thresholds must satisfy alert < short-ban <= long-ban.'),
+                gettext('The scores must rise: the alert score below the short block score, and the long block score at least as high as the short one.'),
                 'heuristics.alertThreshold'
             ));
         }
 
-        // 4. VirusTotal API key required when vtEnabled=1.
-        if ((string)$this->antivirus->vtEnabled === '1') {
-            $vtKey = trim((string)$this->antivirus->vtApiKey);
-            if ($vtKey === '' || preg_match('/^[a-fA-F0-9]{32,128}$/D', $vtKey) !== 1) {
-                $messages->appendMessage(new Message(
-                    gettext('A valid hex VirusTotal API key is required when VirusTotal hash enrichment is enabled.'),
-                    'antivirus.vtApiKey'
-                ));
-            }
-        }
-
-        // 5. Protected CIDRs validation (if configured).
+        // 4. Protected CIDRs validation (if configured).
         $rawCidrs = trim((string)$this->zones->protectedCidrs);
         if ($rawCidrs !== '') {
             foreach (preg_split('/[\s,]+/', $rawCidrs, -1, PREG_SPLIT_NO_EMPTY) as $token) {
@@ -161,7 +142,7 @@ class Karamazov extends BaseModel
                 $ipFlags = FILTER_VALIDATE_IP;
                 if (filter_var($ip, $ipFlags) === false) {
                     $messages->appendMessage(new Message(
-                        sprintf(gettext('Invalid protected CIDR entry: %s'), $token),
+                        sprintf(gettext('%s is not an address or network.'), $token),
                         'zones.protectedCidrs'
                     ));
                     break;
@@ -171,7 +152,7 @@ class Karamazov extends BaseModel
                     $maxPrefix = $isV6 ? 128 : 32;
                     if (!ctype_digit($parts[1]) || (int)$parts[1] < 8 || (int)$parts[1] > $maxPrefix) {
                         $messages->appendMessage(new Message(
-                            sprintf(gettext('Invalid prefix length in protected CIDR: %s'), $token),
+                            sprintf(gettext('%s has a wrong network size after the slash.'), $token),
                             'zones.protectedCidrs'
                         ));
                         break;

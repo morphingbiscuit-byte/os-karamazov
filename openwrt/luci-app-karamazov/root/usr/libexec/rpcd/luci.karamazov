@@ -5,6 +5,7 @@
 . /usr/share/libubox/jshn.sh
 
 KZ=/usr/sbin/karamazov
+FEEDS=/usr/libexec/karamazov/scripts/feeds_manifest.json
 # Outside the folder shared with the service user, which could plant a link there.
 FEEDS_PID=/var/run/karamazov-feeds-ui.pid
 
@@ -24,15 +25,24 @@ run_json() {
 	esac
 }
 
+# feed_field FIELD : this field of each feed that a router uses, as an array
+feed_field() {
+	json_add_array "$1"
+	jsonfilter -i "$FEEDS" -e "@.feeds[@.target='pf_blocklist' || @.target='domain_list'].$1" > "$FEEDS_TMP"
+	while read -r line; do json_add_string "" "$line"; done < "$FEEDS_TMP"
+	json_close_array
+}
+
 case "$1" in
 	list)
 		json_init
-		json_add_object status; json_close_object
-		json_add_object threats
-		json_add_int limit 50
-		json_add_string search ""
+		json_add_object overview
+		json_add_boolean silenced 0
 		json_close_object
-		json_add_object bans; json_close_object
+		json_add_object ban
+		json_add_string target ""
+		json_add_int seconds 0
+		json_close_object
 		json_add_object unban
 		json_add_string target ""
 		json_close_object
@@ -40,7 +50,6 @@ case "$1" in
 		json_add_int id 0
 		json_add_boolean value 1
 		json_close_object
-		json_add_object silenced; json_close_object
 		json_add_object unsilence
 		json_add_string id ""
 		json_close_object
@@ -48,41 +57,34 @@ case "$1" in
 		json_add_int id 0
 		json_add_boolean value 1
 		json_close_object
+		json_add_object feeds; json_close_object
 		json_add_object update_feeds; json_close_object
+		json_add_object test_notify; json_close_object
 		json_dump
 		;;
 	call)
 		read -r input
 		case "$2" in
-			status)
-				run_json status
-				;;
-			threats)
+			overview)
 				json_load "$input" 2>/dev/null
-				json_get_var limit limit
-				json_get_var search search
-				case "$limit" in
-					''|*[!0-9]*) limit=50 ;;
-				esac
-				[ "$limit" -ge 1 ] 2>/dev/null || limit=1
-				[ "$limit" -le 500 ] || limit=500
-				case "$search" in
-					*[!A-Za-z0-9._:-]*) fail "invalid search" ;;
-				esac
-				[ "${#search}" -le 64 ] || fail "invalid search"
-				run_json threats --limit "$limit" --search "$search"
+				json_get_var silenced silenced
+				[ "$silenced" = 1 ] && set -- --silenced || set --
+				run_json overview "$@"
 				;;
-			bans)
-				run_json bans
-				;;
-			unban)
+			ban|unban)
 				json_load "$input" 2>/dev/null
 				json_get_var target target
 				case "$target" in
 					''|*[!0-9A-Fa-f.:/]*) fail "invalid address" ;;
 				esac
 				[ "${#target}" -le 49 ] || fail "invalid address"
-				run_json unban "$target"
+				[ "$2" = unban ] && { run_json unban "$target"; exit 0; }
+				json_get_var seconds seconds
+				case "$seconds" in
+					''|*[!0-9]*) fail "invalid time" ;;
+				esac
+				[ "${#seconds}" -le 7 ] || fail "invalid time"
+				run_json ban "$target" "$seconds"
 				;;
 			false_alarm|confirm_attack)
 				json_load "$input" 2>/dev/null
@@ -96,9 +98,6 @@ case "$1" in
 				[ "$2" = confirm_attack ] && cmd=confirm-attack || cmd=false-alarm
 				run_json "$cmd" "$id" "$value"
 				;;
-			silenced)
-				run_json silenced
-				;;
 			unsilence)
 				json_load "$input" 2>/dev/null
 				json_get_var id id
@@ -107,6 +106,17 @@ case "$1" in
 				esac
 				[ "${#id}" -eq 16 ] || fail "invalid id"
 				run_json unsilence "$id"
+				;;
+			feeds)
+				FEEDS_TMP="$(mktemp)" || fail "no temporary file"
+				json_init
+				feed_field id
+				feed_field name
+				json_dump
+				rm -f "$FEEDS_TMP"
+				;;
+			test_notify)
+				run_json notify --test
 				;;
 			update_feeds)
 				pid="$(cat "$FEEDS_PID" 2>/dev/null)"

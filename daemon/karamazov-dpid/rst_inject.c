@@ -104,12 +104,6 @@ int rst_build_tcp(uint8_t ip_version, const uint8_t *src_ip, const uint8_t *dst_
     return 0;
 }
 
-int rst_build_ipv4_tcp(uint32_t src_ip_be, uint32_t dst_ip_be, uint16_t src_port, uint16_t dst_port, uint32_t seq_num,
-                       uint32_t ack_num, uint8_t *buf, size_t buf_cap, size_t *out_len) {
-    return rst_build_tcp(4u, (const uint8_t *)&src_ip_be, (const uint8_t *)&dst_ip_be, src_port, dst_port, seq_num, ack_num,
-                         buf, buf_cap, out_len);
-}
-
 int rst_build_quic(uint8_t ip_version, const uint8_t *src_ip, const uint8_t *dst_ip, uint16_t src_port, uint16_t dst_port,
                    const uint8_t quic[QUIC_CLOSE_BYTES], uint8_t *buf, size_t buf_cap, size_t *out_len) {
     size_t head = ip_version == 6u ? 40u : 20u;

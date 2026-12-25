@@ -82,27 +82,6 @@ static int flow_key_equal(const flow_key_t *a, const flow_key_t *b) {
            memcmp(a->dst_ip, b->dst_ip, sizeof(a->dst_ip)) == 0;
 }
 
-void flow_key_normalize_bidirectional(flow_key_t *key) {
-    int cmp;
-    uint8_t tmp_ip[16];
-    uint16_t tmp_port;
-
-    if (key == NULL) {
-        return;
-    }
-
-    cmp = memcmp(key->src_ip, key->dst_ip, sizeof(key->src_ip));
-    if (cmp > 0 || (cmp == 0 && key->src_port > key->dst_port)) {
-        memcpy(tmp_ip, key->src_ip, sizeof(tmp_ip));
-        memcpy(key->src_ip, key->dst_ip, sizeof(key->src_ip));
-        memcpy(key->dst_ip, tmp_ip, sizeof(key->dst_ip));
-
-        tmp_port = key->src_port;
-        key->src_port = key->dst_port;
-        key->dst_port = tmp_port;
-    }
-}
-
 static void lru_remove(flow_table_t *ft, int32_t idx) {
     flow_entry_t *e = &ft->entries[idx];
     int32_t prev = e->lru_prev;

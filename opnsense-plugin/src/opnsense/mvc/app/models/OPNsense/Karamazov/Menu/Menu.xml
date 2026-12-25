@@ -4,9 +4,9 @@
             <Dashboard order="10" url="/ui/karamazov/index/dashboard"/>
             <Threats order="20" url="/ui/karamazov/index/threats"/>
             <Inspection order="30" url="/ui/karamazov/index/inspection"/>
-            <DPI order="40" VisibleName="Active DPI" url="/ui/karamazov/index/dpi"/>
-            <Heuristics order="50" url="/ui/karamazov/index/heuristics"/>
-            <Antivirus order="60" VisibleName="Active AV" url="/ui/karamazov/index/antivirus"/>
+            <DPI order="40" VisibleName="Applications" url="/ui/karamazov/index/dpi"/>
+            <Heuristics order="50" VisibleName="Behaviour checks" url="/ui/karamazov/index/heuristics"/>
+            <Antivirus order="60" VisibleName="File scanning" url="/ui/karamazov/index/antivirus"/>
             <Rules order="65" VisibleName="Rules &amp; Lists" url="/ui/karamazov/index/rules"/>
             <Policy order="70" VisibleName="Policy &amp; Rollback" url="/ui/karamazov/index/policy"/>
         </Karamazov>

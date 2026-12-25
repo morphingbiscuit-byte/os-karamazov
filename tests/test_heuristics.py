@@ -6,7 +6,11 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import time
+import threading
+from typing import Any
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +32,7 @@ from engine import (  # noqa: E402
     RotatingJsonFileTailer,
     TelemetryDB,
 )
+from findings_db import count_findings, recent_findings  # noqa: E402
 from responder import (  # noqa: E402
     MAX_SYSLOG_UDP_BYTES,
     GraduatedResponder,
@@ -212,225 +217,61 @@ class TestHeuristicDetectors(unittest.TestCase):
             [f for f in det.process_event(benign_ev) if f.detector == "dga_dns_tunnel"]
         )
 
-    def test_detector_03_nrd_nod_positive_and_negative(self) -> None:
-        det = HeuristicDetectors(nrd_domains={"fresh-malware-domain.example"})
-        pos = det.process_event(
-            {
-                "ts": 1000.0,
-                "event_type": "tls",
-                "src_ip": "172.16.20.20",
-                "dst_ip": "203.0.113.80",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "sni": "fresh-malware-domain.example",
-                "ja4": "t13d151600_8daaf6152771_e5627efa2ab1",
-            }
-        )
-        nrd_hits = [f for f in pos if f.detector == "nrd_nod"]
-        self.assertTrue(nrd_hits)
-        self.assertEqual(nrd_hits[0].mitre_id, "T1583.001")
-        self.assertTrue(55 <= nrd_hits[0].score <= 80)
+    def test_detector_03_new_domain(self) -> None:
+        det = HeuristicDetectors()
+        base = {"event_type": "tls", "src_ip": "172.16.20.20", "dst_ip": "203.0.113.80", "dst_port": 443, "proto": "TCP", "vlan_zone": "LAB"}
+        tool, browser = "t13d151600_8daaf6152771_e5627efa2ab1", "t13d1516h2_8daaf6152771_e5627efa2ab1"
 
-        # Negative: normal browser JA4 + GET to unseen normal domain
-        neg = det.process_event(
-            {
-                "ts": 1005.0,
-                "event_type": "tls",
-                "src_ip": "172.16.20.21",
-                "dst_ip": "198.51.100.80",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "sni": "docs.example.org",
-                "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
-                "http_method": "GET",
-            }
-        )
-        self.assertFalse([f for f in neg if f.detector == "nrd_nod"])
+        def hits(ts: float, sni: str, **more: Any) -> list[Finding]:
+            return [f for f in det.process_event({**base, "ts": ts, "sni": sni, "ja4": tool, **more}) if f.detector == "nrd_nod"]
 
-        # Positive: 3 HTTP POSTs within 60s on a newly observed domain trigger post_burst
-        post_hits = []
-        for idx in range(3):
-            post_hits.extend(
-                det.process_event(
-                    {
-                        "ts": 1010.0 + idx,
-                        "event_type": "http",
-                        "src_ip": "172.16.20.21",
-                        "dst_ip": "203.0.113.81",
-                        "dst_port": 443,
-                        "proto": "TCP",
-                        "vlan_zone": "LAB",
-                        "sni": "newly-seen-drop.example",
-                        "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
-                        "http_method": "POST",
-                    }
-                )
-            )
-        burst_findings = [f for f in post_hits if f.detector == "nrd_nod"]
-        self.assertTrue(burst_findings)
-        self.assertTrue(burst_findings[-1].evidence.get("post_burst"))
+        self.assertFalse(hits(1000.0, "old.example"), "on the first day every domain is new")
+        det.flow_rules.t = 2 * 86400.0
+        found = hits(1001.0, "api.fresh.example")
+        self.assertEqual((found[0].mitre_id, found[0].score), ("T1583.001", 58))
+        self.assertFalse(hits(1002.0, "www.old.example"))
+        self.assertFalse(hits(1003.0, "docs.example.org", ja4=browser, http_method="GET"))
+        posts = [hits(1010.0 + n, "drop.example", event_type="http", ja4=browser, http_method="POST") for n in range(3)]
+        self.assertEqual([len(p) for p in posts], [0, 0, 1])
+        self.assertTrue(posts[2][0].evidence["post_burst"])
+        det.flow_rules.t += 3601
+        self.assertFalse(hits(1020.0, "api.fresh.example"), "no longer new")
 
-    def test_detector_04_ja4_anomaly_positive_and_negative(self) -> None:
+    def test_known_domains_survive_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "flow-rules.json"
+            det = HeuristicDetectors(flow_rules_state=path)
+            det.flow_rules.t = 86400.0
+            det.flow_rules.new_name("known.example", 3600)
+            det.flow_rules.t = 3 * 86400.0
+            det.flow_rules.save(lambda p, text: p.write_text(text, encoding="utf-8") and None)
+            again = HeuristicDetectors(flow_rules_state=path).flow_rules
+            self.assertFalse(again.new_name("known.example", 3600))
+            self.assertTrue(again.new_name("new.example", 3600))
+            state = json.loads(path.read_text(encoding="utf-8"))
+            del state["names"], state["names_from"]  # as version 2.6 wrote it
+            path.write_text(json.dumps(state), encoding="utf-8")
+            old = HeuristicDetectors(flow_rules_state=path).flow_rules
+            self.assertFalse(old.new_name("known.example", 3600), "an update must not make every domain new")
+
+    def test_detector_04_and_05_certificates_and_old_tls(self) -> None:
         det = HeuristicDetectors()
 
-        # Domain fronting (SNI vs HTTP Host mismatch)
-        front = det.process_event(
-            {
-                "ts": 1000.0,
-                "event_type": "http",
-                "src_ip": "172.16.20.22",
-                "dst_ip": "203.0.113.90",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "sni": "cdn.legit.example",
-                "http_host": "c2-hidden.evil.example",
-                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-                "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
-            }
-        )
-        self.assertTrue([f for f in front if f.detector == "ja4_anomaly"])
+        def hits(dst: str = "203.0.113.93", **tls: str) -> list[str]:
+            """The event as Suricata writes it."""
+            return [f.detector for f in det.process_event({
+                "timestamp": "2026-01-01T00:00:00.000000+0000", "event_type": "tls", "src_ip": "172.16.20.25", "dest_ip": dst,
+                "dest_port": 443, "proto": "TCP", "tls": {"sni": "update.example.com", **tls}})
+                if f.detector in ("ja4_anomaly", "ech_tls_downgrade")]
 
-        # Browser JA4 + python-requests UA spoofing
-        spoof = det.process_event(
-            {
-                "ts": 1001.0,
-                "event_type": "http",
-                "src_ip": "172.16.20.23",
-                "dst_ip": "203.0.113.91",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "sni": "api.example.com",
-                "http_host": "api.example.com",
-                "user_agent": "python-requests/2.31.0",
-                "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
-            }
-        )
-        self.assertTrue([f for f in spoof if f.detector == "ja4_anomaly"])
-
-        # JA4SSH interactive rhythm on non-SSH port
-        ssh_rhythm = det.process_event(
-            {
-                "ts": 1002.0,
-                "event_type": "flow",
-                "src_ip": "172.16.20.24",
-                "dst_ip": "203.0.113.92",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "ja4ssh": "c36s36_p52p52",
-            }
-        )
-        self.assertTrue([f for f in ssh_rhythm if f.detector == "ja4_anomaly"])
-
-        # Self-signed CN=localhost
-        self_signed = det.process_event(
-            {
-                "ts": 1003.0,
-                "event_type": "tls",
-                "src_ip": "172.16.20.25",
-                "dst_ip": "203.0.113.93",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "sni": "update.example.com",
-                "tls_subject": "CN=localhost",
-                "self_signed": True,
-            }
-        )
-        self.assertTrue([f for f in self_signed if f.detector == "ja4_anomaly"])
-
-        # JA4L RTT jump
-        for idx, rtt in enumerate((12.0, 14.0, 13.0, 180.0)):
-            res = det.process_event(
-                {
-                    "ts": 1010.0 + idx,
-                    "event_type": "tls",
-                    "src_ip": "172.16.20.26",
-                    "dst_ip": "203.0.113.94",
-                    "dst_port": 443,
-                    "proto": "TCP",
-                    "vlan_zone": "LAB",
-                    "sni": "portal.example.com",
-                    "ja4l": rtt,
-                }
-            )
-        self.assertTrue([f for f in res if f.detector == "ja4_anomaly"])
-
-        # Negative: coherent Chrome JA4 + Chrome UA + matching SNI/Host
-        neg = det.process_event(
-            {
-                "ts": 1020.0,
-                "event_type": "http",
-                "src_ip": "172.16.20.27",
-                "dst_ip": "198.51.100.30",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "sni": "www.example.com",
-                "http_host": "www.example.com",
-                "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
-                "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
-            }
-        )
-        self.assertFalse([f for f in neg if f.detector == "ja4_anomaly"])
-
-    def test_detector_05_ech_and_tls_downgrade_positive_and_negative(self) -> None:
-        det = HeuristicDetectors()
-        ech = det.process_event(
-            {
-                "ts": 1000.0,
-                "event_type": "tls",
-                "src_ip": "172.16.20.30",
-                "dst_ip": "203.0.113.30",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "sni": "cloudflare-ech.com",
-                "ech_present": True,
-                "tls_version": "TLSv1.3",
-            }
-        )
-        ech_hits = [f for f in ech if f.detector == "ech_tls_downgrade"]
-        self.assertTrue(ech_hits)
-        self.assertTrue(45 <= ech_hits[0].score <= 70)
-
-        downgrade = det.process_event(
-            {
-                "ts": 1001.0,
-                "event_type": "tls",
-                "src_ip": "172.16.20.31",
-                "dst_ip": "203.0.113.31",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "tls_version": "TLSv1.0",
-                "tls_cipher": "TLS_RSA_WITH_RC4_128_SHA",
-            }
-        )
-        dg_hits = [f for f in downgrade if f.detector == "ech_tls_downgrade"]
-        self.assertTrue(dg_hits)
-        self.assertTrue(45 <= dg_hits[0].score <= 70)
-
-        # Negative: clean TLS 1.3 without ECH
-        neg = det.process_event(
-            {
-                "ts": 1002.0,
-                "event_type": "tls",
-                "src_ip": "172.16.20.32",
-                "dst_ip": "198.51.100.32",
-                "dst_port": 443,
-                "proto": "TCP",
-                "vlan_zone": "LAB",
-                "tls_version": "TLSv1.3",
-                "tls_cipher": "TLS_AES_256_GCM_SHA384",
-                "ech_present": False,
-            }
-        )
-        self.assertFalse([f for f in neg if f.detector == "ech_tls_downgrade"])
+        local = {"subject": "CN=localhost", "issuerdn": "CN=localhost"}
+        self.assertEqual(hits(**local), ["ja4_anomaly"])
+        self.assertEqual(hits("172.16.20.40", **local), [], "a test server inside")
+        self.assertEqual(hits(subject="CN=localhost", issuerdn="CN=Some CA"), [])
+        for version in ("SSLv3", "TLSv1", "TLS 1.1"):
+            self.assertEqual(hits(version=version), ["ech_tls_downgrade"], version)
+        for version in ("TLS 1.2", "TLS 1.3", "UNDETERMINED"):
+            self.assertEqual(hits(version=version), [], version)
 
     def test_detector_06_port_proto_mismatch_positive_and_negative(self) -> None:
         det = HeuristicDetectors()
@@ -627,7 +468,6 @@ class TestHeuristicDetectors(unittest.TestCase):
                 "dst_port": 443,
                 "proto": "TCP",
                 "vlan_zone": "LAB",
-                "canary_hit": False,
             }
         )
         self.assertFalse([f for f in neg if f.detector == "deception_canary"])
@@ -639,65 +479,14 @@ class TestHeuristicDetectors(unittest.TestCase):
             model = load_and_verify_karamazovml(model_path)
 
             det = HeuristicDetectors(ml_scorer=lambda vec: score_iforest(model, vec))
-            anomalous_vec = [
-                0.94, 0.96, 0.88, 0.97, 0.96, 0.03, 0.82, 0.78,
-                0.92, 0.88, 0.85, 0.94, 0.86, 0.91, 1.00, 0.95,
-            ]
-            benign_vec = [
-                0.14, 0.16, 0.40, 0.44, 0.24, 0.56, 0.08, 0.08,
-                0.05, 0.04, 0.04, 0.30, 0.03, 0.05, 0.00, 0.02,
-            ]
-
-            pos = det.process_event(
-                {
-                    "ts": 1000.0,
-                    "event_type": "flow",
-                    "src_ip": "172.16.20.70",
-                    "dst_ip": "203.0.113.70",
-                    "dst_port": 443,
-                    "proto": "TCP",
-                    "vlan_zone": "LAB",
-                    "ml_features": anomalous_vec,
-                }
-            )
-            ml_hits = [f for f in pos if f.detector == "ml_zeroday_flow"]
-            self.assertTrue(ml_hits)
-            self.assertEqual(ml_hits[0].mitre_id, "T1071")
-            self.assertLessEqual(ml_hits[0].score, 85)
-
-            neg = det.process_event(
-                {
-                    "ts": 1001.0,
-                    "event_type": "flow",
-                    "src_ip": "172.16.20.71",
-                    "dst_ip": "198.51.100.71",
-                    "dst_port": 443,
-                    "proto": "TCP",
-                    "vlan_zone": "LAB",
-                    "ml_features": benign_vec,
-                }
-            )
-            self.assertFalse([f for f in neg if f.detector == "ml_zeroday_flow"])
-
-            # Malformed ml_features (str, non-numeric, NaN) and invalid Finding.ts must not raise
-            for bad_vec in (
-                "0123456789abcdef",
-                ["bad"] * 16,
-                [0.9] * 15 + [math.nan],
-            ):
-                res = det.process_event(
-                    {
-                        "ts": 1002.0,
-                        "event_type": "flow",
-                        "src_ip": "172.16.20.72",
-                        "dst_ip": "198.51.100.72",
-                        "dst_port": 443,
-                        "proto": "TCP",
-                        "vlan_zone": "LAB",
-                        "ml_features": bad_vec,
-                    }
-                )
-                self.assertFalse([f for f in res if f.detector == "ml_zeroday_flow"])
+            event = {"ts": 1000.0, "event_type": "flow", "src_ip": "172.16.20.70", "dst_ip": "203.0.113.70", "dst_port": 443,
+                     "proto": "TCP", "vlan_zone": "LAB", "bytes_out": 500, "bytes_in": 5000}
+            strange = {**event, "bytes_out": 50_000_000, "bytes_in": 0, "dns_query": "q7x2k9v4m1z8w3.example", "dns_rcode": "NXDOMAIN",
+                       "ja4": "t12d1516h2_8daaf6152771_e5627efa2ab1", "ndpi_risk_score": 300}
+            hits = [f for f in det.process_event(strange) if f.detector == "ml_zeroday_flow"]
+            self.assertEqual(hits[0].mitre_id, "T1071")
+            self.assertLessEqual(hits[0].score, 65)
+            self.assertFalse([f for f in det.process_event(event) if f.detector == "ml_zeroday_flow"])
 
             clamped_neg = Finding(
                 detector="test",
@@ -873,6 +662,7 @@ class TestResponderEngineAndDB(unittest.TestCase):
                     "sni": xss_sni,
                     "http_host": "evil-other.example",
                     "user_agent": xss_ua,
+                    "tls": {"version": "TLSv1", "subject": xss_ua},
                     "ja4": "t13d1516h2_8daaf6152771_e5627efa2ab1",
                 }
             )
@@ -985,29 +775,74 @@ class TestResponderEngineAndDB(unittest.TestCase):
                     )
                     db.insert_finding(f, action="kill_ban_short")
 
-                self.assertEqual(db.count_findings(), 120)
+                self.assertEqual(count_findings(db), 120)
                 pruned_rows = db.enforce_size_cap(max_bytes=1024 * 1024, max_rows=30)
                 self.assertEqual(pruned_rows, 90)
-                self.assertEqual(db.count_findings(), 30)
+                self.assertEqual(count_findings(db), 30)
 
-                recent = db.query_recent(limit=5)
+                recent = recent_findings(db, limit=5)
                 self.assertEqual(recent[0]["sni"], "beacon-119.example")
 
                 # Enforce tight byte cap so remaining rows are pruned down
                 db.enforce_size_cap(max_bytes=16 * 1024)
-                self.assertLess(db.count_findings(), 30)
+                self.assertLess(count_findings(db), 30)
 
                 # Concurrent reader lock during VACUUM must not crash enforce_size_cap
                 reader_conn = sqlite3.connect(str(db_path))
                 try:
                     reader_conn.execute("BEGIN;")
                     reader_conn.execute("SELECT COUNT(*) FROM findings;").fetchone()
-                    db.enforce_size_cap(max_bytes=1)
+                    held = count_findings(db)
+                    self.assertEqual((db.enforce_size_cap(max_bytes=1), count_findings(db)), (0, held), "nothing is lost while it cannot help")
                 finally:
                     reader_conn.rollback()
                     reader_conn.close()
             finally:
                 db.close()
+
+    def test_a_database_damaged_while_running_is_replaced(self) -> None:
+        import engine as engine_module  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "k.db"
+            db = TelemetryDB(path)
+            running = engine_module.HeuristicEngine(detectors=HeuristicDetectors(), db=db, db_path=path)
+            db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            damaged = sqlite3.DatabaseError("database disk image is malformed")
+            running._db_failed("store a finding", sqlite3.OperationalError("database is locked"))
+            self.assertIs(running.db, db)
+            running._db_failed("store a finding", damaged)
+            self.assertIsNone(running.db)
+            path.write_bytes(b"\xff" * 9000)
+            clock, stop = [0.0], threading.Event()
+
+            class Reader:
+                def poll_events(self, max_events: int = 0) -> list:
+                    clock[0] += 400.0
+                    if running.db is not None or clock[0] > 4000:
+                        stop.set()
+                    return []
+
+            running._clock, running.reader = (lambda: clock[0]), Reader()
+            with unittest.mock.patch.object(engine_module, "wait_for_events"):
+                running.run_loop(stop_event=stop)
+            self.assertIsNotNone(running.db)
+            self.assertEqual(count_findings(running.db), 0)
+            running.db.close()
+
+    def test_a_command_that_writes_faster_than_it_is_read_does_not_fill_the_memory(self) -> None:
+        import sources  # noqa: PLC0415
+
+        source = sources.CommandLineSource(["sh", "-c", "exec yes 0123456789abcdef"], lambda line: {"line": line})
+        try:
+            end = time.monotonic() + 5
+            got = 0
+            while got < 5000 and time.monotonic() < end:
+                got += len(source.poll_events(max_events=50))
+                self.assertLess(len(source._buf), 3 * 65536)
+            self.assertGreaterEqual(got, 5000)
+        finally:
+            source.close()
 
     def test_a_flood_of_one_kind_does_not_push_out_other_evidence(self) -> None:
         def finding(detector: str, n: int) -> Finding:
@@ -1027,11 +862,11 @@ class TestResponderEngineAndDB(unittest.TestCase):
                 left = lambda: dict(db._conn.execute("SELECT detector, COUNT(*) FROM findings GROUP BY detector"))  # noqa: E731
                 self.assertEqual(db.enforce_size_cap(max_rows=251), 155)
                 self.assertEqual(left(), {"c2_beacon": 5, "scan": 146, "sweep": 100})
-                self.assertEqual(db.query_recent(400)[-1]["action"], "kill_ban_short")
+                self.assertEqual(recent_findings(db, 400)[-1]["action"], "kill_ban_short")
                 self.assertEqual(db.enforce_size_cap(max_rows=26), 225)
                 self.assertEqual(left(), {"c2_beacon": 5, "scan": 11, "sweep": 10})
                 db.enforce_size_cap(max_rows=1)
-                self.assertEqual([r["action"] for r in db.query_recent()], ["kill_ban_short"])
+                self.assertEqual([r["action"] for r in recent_findings(db)], ["kill_ban_short"])
                 db.enforce_size_cap(max_rows=0)
                 self.assertEqual(left(), {})
             finally:
@@ -1119,6 +954,15 @@ class TestResponderEngineAndDB(unittest.TestCase):
                         with eve_path.open("a", encoding="utf-8") as fh:
                             fh.write('{"timestamp":1006.0,"event_type":"flow","src_ip":"172.16.20.211"}\n')
                         self.assertEqual([e["src_ip"] for e in reader.poll_events()], ["172.16.20.211"])
+
+                        # A verdict of the file scanner comes over the same socket. It is no reason to skip the file.
+                        with eve_path.open("a", encoding="utf-8") as fh:
+                            fh.write('{"timestamp":1007.0,"event_type":"flow","src_ip":"172.16.20.212"}\n')
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as scanner:
+                            scanner.connect(str(sock_path))
+                            scanner.sendall(b'{"timestamp":1007.0,"event_type":"av","src_ip":"172.16.20.213"}\n')
+                            seen = [e["src_ip"] for _ in range(3) for e in reader.poll_events()]
+                        self.assertEqual(sorted(seen), ["172.16.20.212", "172.16.20.213"])
                 finally:
                     reader.close()
 

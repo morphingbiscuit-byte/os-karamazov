@@ -1,5 +1,4 @@
 import ast
-import hashlib
 import ipaddress
 import json
 import os
@@ -25,7 +24,7 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 
 class TestFeedManifestAndStaticRules(unittest.TestCase):
-    def test_manifest_has_34_https_feeds_20_default_13_optional(self) -> None:
+    def test_manifest_has_https_feeds_20_default_11_optional(self) -> None:
         self.assertTrue(MANIFEST_PATH.is_file(), f"Missing manifest: {MANIFEST_PATH}")
         raw_text = MANIFEST_PATH.read_text(encoding="utf-8")
         self.assertNotIn("\u2014", raw_text)
@@ -37,13 +36,12 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
         self.assertIsInstance(data, dict)
         feeds = data.get("feeds")
         self.assertIsInstance(feeds, list)
-        self.assertEqual(len(feeds), 34)
+        self.assertEqual(len(feeds), 31)
 
         default_enabled = [f for f in feeds if f.get("enabled") is True]
         opt_in = [f for f in feeds if f.get("enabled") is False and f.get("opt_in") is True]
-        # 2026-12-18: ClamAV CVD superseded by freshclam; MalwareBazaar now needs an abuse.ch Auth-Key (opt-in).
         self.assertEqual(len(default_enabled), 20)
-        self.assertEqual(len(opt_in), 13)
+        self.assertEqual(len(opt_in), 11)
 
         seen_ids: set[str] = set()
         valid_categories = {
@@ -54,7 +52,6 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
             "domain_blocklist",
             "clamav_sig",
             "ioc_feed",
-            "hash_enrichment",
         }
         valid_targets = {
             "pf_blocklist",
@@ -64,7 +61,6 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
             "domain_list",
             "clamav_db",
             "ioc_feed",
-            "enrichment_api",
         }
 
         for feed in feeds:
@@ -80,12 +76,6 @@ class TestFeedManifestAndStaticRules(unittest.TestCase):
 
             url = feed["url"]
             self.assertTrue(url.startswith("https://"), f"Non-HTTPS feed URL: {url}")
-            for extra_key in ("checksum_url", "signature_url"):
-                if feed.get(extra_key):
-                    self.assertTrue(
-                        str(feed[extra_key]).startswith("https://"),
-                        f"Non-HTTPS {extra_key}: {feed[extra_key]}",
-                    )
 
         for feed in default_enabled:
             self.assertFalse(feed.get("opt_in", False))
@@ -312,7 +302,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
                     "id": "test_opt_in",
                     "name": "Optional Opt-In Feed",
                     "category": "ioc_feed",
-                    "target": "enrichment_api",
+                    "target": "ioc_feed",
                     "format": "json",
                     "url": "https://feeds.example.org/optin.json",
                     "enabled": False,
@@ -527,7 +517,6 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
             for legacy in ("urlhaus.abuse.ch/downloads/", "threatfox.abuse.ch/downloads/", "bazaar.abuse.ch/export/"):
                 self.assertNotIn(legacy, url, fid)
             self.assertFalse(feed.get("requires_api_key"), f"{fid}: keyed feeds must be opt-in, not default")
-            self.assertNotIn("checksum_url", feed, fid) if "emergingthreats" in url else None
         self.assertIn("/suricata-8.0/", feeds["et_open_suricata"]["url"])
         # 2026-12-20 liveness audit: FireHOL dropped its CINS and Binary Defense mirrors, HaGeZi moved
         # its NRD lists to hagezi/nrd, and FireHOL level2 duplicated feeds already shipped.
@@ -728,12 +717,12 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
 
         # Redirect validator rejects downgrade or SSRF target
         with self.assertRaises(update_feeds.FeedSecurityError):
-            update_feeds.validate_redirect_target(
+            update_feeds.validate_feed_url(
                 "http://feeds.example.org/downgraded.txt",
                 dns_resolver=lambda _h: ["203.0.113.10"],
             )
         with self.assertRaises(update_feeds.FeedSecurityError):
-            update_feeds.validate_redirect_target(
+            update_feeds.validate_feed_url(
                 "https://internal.example.org/secret",
                 dns_resolver=lambda _h: ["169.254.169.254"],
             )
@@ -810,56 +799,6 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
             dns_resolver=lambda _h: ["203.0.113.10"],
         )
         self.assertFalse(updater_big.run().ok)
-
-        # SHA-256 mismatch and signature verification rejection
-        payload = b"203.0.113.77\n"
-        bad_sha = "0" * 64
-        good_sha = hashlib.sha256(payload).hexdigest()
-        manifest_sig = {
-            "version": 1,
-            "feeds": [
-                {
-                    "id": "signed_feed",
-                    "name": "Signed",
-                    "category": "ip_blocklist",
-                    "target": "pf_blocklist",
-                    "format": "cidr_txt",
-                    "url": "https://feeds.example.org/signed.txt",
-                    "sha256": bad_sha,
-                    "signature_url": "https://feeds.example.org/signed.txt.minisig",
-                    "enabled": True,
-                    "opt_in": False,
-                    "requires_api_key": False,
-                    "max_bytes": 1024,
-                }
-            ],
-        }
-        sig_m_path = self.root / "sig_manifest.json"
-        sig_m_path.write_text(json.dumps(manifest_sig), encoding="utf-8")
-        updater_bad_sha = update_feeds.FeedUpdater(
-            manifest_path=sig_m_path,
-            feeds_dir=self.feeds_dir,
-            staging_root=self.staging_root,
-            suricata_rules_dir=self.rules_dir,
-            protected_nets_path=self.protected_conf,
-            fetcher=lambda u, _m, **_kw: payload if u.endswith(".txt") else b"SIGDATA",
-            dns_resolver=lambda _h: ["203.0.113.10"],
-        )
-        self.assertFalse(updater_bad_sha.run().ok)
-
-        manifest_sig["feeds"][0]["sha256"] = good_sha
-        sig_m_path.write_text(json.dumps(manifest_sig), encoding="utf-8")
-        updater_bad_sig = update_feeds.FeedUpdater(
-            manifest_path=sig_m_path,
-            feeds_dir=self.feeds_dir,
-            staging_root=self.staging_root,
-            suricata_rules_dir=self.rules_dir,
-            protected_nets_path=self.protected_conf,
-            fetcher=lambda u, _m, **_kw: payload if u.endswith(".txt") else b"BADSIG",
-            signature_verifier=lambda _p, _s, _f: False,
-            dns_resolver=lambda _h: ["203.0.113.10"],
-        )
-        self.assertFalse(updater_bad_sig.run().ok)
 
     def test_archive_extraction_fetcher_bounds_and_explicit_rollback(self) -> None:
         import io
@@ -1059,7 +998,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         self.assertNotIn("key", lower_hdrs)
         self.assertNotIn("x-apikey", lower_hdrs)
         self.assertNotIn("cookie", lower_hdrs)
-        self.assertEqual(pinned.get("cdn.other.example"), "203.0.113.20")
+        self.assertEqual(pinned.get("cdn.other.example"), ["203.0.113.20"])
 
         # 3. _PinnedHTTPSConnection connects TCP to pinned IP while preserving SNI server_hostname
         conn_targets: list[tuple[str, int]] = []
@@ -1081,7 +1020,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         pinned_conn = update_feeds._PinnedHTTPSConnection(
             "feeds.example.org",
             port=443,
-            pinned_ips={"feeds.example.org": "203.0.113.55"},
+            pinned_ips={"feeds.example.org": ["203.0.113.55"]},
             context=ssl.create_default_context(),
         )
         pinned_conn._context = _FakeCtx()  # type: ignore[assignment]
@@ -1161,7 +1100,7 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         self.assertTrue(hoisted.startswith('import "pe"\nimport "hash"\n'))
         self.assertEqual(hoisted.count('import "pe"'), 1)
 
-        # 7. ClamAV, OTX, MISP, PhishTank, AbuseIPDB Key header, and VT enrichment_api skip
+        # 7. ClamAV, OTX, PhishTank and AbuseIPDB Key header
         clam_dir = self.root / "clamav"
         opt_manifest = {
             "version": 1,
@@ -1176,20 +1115,6 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
                     "enabled": True,
                     "opt_in": False,
                     "requires_api_key": False,
-                    "max_bytes": 1048576,
-                },
-                {
-                    "id": "virustotal_hash_api",
-                    "name": "VT",
-                    "category": "hash_enrichment",
-                    "target": "enrichment_api",
-                    "format": "json_api",
-                    "url": "https://www.virustotal.com/api/v3/files/",
-                    "enabled": False,
-                    "opt_in": True,
-                    "requires_api_key": True,
-                    "api_key_env": "VT_API_KEY",
-                    "auth_header": "x-apikey",
                     "max_bytes": 1048576,
                 },
                 {
@@ -1221,18 +1146,6 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
                     "max_bytes": 1048576,
                 },
                 {
-                    "id": "misp_circl_osint",
-                    "name": "MISP",
-                    "category": "ioc_feed",
-                    "target": "ioc_feed",
-                    "format": "misp_json",
-                    "url": "https://www.circl.lu/doc/misp/feed-osint/manifest.json",
-                    "enabled": False,
-                    "opt_in": True,
-                    "requires_api_key": False,
-                    "max_bytes": 1048576,
-                },
-                {
                     "id": "phishtank_verified",
                     "name": "PhishTank",
                     "category": "domain_blocklist",
@@ -1250,7 +1163,6 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
         opt_m_path.write_text(json.dumps(opt_manifest), encoding="utf-8")
 
         sha_sample_1 = "c" * 64
-        sha_sample_2 = "d" * 64
         seen_headers: dict[str, dict[str, str]] = {}
         opt_payloads = {
             "https://feeds.example.org/test.hdb": f"{'e'*32}:1024:Karamazov.Test.Trojan\n".encode("utf-8"),
@@ -1264,15 +1176,6 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
                     ]
                 }]
             }).encode("utf-8"),
-            "https://www.circl.lu/doc/misp/feed-osint/manifest.json": json.dumps({
-                "Event": {
-                    "Attribute": [
-                        {"type": "ip-dst", "value": "203.0.113.89"},
-                        {"type": "hostname", "value": "misp-c2.example"},
-                        {"type": "sha256", "value": sha_sample_2},
-                    ]
-                }
-            }).encode("utf-8"),
             "https://data.phishtank.com/data/online-valid.csv": (
                 "phish_id,url,phish_detail_url\n"
                 "101,https://login-phish.example/auth,https://phishtank.example/101\n"
@@ -1283,7 +1186,12 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
             seen_headers[url] = dict(headers or {})
             return opt_payloads[url]
 
-        with patch.dict(os.environ, {"ABUSEIPDB_API_KEY": "k-abuse", "OTX_API_KEY": "k-otx"}):
+        # One key from the environment, the other from the key file, as an administrator stores it.
+        keys = self.root / "keys"
+        keys.mkdir()
+        (keys / "otx_api_key").write_text("key-for-otx\n", encoding="utf-8")
+        with patch.dict(os.environ, {"ABUSEIPDB_API_KEY": "key-for-abuse"}), \
+                patch.object(update_feeds, "API_KEY_DIR", keys):
             opt_updater = update_feeds.FeedUpdater(
                 manifest_path=opt_m_path,
                 feeds_dir=self.feeds_dir,
@@ -1298,31 +1206,23 @@ class TestUpdateFeedsSafetyAndRollback(unittest.TestCase):
             opt_res = opt_updater.run(include_opt_in=True)
 
         self.assertTrue(opt_res.ok, f"Opt-in update failed: {opt_res.errors}")
-        self.assertEqual(opt_res.updated_feeds, 5)
-        self.assertNotIn("https://www.virustotal.com/api/v3/files/", seen_headers)
-        self.assertEqual(
-            opt_res.metadata["feeds"]["virustotal_hash_api"]["status"],
-            "skipped_enrichment_api",
-        )
+        self.assertEqual(opt_res.updated_feeds, 4)
         self.assertEqual(
             seen_headers["https://api.abuseipdb.com/api/v2/blacklist"],
-            {"Key": "k-abuse"},
+            {"Key": "key-for-abuse"},
         )
         self.assertEqual(
             seen_headers["https://otx.alienvault.com/api/v1/pulses/subscribed"],
-            {"X-OTX-API-KEY": "k-otx"},
+            {"X-OTX-API-KEY": "key-for-otx"},
         )
         bl_text = (self.feeds_dir / "karamazov-blocklist.txt").read_text(encoding="utf-8")
         self.assertIn("203.0.113.88/32", bl_text)
         self.assertIn("198.51.100.88/32", bl_text)
-        self.assertIn("203.0.113.89/32", bl_text)
         dom_text = (self.feeds_dir / "karamazov-domains.txt").read_text(encoding="utf-8")
         self.assertIn("otx-c2.example", dom_text)
-        self.assertIn("misp-c2.example", dom_text)
         self.assertIn("login-phish.example", dom_text)
         hash_text = (self.feeds_dir / "karamazov-sha256.txt").read_text(encoding="utf-8")
         self.assertIn(sha_sample_1, hash_text)
-        self.assertIn(sha_sample_2, hash_text)
         self.assertTrue((clam_dir / "karamazov-clamav.hdb").is_file())
 
         # 8. reload_suricata failure triggers automatic rollback
@@ -1534,6 +1434,120 @@ class TestFeedGuards(unittest.TestCase):
         self._run()
         self.assertEqual(files["suri"].read_bytes(), old, "rules that failed are not kept as a good copy")
 
+    def test_one_bad_rule_feed_does_not_hold_back_the_others(self) -> None:
+        import update_feeds  # noqa: E402
+
+        files = self._more_feeds()
+        manifest = json.loads(self.manifest.read_text(encoding="utf-8"))
+        url = "https://feeds.example.org/"
+        for kind in ("suri", "yar"):
+            manifest["feeds"].append({**next(f for f in manifest["feeds"] if f["id"] == kind), "id": kind + "_b", "url": url + kind + "_b"})
+        self.manifest.write_text(json.dumps(manifest), encoding="utf-8")
+        rule = 'alert ip any any -> any any (msg:"%s"; sid:%d; rev:1;)\n'
+        yara = 'rule %s { strings: $a = "ATOM_%s" condition: $a }\n'
+        self.payloads[url + "suri_b"] = (rule % ("OtherOld", 9200012)).encode()
+        self.payloads[url + "yar_b"] = (yara % ("OtherOld", 1)).encode()
+
+        def run() -> object:
+            def runner(argv: list[str]) -> object:
+                bad = argv[0] in ("suricata", "yarac") and any("BROKEN" in Path(a).read_text(encoding="utf-8")
+                                                              for a in argv if a.startswith(str(self.root)) and Path(a).suffix in (".rules", ".yar"))
+                if argv[0] == "yarac" and not bad:
+                    Path(argv[-1]).write_text("compiled " + Path(argv[1]).read_text(encoding="utf-8"), encoding="utf-8")
+                return type("Proc", (), {"returncode": int(bad), "stdout": "", "stderr": "bad rule"})()
+
+            with patch.object(update_feeds, "default_cmd_runner", runner):
+                return update_feeds.FeedUpdater(
+                    manifest_path=self.manifest, feeds_dir=self.feeds_dir, staging_root=self.root / "staging",
+                    suricata_rules_dir=self.root / "rules", clamav_dir=self.root / "clamav", protected_nets_path=self.root / "none.conf",
+                    custom_yara_path=None, base_yara_path=None, fetcher=lambda u, _m, **_kw: self.payloads[u], cmd_runner=runner,
+                    enforcer_notifier=lambda: {"ok": True}, dns_resolver=lambda host: ["203.0.113.10"]).run()
+
+        def state(res: object) -> dict[str, str]:
+            return {k: res.metadata["feeds"][k]["status"] for k in ("suri", "suri_b", "yar", "yar_b")}
+
+        # Without a last good copy the bad feed is left out.
+        old = {k: self.payloads[url + k] for k in ("suri_b", "yar_b")}
+        self.payloads[url + "suri_b"] = (rule % ("BROKEN", 9200012)).encode()
+        self.payloads[url + "yar_b"] = (yara % ("BROKEN", 1)).encode()
+        self.assertEqual(state(run()), {"suri": "updated", "suri_b": "failed", "yar": "updated", "yar_b": "failed"})
+        self.assertFalse((self.feeds_dir / "cache" / "yar_b.json").exists())
+        broken = dict(self.payloads)
+        self.payloads.update({url + k: v for k, v in old.items()})
+        self.assertEqual(set(state(run()).values()), {"updated"})
+        # With one, that copy stays, and the news of the other feed still arrive.
+        self.payloads = {**broken, url + "suri": (rule % ("New", 9200001)).encode(), url + "yar": (yara % ("New", 2)).encode()}
+        self.assertEqual(state(run()), {"suri": "updated", "suri_b": "stale_cached", "yar": "updated", "yar_b": "stale_cached"})
+        for path in (files["suri"], files["yar"], self.feeds_dir / "karamazov-compiled.yarc"):
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual([w in text for w in ("New", "OtherOld", "BROKEN")], [True, True, False], path)
+
+    def test_odd_entries_do_not_spoil_a_list_and_a_wrong_kind_is_told(self) -> None:
+        import update_feeds  # noqa: E402
+
+        self.assertEqual(update_feeds.parse_domain_list(
+            ",x\n0.0.0.0 bad-one.example\n127.0.0.1\tbad-two.example # why\nhttp://[bad/x\nhttps://bad-three.example/a,b\n0.0.0.0\n"),
+            ["bad-one.example", "bad-two.example", "bad-three.example"])
+        self.assertEqual(update_feeds.parse_phishtank_csv("id,url\n1,http://[bad/x\n2,http://bad-one.example/\n"), ["bad-one.example"])
+        otx = {"results": [{"indicators": [{"type": "IPv4", "indicator": "1.2.3.4:443"}, {"type": "IPv4", "indicator": "45.7.7.7"}]}]}
+        self.assertEqual(update_feeds.parse_otx_json(json.dumps(otx))[0], ["45.7.7.7"])
+        self.payloads = {"https://feeds.example.org/ips.txt": b"45.1.2.3\n", "https://feeds.example.org/doms.txt": b'{"no": "list"}\n'}
+        res = self._run()
+        self.assertIn("nothing in it could be read", res.metadata["feeds"]["doms"]["error"])
+        self.payloads["https://feeds.example.org/doms.txt"] = b"# an empty list\n"
+        self.assertEqual(self._run().metadata["feeds"]["doms"]["status"], "updated")
+
+    def test_a_download_that_ends_early_is_refused_and_every_address_is_tried(self) -> None:
+        import http.client  # noqa: E402
+        import socket  # noqa: E402
+        import threading  # noqa: E402
+        import urllib.request  # noqa: E402
+        import update_feeds  # noqa: E402
+
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve() -> None:
+            conn, _ = server.accept()
+            with conn:
+                conn.recv(4096)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n45.1.2.3\n")
+
+        threading.Thread(target=serve, daemon=True).start()
+        port = server.getsockname()[1]
+
+        class Plain(http.client.HTTPConnection):
+            _pinned_ips = {"feeds.example.org": ["127.0.0.2", "127.0.0.1"]}
+            _context = type("Ctx", (), {"wrap_socket": staticmethod(lambda sock, server_hostname="": sock)})()
+            connect = update_feeds._PinnedHTTPSConnection.connect
+
+        class Opener:
+            def open(self, _req: object, timeout: float = 5.0) -> object:
+                conn = Plain("feeds.example.org", port, timeout=5)
+                conn.request("GET", "/ips.txt")
+                return conn.getresponse()
+
+        with patch.object(urllib.request, "build_opener", lambda *_a: Opener()):
+            with self.assertRaisesRegex(update_feeds.FeedDownloadError, "991 bytes early"):
+                update_feeds.default_https_fetcher("https://feeds.example.org/ips.txt", 5000, dns_resolver=lambda _h: ["45.1.1.1"])
+
+    def test_going_back_reaches_the_programs_that_hold_the_lists(self) -> None:
+        import update_feeds  # noqa: E402
+
+        calls: list[object] = []
+        fake = type("U", (), {"rollback_feeds": lambda _s: ["karamazov-blocklist.txt", "karamazov-feeds.rules"], "reload_cmd": ["reload"],
+                              "enforcer_notifier": lambda _s: calls.append("table") or {"ok": True},
+                              "cmd_runner": lambda _s, argv: calls.append(argv)})()
+        with patch.object(update_feeds, "FeedUpdater", lambda **_kw: fake), patch("builtins.print"):
+            self.assertEqual(update_feeds.main(["--rollback", "--feeds-dir", str(self.feeds_dir),
+                                                "--staging-root", str(self.feeds_dir / "staging")]), 0)
+        self.assertEqual(calls, ["table", ["reload"]])
+
+    def test_the_built_in_yara_rules_are_where_the_package_puts_them(self) -> None:
+        import update_feeds  # noqa: E402
+
+        self.assertIn("${STAGE_DIR}" + str(update_feeds.DEFAULT_BASE_YARA_PATH), (REPO_ROOT / "deploy" / "build_pkg.sh").read_text(encoding="utf-8"))
+
     def test_a_stale_copy_is_eventually_dropped(self) -> None:
         import feed_guard  # noqa: E402
 
@@ -1554,6 +1568,14 @@ class TestFeedGuards(unittest.TestCase):
         self.assertEqual(rec["status"], "stale_cached")
         self.assertIn("shrank from 400 to 20", rec["error"])
         self.assertEqual(len(self._ips()), 400)
+        # A list that stays short is believed once the last good copy is too old to be used.
+        path = self.feeds_dir / "cache" / "ips.json"
+        kept = json.loads(path.read_text(encoding="utf-8"))
+        old_text = path.read_text(encoding="utf-8")
+        path.write_text(old_text.replace(str(kept["fetched_at"]), str(kept["fetched_at"] - 4 * 86400)), encoding="utf-8")
+        self.assertEqual(self._run().metadata["feeds"]["ips"]["status"], "updated")
+        self.assertEqual(len(self._ips()), 20)
+        path.write_text(old_text, encoding="utf-8")
         # Normal churn is accepted.
         self.payloads["https://feeds.example.org/ips.txt"] = self._big_ip_list(300)
         self.assertEqual(self._run().metadata["feeds"]["ips"]["status"], "updated")
@@ -1566,7 +1588,7 @@ class TestClamavSignatureFiles(unittest.TestCase):
 
         payload = (f"{'a' * 32}:68:Md5.Sample\n{'b' * 64}:1024:Sha256.Sample\n{'c' * 40}:*:Sha1.Sample\n"
                    "Body.Sample:0:*:4d5a90\n").encode()
-        files = dict(update_feeds.validate_clamav_payload(payload, "clamav_hdb"))
+        files = dict(update_feeds.validate_clamav_payload(payload))
         self.assertEqual(set(files), {"karamazov-clamav.hdb", "karamazov-clamav.hsb", "karamazov-clamav.ndb"})
         self.assertIn(b"Md5.Sample", files["karamazov-clamav.hdb"])
         self.assertIn(b"Sha256.Sample", files["karamazov-clamav.hsb"])
@@ -1574,7 +1596,7 @@ class TestClamavSignatureFiles(unittest.TestCase):
         self.assertNotIn(b"Sha256", files["karamazov-clamav.hdb"])
         self.assertEqual(update_feeds.DEFAULT_CLAMAV_DIR, Path("/var/db/clamav"), "where clamd reads databases")
         with self.assertRaises(update_feeds.FeedValidationError):
-            update_feeds.validate_clamav_payload(f"{'d' * 48}:1:Odd.Length\n".encode(), "clamav_hdb")
+            update_feeds.validate_clamav_payload(f"{'d' * 48}:1:Odd.Length\n".encode())
 
 
 class TestLongLists(unittest.TestCase):
@@ -1618,9 +1640,10 @@ class TestMergedList(unittest.TestCase):
                             ['],"kind":"x","count":7,"fetched_at":1}']):
                 cache.store("f", entries, "domain_list")
                 with patch.object(cache, "load", side_effect=AssertionError):
-                    self.assertEqual(cache.count("f"), len(entries))
-            (Path(tmp) / "f.json").write_text('{"count": 3, "entries": ["a", "b", "c"]}')
-            self.assertEqual((cache.count("f"), cache.count("none")), (3, 0))
+                    self.assertEqual(cache.count("f", 60), len(entries))
+                    self.assertEqual(cache.count("f", -1), 0, "too old to be used")
+            (Path(tmp) / "f.json").write_text(json.dumps({"count": 3, "fetched_at": time.time(), "entries": ["a", "b", "c"]}))
+            self.assertEqual((cache.count("f", 60), cache.count("none", 60)), (3, 0))
 
 
 class TestOneUpdateAtATime(unittest.TestCase):

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import sqlite3
 import sys
 import threading
@@ -32,11 +33,6 @@ from responder import GraduatedResponder
 from sources import normalize_dpid_event
 from intel import DomainIntel
 from zones import ZoneMap
-
-try:
-    import socket as _socket_mod
-except ImportError:  # pragma: no cover
-    _socket_mod = None
 
 LOGGER = logging.getLogger("karamazov-heuristics.engine")
 
@@ -88,6 +84,15 @@ def _consume_buffer_lines(
     return skipping_oversized
 
 
+def _from_a_stream(event: dict[str, Any]) -> bool:
+    return event.get("event_type") != "av"
+
+
+def _is_stream(state: list[Any]) -> bool:
+    """state: what is left of the last line, whether a line is skipped, and what the last event came from, if there was one."""
+    return bool(state[0]) and b'"av"' not in state[0] if state[2] is None else state[2]
+
+
 class UnixEveListener:
     """Non-blocking Unix stream socket listener for Suricata EVE JSON lines."""
 
@@ -105,9 +110,6 @@ class UnixEveListener:
         self._start()
 
     def _start(self) -> None:
-        if _socket_mod is None or not hasattr(_socket_mod, "AF_UNIX"):
-            self._available = False
-            return
         if not self.bind_socket:
             self._available = self.sock_path.exists()
             return
@@ -117,7 +119,7 @@ class UnixEveListener:
         try:
             if self.sock_path.exists():
                 self.sock_path.unlink()
-            srv = _socket_mod.socket(_socket_mod.AF_UNIX, _socket_mod.SOCK_STREAM)
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             srv.bind(str(self.sock_path))
             try:
                 os.chmod(self.sock_path, 0o660)
@@ -137,7 +139,8 @@ class UnixEveListener:
 
     @property
     def has_active_stream(self) -> bool:
-        return self._available and (bool(self._clients) or bool(self._pending))
+        """Whether somebody is delivering events. The file scanner, which hands over one verdict and leaves, does not count."""
+        return any(_is_stream(state) for state in self._clients.values()) or any(map(_from_a_stream, self._pending))
 
     def filenos(self) -> list[int]:
         """What to watch for new clients and new lines."""
@@ -151,7 +154,7 @@ class UnixEveListener:
             try:
                 conn, _ = self._server.accept()
                 conn.setblocking(False)
-                self._clients[conn] = [bytearray(), False]
+                self._clients[conn] = [bytearray(), False, None]
             except BlockingIOError:
                 break
             except OSError:
@@ -172,7 +175,10 @@ class UnixEveListener:
                     closed.append(conn)
                     break
                 buf.extend(chunk)
+                before = len(self._pending)
                 skipping_oversized = _consume_buffer_lines(buf, skipping_oversized, self._pending)
+                if len(self._pending) > before:
+                    state[2] = _from_a_stream(self._pending[-1])
             state[1] = skipping_oversized
 
         for conn in closed:
@@ -315,9 +321,6 @@ class RotatingJsonFileTailer:
             self._skipping_oversized = False
 
         self._drain_current_handle(max_lines=max_events)
-        if os.name == "nt":
-            # Avoid holding an exclusive delete lock on Windows between polls.
-            self._close_handle()
         return self._pop_pending(max_events)
 
     def _pop_pending(self, max_events: int) -> list[dict[str, Any]]:
@@ -353,10 +356,10 @@ class DualEveReader:
 
     def poll_events(self, max_events: int = 256) -> list[dict[str, Any]]:
         sock_events = self.listener.poll_events(max_events=max_events)
-        if sock_events or self.listener.has_active_stream:
+        if self.listener.has_active_stream or any(map(_from_a_stream, sock_events)):
             self.tailer.skip_to_end()  # the same events are in the file; do not read them again when the stream ends
             return sock_events
-        return self.tailer.poll_events(max_events=max_events)
+        return sock_events + self.tailer.poll_events(max_events=max_events - len(sock_events))
 
     def filenos(self) -> list[int]:
         return self.listener.filenos()
@@ -639,52 +642,6 @@ class TelemetryDB:
         """Findings the administrator confirmed as attacks (1), or whose confirmation was taken back (2)."""
         return [f for f, *_ in self._findings("confirmed > 0 AND confirmed = ?", (value,), limit, "ts")]
 
-    def count_findings(self) -> int:
-        with self._lock:
-            cur = self._conn.execute("SELECT COUNT(*) FROM findings;")
-            row = cur.fetchone()
-            return int(row[0]) if row else 0
-
-    def query_recent(self, limit: int = 100) -> list[dict[str, Any]]:
-        safe_limit = max(1, min(10000, int(limit)))
-        with self._lock:
-            cur = self._conn.execute(
-                """
-                SELECT id, ts, detector, mitre_id, score, src_ip, dst_ip, dst_port,
-                       proto, vlan_zone, sni, ja4, summary, action, evidence_json,
-                       evidence_snippet, evidence_hash
-                FROM findings
-                ORDER BY id DESC
-                LIMIT ?;
-                """,
-                (safe_limit,),
-            )
-            rows = cur.fetchall()
-        results: list[dict[str, Any]] = []
-        for r in rows:
-            results.append(
-                {
-                    "id": r[0],
-                    "ts": r[1],
-                    "detector": r[2],
-                    "mitre_id": r[3],
-                    "score": r[4],
-                    "src_ip": r[5],
-                    "dst_ip": r[6],
-                    "dst_port": r[7],
-                    "proto": r[8],
-                    "vlan_zone": r[9],
-                    "sni": r[10],
-                    "ja4": r[11],
-                    "summary": r[12],
-                    "action": r[13],
-                    "evidence_json": r[14],
-                    "evidence_snippet": r[15],
-                    "evidence_hash": r[16],
-                }
-            )
-        return results
-
     def _delete_oldest(self, count: int) -> None:
         """Delete count rows, the oldest of the most frequent kinds of finding first.
 
@@ -725,7 +682,8 @@ class TelemetryDB:
 
             # Checkpoint WAL before evaluating byte cap so uncheckpointed WAL frames
             # do not trigger premature row deletion.
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            if self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()[0]:
+                return pruned  # somebody reads: the files cannot shrink now, whatever is deleted
 
             if max_bytes > 0 and self._total_db_bytes() > max_bytes:
                 try:
@@ -744,7 +702,8 @@ class TelemetryDB:
                     pruned += batch
                     try:
                         self._conn.execute("VACUUM;")
-                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                        if self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()[0]:
+                            break
                     except sqlite3.OperationalError as exc:
                         LOGGER.warning("SQLite VACUUM skipped during pruning: %s", exc)
                         break
@@ -982,6 +941,12 @@ class HeuristicEngine:
         if self.db_errors <= 5 or self.db_errors % 1000 == 0:
             LOGGER.warning("Could not %s (%d so far): %s", what, self.db_errors, exc)
         self.db.rollback()
+        if type(exc) is sqlite3.DatabaseError and self.db_path is not None:  # damaged; run_loop opens another one
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
 
     def _trim_db(self) -> None:
         try:
@@ -1215,6 +1180,7 @@ def build_detectors_from_config(cfg: dict[str, Any]) -> HeuristicDetectors:
         kwargs["ml_scorer"] = None
     kwargs["flow_rules_state"] = Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent / FLOW_RULES_FILE
     kwargs["max_rule_devices"] = _cfg_int(ml_cfg, "adaptive_max_hosts", 256, 16, 1024)
+    kwargs["max_tracked_hosts"] = max(512, 8 * kwargs["max_rule_devices"])  # grows with the memory that the device limit was chosen for
     detectors = HeuristicDetectors(**kwargs)
     detectors.ml_reservoir = reservoir  # type: ignore[attr-defined]
     return detectors

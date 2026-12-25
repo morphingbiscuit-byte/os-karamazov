@@ -20,6 +20,7 @@ PKG = REPO_ROOT / "openwrt" / "karamazov"
 IPS = REPO_ROOT / "openwrt" / "karamazov-ips"
 sys.path.insert(0, str(PKG / "files" / "lib"))
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-heuristics"))
+sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-ml"))
 import karamazov_openwrt as kow  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from incidents import Incidents  # noqa: E402
@@ -205,6 +206,8 @@ class TestSettings(unittest.TestCase):
     def test_a_device_name_cannot_carry_rules(self) -> None:
         bad = iface("wan", "192.0.2.2", 24, (("0.0.0.0", 0),), device='eth1" } accept #')
         self.assertEqual(kow.wan_devices([bad]), [])
+        alias = iface("wan", "192.0.2.2", 24, (("0.0.0.0", 0),), device="eth0:1")
+        self.assertEqual(kow.wan_devices([alias]), ["eth0:1"])
 
     def test_the_program_starts_with_one_right(self) -> None:
         caps = json.loads((PKG / "files" / "etc" / "capabilities" / "karamazov-ips.json").read_text(encoding="utf-8"))

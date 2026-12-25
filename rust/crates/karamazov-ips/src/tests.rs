@@ -297,6 +297,104 @@ fn later_requests_and_chunked_bodies_are_read() {
 }
 
 #[test]
+fn words_are_found_in_tiny_chunks() {
+    for size in [1, 2, 5, 9] {
+        let mut t = Talk::new(WEB, false);
+        t.open();
+        let mut all = b"POST /cgi-bin/run HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        let body = [&vec![b'a'; 20_000][..], b"cmd=wget "].concat();
+        for part in body.chunks(size) {
+            all.extend(format!("{:x}\r\n", part.len()).bytes());
+            all.extend(part);
+            all.extend(b"\r\n");
+        }
+        all.extend(b"0\r\n\r\n");
+        for (i, part) in all.chunks(1400).enumerate() {
+            t.data((i * 1400) as u32, part);
+        }
+        assert_eq!(t.sids(), [2], "chunks of {size}");
+    }
+}
+
+#[test]
+fn tiny_messages_do_not_cost_more_than_one_look_each() {
+    // Rules that wait for a second word, and packets full of messages that never have it.
+    let rules: String = (11..=40)
+        .map(|i| {
+            format!("alert tcp any any -> any any (content:\"beginning-word\"; content:\"never{i}\"; http.uri; content:\"/no{i}\"; sid:{i};)\n")
+        })
+        .collect();
+    let rules = format!("{rules}{WEB}");
+    let mut t = Talk::new(&rules, false);
+    t.open();
+    let first = b"GET /beginning-word HTTP/1.1\r\n\r\n";
+    t.data(0, first);
+    let mut at = first.len() as u32;
+    let mut most = 0;
+    for unit in [
+        &b"GET /\n\n"[..],
+        b"POST / HTTP/1.1\nTransfer-Encoding: chunked\n\n0\n\n",
+        b"0\r\n\r\n///",
+    ] {
+        for _ in 0..20 {
+            let data = unit.repeat(1400 / unit.len());
+            let before = t.engine.counters.tested;
+            t.data(at, &data);
+            most = most.max(t.engine.counters.tested - before);
+            at += data.len() as u32;
+        }
+    }
+    assert!(most <= 2000, "{most} tests for one packet");
+    // A request in such a packet is still found.
+    let last = [&b"\r\n\r\n"[..], &b"GET /\n\n".repeat(150), LONG].concat();
+    t.data(at, &last);
+    assert_eq!(t.sids(), [2]);
+}
+
+#[test]
+fn a_full_list_of_waiting_rules_keeps_the_newest() {
+    let rules: String = (11..=40)
+        .map(|i| {
+            format!("alert tcp any any -> any any (content:\"word-{i}\"; content:\"never\"; sid:{i};)\n")
+        })
+        .collect();
+    let mut t = Talk::new(&format!("{rules}{WEB}"), false);
+    t.open();
+    let words: String = (11..=40).map(|i| format!("word-{i} ")).collect();
+    let first = format!("GET /{words} HTTP/1.1\r\n\r\n");
+    t.data(0, first.as_bytes());
+    let (head, body) = LONG.split_at(LONG.len() - 20);
+    t.data(first.len() as u32, head);
+    t.data((first.len() + head.len()) as u32, body);
+    assert_eq!(t.sids(), [2]);
+}
+
+#[test]
+fn a_very_long_head_does_not_leave_old_places_behind() {
+    // The word of a rule arrives after the head was shortened, and before it ends.
+    let rules = r#"alert http any any -> any any (content:"attack-word"; http.header; content:"nothing"; sid:1;)
+alert http any any -> any any (content:"other-word"; http.cookie; content:"nothing"; sid:2;)
+alert http any any -> any any (http.uri; content:"/run"; http.header; content:"X-Last: yes"; sid:3;)"#;
+    for step in [100, 700, 1400] {
+        let mut t = Talk::new(rules, true);
+        t.open();
+        let mut all = b"\r\nGET /run HTTP/1.1\r\nHost: a\r\n".to_vec();
+        while all.len() < 7500 {
+            all.extend(b"X-Filler: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+        }
+        all.extend(b"User-Agent: b\r\nCookie: c\r\n");
+        while all.len() < 30_000 {
+            all.extend(b"X-Filler: attack-word other-word aaaaaaaaaaaaaaaaaaa\r\n");
+        }
+        all.extend(b"X-Last: yes\r\n\r\n");
+        for (i, part) in all.chunks(step).enumerate() {
+            t.data((i * step) as u32, part);
+        }
+        assert_eq!(t.sids(), [3], "step {step}");
+    }
+}
+
+#[test]
 fn a_long_body_is_read_to_its_end() {
     let mut t = Talk::new(WEB, false);
     t.open();
@@ -590,6 +688,37 @@ fn nothing_damaged_panics() {
         records(&greeting("bad.example"), 40),
         b"HTTP/1.1 200 OK\r\n\r\nattack-wo".to_vec(),
     ];
+    // Whole streams, some longer than what is kept, put together from parts.
+    let parts: [&[u8]; 12] = [
+        LONG,
+        b"\r\n",
+        b"\n\n",
+        b"GET /cgi-bin/run?cmd=wget HTTP/1.1\r\n",
+        b"POST /a HTTP/1.1\nTransfer-Encoding: chunked\n\n",
+        b"Host: a\r\nCookie: b\r\n",
+        b"1\r\nA\r\n",
+        b"0\r\n\r\n",
+        b"Content-Length: 90\r\n",
+        b"attack-word ",
+        &[b'x'; 900],
+        b"HTTP/1.1 200 OK\r\n",
+    ];
+    for _ in 0..rounds / 300 {
+        t.open();
+        t.now += 1000;
+        let mut at = 0;
+        for _ in 0..40 {
+            let mut data = Vec::new();
+            for _ in 0..1 + dice.roll(6) {
+                data.extend(parts[dice.roll(parts.len())]);
+            }
+            data.truncate(1 + dice.roll(1400));
+            t.data(at, &data);
+            at += data.len() as u32;
+        }
+        t.send(&tcp(false, 1001 + at, 5001, 4, b""), false);
+        t.alerts.clear();
+    }
     for _ in 0..rounds {
         let s = &samples[dice.roll(samples.len())];
         let from = dice.roll(s.len());

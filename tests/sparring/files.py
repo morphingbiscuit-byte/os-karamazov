@@ -264,12 +264,10 @@ def make(n):
     return False, fam, "", name, data, (mime or [""])[0]
 
 
-def job(span, fuzzy=False):
+def job(span):
     global SCAN
     if SCAN is None:
         SCAN = scanner.PipelineScanner(yara_rules_path=RULES)
-        if not fuzzy:  # the fuzzy hash only compares with a list, which is empty here; without it a case costs a tenth
-            scanner.compute_structural_tlsh = lambda _data: ""
     count, seen = collections.Counter(), set()
     for n in range(*span):
         is_bad, fam, trick, name, data, mime = make(n)

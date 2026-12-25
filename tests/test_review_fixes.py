@@ -26,6 +26,7 @@ if str(HEURISTICS_DIR) not in sys.path:
     sys.path.insert(0, str(HEURISTICS_DIR))
 
 import engine as engine_mod  # noqa: E402
+from findings_db import count_findings  # noqa: E402
 from detectors import Finding  # noqa: E402
 from flow_rules import FlowRules  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB  # noqa: E402
@@ -279,9 +280,9 @@ class TestFindingsDatabaseTrouble(unittest.TestCase):
         self.assertEqual(len(handled), 400)  # the second finding of an event is judged too
         self.assertGreater(eng.db_errors, 0)
         db._conn.execute("PRAGMA max_page_count = 100000;")
-        stored = db.count_findings()
+        stored = count_findings(db)
         eng.process_event({})
-        self.assertEqual(db.count_findings(), stored + 2)  # storing goes on once there is room
+        self.assertEqual(count_findings(db), stored + 2)  # storing goes on once there is room
         with patch.object(db, "enforce_size_cap", side_effect=sqlite3.OperationalError("database or disk is full")):
             eng._trim_db()
 
@@ -296,7 +297,7 @@ class TestFindingsDatabaseTrouble(unittest.TestCase):
                 self.path.write_bytes(damaged)
                 with self.assertLogs("karamazov-heuristics", "ERROR"):
                     db = engine_mod.open_findings_db(self.path)
-                self.assertEqual(db.count_findings(), 0)
+                self.assertEqual(count_findings(db), 0)
                 db.insert_finding(_finding("LAB"))
                 db.close()
                 self.assertEqual(Path(f"{self.path}.damaged").read_bytes(), damaged)
@@ -325,7 +326,7 @@ class TestFindingsDatabaseTrouble(unittest.TestCase):
             eng.run_loop(stop_event=stop)
         self.addCleanup(eng.db.close)
         eng.process_event({})
-        self.assertEqual(eng.db.count_findings(), 2)
+        self.assertEqual(count_findings(eng.db), 2)
 
 
 def _manifest_deps(have_ndpi: str) -> dict[str, str]:

@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -227,6 +229,40 @@ class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
         self.assertNotIn("cached", fresh)
         self.assertEqual(fresh["total_findings"], 2)
 
+    def test_a_cached_summary_is_not_used_for_longer_than_a_minute(self) -> None:
+        row = self.db.insert_finding(_finding(), action="alert", enforced=False)
+        self.assertEqual(self._summary()["blocked_actions"], 0)
+        # A finding that is seen again changes in place, without a new row.
+        self.db._conn.execute("UPDATE findings SET enforced = 1, action = 'kill_ban_short' WHERE id = ?", (row,))
+        self.db._conn.commit()
+        self.assertTrue(self._summary()["cached"])
+        cache = query_db._summary_cache_path(self.db_path)
+        old = cache.stat().st_mtime - query_db.SUMMARY_CACHE_SEC - 1
+        os.utime(cache, (old, old))
+        self.assertEqual(self._summary()["blocked_actions"], 1)
+
+    def test_the_watchdog_reads_the_whole_database_only_when_asked(self) -> None:
+        for n in range(400):
+            self.db.insert_finding(dataclasses.replace(_finding(), dst_ip=f"203.0.113.{n % 250 + 1}", summary="x" * 200))
+        self.db.close()
+        raw = bytearray(self.db_path.read_bytes())
+        raw[40960:45056] = b"\xff" * 4096
+        self.db_path.write_bytes(raw)
+        self.assertTrue(self_test._check_sqlite_db(self.db_path, deep=False)["ok"])
+        self.assertFalse(self_test._check_sqlite_db(self.db_path)["ok"])
+        missing = self.db_path.with_name("none.db")
+        self.assertFalse(self_test._check_sqlite_db(missing)["ok"])
+        self.assertTrue(self_test._check_sqlite_db(missing, wanted=False)["ok"])
+
+    def test_a_missing_database_is_a_fault_only_while_the_checks_are_on(self) -> None:
+        cfg = Path(self.tmp.name) / "karamazov.json"
+        for general, wanted in (({"enabled": True}, True), ({"enabled": False}, False),
+                                ({"enabled": True, "modules": {"heuristics": False}}, False)):
+            cfg.write_text(json.dumps({"general": general}), encoding="utf-8")
+            self.assertEqual(self_test._findings_wanted(cfg), wanted)
+        cfg.write_text("[", encoding="utf-8")
+        self.assertTrue(self_test._findings_wanted(cfg))
+
     def test_a_mere_hint_is_listed_but_not_counted(self) -> None:
         hint = dataclasses.replace(_finding(score=60), evidence={"hint": True})
         fake = dataclasses.replace(_finding(), sni='"hint":true', evidence={"name": '"hint":true'})
@@ -238,6 +274,8 @@ class TestBlockedActionsCountWhatTookEffect(unittest.TestCase):
         self.assertEqual([r["hint"] for r in rows], [False, True])
         self.assertTrue(format_rfc5424_syslog(hint, "alert", "enforce").startswith(b"<134>1 "))
         self.assertTrue(format_rfc5424_syslog(fake, "alert", "enforce").startswith(b"<132>1 "))
+        with patch("responder.socket.gethostname", return_value="attic-router"):  # a router is not called opnsense
+            self.assertEqual(format_rfc5424_syslog(fake, "alert", "enforce").split()[2], b"attic-router")
 
     def test_legacy_database_without_new_columns_still_summarises(self) -> None:
         import sqlite3

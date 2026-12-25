@@ -1,9 +1,18 @@
 # Karamazov Active DPI Policy Rules (/usr/local/etc/karamazov/dpi-policy.conf)
 # Format: action | vlan_id | app | category | sni_pattern | ja4 | min_risk
-{% for rule in helpers.toList('OPNsense.Karamazov.dpiRules.rule') %}
-{%   if rule.enabled|default('0') == '1' %}
-{{ 'alert' if rule.action|default('alert') in ['drop_rst', 'ban'] and OPNsense.Karamazov.general.mode|default('monitor') != 'enforce' else rule.action|default('alert') }} | {{ rule.vlanId if rule.vlanId|default('0') != '0' else '*' }} | {{ rule.protocol|default('*') }} | * | {{ rule.pattern|default('*') }} | * | {{ rule.minRisk if rule.minRisk|default('0') != '0' else '*' }}
+{# The first rule that matches counts: in the order of the priority, then as saved. #}
+{% set rules = helpers.toList('OPNsense.Karamazov.dpiRules.rule') %}
+{% set priorities = [] %}
+{% for rule in rules %}{% set _ = priorities.append(rule.priority|default('100')|int(100)) %}{% endfor %}
+{% for priority in priorities|unique|sort %}
+{% for rule in rules %}
+{%   if rule.enabled|default('0') == '1' and rule.priority|default('100')|int(100) == priority %}
+{%     set pattern = rule.pattern|default('*') %}
+{#     A JA4 fingerprint: three parts of 10, 12 and 12 characters. No server name looks like that. #}
+{%     set ja4 = pattern|length == 36 and pattern[10] == '_' and pattern[23] == '_' and '.' not in pattern and '*' not in pattern %}
+{{ 'alert' if rule.action|default('alert') in ['drop_rst', 'ban'] and OPNsense.Karamazov.general.mode|default('monitor') != 'enforce' else rule.action|default('alert') }} | {{ rule.vlanId if rule.vlanId|default('0') != '0' else '*' }} | {{ rule.protocol|default('*') }} | * | {{ '*' if ja4 else pattern }} | {{ pattern if ja4 else '*' }} | {{ rule.minRisk if rule.minRisk|default('0') != '0' else '*' }}
 {%   endif %}
+{% endfor %}
 {% endfor %}
 # Default risk-based baseline alerts (high nDPI flow risk >= 100)
 alert | * | * | * | * | * | 100

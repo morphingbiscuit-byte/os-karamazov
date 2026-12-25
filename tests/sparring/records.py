@@ -24,8 +24,8 @@ ODD = [None, True, -1, 0, 10**400, -10**30, 1e308, float("nan"), float("inf"), "
        "1e9", "٣", "10.0.0.1", "010.0.0.1", "10.0.0.1%eth0", "fe80::1%lan", "::ffff:10.0.0.1", "10.0.0.1/8", [], {}, [[]] * 9,
        {"a": {"b": {}}}, "." * 300, "-" * 70, "a.b.c.example", "' OR 1=1 --", "<script>", "%s%n", "\r\nSet-Cookie: a", b"raw".hex()]
 KEYS = ("src_ip", "dest_ip", "dst_ip", "src_port", "dest_port", "dst_port", "proto", "flow", "dns", "tls", "http", "alert", "event_type",
-        "app_proto", "vlan", "in_iface", "ndpi_risk_score", "ml_features", "dpi", "av", "timestamp", "ts", "bytes_out", "bytes_in",
-        "dns_query", "ja4", "ja4l", "user_agent", "http_uri", "sni", "category", "action", "rule_id", "risk_score", "app", "is_nrd")
+        "app_proto", "vlan", "in_iface", "ndpi_risk_score", "dpi", "av", "timestamp", "ts", "bytes_out", "bytes_in",
+        "dns_query", "ja4", "user_agent", "http_uri", "sni", "category", "action", "rule_id", "risk_score", "app")
 INNER = ("rrname", "rrtype", "rcode", "type", "query", "sni", "ja4", "version", "hostname", "url", "status", "http_user_agent", "severity",
          "signature_id", "signature", "sha256", "bytes_toserver", "bytes_toclient", "pkts_toclient", "age")
 DET = None

@@ -196,25 +196,19 @@ install -d -m 0750 \
 
 install -d -m 0700 "${STAGE_DIR}/var/db/karamazov/quarantine"
 
-echo "[2/5] Staging or building C11 daemons (karamazov-dpid, libkaramazov_ml.so)..."
+echo "[2/5] Staging or building karamazov-dpid..."
 PREBUILT_DPID="${REPO_ROOT}/daemon/karamazov-dpid/karamazov-dpid"
-PREBUILT_ML="${BUILD_DIR}/libkaramazov_ml.so"
 if [[ "${SKIP_C_BUILD}" == "1" ]]; then
   echo "INFO: SKIP_C_BUILD=1 set; skipping C compilation."
-elif [[ "${USE_PREBUILT}" == "1" && -f "${PREBUILT_DPID}" && -f "${PREBUILT_ML}" ]]; then
+elif [[ "${USE_PREBUILT}" == "1" && -f "${PREBUILT_DPID}" ]]; then
   if [[ "${WITH_DPI}" == "1" ]]; then
     cp "${PREBUILT_DPID}" "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
     chmod 0755 "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
-  fi
-  if [[ "${WITH_HEUR}" == "1" ]]; then
-    cp "${PREBUILT_ML}" "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
-    chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
   fi
 else
   if CC_BIN="$(detect_cc)"; then
     EFFECTIVE_OPT="$(resolve_opt_flags "${CC_BIN}")"
     DPID_DIR="${REPO_ROOT}/daemon/karamazov-dpid"
-    ML_DIR="${REPO_ROOT}/daemon/karamazov-ml"
 
     EXTRA_DPID_CFLAGS=""
     EXTRA_DPID_LIBS="-lm"
@@ -283,16 +277,6 @@ else
     chmod 0755 "${STAGE_DIR}/usr/local/sbin/karamazov-dpid"
     fi
 
-    if [[ "${WITH_HEUR}" == "1" ]]; then
-    # shellcheck disable=SC2086
-    "${CC_BIN}" -std=c11 -Wall -Wextra -Werror \
-      -fstack-protector-strong -D_FORTIFY_SOURCE=2 -fPIC -shared \
-      ${EFFECTIVE_OPT} -I"${ML_DIR}" \
-      "${ML_DIR}/karamazov_ml.c" \
-      -Wl,-z,relro,-z,now -lm \
-      -o "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
-    chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov-ml/libkaramazov_ml.so"
-    fi
   else
     echo "ERROR: No C compiler (cc/clang/gcc) found. Set SKIP_C_BUILD=1 for metadata-only staging." >&2
     exit 1
@@ -436,7 +420,7 @@ name: os-${PLUGIN_NAME}
 version: "${PLUGIN_VERSION}"
 origin: security/os-${PLUGIN_NAME}
 comment: "Active DPI, Zero-Day ML, Behavioral Heuristics, and Active AV NGFW for OPNsense"
-desc: "OPNsense 26.7 plugin: 27 threat feeds plus your own lists, feeds and rules, behaviour checks with local ML, Active DPI and staged file scanning, all enforced ahead of every firewall rule. This package includes: ${INCLUDED}."
+desc: "OPNsense 26.7 plugin: threat feeds plus your own lists, feeds and rules, behaviour checks with local ML, Active DPI and staged file scanning, all enforced ahead of every firewall rule. This package includes: ${INCLUDED}."
 maintainer: "karamazov-maintainers@example.invalid"
 www: "https://github.com/morphingbiscuit-byte/os-karamazov"
 prefix: "/usr/local"

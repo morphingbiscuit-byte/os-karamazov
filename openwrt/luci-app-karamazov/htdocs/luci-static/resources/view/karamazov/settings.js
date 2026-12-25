@@ -2,14 +2,29 @@
 'require view';
 'require form';
 'require uci';
+'require rpc';
+'require ui';
 'require tools.widgets as widgets';
+
+var callTest = rpc.declare({ object: 'luci.karamazov', method: 'test_notify', expect: { '': {} } });
+var callFeeds = rpc.declare({ object: 'luci.karamazov', method: 'feeds', expect: { '': {} } });
+
+// Each score must be at least as high as the one before it.
+function notBelow(option, other, fallback, text) {
+	option.validate = function(section_id, value) {
+		var before = this.section.formvalue(section_id, other) || fallback;
+		return +(value || this.placeholder) >= +before ? true : text;
+	};
+}
 
 return view.extend({
 	load: function() {
-		return uci.load('karamazov');
+		// Without the names, an ID can still be typed.
+		return Promise.all([ callFeeds().catch(function() { return {}; }), uci.load('karamazov') ]);
 	},
 
-	render: function() {
+	render: function(data) {
+		var feeds = data[0];
 		var m, s, o;
 
 		m = new form.Map('karamazov', _('Karamazov settings'),
@@ -21,12 +36,13 @@ return view.extend({
 		s.tab('blocking', _('Blocking'));
 		s.tab('dns', _('DNS blocking'));
 		s.tab('feeds', _('Feeds and lists'));
+		s.tab('notify', _('Notifications'));
 
 		o = s.taboption('general', form.Flag, 'enabled', _('Enable'));
 		o.rmempty = false;
 
 		o = s.taboption('general', form.ListValue, 'mode', _('Mode'),
-			_('Monitor records what it finds and what it would have blocked. Enforce also blocks, but only when two different kinds of evidence point at the same address, or a domain is on your own list. The Blocking tab has a further exception that is off.'));
+			_('Monitor records what it finds and what it would have blocked. Enforce also blocks: what is on the threat lists and your own lists, and any other address only when two different kinds of evidence point at it. The Blocking tab has a further exception that is off.'));
 		o.value('monitor', _('Monitor (records only)'));
 		o.value('enforce', _('Enforce (blocks)'));
 		o.default = 'monitor';
@@ -88,17 +104,20 @@ return view.extend({
 		o.depends('ips', 'detect');
 		o.depends('ips', 'prevent');
 
-		o = s.taboption('blocking', form.Value, 'alert_threshold', _('Alert at score'));
+		o = s.taboption('blocking', form.Value, 'alert_threshold', _('Alert at score'),
+			_('Each finding has a score from 1 to 100. The higher it is, the more certain and serious the finding.'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '40';
 
 		o = s.taboption('blocking', form.Value, 'ban_short_threshold', _('Short block at score'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '70';
+		notBelow(o, 'alert_threshold', '40', _('Must be at least the score for an alert'));
 
 		o = s.taboption('blocking', form.Value, 'ban_long_threshold', _('Long block at score'));
 		o.datatype = 'range(1,100)';
 		o.placeholder = '90';
+		notBelow(o, 'ban_short_threshold', '70', _('Must be at least the score for a short block'));
 
 		o = s.taboption('blocking', form.Value, 'short_ban_ttl', _('Short block length (seconds)'));
 		o.datatype = 'range(60,86400)';
@@ -131,9 +150,9 @@ return view.extend({
 		o.datatype = 'hostname';
 
 		o = s.taboption('dns', form.Value, 'dns_max_domains', _('Most domains to block'),
-			_('About 100000 suits a 256 MB router.'));
+			_('dnsmasq needs about 15 MB of memory for 200000. What is over the limit is left out.'));
 		o.datatype = 'range(1000,1000000)';
-		o.placeholder = '100000';
+		o.placeholder = '200000';
 
 		o = s.taboption('feeds', form.Value, 'feeds_interval_hours', _('Update feeds every (hours)'));
 		o.datatype = 'range(1,23)';
@@ -143,16 +162,50 @@ return view.extend({
 			_('Larger or stricter lists that can block more than you expect.'));
 
 		o = s.taboption('feeds', form.DynamicList, 'disabled_feed', _('Turn off these feeds'),
-			_('Feed IDs, as shown by "karamazov status".'));
+			_('Choose from the list. A saved change is downloaded and used within a few minutes.'));
+		(feeds.id || []).forEach(function(id, i) {
+			o.value(id, (feeds.name || [])[i] || id);
+		});
 
-		o = s.taboption('feeds', form.DynamicList, 'block_ip', _('My blocked addresses'));
+		o = s.taboption('feeds', form.DynamicList, 'block_ip', _('My blocked addresses'),
+			_('Addresses or networks on the internet. Private ones, such as 192.168.1.20, are left out.'));
 		o.datatype = 'ipaddr';
 
 		o = s.taboption('feeds', form.DynamicList, 'block_domain', _('My blocked domains'));
 		o.datatype = 'hostname';
 
+		o = s.taboption('notify', form.Value, 'notify_url', _('Send messages to'),
+			_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name.'));
+		o.placeholder = 'https://ntfy.sh/...';
+		o.validate = function(section_id, value) {
+			return !value || /^https:\/\/[^\s@\/]+\S*$/.test(value) ? true : _('Use an https:// address without a user name');
+		};
+
+		o = s.taboption('notify', form.ListValue, 'notify_format', _('Kind of message'));
+		o.value('text', _('Plain text (ntfy)'));
+		o.value('json', _('JSON (Slack, Mattermost; Discord with /slack at the end of the address)'));
+		o.default = 'text';
+
+		o = s.taboption('notify', form.Value, 'notify_score', _('From score'));
+		o.datatype = 'range(1,100)';
+		o.placeholder = '70';
+
+		o = s.taboption('notify', form.Flag, 'notify_details', _('Include addresses'),
+			_('Off: the message has only the kind and the score of each finding. On: also the device, the other address and what happened. On a public server others may be able to read it.'));
+		o.default = '0';
+
+		o = s.taboption('notify', form.Button, '_test', _('Test'),
+			_('Uses the saved settings, so choose Save & Apply first.'));
+		o.inputtitle = _('Send a test message');
+		o.onclick = function() {
+			return callTest().then(function(res) {
+				ui.addNotification(null, E('p', {}, [ res && res.ok ? _('The test message was sent.') :
+					_('The test message was not sent.') + ' ' + ((res || {}).error || '') ]), res && res.ok ? 'info' : 'warning');
+			});
+		};
+
 		s = m.section(form.GridSection, 'zone', _('Zones'),
-			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else. Choose the interfaces, or type networks, or both. A zone can block only while the mode at the top is Enforce. Off hides what is found about devices of that zone and blocks nothing because of it. The threat lists and your own block lists still apply to every network.'));
+			_('A different mode for part of your network, for example Enforce for guests and Monitor for everything else. Choose the interfaces, or type networks, or both. A zone can block only while the mode at the top is Enforce. Off hides what is found about devices of that zone and blocks nothing because of it. The threat lists, your own block lists and intrusion prevention apply to every network.'));
 		s.anonymous = true;
 		s.addremove = true;
 		s.nodescriptions = true;

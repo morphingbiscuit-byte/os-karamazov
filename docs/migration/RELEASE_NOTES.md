@@ -2,6 +2,146 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in 2.6.1
+
+A release after a review of the whole code, with easier settings pages and a few new features. Settings that are gone had no
+effect, or belonged to parts that were removed; the others are kept.
+
+**New**
+
+- Notifications: a message to your phone (ntfy) or to Slack, Mattermost or Discord when something serious is found. Off until you enter an address.
+  Without a further setting the message has no addresses of your network in it.
+- OpenWrt: a setup check on the Overview page names settings that have no effect as they are.
+- OpenWrt: block an address from the Overview page or with `karamazov ban`, and see the names of your devices beside their addresses.
+
+**Easier to use**
+
+- OPNsense: Apply is now **Save and apply**. It stored nothing before, so a changed form was reported as applied while the old settings stayed in use.
+  A form that could not be loaded is never saved.
+- OPNsense: the menu entries Active DPI, Heuristics and Active AV are now called Applications, Behaviour checks and File scanning, as in the settings.
+- Findings name the check in plain words instead of its internal name, and the filter on the Threats page is a list to choose from.
+- OPNsense: the feed table shows the ID that "Skip these feeds" asks for, and why a feed failed.
+- OpenWrt: when the state cannot be read, the page says so. It showed "Off" and "Nothing found yet".
+- OpenWrt: block scores in the wrong order are refused in the settings.
+- Install steps for OpenWrt that can be copied, with a check of the files.
+
+**Security**
+
+The first four limit what an attacker could do after taking over one of the services. No way to take one over is known.
+
+- OpenWrt: the web page and the `karamazov` command give up root before they open the findings, the marks and the models. OPNsense did so
+  already. Files that an earlier version made as root are handed over at the first start.
+- OpenWrt: the enforcer, the engine, the collector and `karamazov-ips` can no longer make system calls that they do not need and that attacks on
+  the kernel often begin with. This needs `procd-ujail` and `procd-seccomp`, which OpenWrt images normally include.
+- The enforcer checks which user asks. Only root can lift a ban or reload a list, and the services can ban your own devices only when that is
+  allowed in the settings.
+- OpenWrt: the default model is copied at the start without following a link that a service could have put in its place.
+- OPNsense: a banned or listed address could still reach the firewall itself, such as its VPN or web interface, because the firewall's own
+  addresses are protected. What comes from such an address is now dropped wherever it goes.
+- `karamazov-ips` could miss a known attack in requests of an unusual form that common web servers accept: kilobytes of empty lines first, a target
+  with an unknown scheme, or contradicting lengths of the body. The same was true for a UDP packet with bytes behind its end, an IPv6 packet with
+  more than eight extension headers, and a request that waited while many other connections filled the memory. These are read now.
+- `karamazov-ips`: a body in chunks of blanks no longer takes many times the usual work.
+- Services that keep their connections to the enforcer open can no longer stop root from lifting a ban, and only root can read the bans.
+- Unpacking a feed has a limit on memory.
+- Intrusion prevention for OpenWrt (`karamazov-ips` 2.6.0): a crafted web request could end the program. It restarts by itself and packets pass in
+  the meantime, so an attacker could avoid inspection. Update if you use this package.
+
+**Blocking and finding attacks**
+
+- OPNsense: the built-in YARA rules got lost with the first feed update, because the updater looked for them in the wrong folder.
+- One damaged file in a ZIP archive no longer hides the others from the scanner.
+- OPNsense: rules under Applications are used in the order of their priority, a JA4 fingerprint as the pattern works, and up to 1023 rules can be on.
+  With more than 255 none was used. Too many are now refused with a message.
+- OPNsense: a ban by hand follows the setting for devices inside the network.
+- OpenWrt: a network can be banned while an address in it is banned, and the other way round.
+- A ban lasts as long as it was meant to when the clock is set. Changes of the last seconds before a restart are no longer lost.
+- A ban holds when CrowdSec cannot be told about it.
+- The findings are kept when another program reads the database while it is at its size limit, and a database that gets damaged is replaced without a
+  restart.
+- Made-up sender addresses and very fast logs can no longer fill the memory of a router.
+- OpenWrt: protection stayed off when `/tmp` was full for a moment while the connection came back. The services now go on with their last files, and
+  a failed start is tried again within five minutes.
+- OpenWrt: the DNS servers entered in dnsmasq can no longer be blocked by a list or a ban. Only those of the internet connection were protected.
+- OpenWrt: a stopped Karamazov stays without effect. The regular download could put the DNS block list back.
+- OpenWrt: a full flash no longer damages the saved bans, the anomaly model or the list of scheduled jobs.
+- OpenWrt: bans, false alarm marks and what was learned are kept when the firmware is updated with "Keep settings".
+
+**Threat lists**
+
+- A download that ends early is refused. It counted as complete before, and a shorter list replaced the good one.
+- A list that really became much shorter is accepted once the last good copy is too old to be used. It was refused for ever before.
+- One feed with a broken Suricata or YARA rule no longer stops the updates of all others: it is left out, or its last good copy is used.
+- Odd lines in a list of domains are skipped, lists in the form of a hosts file work, and a list in which nothing can be read is reported.
+- Going back to the previous lists reaches the firewall and Suricata at once.
+- Building the DNS block list needs about a quarter of the memory. When dnsmasq could not be restarted, the next run tries again.
+- OpenWrt: every dnsmasq gets the DNS block list, a guest network's own one too, and the list is removed from a folder of your own (`confdir`) as well.
+- OpenWrt: up to 200,000 domains are blocked unless you set another limit (100,000 before; an existing setting stays). The setup check says how many
+  the limit leaves out, and names entries of your lists that cannot be used.
+- Downloads try the other addresses of a server when the first one does not answer.
+
+**Web pages**
+
+- Findings, services and the quarantine that cannot be read are reported. They looked like "nothing found" or "stopped" before.
+- OpenWrt: the overview warns when the firewall table is not loaded, and says when a network is too small for self-learning.
+- New findings no longer move the rows while you are about to use a button, so a click cannot block the wrong address.
+- A second click on a button does nothing twice, long actions say that they are at work, and Enter in the search field searches.
+- A page in a hidden tab asks for nothing.
+- OpenWrt: the tables name each value on a phone, and long names no longer push the buttons out of the page. OPNsense: readable in a dark theme.
+- OPNsense: a failed action shows its own error instead of "Execute error", snapshots that you made outlive the automatic ones, and the self-test no
+  longer misses YARA rules where files are not scanned.
+
+**Scanning downloads**
+
+- Large and slow downloads through the web proxy are no longer cut off after ten minutes or half a minute while data still arrives.
+
+**Installing**
+
+- OPNsense: installing over an earlier version starts the services again with your settings, and uninstalling removes the settings of ClamAV and the
+  rule files that Karamazov made.
+
+**Other faults that are fixed**
+
+- The feeds of AlienVault OTX and AbuseIPDB read their keys from `/usr/local/etc/karamazov/keys/`, as documented. AbuseIPDB is asked for a plain
+  list, because its usual answer could not be read.
+- Domains with an international ending (`xn--...`) are no longer dropped from feeds, from your own lists and from DNS blocking.
+- Connections with TLS 1.0 and self-signed certificates for `localhost` are reported. Both checks existed and never matched.
+- Domains that were seen before are remembered over a restart of the behaviour checks.
+- A finding of the file scanner no longer makes the behaviour checks skip events that Suricata wrote to its log file.
+- The buttons Block and Unblock on the Threats page act on the address outside your networks. For a connection from outside they named your own
+  device, which the firewall refuses to block.
+- The feed table shows the new state after an update, and the counts on the dashboard are at most a minute old.
+- A connection that fails while it is accepted no longer ends the enforcer or the web proxy scanner.
+- OPNsense: the scheduled jobs are written again after each apply, so that turning feed updates or notifications on or off counts at once.
+- Monitor blocks nothing, as documented. The threat lists and your own blocked addresses were applied in Monitor too, on OPNsense and on OpenWrt.
+  **If you rely on these lists, set the mode to Enforce.** Addresses you ban by hand are blocked in both modes.
+- Messages to a log server carry the name of the machine. They all said `opnsense`, on routers too.
+- OpenWrt: a new or removed entry of your own blocked addresses is used within seconds. Before, it took a restart.
+- OpenWrt: feeds you turn on, turn off or add are downloaded at once instead of up to 12 hours later, and a first download that fails is
+  repeated after 5, 15 and 60 minutes.
+- OpenWrt: when another program clears the firewall, the table and its blocks are loaded again within five minutes. Before, a reload brought back
+  an empty table.
+- OpenWrt: the package leaves no compiled Python files behind when it is removed.
+
+**Speed**
+
+- Intrusion prevention: the most expensive packet of the tests takes about 2.3 ms instead of 8.5 ms.
+- OpenWrt: asking whether the block table is loaded takes 3 ms instead of 277 ms with 50,000 entries. The overview page starts one program instead of four and
+  opened in 2.4 instead of 8.7 seconds on an emulated router. Feeds are chosen by name.
+- Quarantine: a new file takes 4.4 ms instead of 58 ms when 2,000 are kept.
+- The self-test reads the whole database of findings once an hour, or while something is wrong, instead of every minute.
+- These numbers are from one test computer, not from a router or firewall.
+
+**Removed, because nothing used it or it had no effect**
+
+- The library of anomaly detectors in Rust and C, which no program called, and the file model, which did not change any verdict.
+- The settings Fail open, Suricata divert port and the anomaly threshold for files; the file comparison by TLSH and the VirusTotal lookup.
+- The MISP CIRCL feed, which never delivered an entry because its index holds only titles, two entries that were always off (ClamAV's own
+  database, which `freshclam` updates, and VirusTotal), and code for feed
+  signatures that no feed has. 31 feeds remain, 20 of them on by default.
+- Checks for data that no source delivers: domain fronting, fingerprints of the JA4 family other than JA4 itself, encrypted client hello and weak
+  ciphers.
+
 ## New in 2.6.0
 
 No setting has to be changed for the upgrade.

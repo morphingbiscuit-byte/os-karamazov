@@ -201,11 +201,12 @@ The script downloads the release, checks it against the published SHA-256 sums, 
 
 1. Reload the web page and open Services > Karamazov NGFW.
 2. On Inspection, add a zone for each network you want covered (HOME, IOT, GUEST, whatever suits you), with its interfaces and mode. Add your admin network to Protected networks.
-3. On the Dashboard, switch off any module you do not need, turn Karamazov on with the mode left on Monitor, and choose Apply.
+3. On the Dashboard, switch off any module you do not need, turn Karamazov on with the mode left on Monitor, and choose Save and apply.
 4. On Policy & Rollback, choose Update now to download the feeds.
 5. Back on the Dashboard, fix anything the Setup check marks as a problem.
 6. Watch Threats for a few days. When the findings look right, set the global mode and the zones you trust it with to Enforce.
-7. If you like, set Block bad domains in DNS to include the domain feeds, and add any domain that must keep working to the DNS allowlist on the Heuristics page.
+7. If you like, set Block bad domains in DNS to include the domain feeds, and add any domain that must keep working to the DNS allowlist on the Behaviour checks page.
+8. For a message on your phone when something serious is found, fill in Send messages to on the Dashboard. See "Notifications" below.
 
 Traffic outside every zone shows as `UNZONED` and is only monitored unless you change that.
 
@@ -222,9 +223,19 @@ You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at lea
 | 24.10 | `.ipk` | yes | from source | from source, not for MIPS |
 | 25.12 | `.apk` | yes | `aarch64_cortex-a53`; others from source | `aarch64_cortex-a53`; others from source, not for MIPS |
 
-1. On the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page, download the files whose names start with your OpenWrt release, for example `openwrt-23.05_karamazov_...` and `openwrt-23.05_luci-app-karamazov_...`. Releases carry the compiled packages for one processor only, `aarch64_cortex-a53` with OpenWrt 25.12, which many current Wi-Fi 6 routers have; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints yours. For app detection also get `openwrt-25.12_aarch64_cortex-a53_karamazov-dpid-...`, and for intrusion prevention `openwrt-25.12_aarch64_cortex-a53_karamazov-ips-...`, and install them in the same way after the first two. For another processor, build them from source: see "Build the OPNsense and OpenWrt packages" below. Check them against `SHA256SUMS-openwrt`.
-2. Copy them to `/tmp` on the router (with `scp`, or with `wget` on the router itself).
-3. Install, letting the package manager fetch Python and the other dependencies from the OpenWrt feeds:
+1. Connect to the router with SSH and download the two packages for its OpenWrt release. This looks up the names in the list of checksums and compares each file with it; every line should end in `OK`:
+
+   ```sh
+   cd /tmp && . /etc/openwrt_release
+   U=https://github.com/morphingbiscuit-byte/os-karamazov/releases/latest/download
+   wget -O sums $U/SHA256SUMS-openwrt
+   grep -E "openwrt-${DISTRIB_RELEASE%.*}_(luci-app-)?karamazov[-_]" sums > mine
+   while read -r sum file; do wget -O "$file" "$U/$file"; done < mine
+   sha256sum -c mine
+   ```
+
+   You can also download them on a computer from the [Releases](https://github.com/morphingbiscuit-byte/os-karamazov/releases) page and copy them to `/tmp` on the router with `scp`.
+2. Install them, letting the package manager fetch Python and the other dependencies from the OpenWrt feeds:
 
    On 22.03, 23.05 and 24.10 ([opkg guide](https://openwrt.org/docs/guide-user/additional-software/opkg)):
 
@@ -239,13 +250,16 @@ You need OpenWrt 22.03 or later with firewall4 (the default since 22.03), at lea
    apk update
    apk add --allow-untrusted /tmp/openwrt-*_karamazov-*.apk /tmp/openwrt-*_luci-app-karamazov-*.apk
    ```
+3. Optional: app detection and intrusion prevention. Releases carry the compiled packages for one processor only, `aarch64_cortex-a53` with OpenWrt 25.12, which many current Wi-Fi 6 routers have; `grep DISTRIB_ARCH /etc/openwrt_release` on the router prints yours. For app detection also get `openwrt-25.12_aarch64_cortex-a53_karamazov-dpid-...`, and for intrusion prevention `openwrt-25.12_aarch64_cortex-a53_karamazov-ips-...`, and install them in the same way after the first two (check them against `SHA256SUMS-openwrt`). For another processor, build them from source: see "Build the OPNsense and OpenWrt packages" below.
+4. Reload LuCI. If Services > Karamazov is not in the menu, log out and in again.
 
 ### First steps on OpenWrt
 
 1. Open Services > Karamazov > Settings in LuCI, tick Enable, leave the mode on Monitor, and choose Save & Apply.
 2. The first feed download starts about a minute later; after that, feeds update every 12 hours. Overview has an Update feeds now button.
 3. To include DNS lookups in the checks, tick DNS questions on the What to watch tab and turn on Log queries under Network > DHCP and DNS.
-4. Watch the Overview page for a few days. When the findings look right, switch to Enforce, either for everything or only for a zone (a guest network, say).
+4. Look at the Overview page. A Setup check at the top names settings that have no effect as they are, such as a package that is missing.
+5. Watch the Overview page for a few days. When the findings look right, switch to Enforce, either for everything or only for a zone (a guest network, say).
 
 The router's memory decides how many devices are learned: 64 below 512 MB, up to 1,024 with 4 GB. Overview says when your network has more, and Settings > Most devices to learn changes the limit.
 
@@ -263,6 +277,8 @@ karamazov false-alarm 12  # silence this finding for this device and destination
 karamazov silenced        # what is silenced, until when; karamazov unsilence <id> takes one back
 karamazov confirm-attack 12  # this was a real attack: report similar behaviour earlier; add "no" to undo
 karamazov bans            # active bans; karamazov unban <address> lifts one
+karamazov ban 198.51.100.7 3600  # block an address for an hour
+karamazov notify --test   # send a test notification
 ```
 
 </details>
@@ -276,7 +292,7 @@ Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant wr
 
 ## Threat feeds
 
-34 feeds are built in. 20 are on by default and 14 are opt-in; some opt-in feeds need a free account key from the provider.
+31 feeds are built in. 20 are on by default and 11 are opt-in; some opt-in feeds need a free account key from the provider.
 
 <p align="center"><sub>TABLE VI<br>BUILT-IN THREAT FEEDS</sub></p>
 
@@ -287,7 +303,7 @@ Findings and feeds are kept in RAM (`/var`), so flash is not worn by constant wr
 | Suricata rules | 5 (ET Open, abuse.ch, OISF traffic ID) | | no |
 | YARA rules | 1 (YARA Forge core) | | no |
 | File hashes and ClamAV signatures | | 3 (MalwareBazaar, Sanesecurity, InterServer) | no |
-| Threat-intel platforms | | 2 (MISP, AlienVault OTX) | no |
+| Threat-intel platforms | | 1 (AlienVault OTX) | no |
 
 Since October 2026, abuse.ch serves URLhaus, ThreatFox and MalwareBazaar exports only to signed-in users, so those need your own key. The full list with licences is in [`feeds_manifest.json`](opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov/feeds_manifest.json).
 
@@ -308,6 +324,15 @@ Every line is checked when you save. Lines that are too broad, malformed or woul
 
 On OpenWrt, the Feeds and lists tab takes your own blocked addresses and domains, and My feeds takes IP or domain feeds by HTTPS address. Addresses that are private, carrier-grade NAT or protected are skipped.
 
+## Notifications
+
+Karamazov can send a short message when it finds something serious (score 70 or more, unless you change it). It is off until you enter an https address, on the Dashboard of OPNsense or the Notifications tab in LuCI. At most one message is sent every five minutes, and each finding is told once.
+
+- Phone: install the [ntfy](https://ntfy.sh/) app, subscribe to a long topic name that nobody can guess, and enter `https://ntfy.sh/` followed by that name.
+- Slack or Mattermost: enter the address of an incoming webhook and choose JSON. Discord takes the same with `/slack` at the end of its webhook address.
+
+The message leaves your network. It names only the kind and score of each finding, unless you turn on Include addresses. Anybody who knows the name of a public ntfy topic can read it. Send a test message with the button beside the settings.
+
 ## Upgrade and remove
 
 OPNsense: run the installer again to upgrade; settings, feeds, bans and the active model are kept.
@@ -317,11 +342,11 @@ sh /usr/local/share/karamazov/uninstall.sh          # remove, keep data in /var/
 sh /usr/local/share/karamazov/uninstall.sh --purge  # also remove data, quarantine and the service account
 ```
 
-OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` is kept. To remove:
+OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` is kept. To remove (if you installed karamazov-ips or karamazov-dpid, name them before `karamazov`):
 
 ```sh
-opkg remove luci-app-karamazov karamazov-ips karamazov-dpid karamazov   # 22.03 to 24.10
-apk del luci-app-karamazov karamazov-ips karamazov-dpid karamazov       # 25.12 and later
+opkg remove luci-app-karamazov karamazov   # 22.03 to 24.10
+apk del luci-app-karamazov karamazov       # 25.12 and later
 ```
 
 Removing it also removes its firewall table, DNS block list and scheduled jobs.
@@ -337,7 +362,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.6.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.6.1.tar.gz   # on the firewall
 ```
 
 | Option | Effect |

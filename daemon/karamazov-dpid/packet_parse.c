@@ -27,8 +27,6 @@
 #define PROTO_UDP 17u
 #define PROTO_ROUTING 43u
 #define PROTO_FRAGMENT 44u
-#define PROTO_ESP 50u
-#define PROTO_AH 51u
 #define PROTO_ICMPV6 58u
 #define PROTO_DSTOPTS 60u
 #define PROTO_MOBILITY 135u
@@ -185,14 +183,6 @@ static int parse_ipv6(const uint8_t *frame,
         }
     }
 
-    /* Stop L4 parsing cleanly on IPsec encapsulation headers (ESP/AH). */
-    if (next_hdr == PROTO_ESP || next_hdr == PROTO_AH) {
-        *l4_proto_out = next_hdr;
-        *l4_offset_out = cursor;
-        *l3_end_out = l3_end;
-        return 0;
-    }
-
     *l4_proto_out = next_hdr;
     *l4_offset_out = cursor;
     *l3_end_out = l3_end;
@@ -271,10 +261,6 @@ static int parse_l4(const uint8_t *frame,
     }
 
     return 0;
-}
-
-int parse_l2_l3_l4(const uint8_t *frame, uint32_t caplen, parsed_packet_t *out) {
-    return parse_frame(KARAMAZOV_LINK_ETHERNET, frame, caplen, out);
 }
 
 /* Where the packet begins and its EtherType, which is 0 for a type of PPP packet that is not read. */

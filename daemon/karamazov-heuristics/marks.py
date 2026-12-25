@@ -11,6 +11,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import ipaddress
+import fcntl
 import json
 import math
 import os
@@ -23,11 +24,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - development on Windows
-    fcntl = None  # type: ignore[assignment]
 
 MARKS_FILE = "false-alarms.json"
 VERSION = 1
@@ -268,10 +264,9 @@ class Marks:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(raw)
-                if hasattr(os, "fchown"):
-                    if os.geteuid() == 0:
-                        os.fchown(fd, -1, os.stat(path.parent).st_gid)
-                    os.fchmod(fd, 0o640)
+                if os.geteuid() == 0:
+                    os.fchown(fd, -1, os.stat(path.parent).st_gid)
+                os.fchmod(fd, 0o640)
                 fh.flush()
                 os.fsync(fd)
             os.replace(tmp, path)
@@ -301,15 +296,14 @@ def _alone(folder: Path) -> Iterator[None]:
     """Two clicks at once must not lose one. The folder itself is the lock, so there is no lock file to plant."""
     fd = os.open(folder, os.O_RDONLY)
     try:
-        if fcntl is not None:
-            for left in range(50, -1, -1):  # whoever keeps it locked must not hang the web interface
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if not left:
-                        raise
-                    time.sleep(0.1)
+        for left in range(50, -1, -1):  # whoever keeps it locked must not hang the web interface
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not left:
+                    raise
+                time.sleep(0.1)
         yield
     finally:
         os.close(fd)

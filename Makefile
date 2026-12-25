@@ -32,20 +32,12 @@ STAGE_DIR ?= $(CURDIR)/$(BUILD_DIR)/stage
 DIST_DIR ?= $(CURDIR)/dist
 MODEL_OUT ?= $(STAGE_DIR)/var/db/karamazov/models/factory-default.karamazovml
 
-.PHONY: all build-dpid build-ml export-ml test hygiene stage pkg clean
+.PHONY: all build-dpid export-ml test hygiene stage pkg clean
 
-all: build-dpid build-ml
+all: build-dpid
 
 build-dpid:
 	$(MAKE) -C daemon/karamazov-dpid CC="$(CC)" HAVE_NDPI="$(HAVE_NDPI)" CFLAGS="$(OPT_FLAGS)"
-
-build-ml:
-	$(MAKE) -C daemon/karamazov-ml CC="$(CC)" CFLAGS="$(OPT_FLAGS)"
-	@mkdir -p $(BUILD_DIR)
-	$(CC) -std=c11 -Wall -Wextra -Werror -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
-		-fPIC -shared $(OPT_FLAGS) -Idaemon/karamazov-ml \
-		daemon/karamazov-ml/karamazov_ml.c -Wl,-z,relro,-z,now -lm \
-		-o $(BUILD_DIR)/libkaramazov_ml.so
 
 export-ml:
 	@mkdir -p $(dir $(MODEL_OUT))
@@ -56,16 +48,14 @@ hygiene:
 
 test: hygiene
 	$(MAKE) -C daemon/karamazov-dpid CC="$(CC)" HAVE_NDPI="$(HAVE_NDPI)" test
-	$(MAKE) -C daemon/karamazov-ml CC="$(CC)" test
 	$(PYTHON) -B -m unittest discover -s tests -p "test_*.py" -v
 
-stage: build-dpid build-ml
+stage: build-dpid
 	USE_PREBUILT=1 STAGE_ONLY=1 CPU_PROFILE="$(CPU_PROFILE)" OPT_FLAGS="$(OPT_FLAGS)" HAVE_NDPI="$(HAVE_NDPI)" STAGE_DIR="$(STAGE_DIR)" DIST_DIR="$(DIST_DIR)" $(BASH) deploy/build_pkg.sh --stage-only
 
-pkg: build-dpid build-ml
+pkg: build-dpid
 	USE_PREBUILT=1 CPU_PROFILE="$(CPU_PROFILE)" OPT_FLAGS="$(OPT_FLAGS)" HAVE_NDPI="$(HAVE_NDPI)" STAGE_DIR="$(STAGE_DIR)" DIST_DIR="$(DIST_DIR)" $(BASH) deploy/build_pkg.sh
 
 clean:
 	$(MAKE) -C daemon/karamazov-dpid clean
-	$(MAKE) -C daemon/karamazov-ml clean
 	rm -rf -- "$(BUILD_DIR)" "$(DIST_DIR)"

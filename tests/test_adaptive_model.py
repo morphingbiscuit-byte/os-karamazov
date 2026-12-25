@@ -350,7 +350,7 @@ class TestWiring(unittest.TestCase):
         det = engine.build_detectors_from_config(self.cfg)
         with mock.patch.object(det.adaptive, "_flow", side_effect=RuntimeError("boom")), \
                 self.assertLogs("karamazov-heuristics.detectors", "ERROR"):
-            det.process_event({**_flow(time.time()), "canary_hit": True})
+            det.process_event(_flow(time.time()))
         self.assertEqual(det.adaptive.counts["errors"], 1)
         det.process_event(_flow(time.time()))
         self.assertEqual((det.adaptive.counts["errors"], det.adaptive.counts["events"]), (1, 2))

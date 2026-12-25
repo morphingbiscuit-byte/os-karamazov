@@ -63,6 +63,8 @@ pub struct Message {
     unpacker: Option<Box<Unpacker>>,
     unpacked: Vec<u8>,
     unpacked_json: bool,
+    /// Nothing but blanks came so far, in the body and in its unpacked contents.
+    blank: [bool; 2],
 }
 
 fn blank(b: u8) -> bool {
@@ -81,14 +83,28 @@ pub fn is_request(data: &[u8]) -> Option<bool> {
         Some(n) => Some(
             n >= 3
                 && blank(data[n])
-                && matches!(
-                    data[n..].iter().find(|b| !blank(**b)),
-                    None | Some(b'/' | b'*' | b'h' | b'H' | b'.' | b'?')
-                ),
+                && match data[n..].iter().position(|b| !blank(*b)) {
+                    None => true,
+                    Some(at) => {
+                        matches!(data[n + at], b'/' | b'*' | b'h' | b'H' | b'.' | b'?')
+                            || has_scheme(&data[n + at..])
+                    }
+                },
         ),
         None if data.len() < 16 => None,
         None => Some(false),
     }
+}
+
+/// "name://", of which the end may still be on its way. Servers pass over any name.
+fn has_scheme(data: &[u8]) -> bool {
+    let n = data
+        .iter()
+        .take(32)
+        .take_while(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b))
+        .count();
+    let rest = &data[n..data.len().min(n + 3)];
+    n > 0 && rest == &b"://"[..rest.len()]
 }
 
 pub fn is_response(data: &[u8]) -> Option<bool> {
@@ -141,6 +157,7 @@ impl Message {
             unpacker: None,
             unpacked: Vec::new(),
             unpacked_json: false,
+            blank: [true; 2],
         }
     }
 
@@ -205,7 +222,12 @@ impl Message {
     /// A message that is over is replaced by the next one on the same connection.
     pub fn read(&mut self, data: &[u8]) -> (usize, Event) {
         let mut at = 0;
+        // Where the contents of the chunks that were just read begin.
+        let mut new = None;
         while at < data.len() {
+            if new.is_some() && matches!(self.state, State::Head | State::Rest) {
+                break;
+            }
             let rest = &data[at..];
             match self.state {
                 State::Head => {
@@ -272,21 +294,34 @@ impl Message {
                         .unwrap_or(usize::MAX)
                         .min(rest.len())
                         .min(MAX_BODY / 2);
+                    // Tiny chunks are looked at together. One by one, each would cost as much as a whole packet.
+                    if new.is_some() && self.body.len() + n > MAX_BODY {
+                        break;
+                    }
                     let from = self.keep(&rest[..n]);
+                    new.get_or_insert(from);
                     self.state = if left == n as u64 {
                         State::ChunkEnd
                     } else {
                         State::Chunk(left - n as u64)
                     };
-                    return (at + n, Event::Body(from));
+                    at += n;
                 }
                 State::ChunkSize | State::ChunkEnd | State::Trailer => {
                     let end = rest.iter().position(|&b| b == b'\n');
                     let n = end.map_or(rest.len(), |e| e + 1);
                     self.line.extend_from_slice(&rest[..n]);
                     at += n;
+                    if self.state == State::ChunkSize && !may_be_size(&self.line, self.length.is_none()) {
+                        // Not in chunks after all: a server that does not know them reads all of it.
+                        let line = std::mem::take(&mut self.line);
+                        let from = self.keep(&line);
+                        new.get_or_insert(from);
+                        self.state = State::Rest;
+                        continue;
+                    }
                     if end.is_none() && self.line.len() <= 256 {
-                        return (data.len(), Event::Nothing);
+                        break;
                     }
                     let line = std::mem::take(&mut self.line);
                     let text = line.trim_ascii_both();
@@ -307,14 +342,24 @@ impl Message {
                 }
             }
         }
-        (data.len(), Event::Nothing)
+        (at, new.map_or(Event::Nothing, Event::Body))
     }
 
     /// Of a long head, keeps the first line and the end.
     fn shorten(&mut self) {
         let mut head = self.head[self.first_line.0..self.first_line.1].to_vec();
         head.extend_from_slice(b"\r\n");
+        let line = self.first_line.1 - self.first_line.0;
+        let rest = head.len();
         head.extend_from_slice(&self.head[MAX_HEAD - MAX_HEAD / 8..]);
+        // What was found before now lies elsewhere, or is gone.
+        let from = self.first_line.0;
+        for span in [&mut self.method, &mut self.target, &mut self.status] {
+            *span = (span.0.saturating_sub(from), span.1.saturating_sub(from));
+        }
+        self.first_line = (0, line);
+        self.headers = (rest, head.len());
+        (self.host, self.agent, self.cookie) = ((0, 0), (0, 0), (0, 0));
         self.head = head;
         self.scanned = self.head.len();
     }
@@ -346,6 +391,7 @@ impl Message {
     pub fn swap(&mut self) {
         std::mem::swap(&mut self.body, &mut self.unpacked);
         std::mem::swap(&mut self.json, &mut self.unpacked_json);
+        self.blank.swap(0, 1);
     }
 
     /// Bytes of the body that went by unseen.
@@ -370,9 +416,10 @@ impl Message {
 
     /// Adds to the body and returns where the new part begins. Of a long body only the last part is kept.
     fn keep(&mut self, new: &[u8]) -> usize {
-        if self.body.iter().all(u8::is_ascii_whitespace) {
+        if self.blank[0] {
             let first = new.iter().find(|b| !b.is_ascii_whitespace());
             self.json = matches!(first, Some(b'{' | b'[' | b'"'));
+            self.blank[0] = first.is_none();
         }
         // In small steps, so that nothing that spans two of them is lost.
         if self.body.len() + new.len() > MAX_BODY {
@@ -445,7 +492,17 @@ impl Message {
                     b"user-agent" => self.agent = value,
                     b"cookie" => self.cookie = value,
                     b"content-length" => {
-                        length = std::str::from_utf8(text).ok().and_then(|t| t.parse::<u64>().ok())
+                        // As atoi() reads it. If there are two, servers differ in which one counts.
+                        let text = text.strip_prefix(b"+").unwrap_or(text);
+                        let digits = text.iter().take_while(|b| b.is_ascii_digit());
+                        let new = digits.fold(None, |n: Option<u64>, b| {
+                            Some(
+                                n.unwrap_or(0)
+                                    .saturating_mul(10)
+                                    .saturating_add(u64::from(b - b'0')),
+                            )
+                        });
+                        length = length.max(new);
                     }
                     b"content-encoding" if !self.response && self.unpacker.is_none() => {
                         let text = text.to_ascii_lowercase();
@@ -502,6 +559,16 @@ impl TrimBoth for Vec<u8> {
 
 fn has(text: &[u8], word: &[u8]) -> bool {
     text.windows(word.len()).any(|w| w == word)
+}
+
+/// Digits, blanks, and what follows a semicolon if that is allowed.
+fn may_be_size(line: &[u8], more: bool) -> bool {
+    let mut rest = line
+        .iter()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .skip_while(|b| b.is_ascii_hexdigit())
+        .skip_while(|b| b.is_ascii_whitespace());
+    rest.next().map_or(true, |&b| more && b == b';')
 }
 
 fn chunk_size(line: &[u8]) -> Option<u64> {

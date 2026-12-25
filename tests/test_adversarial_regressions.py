@@ -42,6 +42,7 @@ from detectors import HeuristicDetectors  # noqa: E402
 from engine import HeuristicEngine, TelemetryDB  # noqa: E402
 from file_heuristics import analyze_bytes  # noqa: E402
 from icap_server import detect_reqmod_exploit  # noqa: E402
+from findings_db import recent_findings  # noqa: E402
 from responder import GraduatedResponder  # noqa: E402
 from scanner import PipelineScanner  # noqa: E402
 import update_feeds  # noqa: E402
@@ -383,9 +384,9 @@ namespace {
         public function iterateItems() { foreach ($this->rows as $k => $v) { yield $k => $v; } }
     };
     $mdl->inspection = $mkNode(['enableIcap' => '1', 'clamdMode' => 'local'], 'inspection.');
-    $mdl->general = $mkNode(['mlThreshold' => '75', 'memoryCapMb' => '4096'], 'general.');
+    $mdl->general = $mkNode(['memoryCapMb' => '4096'], 'general.');
     $mdl->heuristics = $mkNode(['alertThreshold' => '40', 'banShortThreshold' => '70', 'banLongThreshold' => '90'], 'heuristics.');
-    $mdl->antivirus = $mkNode(['vtEnabled' => '0', 'customYaraRules' => $metaBypass], 'antivirus.');
+    $mdl->antivirus = $mkNode(['customYaraRules' => $metaBypass], 'antivirus.');
     $mdl->zones = $mkNode(['protectedCidrs' => '', 'zone' => $zoneList], 'zones.');
     $feedList = new class([
         'f1' => $mkNode(['enabled' => '1', 'name' => 'mylist'], 'custom.feed.f1.'),
@@ -441,12 +442,6 @@ namespace {
             self.assertTrue(res_huge["ok"])
             self.assertEqual(res_huge["last_id"], query_db.MAX_SQLITE_INT64)
             self.assertEqual(res_huge["items"], [])
-
-            buf = io.StringIO()
-            with patch("sys.stdout", buf):
-                rc = query_db.main(["stream-once", "--db", str(db_path), "--since-id", str(10**30)])
-            self.assertEqual(rc, 0)
-            self.assertEqual(json.loads(buf.getvalue())["last_id"], query_db.MAX_SQLITE_INT64)
 
             # Lone UTF-16 surrogates (\udce2) in search/zone/detector must not raise UnicodeEncodeError
             res_surr = query_db.query_events(
@@ -519,7 +514,8 @@ namespace {
             eng.process_event(
                 {
                     "ts": 1000.0,
-                    "event_type": "http",
+                    "event_type": "tls",
+                    "tls_version": "TLSv1",
                     "src_ip": "172.16.20.44",
                     "dst_ip": "203.0.113.44",
                     "dst_port": 443,
@@ -1115,7 +1111,7 @@ class TestRound2Hardening(unittest.TestCase):
                     evidence_snippet="TA0043/T1595.002 src=172.16.20.55 ja4_5m=3 uris_15m=9",
                 )
                 db.insert_finding(finding, action="ban_short")
-                recent = db.query_recent(limit=5)
+                recent = recent_findings(db, limit=5)
             finally:
                 db.close()
 
@@ -1123,7 +1119,7 @@ class TestRound2Hardening(unittest.TestCase):
             self.assertEqual(recent[0]["evidence_snippet"], finding.evidence_snippet)
             self.assertEqual(recent[0]["evidence_hash"], finding.evidence_hash)
 
-            # Verify query_db events and stream-once return non-empty evidence_snippet & evidence_hash
+            # Verify query_db events and query_stream_once return non-empty evidence_snippet & evidence_hash
             ev_out = query_db.query_events(db_path, limit=10)
             self.assertEqual(len(ev_out["items"]), 2)
             newest = ev_out["items"][0]
@@ -1405,6 +1401,61 @@ class TestRound2Hardening(unittest.TestCase):
                 self.assertFalse(sym_res.ok)
                 self.assertTrue(any("symlink" in e.lower() for e in sym_res.errors))
 
+    def test_snapshots_of_the_user_outlive_the_automatic_ones(self) -> None:
+        ctl = _load_module("karamazovctl_snapshot_order", SCRIPTS_DIR / "karamazovctl.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, snaps = Path(tmp) / "config", Path(tmp) / "snapshots"
+            cfg.mkdir()
+            (cfg / "custom.yar").write_bytes(b"x")
+            mine = ctl.create_snapshot(cfg, snaps, name="mine")["snapshot_id"]
+            for _ in range(ctl.MAX_SNAPSHOTS + 3):
+                newest = ctl.create_snapshot(cfg, snaps, name=ctl.AUTO_LABEL)["snapshot_id"]
+            left = {s[1] for s in ctl._collect_valid_snapshots(snaps)}
+            self.assertEqual((len(left), {mine, newest} <= left), (ctl.MAX_SNAPSHOTS, True))
+
+    def test_no_more_packet_rules_than_the_program_takes(self) -> None:
+        ctl = _load_module("karamazovctl_dpi_rules", SCRIPTS_DIR / "karamazovctl.py")
+        header = (REPO_ROOT / "daemon" / "karamazov-dpid" / "policy.h").read_text(encoding="utf-8")
+        self.assertIn(f"#define KARAMAZOV_MAX_POLICY_RULES {ctl.MAX_DPI_RULES}u", header)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dpi-policy.conf"
+            for count, good in ((ctl.MAX_DPI_RULES, True), (ctl.MAX_DPI_RULES + 1, False)):
+                path.write_text("alert | * | * | * | a.example | * | *\n" * count, encoding="utf-8")
+                self.assertEqual(ctl._validate_dpi_policy(path) == [], good, count)
+
+    def test_a_ban_by_hand_follows_the_setting_for_inside_addresses(self) -> None:
+        ctl = _load_module("karamazovctl_inside", SCRIPTS_DIR / "karamazovctl.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "karamazov.json"
+            for wanted in (False, True):
+                config.write_text(json.dumps({"general": {}, "network": {"internalIsolationOptIn": wanted}}), encoding="utf-8")
+                if ctl.allow_internal_from_config(config) != wanted:
+                    self.fail("the setting is stored elsewhere")
+                with patch.object(ctl, "_handle_ban_or_unban", return_value=(0, {"ok": True})) as call, patch("builtins.print"):
+                    ctl.main(["ban", "--ip", "10.9.9.9", "--config", str(config)])
+                self.assertEqual(call.call_args.kwargs["allow_internal"], wanted)
+
+    def test_rules_for_files_are_missed_only_where_files_are_scanned(self) -> None:
+        checks = _load_module("self_test_lite", SCRIPTS_DIR / "self_test.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("Missing compiled YARA bundle", checks._check_feeds_and_yarc(Path(tmp))["errors"][0])
+            self.assertTrue(checks._check_feeds_and_yarc(Path(tmp), False)["ok"])
+            config = Path(tmp) / "karamazov.json"
+            for parts, modules, wanted in (({"core", "av"}, {}, True), ({"core"}, {}, False), ({"core", "av"}, {"antivirus": False}, False)):
+                config.write_text(json.dumps({"general": {"enabled": True, "modules": modules}}), encoding="utf-8")
+                with patch("karamazovctl.installed_components", return_value=parts):
+                    self.assertEqual(checks._scanning_wanted(config), wanted, parts)
+
+    def test_a_failed_action_still_gives_its_answer(self) -> None:
+        import configparser  # noqa: PLC0415
+
+        actions = configparser.RawConfigParser(strict=True, delimiters=(":",))
+        actions.read_string((SCRIPTS_DIR.parents[2] / "service" / "conf" / "actions.d" / "actions_karamazov.conf").read_text(encoding="utf-8"))
+        # Without errors:no OPNsense puts "Execute error" in the place of what a program printed before it ended with 1.
+        for name in actions.sections():
+            if actions[name]["type"] == "script_output":
+                self.assertEqual(actions[name].get("errors"), "no", name)
+
     def test_overlapping_restore_does_not_interleave_files(self) -> None:
         ctl = _load_module("karamazovctl_restore_lock", SCRIPTS_DIR / "karamazovctl.py")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1489,7 +1540,7 @@ class TestRound2Hardening(unittest.TestCase):
                 {
                     "general": {"enabled": True, "mode": "monitor", "memoryCapMb": 4096},
                     "zones": {"LAB": "enforce", "SERVERS": "monitor", "DMZ": "monitor"},
-                    "inspection": {"divertPort": 8000, "clamdMode": "local", "enableLabIcapMitm": False},
+                    "inspection": {"clamdMode": "local", "enableLabIcapMitm": False},
                 }
             )
             orig_dpi = "alert | * | * | * | * | * | 10\n"

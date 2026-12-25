@@ -30,7 +30,6 @@ namespace OPNsense\Karamazov\Api;
 
 use OPNsense\Karamazov\YaraValidator;
 use OPNsense\Base\ApiMutableModelControllerBase;
-use OPNsense\Core\Config;
 
 if (!class_exists(YaraValidator::class)) {
     require_once dirname(__DIR__, 4) . '/models/OPNsense/Karamazov/YaraValidator.php';
@@ -44,28 +43,8 @@ class SettingsController extends ApiMutableModelControllerBase
     protected static $internalModelName = 'karamazov';
     protected static $internalModelClass = 'OPNsense\Karamazov\Karamazov';
 
-    private const SECRET_MASK = '********';
-
     /**
-     * Retrieve Karamazov model settings with sensitive API keys masked.
-     *
-     * @return array<string, mixed>
-     */
-    public function getAction()
-    {
-        $result = parent::getAction();
-        if (
-            is_array($result) &&
-            isset($result['karamazov']['antivirus']['vtApiKey']) &&
-            trim((string)$result['karamazov']['antivirus']['vtApiKey']) !== ''
-        ) {
-            $result['karamazov']['antivirus']['vtApiKey'] = self::SECRET_MASK;
-        }
-        return $result;
-    }
-
-    /**
-     * Validate and save Karamazov settings while preserving masked secrets when unchanged.
+     * Validate and save Karamazov settings.
      *
      * @return array<string, mixed>
      */
@@ -109,25 +88,6 @@ class SettingsController extends ApiMutableModelControllerBase
                         }
                     }
                 }
-            }
-            if (
-                is_array($postData) &&
-                isset($postData['antivirus']) &&
-                is_array($postData['antivirus']) &&
-                array_key_exists('vtApiKey', $postData['antivirus']) &&
-                $postData['antivirus']['vtApiKey'] === self::SECRET_MASK
-            ) {
-                Config::getInstance()->lock();
-                $mdl = $this->getModel();
-                unset($postData['antivirus']['vtApiKey']);
-                $mdl->setNodes($postData);
-                $result = $this->validate();
-                if (empty($result['validations'])) {
-                    $this->save();
-                    return ['result' => 'saved'];
-                }
-                $result['result'] = 'failed';
-                return $result;
             }
         }
 

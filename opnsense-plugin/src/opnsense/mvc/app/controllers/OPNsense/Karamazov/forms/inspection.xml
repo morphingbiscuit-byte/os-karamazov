@@ -49,13 +49,6 @@
         <help>Browsers then fall back to normal HTTPS over TCP, which Suricata and Karamazov can inspect. Pages still load.</help>
     </field>
     <field>
-        <id>karamazov.inspection.divertPort</id>
-        <label>Suricata divert port</label>
-        <type>text</type>
-        <help>Internal port used to pass packets to Suricata. Change only if another service uses 8000.</help>
-        <hint>8000</hint>
-    </field>
-    <field>
         <id>karamazov.inspection.enableIcap</id>
         <label>Scan downloads through the web proxy</label>
         <type>checkbox</type>

@@ -36,7 +36,7 @@ if command -v cargo >/dev/null; then
     (cd "$here/../../rust" && cargo build -q --release --locked -p karamazov-packet-ffi)
     # shellcheck disable=SC2086
     clang $flags -fsanitize=fuzzer-no-link -fno-sanitize=fuzzer -I"$src" -Dparse_frame=c_parse -Dparse_knows_link=c_knows \
-        -Dparse_l2_l3_l4=c_ethernet -Dread_name=c_names \
+        -Dread_name=c_names \
         -c "$src/packet_parse.c" -o "$work/c_parse.o"
     # shellcheck disable=SC2086
     clang $flags -I"$src" "$here/fuzz_parity.c" "$work/c_parse.o" "$here/../../rust/target/release/libkaramazov_packet_rs.a" \

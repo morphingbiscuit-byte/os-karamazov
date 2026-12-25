@@ -119,6 +119,8 @@ if [ -f /usr/local/etc/rc.d/karamazov_heuristics ] && \
 fi
 # Program files are replaced; runtime data (feeds, models, blocklist) is only seeded when absent,
 # so an upgrade keeps the live ban list and the active ML model.
+# A running program cannot be written over, only replaced: it keeps the old file until its restart below.
+rm -f /usr/local/sbin/karamazov-dpid
 cp -R "${ROOT}/usr/local/" /usr/local/
 if [ -d "${ROOT}/var/db/karamazov" ]; then
   install -d -m 0750 /var/db/karamazov
@@ -182,6 +184,17 @@ note "Validating the configuration"
 
 if [ -x /usr/local/sbin/karamazov-dpid ] && ldd /usr/local/sbin/karamazov-dpid 2>/dev/null | grep -q 'not found'; then
   warn "karamazov-dpid is missing a shared library (usually nDPI). Install ndpi or leave Active DPI off."
+fi
+
+if /usr/local/bin/python3 -c '
+import json, sys
+sys.exit(json.load(open("/usr/local/etc/karamazov/karamazov.json"))["general"]["enabled"] is not True)' 2>/dev/null; then
+  note "Restarting Karamazov with the new files"
+  configctl karamazov reconfigure >/dev/null || warn "the services did not restart; press Apply under Services > Karamazov NGFW."
+  configctl filter reload >/dev/null 2>&1 || true
+  echo
+  echo "os-karamazov ${VERSION:-local} is installed and running with your settings."
+  exit 0
 fi
 
 cat <<DONE

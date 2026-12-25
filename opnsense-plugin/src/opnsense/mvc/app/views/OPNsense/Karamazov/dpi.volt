@@ -14,7 +14,7 @@
             <p class="text-muted">{{ lang._('Deep packet inspection recognises the application behind a connection (for example Tor, BitTorrent or a remote-desktop tool) and the server name or TLS fingerprint of encrypted traffic. Add a rule to log or reset matching connections.') }}</p>
             <p class="karamazov-hint __mt">{{ lang._('Pattern examples: *.example.org matches any subdomain; a JA4 TLS fingerprint matches one kind of client program. Rule ID, priority, VLAN, minimum risk and description are hidden by default; show them from the column menu above the table.') }}</p>
             <div id="dpiChangeMessage" class="alert alert-info __mt" style="display: none;" role="alert">
-                {{ lang._('You have unapplied rule changes. Click Validate and apply to load them.') }}
+                {{ lang._('You have unapplied rule changes. Choose Apply to use them.') }}
             </div>
         </div>
     </div>
@@ -62,10 +62,10 @@
             <button class="btn btn-primary"
                     id="reconfigureAct"
                     data-endpoint="/api/karamazov/service/reconfigure"
-                    data-label="{{ lang._('Validate and apply') }}"
+                    data-label="{{ lang._('Apply') }}"
                     data-error-title="{{ lang._('Error applying Karamazov DPI rules') }}"
                     type="button">
-                <span class="fa fa-check"></span> {{ lang._('Validate and apply') }}
+                <span class="fa fa-check"></span> {{ lang._('Apply') }}
             </button>
         </div>
     </div>

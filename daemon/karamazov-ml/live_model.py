@@ -11,8 +11,7 @@ Live use of .karamazovml models, and opt-in self-learning on this network's own 
 - FlowReservoir: a bounded, uniform sample of feature vectors from flows that no detector
   flagged. Sources are kept as salted hashes, never addresses, and no single source may fill
   more than a small share of it, so one busy or hostile host cannot define "normal".
-- self_learn: fit a new Isolation Forest on that sample, keep the active file model (GBDT),
-  calibrate on a held-out slice, and promote only through ModelManager's gates: under 5% false
+- self_learn: fit a new Isolation Forest on that sample, calibrate on a held-out slice, and promote only through ModelManager's gates: under 5% false
   alarms on held-out benign traffic and at least 80% of planted anomalies caught. The old model
   becomes previous, so false-alarm feedback can still roll it back.
 
@@ -38,7 +37,6 @@ from train_karamazov_ml import (
     export_karamazovml,
     fit_iforest,
     load_and_verify_karamazovml,
-    score_gbdt,
     score_iforest,
     share_with_folder_group,
 )
@@ -208,14 +206,6 @@ class LiveModel:
             return None
         return float(score_iforest(self.model, vec)), self.flow_cutoff
 
-    def file_probability(self, vec: Sequence[float]) -> float:
-        """GBDT malware probability for the file scanner; 0.0 without a usable model."""
-        self._refresh()
-        if self.model is None:
-            return 0.0
-        return float(score_gbdt(self.model, vec))
-
-
 # ------------------------------------------------------------------ reservoir
 
 class FlowReservoir:
@@ -365,17 +355,15 @@ def self_learn(
     manager = manager_factory(model_dir)
     candidate = model_dir / CANDIDATE_FILE
     try:
-        active = manager.get_active_model()
         forest = fit_iforest(train, num_trees=32, subsample_size=min(256, len(train)), max_depth=8,
                              seed=rng.randrange(1 << 30))
-        gbdt = {"trees": active["gbdt_trees"], "base_score": active["header"]["gbdt_base_score"]}
-        export_karamazovml(forest, gbdt, candidate)
+        export_karamazovml(forest, candidate)
         cand_model = load_and_verify_karamazovml(candidate)
         cutoff = calibrate_flow_cutoff(cand_model, cal)
         canaries = plant_anomalies(hold, rng)
         promoted = manager.promote_candidate(
             candidate, shadow_benign_vectors=hold, shadow_malicious_vectors=canaries,
-            mode="iforest", score_threshold=cutoff,
+            score_threshold=cutoff,
         )
         save_calibration(model_dir, promoted["sha256"], cutoff, len(cal))
         result.update(status="promoted", sha256=promoted["sha256"], flow_cutoff=round(cutoff, 4),
@@ -401,5 +389,7 @@ def self_learning_status(model_dir: str | os.PathLike[str]) -> dict[str, Any]:
     model_dir = Path(model_dir)
     state = _read_state(model_dir)
     res = FlowReservoir(model_dir / RESERVOIR_FILE)
-    return {"samples": len(res.vectors), "span_hours": round(res.span_sec() / 3600, 1),
+    # One address may fill only a small part of the sample, so a small network cannot fill it at all.
+    return {"samples": len(res.vectors), "addresses": len(res._per_source), "addresses_needed": -(-MIN_LEARN_SAMPLES // res.per_source_max),
+            "span_hours": round(res.span_sec() / 3600, 1),
             "last_attempt": state.get("last_attempt"), "last_result": state.get("last_result", {})}

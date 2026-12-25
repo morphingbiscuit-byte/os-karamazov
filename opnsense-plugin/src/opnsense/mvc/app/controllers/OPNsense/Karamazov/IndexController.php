@@ -76,28 +76,28 @@ class IndexController extends \OPNsense\Base\IndexController
      */
     public function dpiAction()
     {
-        $this->view->title = gettext('Karamazov NGFW - Active DPI');
+        $this->view->title = gettext('Karamazov NGFW - Applications');
         $this->view->dpiRuleForm = $this->getForm('dpiRule');
         $this->view->formDialogDpiRule = $this->view->dpiRuleForm;
         $this->view->pick('OPNsense/Karamazov/dpi');
     }
 
     /**
-     * 10-detector behavioral zero-day heuristic configuration.
+     * Settings of the behaviour detectors.
      */
     public function heuristicsAction()
     {
-        $this->view->title = gettext('Karamazov NGFW - Heuristics');
+        $this->view->title = gettext('Karamazov NGFW - Behaviour checks');
         $this->view->heuristicsForm = $this->getForm('heuristics');
         $this->view->pick('OPNsense/Karamazov/heuristics');
     }
 
     /**
-     * 5-stage Active AV, quarantine vault, and custom YARA rule editor.
+     * 4-stage Active AV, quarantine vault, and custom YARA rule editor.
      */
     public function antivirusAction()
     {
-        $this->view->title = gettext('Karamazov NGFW - Active AV');
+        $this->view->title = gettext('Karamazov NGFW - File scanning');
         $this->view->antivirusForm = $this->getForm('antivirus');
         $this->view->pick('OPNsense/Karamazov/antivirus');
     }

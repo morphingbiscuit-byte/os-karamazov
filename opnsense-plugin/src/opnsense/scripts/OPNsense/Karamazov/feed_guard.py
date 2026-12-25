@@ -99,7 +99,7 @@ def stale_limit_sec(feed: dict[str, Any]) -> float:
 
 
 # How store() ends a file. A list entry cannot look like this: its quotes would be escaped.
-_CACHE_END_RE = re.compile(rb'\],"kind":"[a-z0-9_]*","count":([0-9]{1,9}),"fetched_at":[0-9.e+]+\}\Z')
+_CACHE_END_RE = re.compile(rb'\],"kind":"[a-z0-9_]*","count":([0-9]{1,9}),"fetched_at":([0-9.e+]+)\}\Z')
 
 
 class FeedCache:
@@ -123,18 +123,24 @@ class FeedCache:
             return None
         return data
 
-    def count(self, feed_id: str) -> int:
-        """How many entries the kept copy has, without reading all of them where possible."""
+    def count(self, feed_id: str, max_age_sec: float) -> int:
+        """How many entries the kept copy has, 0 once it is too old to be used: then a list that
+        really became much shorter is accepted. Does not read all entries where possible."""
         try:
             with open(self._path(feed_id), "rb") as fh:
                 fh.seek(max(0, os.fstat(fh.fileno()).st_size - 128))
                 end = _CACHE_END_RE.search(fh.read())
         except OSError:
             return 0
-        if end:
-            return int(end.group(1))
-        data = self.load(feed_id)
-        return int(data.get("count", 0)) if data else 0
+        try:
+            if end:
+                count, fetched_at = int(end.group(1)), float(end.group(2))
+            else:
+                data = self.load(feed_id) or {}
+                count, fetched_at = int(data.get("count", 0)), float(data.get("fetched_at", 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+        return count if 0 <= time.time() - fetched_at <= max_age_sec else 0
 
     def fresh(self, feed: dict[str, Any], now: float | None = None) -> dict[str, Any] | None:
         data = self.load(str(feed.get("id", "")))

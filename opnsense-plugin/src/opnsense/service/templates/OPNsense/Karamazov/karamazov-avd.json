@@ -12,7 +12,6 @@
   "clamd_host": "{{ OPNsense.Karamazov.inspection.clamdHost if (helpers.exists('OPNsense.Karamazov.inspection.clamdHost') and OPNsense.Karamazov.inspection.clamdHost != '') else '127.0.0.1' }}",
   "clamd_port": {{ OPNsense.Karamazov.inspection.clamdPort|default('3310')|int }},
   "cdr_lite_enabled": {{ (OPNsense.Karamazov.antivirus.cdrLiteEnabled|default('1') == '1')|lower }},
-  "vt_enabled": {{ (OPNsense.Karamazov.antivirus.vtEnabled|default('0') == '1')|lower }},
   "yara_timeout_sec": {{ OPNsense.Karamazov.antivirus.yaraTimeoutSec|default('5')|int }},
   "clamd_timeout_sec": {{ OPNsense.Karamazov.antivirus.clamavTimeoutSec|default('10')|int }},
   "block_score": {{ OPNsense.Karamazov.antivirus.blockScore|default('75')|int }},

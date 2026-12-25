@@ -30,6 +30,46 @@
         karamazov_watchdog: "Self-test and recovery"
     };
 
+    // The same names as in notifier.py.
+    var DETECTOR_LABELS = {
+        c2_beacon: "Regular contact with one server",
+        lateral_recon: "Scanning or login attempts",
+        exfil_asymmetry: "Unusually large upload",
+        automated_recon: "Automated probing of a web server",
+        ml_adaptive_device: "Unusual for this device",
+        ml_zeroday_flow: "Unusual connection",
+        threat_intel_domain: "On a threat list",
+        nrd_nod: "New or rare domain",
+        dga_dns_tunnel: "Random-looking names or DNS tunnel",
+        rogue_doh_dot: "Encrypted DNS past your resolver",
+        ja4_anomaly: "Unusual TLS fingerprint",
+        ech_tls_downgrade: "Weak or odd TLS",
+        port_proto_mismatch: "Unexpected protocol on a port",
+        deception_canary: "Decoy port touched",
+        av_verdict: "Malware in a file",
+        ids_alert: "Known attack pattern",
+        dpi_verdict: "Application rule"
+    };
+
+    var ACTION_LABELS = {
+        alert: "Reported only",
+        silenced: "Silenced",
+        kill_ban_short: "Blocked (short)",
+        kill_ban_long: "Blocked (long)",
+        monitor_would_ban_short: "Would block (short)",
+        monitor_would_ban_long: "Would block (long)",
+        ban: "Blocked",
+        drop_rst: "Connection cut off"
+    };
+
+    var BAN_ERRORS = {
+        blocked_protected: "This address is protected (this firewall, a gateway, a DNS server or your protected networks), so it is never blocked.",
+        blocked_internal_default: "This is an address inside your own networks. Blocking those is off (Inspection page).",
+        invalid_target: "This is not an address, or the network is too large (at most /24, or /64 for IPv6).",
+        command_failed: "The firewall did not accept the block. The system log says why.",
+        enforcer_unreachable: "The blocking service (karamazov_enforcer) is not running."
+    };
+
     var SERVICE_ENDPOINTS = {
         start: "/api/karamazov/service/start",
         stop: "/api/karamazov/service/stop",
@@ -171,40 +211,27 @@
         }
         banner.className = cls;
         banner.textContent = String(message || "");
+        // The buttons of a long form are far below it.
+        if (typeof banner.getBoundingClientRect === "function" && typeof banner.scrollIntoView === "function") {
+            var box = banner.getBoundingClientRect();
+            if (box.bottom < 0 || box.top > (root.innerHeight || 0)) {
+                banner.scrollIntoView({ block: "center" });
+            }
+        }
     }
 
     /**
-     * Issue a GET request using OPNsense ajaxGet or fetch fallback.
+     * Issue a GET request with the helper of OPNsense.
      */
     function apiGet(url, params) {
         return new Promise(function (resolve, reject) {
-            if (typeof root.ajaxGet === "function") {
-                root.ajaxGet(url, params || {}, function (data, status) {
-                    if (status === "error") {
-                        reject(new Error("GET failed for " + url));
-                        return;
-                    }
-                    resolve(data || {});
-                });
-                return;
-            }
-            if (root.jQuery && typeof root.jQuery.ajax === "function") {
-                root.jQuery.ajax({
-                    url: url,
-                    type: "GET",
-                    data: params || {},
-                    dataType: "json"
-                }).done(resolve).fail(function (xhr, status, err) {
-                    reject(new Error(err || status || "GET failed"));
-                });
-                return;
-            }
-            var qs = params ? new URLSearchParams(params).toString() : "";
-            var fullUrl = qs ? (url + "?" + qs) : url;
-            root.fetch(fullUrl, { method: "GET", credentials: "same-origin" })
-                .then(function (resp) { return resp.json(); })
-                .then(resolve)
-                .catch(reject);
+            root.ajaxGet(url, params || {}, function (data, status) {
+                if (status !== "success") {
+                    reject(new Error("GET failed for " + url));
+                    return;
+                }
+                resolve(data || {});
+            });
         });
     }
 
@@ -242,67 +269,32 @@
     }
 
     /**
-     * Read CSRF token from OPNsense meta or hidden input if available.
+     * Issue a POST request with the helper of OPNsense, which adds the CSRF token.
      */
-    function readCsrfToken() {
-        if (typeof document === "undefined" || typeof document.querySelector !== "function") {
-            return "";
+    var underWay = {};
+    function apiPost(url, payload) {
+        // A second click while the first is still at work gets the same answer and does nothing twice.
+        var key = url + JSON.stringify(payload || {});
+        if (underWay[key]) {
+            return underWay[key];
         }
-        var meta = document.querySelector('meta[name="csrf-token"], meta[name="X-CSRFToken"]');
-        if (meta && meta.getAttribute("content")) {
-            return meta.getAttribute("content");
-        }
-        var inp = document.querySelector('input[name="X-CSRFToken"]');
-        if (inp && inp.value) {
-            return inp.value;
-        }
-        return "";
+        function over() { delete underWay[key]; }
+        underWay[key] = new Promise(function (resolve, reject) {
+            root.ajaxCall(url, payload || {}, function (data, status) {
+                if (status !== "success") {
+                    reject(new Error("POST failed for " + url));
+                    return;
+                }
+                resolve(data || {});
+            });
+        });
+        underWay[key].then(over, over);
+        return underWay[key];
     }
 
-    /**
-     * Issue a CSRF-compatible POST request via OPNsense ajaxCall, jQuery, or JSON fetch.
-     */
-    function apiPost(url, payload) {
-        return new Promise(function (resolve, reject) {
-            if (typeof root.ajaxCall === "function") {
-                root.ajaxCall(url, payload || {}, function (data, status) {
-                    if (status === "error") {
-                        reject(new Error("POST failed for " + url));
-                        return;
-                    }
-                    resolve(data || {});
-                });
-                return;
-            }
-            if (root.jQuery && typeof root.jQuery.ajax === "function") {
-                root.jQuery.ajax({
-                    url: url,
-                    type: "POST",
-                    data: payload || {},
-                    dataType: "json"
-                }).done(resolve).fail(function (xhr, status, err) {
-                    reject(new Error(err || status || "POST failed"));
-                });
-                return;
-            }
-            var headers = { "Content-Type": "application/json; charset=UTF-8" };
-            var csrf = readCsrfToken();
-            if (csrf) {
-                headers["X-CSRFToken"] = csrf;
-            }
-            root.fetch(url, {
-                method: "POST",
-                credentials: "same-origin",
-                headers: headers,
-                body: JSON.stringify(payload || {})
-            }).then(function (resp) {
-                if (!resp || resp.ok === false) {
-                    throw new Error("HTTP " + String(resp ? resp.status : "error") + " for " + url);
-                }
-                return resp.json();
-            }).then(resolve).catch(reject);
-        });
-    }
+    // Forms that show the stored settings. Saving any other would write empty fields over them.
+    var loadedForms = {};
+    var NOT_LOADED = "The settings could not be loaded, so nothing is saved. Reload the page and try again.";
 
     /**
      * Load a standard OPNsense Volt form via mapDataToFormUI.
@@ -311,7 +303,12 @@
         if (typeof root.mapDataToFormUI === "function") {
             var map = {};
             map[formId] = "/api/karamazov/settings/get";
-            return root.mapDataToFormUI(map).done(function () {
+            loadedForms[formId] = false;
+            return root.mapDataToFormUI(map).done(function (data) {
+                loadedForms[formId] = Boolean(data && data[formId]);
+                if (!loadedForms[formId]) {
+                    showBanner("danger", NOT_LOADED);
+                }
                 if (typeof root.formatTokenizersUI === "function") {
                     root.formatTokenizersUI();
                 }
@@ -328,13 +325,18 @@
      */
     function saveForm(formId, onSaved) {
         if (typeof root.saveFormToEndpoint === "function") {
+            if (!loadedForms[formId]) {
+                showBanner("danger", NOT_LOADED);
+                return;
+            }
             root.saveFormToEndpoint("/api/karamazov/settings/set", formId, function (data) {
-                showBanner("success", "Settings saved. Click Apply to validate and reload Karamazov.");
                 if (typeof onSaved === "function") {
                     onSaved(data);
+                } else {
+                    showBanner("success", "Saved, but not in use yet. Choose Save and apply to use the settings.");
                 }
             }, false, function () {
-                showBanner("danger", "Failed to save settings; inspect highlighted validation fields.");
+                showBanner("danger", "Not saved. Correct the marked fields and try again.");
             });
             return;
         }
@@ -342,20 +344,26 @@
     }
 
     /**
+     * What is on the screen is what gets used: save the form, then apply. Nothing is applied when it cannot be saved.
+     */
+    function saveAndApply(formId, onApplied) {
+        saveForm(formId, function () {
+            triggerReconfigure().then(onApplied || function () {});
+        });
+    }
+
+    /**
      * Trigger preflight-validated reconfigure and display errors cleanly.
      */
     function triggerReconfigure() {
-        showBanner("info", "Validating templates and reconfiguring Karamazov NGFW...");
+        showBanner("info", "Checking the settings and applying them...");
         return apiPost("/api/karamazov/service/reconfigure", {}).then(function (res) {
             if (res && (res.result === "ok" || res.status === "ok")) {
-                showBanner("success", "Karamazov preflight validation passed and services reloaded.");
+                showBanner("success", "The settings are in use.");
             } else if (res && res.status === "partial") {
                 showBanner("warning", String(res.message || "Applied, but not everything took effect."));
             } else {
-                var detail = (res && Array.isArray(res.errors) && res.errors.length > 0)
-                    ? res.errors.join("; ")
-                    : ((res && (res.message || res.error)) || "Preflight validation failed.");
-                showBanner("danger", detail);
+                showBanner("danger", formatApiError(res, "The settings were not applied."));
             }
             return res;
         }).catch(function (err) {
@@ -396,7 +404,7 @@
         }
 
         function connect() {
-            if (closed || paused || typeof root.EventSource !== "function") {
+            if (closed || paused || document.visibilityState === "hidden" || typeof root.EventSource !== "function") {
                 return;
             }
             closeSource();
@@ -439,6 +447,14 @@
         }
 
         connect();
+        // Each open stream holds a worker of the firewall's web server, so a page nobody sees gives it back.
+        document.addEventListener("visibilitychange", function () {
+            if (document.visibilityState === "hidden") {
+                closeSource();
+            } else if (!source) {
+                connect();
+            }
+        });
 
         return {
             pause: function () {
@@ -493,6 +509,19 @@
         return "label label-default";
     }
 
+    /** Networks that the firewall refuses to block unless internal isolation is on. */
+    function isInternalAddress(ip) {
+        return /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) || /^(::1$|f[cd]|fe[89ab])/i.test(ip);
+    }
+
+    /** The address of a finding that a block is for: the one outside, whichever side started the connection. */
+    function blockableAddress(item) {
+        var known = [item.dst_ip, item.src_ip].filter(function (ip) {
+            return typeof ip === "string" && isValidIpOrCidr(ip);
+        });
+        return known.filter(function (ip) { return !isInternalAddress(ip); })[0] || known[0] || "";
+    }
+
     function buildThreatRow(item, withControls) {
         var tr = document.createElement("tr");
         if (item.id !== undefined) {
@@ -503,7 +532,9 @@
             tr.appendChild(el("td", "karamazov-mono", formatUtcTimestamp(item.ts)));
         }
         tr.appendChild(el("td", "", item.vlan_zone || "-"));
-        tr.appendChild(el("td", "", item.detector || "-"));
+        var detTd = el("td", "", DETECTOR_LABELS[item.detector] || item.detector || "-");
+        detTd.title = String(item.detector || "");
+        tr.appendChild(detTd);
         if (withControls) {
             tr.appendChild(el("td", "", item.mitre_id || "-"));
         }
@@ -537,7 +568,7 @@
             sumTd.appendChild(el("div", "text-muted", notes.join(". ")));
         }
         tr.appendChild(sumTd);
-        var actTd = el("td", "", item.action || "-");
+        var actTd = el("td", "", ACTION_LABELS[item.action] || item.action || "-");
         if (item.block_held) {
             actTd.appendChild(el("div", "text-muted", "Not blocked: " + String(item.block_held)));
         }
@@ -546,17 +577,19 @@
         if (withControls) {
             var ctrlTd = document.createElement("td");
             ctrlTd.className = "karamazov-actions";
-            var candidateIp = item.dst_ip && item.dst_ip !== "-" ? item.dst_ip : item.src_ip;
-            if (candidateIp && isValidIpOrCidr(String(candidateIp))) {
+            var candidateIp = blockableAddress(item);
+            if (candidateIp) {
                 var banBtn = el("button", "btn btn-default btn-xs karamazov-stop", "Block 15 min");
                 banBtn.type = "button";
+                banBtn.title = "Block " + candidateIp + " for 15 minutes";
                 banBtn.addEventListener("click", function () {
-                    executeBanAction(String(candidateIp), 900, "ui_finding_" + String(item.detector || "threat"));
+                    executeBanAction(candidateIp, 900, "ui_finding_" + String(item.detector || "threat"));
                 });
                 var unbanBtn = el("button", "btn btn-default btn-xs", "Unblock");
                 unbanBtn.type = "button";
+                unbanBtn.title = "Unblock " + candidateIp;
                 unbanBtn.addEventListener("click", function () {
-                    executeUnbanAction(String(candidateIp));
+                    executeUnbanAction(candidateIp);
                 });
                 ctrlTd.appendChild(banBtn);
                 ctrlTd.appendChild(unbanBtn);
@@ -751,14 +784,25 @@
         });
     }
 
+    function durationText(seconds) {
+        var units = [[86400, "day"], [3600, "hour"], [60, "minute"], [1, "second"]];
+        for (var i = 0; i < units.length; i += 1) {
+            if (seconds >= units[i][0] && seconds % units[i][0] === 0) {
+                var n = seconds / units[i][0];
+                return String(n) + " " + units[i][1] + (n === 1 ? "" : "s");
+            }
+        }
+        return String(seconds) + " seconds";
+    }
+
     function executeBanAction(ip, ttl, reason) {
         if (!isValidIpOrCidr(ip)) {
-            showBanner("danger", "Invalid IPv4/IPv6 address or bounded CIDR (/24-/32 v4, /64-/128 v6).");
+            showBanner("danger", BAN_ERRORS.invalid_target);
             return Promise.resolve(null);
         }
         var ttlNum = Number(ttl) || 900;
         if (ttlNum < 60 || ttlNum > 2592000) {
-            showBanner("danger", "Ban TTL must be between 60 and 2592000 seconds.");
+            showBanner("danger", "Block for 1 minute to 30 days.");
             return Promise.resolve(null);
         }
         var cleanReason = String(reason || "manual_ui").trim() || "manual_ui";
@@ -771,9 +815,9 @@
             reason: cleanReason
         }).then(function (res) {
             if (res && res.ok) {
-                showBanner("success", "Banned " + ip.trim() + " for " + String(ttlNum) + "s.");
+                showBanner("success", "Blocked " + ip.trim() + " for " + durationText(ttlNum) + ".");
             } else {
-                showBanner("danger", (res && (res.error || res.status)) || "Ban action failed.");
+                showBanner("danger", (res && (BAN_ERRORS[res.status] || res.error || res.status)) || "The address was not blocked.");
             }
             return res;
         }).catch(function (err) {
@@ -783,14 +827,14 @@
 
     function executeUnbanAction(ip) {
         if (!isValidIpOrCidr(ip)) {
-            showBanner("danger", "Invalid IPv4/IPv6 address or bounded CIDR.");
+            showBanner("danger", BAN_ERRORS.invalid_target);
             return Promise.resolve(null);
         }
         return apiPost("/api/karamazov/threats/unban", { ip: ip.trim() }).then(function (res) {
             if (res && res.ok) {
-                showBanner("success", "Removed ban for " + ip.trim() + ".");
+                showBanner("success", ip.trim() + " is not blocked any more.");
             } else {
-                showBanner("danger", (res && (res.error || res.status)) || "Unban action failed.");
+                showBanner("danger", (res && (BAN_ERRORS[res.status] || res.error || res.status)) || "The address could not be unblocked.");
             }
             return res;
         }).catch(function (err) {
@@ -849,8 +893,16 @@
     }
 
     function loadHealth() {
+        var again = document.getElementById("btn-health-refresh");
+        if (again) {
+            again.disabled = true;
+        }
         return apiGet("/api/karamazov/service/health").then(renderHealth, function () {
             renderHealth({ error: "Could not run the setup check." });
+        }).then(function () {
+            if (again) {
+                again.disabled = false;
+            }
         });
     }
 
@@ -882,6 +934,7 @@
             if (act === "stop" && !root.confirm("Stop " + svcName + "? It stays stopped until you start it or click Apply.")) {
                 return;
             }
+            showBanner("info", svcName + " " + act + ": working...");
             apiPost(ep, { service: svcName }).then(function (res) {
                 showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? (svcName + " " + act + ": ok") : formatApiError(res, svcName + " " + act + " failed."));
                 refreshDashboard();
@@ -917,6 +970,9 @@
                 return;
             }
             var services = (data && data.services) || {};
+            if (!Object.keys(services).length) {
+                throw new Error("no service states in the answer");
+            }
             var placeholder = tbody.querySelector("tr:not([data-karamazov-service])");
             if (placeholder) {
                 tbody.removeChild(placeholder);
@@ -1010,6 +1066,9 @@
         }
 
         function renderSummary(data) {
+            if (!data || data.ok === false) {
+                throw new Error("no summary in the answer");
+            }
             var mapping = {
                 "stat-total-findings": data && data.total_findings,
                 "stat-high-severity": data && data.high_severity,
@@ -1084,15 +1143,16 @@
             svcButtons[i].addEventListener("click", function (ev) {
                 var action = ev.currentTarget.getAttribute("data-karamazov-svc-action");
                 if (action === "reconfigure") {
-                    triggerReconfigure().then(refreshDashboard);
+                    saveAndApply("frm_general", function () { refreshDashboard(); loadHealth(); });
                     return;
                 }
                 if (action === "stop" && !root.confirm("Stop all Karamazov daemons? Inspection pauses until you start them again.")) {
                     return;
                 }
                 if (action === "start" || action === "stop" || action === "restart") {
+                    showBanner("info", "All services: " + action + ", working...");
                     apiPost(SERVICE_ENDPOINTS[action], { service: "all" }).then(function (res) {
-                        showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? ("Service " + action + ": ok") : formatApiError(res, "Service " + action + " failed."));
+                        showBanner(res && res.result === "ok" ? "success" : "danger", res && res.result === "ok" ? ("All services: " + action + " done.") : formatApiError(res, "Service " + action + " failed."));
                         refreshDashboard();
                     }).catch(function (err) {
                         showBanner("danger", err && err.message ? err.message : ("Service " + action + " failed."));
@@ -1110,7 +1170,19 @@
         var applyGenBtn = document.getElementById("btn-apply-general");
         if (applyGenBtn) {
             applyGenBtn.addEventListener("click", function () {
-                triggerReconfigure().then(refreshDashboard);
+                saveAndApply("frm_general", function () { refreshDashboard(); loadHealth(); });
+            });
+        }
+        var testNotifyBtn = document.getElementById("btn-test-notify");
+        if (testNotifyBtn) {
+            testNotifyBtn.addEventListener("click", function () {
+                showBanner("info", "Sending a test message...");
+                apiPost("/api/karamazov/service/testNotify", {}).then(function (res) {
+                    showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "The test message was sent."
+                        : "The test message was not sent. " + formatApiError(res, ""));
+                }).catch(function (err) {
+                    showBanner("danger", err.message || "The test message was not sent.");
+                });
             });
         }
 
@@ -1134,13 +1206,20 @@
             }
         }
         apiGet("/api/karamazov/threats/query", { limit: String(DASHBOARD_PREVIEW_ROWS), offset: "0" }).then(function (res) {
-            var items = (res && Array.isArray(res.items)) ? res.items : [];
+            if (!res || res.ok === false) {
+                throw new Error("no findings in the answer");
+            }
+            var items = Array.isArray(res.items) ? res.items : [];
             // The query returns newest first; prepend oldest first so the newest ends on top.
             for (var i = Math.min(items.length, DASHBOARD_PREVIEW_ROWS) - 1; i >= 0; i -= 1) {
                 prependCappedRow(streamBody, buildThreatRow(items[i], false), DASHBOARD_PREVIEW_ROWS);
             }
             startDashboardStream(Number(res && res.max_id) || 0);
         }).catch(function () {
+            var empty = streamBody && streamBody.querySelector("tr.karamazov-empty-row");
+            if (empty) {
+                (empty.querySelector("td") || empty).textContent = "The findings could not be read. Reload the page to try again.";
+            }
             // No preview; the stream still starts at the newest record (server side, since_id=0).
             startDashboardStream(0);
         });
@@ -1150,6 +1229,19 @@
             if (stream) {
                 stream.close();
             }
+        });
+    }
+
+    function fillDetectorFilter() {
+        var sel = document.getElementById("filter-detector");
+        if (!sel) {
+            return;
+        }
+        Object.keys(DETECTOR_LABELS).forEach(function (name) {
+            var opt = document.createElement("option");
+            opt.value = name;
+            opt.textContent = DETECTOR_LABELS[name];
+            sel.appendChild(opt);
         });
     }
 
@@ -1176,6 +1268,7 @@
     function initThreatsPage() {
         loadSilenced();
         fillZoneFilter();
+        fillDetectorFilter();
         var currentOffset = 0;
         var tbody = document.getElementById("karamazov-threats-tbody");
         var pageInfo = document.getElementById("threat-page-info");
@@ -1228,6 +1321,14 @@
             }
         }
 
+        function queryFailed(message) {
+            showBanner("danger", message);
+            var empty = tbody && tbody.querySelector("tr.karamazov-empty-row");
+            if (empty) {
+                (empty.querySelector("td") || empty).textContent = "The findings could not be read. Search again to retry.";
+            }
+        }
+
         function runQuery() {
             var params = readFilters();
             var seq = ++querySeq;
@@ -1238,7 +1339,7 @@
                     return;  // a newer query was started; its reply decides what is shown
                 }
                 if (!res || res.ok === false) {
-                    showBanner("danger", formatApiError(res, "Threat query failed."));
+                    queryFailed(formatApiError(res, "Threat query failed."));
                     return;
                 }
                 var items = Array.isArray(res.items) ? res.items : [];
@@ -1283,7 +1384,7 @@
                 }
             }).catch(function (err) {
                 if (seq === querySeq) {
-                    showBanner("danger", err.message || "Threat query error.");
+                    queryFailed(err.message || "Threat query error.");
                 }
             });
         }
@@ -1294,7 +1395,8 @@
             }
             // Live rows only go straight into the unfiltered first page. Under a filter or on a
             // later page they would not match what the count says, so they are counted instead.
-            if (shown.filtered || shown.offset > 0) {
+            // The same goes while somebody is about to click: a new row would push another address under the pointer.
+            if (shown.filtered || shown.offset > 0 || tbody.querySelector("button:hover") || tbody.contains(document.activeElement)) {
                 pendingNew += 1;
                 renderNewNote();
                 return;
@@ -1314,10 +1416,10 @@
                 toggleBtn.addEventListener("click", function () {
                     if (stream.isPaused()) {
                         stream.resume();
-                        toggleBtn.textContent = "Pause Stream";
+                        toggleBtn.textContent = "Pause live updates";
                     } else {
                         stream.pause();
-                        toggleBtn.textContent = "Resume Stream";
+                        toggleBtn.textContent = "Resume live updates";
                     }
                 });
             }
@@ -1326,6 +1428,14 @@
         afterUndo = runQuery;
         runQuery();
 
+        var filters = document.getElementById("frm-threat-filters");
+        if (filters) {
+            filters.addEventListener("submit", function (ev) {  // Enter in the search field
+                ev.preventDefault();
+                currentOffset = 0;
+                runQuery();
+            });
+        }
         var searchBtn = document.getElementById("btn-threat-search");
         if (searchBtn) {
             searchBtn.addEventListener("click", function () {
@@ -1385,7 +1495,7 @@
         var applyBtn = document.getElementById(applyBtnId);
         if (applyBtn) {
             applyBtn.addEventListener("click", function () {
-                triggerReconfigure();
+                saveAndApply(formId);
             });
         }
     }
@@ -1478,11 +1588,11 @@
             if (!tbody) {
                 return;
             }
-            apiGet("/api/karamazov/threats/quarantineList").then(function (res) {
+            apiGet("/api/karamazov/threats/quarantineList").catch(function () { return null; }).then(function (res) {
                 var items = (res && Array.isArray(res.items)) ? res.items : [];
                 if (items.length === 0) {
                     var emptyTr = document.createElement("tr");
-                    var emptyTd = el("td", "text-muted", "Quarantine vault is empty.");
+                    var emptyTd = el("td", "text-muted", !res || res.ok === false ? "The quarantine could not be read." : "Quarantine vault is empty.");
                     emptyTd.colSpan = 8;
                     emptyTr.appendChild(emptyTd);
                     tbody.replaceChildren(emptyTr);
@@ -1535,18 +1645,12 @@
             refreshBtn.addEventListener("click", loadQuarantine);
         }
 
-        var purgeArmed = false;
         var purgeBtn = document.getElementById("btn-quarantine-purge");
         if (purgeBtn) {
             purgeBtn.addEventListener("click", function () {
-                if (!purgeArmed) {
-                    purgeArmed = true;
-                    purgeBtn.textContent = "Confirm Purge All";
-                    showBanner("warning", "Click 'Confirm Purge All' again to permanently clear all quarantined entries.");
+                if (!root.confirm("Delete every quarantined file? This cannot be undone.")) {
                     return;
                 }
-                purgeArmed = false;
-                purgeBtn.textContent = "Purge Vault";
                 apiPost("/api/karamazov/threats/quarantinePurge", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? ("Purged " + String(res.removed || 0) + " item(s).") : formatApiError(res, "Purge failed."));
                     loadQuarantine();
@@ -1664,7 +1768,6 @@
         stale_cached: ["label label-warning", "Last good copy"],
         failed: ["label label-danger", "Failed"],
         provided_by_opnsense_ids: ["label label-default", "Loaded by OPNsense IDS"],
-        skipped_enrichment_api: ["label label-default", "Looked up per file"],
         not_used: ["label label-default", "Not used"]
     };
 
@@ -1688,14 +1791,18 @@
             if (!f.enabled) {
                 nameTd.appendChild(el("span", "text-muted small", f.opt_in ? " (optional)" : " (off)"));
             }
+            if (f.id) {
+                // What "Skip these feeds" in the settings asks for.
+                nameTd.appendChild(el("div", "karamazov-mono text-muted small", f.id));
+            }
             tr.appendChild(nameTd);
             var state = FEED_STATES[f.status] || ["label label-default", String(f.status || "")];
             var stateTd = document.createElement("td");
             var badge = el("span", state[0], state[1]);
-            if (f.error) {
-                badge.title = String(f.error);
-            }
             stateTd.appendChild(badge);
+            if (f.error) {
+                stateTd.appendChild(el("div", "text-muted small", f.error));
+            }
             tr.appendChild(stateTd);
             tr.appendChild(el("td", "karamazov-num", typeof f.entries === "number" ? String(f.entries) : "-"));
             tr.appendChild(el("td", "text-muted", typeof f.fetched_at === "number" && f.fetched_at > 0 ? formatUtcTimestamp(f.fetched_at) : "-"));
@@ -1718,22 +1825,26 @@
 
     function initPolicyPage() {
         initSnapshots();
-        apiGet("/api/karamazov/threats/summary").then(function (res) {
-            var feeds = (res && res.feeds) || {};
-            var fCount = document.getElementById("policy-feed-count");
-            var rCount = document.getElementById("policy-rule-count");
-            if (fCount) {
-                fCount.textContent = String(Number(feeds.active_feed_count) || 0);
-            }
-            if (rCount) {
-                rCount.textContent = String(Number(feeds.suricata_rule_count) || 0);
-            }
-            renderFeedStatus(Array.isArray(feeds.catalog) ? feeds.catalog : []);
-        }).catch(function () {
-            renderFeedStatus(null);
-        });
+        function loadFeedStatus() {
+            apiGet("/api/karamazov/threats/summary").then(function (res) {
+                var feeds = (res && res.feeds) || {};
+                var fCount = document.getElementById("policy-feed-count");
+                var rCount = document.getElementById("policy-rule-count");
+                if (fCount) {
+                    fCount.textContent = String(Number(feeds.active_feed_count) || 0);
+                }
+                if (rCount) {
+                    rCount.textContent = String(Number(feeds.suricata_rule_count) || 0);
+                }
+                renderFeedStatus(Array.isArray(feeds.catalog) ? feeds.catalog : []);
+            }).catch(function () {
+                renderFeedStatus(null);
+            });
+        }
+        loadFeedStatus();
 
         function runMlRollback(target) {
+            showBanner("info", "Restoring the model...");
             apiPost("/api/karamazov/policy/mlRollback", { target: target }).then(function (res) {
                 if (!res || res.ok !== true || !["previous", "factory-default"].includes(res.target_used)
                     || !isValidSha256(res.active_sha256)) {
@@ -1764,6 +1875,7 @@
                 showBanner("info", "Updating threat feeds. This can take a minute...");
                 apiPost("/api/karamazov/policy/updateFeeds", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "Threat intelligence feeds updated and validated." : formatApiError(res, "Feed update failed."));
+                    loadFeedStatus();
                 }).catch(function (err) {
                     showBanner("danger", err && err.message ? err.message : "Feed update request failed.");
                 });
@@ -1773,8 +1885,10 @@
         var rbFeedsBtn = document.getElementById("btn-feeds-rollback");
         if (rbFeedsBtn) {
             rbFeedsBtn.addEventListener("click", function () {
+                showBanner("info", "Going back to the previous lists...");
                 apiPost("/api/karamazov/policy/rollbackFeeds", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "Threat feeds rolled back to previous verified snapshot." : formatApiError(res, "Feed rollback failed."));
+                    loadFeedStatus();
                 }).catch(function (err) {
                     showBanner("danger", err && err.message ? err.message : "Feed rollback request failed.");
                 });
@@ -1784,6 +1898,7 @@
         var selfTestBtn = document.getElementById("btn-policy-selftest");
         if (selfTestBtn) {
             selfTestBtn.addEventListener("click", function () {
+                showBanner("info", "Running the self-tests. This can take a minute...");
                 apiPost("/api/karamazov/policy/selfTest", {}).then(function (res) {
                     showBanner(res && res.ok ? "success" : "danger", res && res.ok ? "All Karamazov integrity self-tests passed." : formatApiError(res, "Self-test reported errors."));
                     var tbody = document.getElementById("karamazov-selftest-tbody");
@@ -1993,7 +2108,11 @@
                     showBanner("info", "Checking every line...");
                     apiPost("/api/karamazov/policy/checkCustomLists", {}).then(function (res) {
                         renderRulesCheck(res);
-                        showBanner("success", "Check finished. Apply to put the lists into use.");
+                        if (res && res.lists) {
+                            showBanner("success", "Check finished. Choose Save and apply to use the lists.");
+                        } else {
+                            showBanner("danger", "The lists could not be checked.");
+                        }
                     }).catch(function (err) {
                         showBanner("danger", err.message || "Check failed.");
                     });
@@ -2034,7 +2153,7 @@
                     if (res && res.ok) {
                         showBanner("success", "Imported (" + mode + "): " + (res.feeds_added || 0) + " feed(s), "
                             + (res.dpi_added || 0) + " DPI rule(s), lists: " + ((res.lists || []).join(", ") || "none")
-                            + ". Click Validate and apply to use them.");
+                            + ". Choose Save and apply to use them.");
                         loadForm("frm_rules");
                         if ($ && $.fn && typeof $.fn.bootgrid === "function") {
                             $("#grid-custom-feeds").bootgrid("reload");
@@ -2109,7 +2228,7 @@
         trackSeenId: trackSeenId,
         formatApiError: formatApiError,
         appendUniqueLines: appendUniqueLines,
-        apiPost: apiPost,
+        blockableAddress: blockableAddress,
         MAX_STREAM_ROWS: MAX_STREAM_ROWS,
         MAX_SEEN_IDS: MAX_SEEN_IDS
     };

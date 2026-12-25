@@ -29,7 +29,6 @@ _SYSLOG_IDENT_UNSAFE_RE = re.compile(r"[^a-zA-Z0-9._-]")
 VALID_ZONE_MODES = frozenset({"disabled", "monitor", "enforce"})
 
 # No built-in zones: the admin defines them. Unknown zones get the responder's default mode.
-DEFAULT_ZONE_MODES: dict[str, str] = {}
 
 _DOC_TEST_NETS = (
     ipaddress.ip_network("192.0.2.0/24"),
@@ -96,8 +95,6 @@ def default_enforcer_sender(
     timeout_sec: float = 2.0,
 ) -> dict[str, Any] | None:
     """Send a newline-delimited JSON IPC command to karamazov-enforcer."""
-    if not hasattr(socket, "AF_UNIX"):
-        return None
     path = Path(sock_path)
     if not path.exists():
         return None
@@ -171,7 +168,7 @@ def format_rfc5424_syslog(
     action: str,
     zone_mode: str,
     crowdsec_push: bool = False,
-    hostname: str = "opnsense",
+    hostname: str | None = None,
     app_name: str = "karamazov-heuristics",
     pid: int | None = None,
 ) -> bytes:
@@ -180,7 +177,7 @@ def format_rfc5424_syslog(
     iso_ts = datetime.fromtimestamp(finding.ts, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%S.%fZ"
     )
-    safe_host = _sanitize_syslog_ident(hostname, "opnsense", max_len=64)
+    safe_host = _sanitize_syslog_ident(hostname or socket.gethostname(), "karamazov", max_len=64)
     safe_app = _sanitize_syslog_ident(app_name, "karamazov-heuristics", max_len=48)
     proc_id = os.getpid() if pid is None else int(pid)
     header = f"<{134 if finding.evidence.get('hint') is True else 132}>1 {iso_ts} {safe_host} {safe_app} {proc_id} - - "
@@ -247,7 +244,7 @@ class GraduatedResponder:
         if norm_default not in VALID_ZONE_MODES:
             raise ValueError(f"Invalid default zone mode {default_mode!r}")
         self.default_mode = norm_default
-        merged = dict(DEFAULT_ZONE_MODES)
+        merged: dict[str, str] = {}
         if zone_modes:
             for zone, mode in zone_modes.items():
                 norm_zone = str(zone).strip().upper()
@@ -332,7 +329,6 @@ class GraduatedResponder:
                 "crowdsec_push": False,
             }
 
-        # mode == "enforce"
         # Anomaly-model findings are evidence, never a ban on their own: a model fitted on one
         # network's traffic can be wrong in ways a signature cannot. They alert at any score.
         if hold or finding.score < self.short_ban_threshold or str(finding.detector).startswith(ALERT_ONLY_DETECTOR_PREFIX):

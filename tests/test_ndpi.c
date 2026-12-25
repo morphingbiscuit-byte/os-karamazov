@@ -82,7 +82,7 @@ static int recognised(const char *what, int proto, unsigned port, const uint8_t 
         size_t n = i < 3 ? frame(f, proto, port, (int)handshake[i][0], handshake[i][1], NULL, 0)
                          : frame(f, proto, port, 0, 0x18, data, len);
         flow_entry_t *flow;
-        if (parse_l2_l3_l4(f, (uint32_t)n, &pkt) != 0) {
+        if (parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)n, &pkt) != 0) {
             abort();
         }
         flow = flow_table_get_or_insert(ft, &pkt.key, 1000u + (uint64_t)i, &is_new);
@@ -131,7 +131,7 @@ static void unusual_ipv6_header(unsigned header, const uint8_t *hello) {
         l4[12] = 0x50;
         l4[13] = i == 0 ? 0x02 : 0x10;
         memcpy(l4 + 20, hello, len);
-        if (parse_l2_l3_l4(f, (uint32_t)(14u + 40u + extra + 20u + len), &pkt) != 0 || pkt.l4_proto != 6u ||
+        if (parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)(14u + 40u + extra + 20u + len), &pkt) != 0 || pkt.l4_proto != 6u ||
             dpi_engine_inspect(eng, flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new), &pkt, f, 1000u, &res) != 0) {
             abort();
         }
@@ -150,7 +150,7 @@ static void forgotten_flow(const uint8_t *hello) {
     dpi_result_t res;
     int is_new;
     flow_entry_t *flow;
-    if (eng == NULL || ft == NULL || parse_l2_l3_l4(f, (uint32_t)frame(f, 6, 443, 0, 0x18, hello, 40), &pkt) != 0) {
+    if (eng == NULL || ft == NULL || parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)frame(f, 6, 443, 0, 0x18, hello, 40), &pkt) != 0) {
         abort();
     }
     flow_table_set_free_cb(ft, dpi_engine_free_flow);
@@ -186,7 +186,7 @@ static int counted_memory(const uint8_t *hello) {
         parsed_packet_t pkt;
         size_t n = frame(f, 6, 443, 0, 0x18, hello, 40);
         put16(f + 34, 10000u + i);
-        if (parse_l2_l3_l4(f, (uint32_t)n, &pkt) != 0 ||
+        if (parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)n, &pkt) != 0 ||
             dpi_engine_inspect(eng, flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new), &pkt, f, 1000u, &res) != 0) {
             abort();
         }
@@ -221,7 +221,7 @@ static int split_hello(const uint8_t *hello, size_t n) {
                 put16(f + 34, ports[p]);
                 f[29] = (uint8_t)(cut + 1u);
                 put16(f + 40, part == 0 ? 0u : (unsigned)(1u + from));
-                if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0 ||
+                if (parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)len, &pkt) != 0 ||
                     dpi_engine_inspect(eng, flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new), &pkt, f, 1000u, &res) != 0) {
                     return 1;
                 }
@@ -255,7 +255,7 @@ static int request_after_made_up_tls(const uint8_t *hello, size_t n) {
             parsed_packet_t pkt;
             flow_entry_t *flow;
             put16(f + 38, steps[s].seq);
-            if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
+            if (parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)len, &pkt) != 0) { return 1; }
             flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
             flow->packets++;
             seen = 0;
@@ -289,7 +289,7 @@ static int same_ports_after_reset(void) {
             flow_entry_t *flow;
             put16(f + 38, ((unsigned)turn << 8) + (i == 2 ? 32u : 0u));
             put16(f + 40, i == 0 ? 0u : 1u + (unsigned)at[i]);
-            if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
+            if (parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)len, &pkt) != 0) { return 1; }
             flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
             flow->packets++;
             if (dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0) { return 1; }
@@ -323,7 +323,7 @@ static int questions_from_one_port(void) {
         memcpy(dns + 13, want, 4u);
         dns[2] = i % 2 ? 0x81u : 1u;
         len = frame(f, 17, 53, i % 2, 0u, dns, sizeof(dns) - 1u);
-        if (parse_l2_l3_l4(f, (uint32_t)len, &pkt) != 0) { return 1; }
+        if (parse_frame(KARAMAZOV_LINK_ETHERNET, f, (uint32_t)len, &pkt) != 0) { return 1; }
         flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, &is_new);
         flow->packets++;
         bad += !policy_needs_inspection(flow) || dpi_engine_inspect(eng, flow, &pkt, f, 1000u, &res) != 0 || strcmp(res.sni, want) != 0;
