@@ -51,7 +51,7 @@
         <id>karamazov.general.dnsBlocking</id>
         <label>Block bad domains in DNS</label>
         <type>dropdown</type>
-        <help>Makes the firewall's DNS resolver (Unbound) refuse to look up blocked domains, so devices using it cannot reach them by name. "Your domain list" uses the Rules &amp; Lists page; "and the domain feeds" adds the downloaded malware and phishing domain lists. Works only in Enforce mode and only for devices that use this firewall for DNS. Domains in the behaviour checks' DNS allowlist always resolve.</help>
+        <help>Makes the firewall's DNS resolver (Unbound) refuse to look up blocked domains, so devices using it cannot reach them by name. "Your domain list" uses the Rules &amp; Lists page; "and the domain feeds" adds the downloaded malware and phishing domain lists. Works only in Enforce mode and only for devices that use this firewall for DNS. Domains in the DNS allowlist (Behaviour checks page) always resolve.</help>
     </field>
     <field>
         <id>karamazov.general.dnsBlockMax</id>
@@ -125,12 +125,42 @@
         <id>karamazov.feeds.disabledFeeds</id>
         <label>Skip these feeds</label>
         <type>text</type>
-        <help>Comma-separated feed IDs to leave out, for example abusech_feodo_ip. Use this if one feed blocks something you need.</help>
+        <help>Comma-separated feed IDs to leave out, for example abusech_feodo_ip. The IDs are in the Feed status table (Policy &amp; Rollback). Use this if one feed blocks something you need.</help>
     </field>
     <field>
         <id>karamazov.feeds.crowdsecPush</id>
         <label>Share long bans with CrowdSec</label>
         <type>checkbox</type>
         <help>Sends 24-hour bans to the local CrowdSec agent so other machines using it block the same address.</help>
+    </field>
+    <field>
+        <type>header</type>
+        <label>Notifications</label>
+    </field>
+    <field>
+        <id>karamazov.notify.url</id>
+        <label>Send messages to</label>
+        <type>text</type>
+        <help>An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name.</help>
+        <hint>https://ntfy.sh/...</hint>
+    </field>
+    <field>
+        <id>karamazov.notify.format</id>
+        <label>Kind of message</label>
+        <type>dropdown</type>
+        <help>Plain text suits ntfy. JSON suits Slack and Mattermost, and Discord if you put /slack at the end of the address.</help>
+    </field>
+    <field>
+        <id>karamazov.notify.minScore</id>
+        <label>From score</label>
+        <type>text</type>
+        <help>Only findings with this score or more are sent. 1 to 100, default 70, which is where short blocks start.</help>
+        <hint>70</hint>
+    </field>
+    <field>
+        <id>karamazov.notify.details</id>
+        <label>Include addresses</label>
+        <type>checkbox</type>
+        <help>Off: the message has only the kind and the score of each finding. On: also the device, the other address and what happened. On a public server others may be able to read it.</help>
     </field>
 </form>

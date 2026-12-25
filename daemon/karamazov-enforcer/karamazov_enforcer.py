@@ -14,8 +14,10 @@ import math
 import os
 from pathlib import Path
 import re
+import signal
 import socket
 import stat
+import struct
 import subprocess
 import tempfile
 import threading
@@ -54,6 +56,8 @@ MAX_ACTIVE_BANS = 65536
 BANS_BEFORE_EVICTION = 32  # a full table gets the new address first, and then loses the oldest
 MAX_IPC_LINE_BYTES = 4096
 MAX_IPC_WORKERS = 8
+ROOT_IPC_WORKERS = 2  # of these, kept free for root: services that hold all others cannot lock the administrator out
+CLOCK_JUMP_SEC = 60.0
 # accept() can fail this way without anything being wrong with the socket.
 PASSING_ERRORS = frozenset({errno.ECONNABORTED, errno.EINTR, errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM})
 MAX_CONN_DEADLINE_SEC = 10.0
@@ -70,6 +74,8 @@ MAX_OFFENDER_TARGETS = 65536
 
 ALLOWED_ACTIONS = frozenset({"ban", "unban", "kill_state", "list", "expire", "reload_feed_table", "reload_custom_table", "ping",
                              "drop_stored", "drop_unfinished"})
+# What the services ask for. The rest is for root: the web page, the command line and the feed update.
+SERVICE_ACTIONS = frozenset({"ban", "kill_state", "ping", "drop_stored", "drop_unfinished"})
 # Suricata's file store. It belongs to root; the file scanner asks for the removal of what it has scanned.
 FILESTORE_DIR = "/var/spool/karamazov/filestore"
 UNFINISHED_KEEP_SEC = 6 * 3600.0
@@ -249,6 +255,27 @@ def load_protected_nets(
     return frozenset(loaded)
 
 
+def may_ban_inside(path: str | os.PathLike[str] | None) -> bool:
+    """Whether the user allowed automatic bans of devices of their own. The services say so too, but they read hostile data."""
+    if path is None:
+        return True
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8")).get("allow_internal_ban") is True
+    except (OSError, ValueError, AttributeError, RecursionError):
+        return False
+
+
+def peer_is_root(conn: socket.socket) -> bool:
+    """Who opened the connection, as the kernel tells it. True as well where it cannot tell."""
+    try:
+        if hasattr(socket, "SO_PEERCRED"):  # Linux: pid, uid, gid
+            return struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1] == 0
+        # FreeBSD: struct xucred begins with a version and the uid; LOCAL_PEERCRED is 1 at level 0.
+        return struct.unpack_from("2I", conn.getsockopt(0, 1, 256))[1] == 0
+    except (OSError, struct.error):
+        return True
+
+
 def load_own_nets(path: str | os.PathLike[str] = DEFAULT_ZONES_PATH) -> frozenset[IPNetwork]:
     """Networks of the configured zones. Devices in them can have public addresses and still are not strangers."""
     own: set[IPNetwork] = set()
@@ -406,6 +433,7 @@ class PfBackend:
     """FreeBSD pf tables (OPNsense)."""
 
     name = "pf"
+    overlapping_bans = True  # a table may hold a network and an address inside it
     # A failed state kill rolls the ban back: pfctl -k only fails when pf itself is broken.
     kill_best_effort = False
 
@@ -498,6 +526,15 @@ def listed_addresses(addresses: Iterable[IPAddress], entries: Iterable[str]) -> 
     return found
 
 
+def widest(nets: Iterable[IPNetwork]) -> Iterator[IPNetwork]:
+    """The networks that lie in no other one of them."""
+    last = None
+    for net in sorted(nets, key=lambda n: (n.version, int(n.network_address), n.prefixlen)):
+        if last is None or last.version != net.version or not net.subnet_of(last):
+            last = net
+            yield net
+
+
 class NftBackend:
     """nftables sets in a table of Karamazov's own (OpenWrt firewall4).
 
@@ -506,6 +543,7 @@ class NftBackend:
     """
 
     name = "nft"
+    overlapping_bans = False
     # conntrack may be missing, or report "0 entries deleted" as an error; the ban itself holds.
     kill_best_effort = True
 
@@ -781,6 +819,7 @@ class KaramazovEnforcer:
         self._backend = backend if backend is not None else PfBackend(pf_anchor, ban_table)
         self._site_protected_nets: frozenset[IPNetwork] = load_protected_nets(protected_nets_path)
         self._own_nets = load_own_nets(zones_path) if zones_path is not None else frozenset()
+        self._zones_path = zones_path
         self._protected_nets: frozenset[IPNetwork] = (
             IMMUTABLE_BASE_PROTECTED_NETS | PUBLIC_RESOLVER_NETS | self._site_protected_nets
         )
@@ -791,6 +830,8 @@ class KaramazovEnforcer:
         self.ban_table = ban_table
         self._lock = threading.Lock()
         self._active_bans: dict[str, dict[str, Any]] = {}
+        self._restored: set[str] = set()  # from before the last start
+        self._clock_offset: float | None = None
         self._offenders: dict[str, dict[str, float]] = {}
         self.state_path: Path | None = Path(state_path) if state_path is not None else None
         self._dirty = False
@@ -827,8 +868,51 @@ class KaramazovEnforcer:
                 return False, err
         return True, ""
 
+    # The nftables sets refuse a network and an address inside it at the same time. Then only the wider one is in
+    # the set, and what lies inside comes back when the wider one goes. _active_bans always has all of them.
+
+    def _wider_ban(self, net: IPNetwork) -> bool:
+        return any(str(net.supernet(new_prefix=length)) in self._active_bans
+                   for length in range(24 if net.version == 4 else 64, net.prefixlen))
+
+    def _bans_inside(self, net: IPNetwork) -> list[str]:
+        """The widest of the bans inside a network."""
+        if net.num_addresses == 1:
+            return []
+        inside = [n for n in map(ipaddress.ip_network, self._active_bans)
+                  if n.version == net.version and n != net and n.subnet_of(net)]
+        return [str(n) for n in widest(inside)]
+
+    def _add_target(self, target: str) -> tuple[bool, str]:
+        net = ipaddress.ip_network(target)
+        if self._backend.overlapping_bans:
+            return self._run_all(self._backend.add_cmds(target))
+        if self._wider_ban(net):
+            return True, ""
+        inside = self._bans_inside(net)
+        for other in inside:
+            ok, err = self._run_all(self._backend.delete_cmds(other))
+            if not ok:
+                break
+        else:
+            ok, err = self._run_all(self._backend.add_cmds(target))
+        if not ok:
+            for other in inside:
+                self._run_all(self._backend.add_cmds(other))
+        return ok, err
+
     def _delete_target(self, target: str) -> tuple[bool, str]:
-        return self._run_all(self._backend.delete_cmds(target))
+        net = ipaddress.ip_network(target)
+        if self._backend.overlapping_bans:
+            return self._run_all(self._backend.delete_cmds(target))
+        if self._wider_ban(net):
+            return True, ""
+        ok, err = self._run_all(self._backend.delete_cmds(target))
+        for other in self._bans_inside(net) if ok else ():
+            back, why = self._run_all(self._backend.add_cmds(other))
+            if not back:
+                LOGGER.error("Could not put back the ban of %s: %s", other, why)
+        return ok, err
 
     def _kill_states(self, net: IPNetwork) -> tuple[bool, str]:
         for argv in self._backend.kill_cmds(net):
@@ -973,7 +1057,7 @@ class KaramazovEnforcer:
                 clamped_ttl = min(MAX_TTL_SEC, clamped_ttl * (ESCALATION_FACTOR ** repeat))
 
             # A failure below undoes this call only: an earlier ban of the same address stays.
-            ok_add, err_add = self._run_all(self._backend.add_cmds(target_str))
+            ok_add, err_add = self._add_target(target_str)
             if not ok_add:
                 return {"ok": False, "status": "command_failed", "error": err_add}
 
@@ -983,12 +1067,12 @@ class KaramazovEnforcer:
                     self._rollback_pf_ban(target_str)
                 return {"ok": False, "status": "command_failed", "error": err_kill}
 
-            if crowdsec_sync:
+            crowdsec = {}
+            if crowdsec_sync:  # telling others is an extra: the ban here holds without it
                 ok_cs, err_cs = self._run_cmd(crowdsec_command(net, clamped_ttl, clean_reason))
                 if not ok_cs:
-                    if not already_banned:
-                        self._rollback_pf_ban(target_str)
-                    return {"ok": False, "status": "command_failed", "error": err_cs}
+                    LOGGER.warning("CrowdSec was not told about %s: %s", target_str, err_cs)
+                crowdsec = {"crowdsec": "told" if ok_cs else "failed"}
 
             if target_str not in self._active_bans and len(self._active_bans) >= self.max_active_bans:
                 ok_evict, err_evict = self._evict_if_full_locked(ts)
@@ -996,6 +1080,8 @@ class KaramazovEnforcer:
                     if not already_banned:
                         self._rollback_pf_ban(target_str)
                     return {"ok": False, "status": "ban_table_full", "error": err_evict}
+                if not self._backend.overlapping_bans:  # the one that went may have been the wider one
+                    self._add_target(target_str)
 
             expires_at = ts + clamped_ttl
             previous = self._active_bans.get(target_str)
@@ -1023,6 +1109,7 @@ class KaramazovEnforcer:
             "reason": clean_reason,
             "expires_at": expires_at,
             "repeat": repeat,
+            **crowdsec,
         }
 
     def _level_locked(self, target: str, now: float) -> int:
@@ -1158,11 +1245,14 @@ class KaramazovEnforcer:
 
         # Replace the whole table in one pfctl call: re-adds saved bans after a reboot and
         # drops anything the enforcer no longer tracks.
+        entries: Iterable[str] = kept
+        if not self._backend.overlapping_bans:
+            entries = [str(n) for n in widest(map(ipaddress.ip_network, kept))]
         if self._root is None:
-            with list_file(kept, self.state_path.parent) as path:
+            with list_file(entries, self.state_path.parent) as path:
                 ok, err = self._replace_from_file("ban", path)
         else:
-            code, _, err = self._root.ask(b"b", "\n".join(kept).encode("ascii"), True)
+            code, _, err = self._root.ask(b"b", "\n".join(entries).encode("ascii"), True)
             ok = code == 0
         if not ok:
             LOGGER.error("Could not restore the ban table: %s", err)
@@ -1170,6 +1260,7 @@ class KaramazovEnforcer:
 
         with self._lock:
             self._active_bans = kept
+            self._restored = {*kept, *offenders}
             self._offenders = dict(sorted(offenders.items(), key=lambda kv: kv[1]["last_end"]))
             self._dirty = True
         self.flush_state(force=True, now=ts)
@@ -1218,6 +1309,30 @@ class KaramazovEnforcer:
                 return {"ok": False, "status": "command_failed", "error": err_kill}
 
         return {"ok": True, "status": "state_killed", "target": str(net)}
+
+    def follow_clock(self, monotonic: float | None = None) -> None:
+        """Move the ends of bans along when the clock is set, so that each lasts as long as it was meant to.
+
+        A ban from before a restart is left alone when the clock goes forward: a router without a battery starts
+        with an old time, and the end that was saved is right again once it has asked for the present one.
+        """
+        offset = self._time_fn() - (time.monotonic() if monotonic is None else monotonic)
+        before, self._clock_offset = self._clock_offset, offset
+        if before is None or abs(offset - before) < CLOCK_JUMP_SEC:
+            return
+        jump = offset - before
+        LOGGER.warning("The clock was set by %.0f s; the bans keep their length", jump)
+        with self._lock:
+            for target, meta in self._active_bans.items():
+                if jump < 0 or target not in self._restored:
+                    meta["expires_at"] += jump
+                    meta["banned_at"] += jump
+            for target, record in self._offenders.items():
+                if jump < 0 or target not in self._restored:
+                    record["last_end"] += jump
+            self._restored = set()
+            self._last_save = 0.0
+            self._dirty = True
 
     def expire_bans(self, now: float | None = None) -> list[str]:
         """Expire all active bans whose TTL elapsed at or before `now`."""
@@ -1288,21 +1403,24 @@ class KaramazovEnforcer:
         """Refresh <karamazov_custom_ban> from the admin's checked custom blocklist."""
         return self._reload_table("custom", CUSTOM_BLOCKLIST_PATH, "custom_table_reloaded")
 
-    def handle_command(self, cmd: Any, now: float | None = None) -> dict[str, Any]:
-        """Dispatch a parsed IPC command dictionary."""
+    def handle_command(self, cmd: Any, now: float | None = None, root: bool = True) -> dict[str, Any]:
+        """Dispatch a parsed IPC command dictionary. root: whether root sent it, not one of the services."""
         if not isinstance(cmd, dict):
             return {"ok": False, "status": "invalid_command", "error": "Command must be an object"}
 
         action = cmd.get("action")
         if not isinstance(action, str) or action not in ALLOWED_ACTIONS:
             return {"ok": False, "status": "unsupported_action"}
+        if not root and action not in SERVICE_ACTIONS:
+            LOGGER.warning("A service asked for %s, which only root may", action)
+            return {"ok": False, "status": "not_permitted"}
 
         if action == "ban":
             return self.ban(
                 raw_target=cmd.get("ip"),
                 ttl=cmd.get("ttl", DEFAULT_TTL_SEC),
                 reason=cmd.get("reason", DEFAULT_REASON),
-                allow_internal=bool(cmd.get("allow_internal", False)),
+                allow_internal=bool(cmd.get("allow_internal", False)) and (root or may_ban_inside(self._zones_path)),
                 crowdsec_sync=bool(cmd.get("crowdsec_sync", False)),
                 now=now,
                 escalate=cmd.get("escalate") is True,
@@ -1338,7 +1456,7 @@ class KaramazovEnforcer:
         code, out, error = self._root.ask(kind, payload)
         return json.loads(out) if code == 0 else {"ok": False, "status": "store_error", "error": error}
 
-    def handle_line(self, raw_line: bytes | str, now: float | None = None) -> dict[str, Any]:
+    def handle_line(self, raw_line: bytes | str, now: float | None = None, root: bool = True) -> dict[str, Any]:
         """Parse and dispatch a single newline-delimited JSON IPC message."""
         if isinstance(raw_line, str):
             raw_bytes = raw_line.encode("utf-8", errors="replace")
@@ -1360,11 +1478,12 @@ class KaramazovEnforcer:
         except (ValueError, RecursionError):
             return {"ok": False, "status": "invalid_json"}
 
-        return self.handle_command(parsed, now=now)
+        return self.handle_command(parsed, now=now, root=root)
 
     def _serve_client(
         self,
         conn: socket.socket,
+        root: bool,
         conn_deadline_sec: float = MAX_CONN_DEADLINE_SEC,
         max_requests: int = MAX_REQUESTS_PER_CONN,
     ) -> None:
@@ -1388,7 +1507,7 @@ class KaramazovEnforcer:
                             if len(buf) > MAX_IPC_LINE_BYTES:
                                 resp = {"ok": False, "status": "payload_too_large"}
                             else:
-                                resp = self.handle_line(buf)
+                                resp = self.handle_line(buf, root=root)
                             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                         break
 
@@ -1399,7 +1518,7 @@ class KaramazovEnforcer:
                             resp = {"ok": False, "status": "payload_too_large"}
                             conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                             return
-                        resp = self.handle_line(line)
+                        resp = self.handle_line(line, root=root)
                         conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
                         requests_handled += 1
                         if requests_handled >= max_requests:
@@ -1412,9 +1531,9 @@ class KaramazovEnforcer:
         except OSError as exc:
             LOGGER.warning("Unix socket client error: %s", exc)
 
-    def _serve_client_released(self, conn: socket.socket, sem: threading.BoundedSemaphore) -> None:
+    def _serve_client_released(self, conn: socket.socket, root: bool, sem: threading.BoundedSemaphore) -> None:
         try:
-            self._serve_client(conn)
+            self._serve_client(conn, root)
         finally:
             sem.release()
 
@@ -1427,12 +1546,14 @@ class KaramazovEnforcer:
         """Serve newline-delimited JSON IPC requests on a Unix domain socket."""
         path = Path(sock_path)
         srv = listener if listener is not None else bind_socket(path)
-        sem = threading.BoundedSemaphore(MAX_IPC_WORKERS)
+        anyone = threading.BoundedSemaphore(MAX_IPC_WORKERS - ROOT_IPC_WORKERS)
+        only_root = threading.BoundedSemaphore(ROOT_IPC_WORKERS)
         try:
             srv.listen(32)
             srv.settimeout(0.5)
             with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_IPC_WORKERS) as pool:
                 while stop_event is None or not stop_event.is_set():
+                    self.follow_clock()
                     self.expire_bans()
                     self.flush_state()
                     try:
@@ -1446,17 +1567,20 @@ class KaramazovEnforcer:
                         LOGGER.warning("A request was not accepted: %s", exc)
                         time.sleep(0.1)
                         continue
-                    if not sem.acquire(blocking=False):
+                    root = peer_is_root(conn)
+                    sem = next((s for s in ((anyone, only_root) if root else (anyone,)) if s.acquire(blocking=False)), None)
+                    if sem is None:
                         try:
                             conn.close()
                         except OSError:
                             pass
                         continue
                     try:
-                        pool.submit(self._serve_client_released, conn, sem)
+                        pool.submit(self._serve_client_released, conn, root, sem)
                     except RuntimeError:
                         sem.release()
                         conn.close()
+                self.flush_state(force=True)  # before the wait for the last callers, which may take too long for the one who stops this
         finally:
             srv.close()
             try:
@@ -1496,13 +1620,15 @@ def main(argv: list[str] | None = None) -> None:
             LOGGER.info("Running as %s; a helper keeps the firewall commands", user.pw_name)
         else:
             LOGGER.warning("No account %s: the whole enforcer runs as root", root_helper.USER)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())  # after the split: the helper ends with this process
     enforcer.restore()
     if kind == "nft":
         # pf loads its persist-file tables with the ruleset; nftables sets start empty.
         for res in (enforcer.reload_feed_table(), enforcer.reload_custom_table()):
             if not res.get("ok"):
                 LOGGER.warning("Initial list load failed: %s", res)
-    enforcer.serve_unix_socket(sock_path=args.socket, listener=listener)
+    enforcer.serve_unix_socket(sock_path=args.socket, listener=listener, stop_event=stop)
 
 
 if __name__ == "__main__":

@@ -292,8 +292,10 @@ class TestWithoutRoot(unittest.TestCase):
             time.sleep(0.05)
         self.assertEqual((self.state.stat().st_uid, self.state.stat().st_mode & 0o777), (0, 0o600))
 
-        proc.send_signal(signal.SIGTERM)
-        proc.wait(10)
+        self.assertEqual(self.ask(action="ban", ip="203.0.113.8")["status"], "banned")
+        proc.send_signal(signal.SIGTERM)  # what changed since the last save is saved now
+        self.assertEqual(proc.wait(10), 0)
+        self.assertIn("203.0.113.8", self.state.read_text())
         for _ in range(100):
             if not Path(f"/proc/{children[0]}").exists() or self.field(int(children[0]), "State")[:1] == ["Z"]:
                 break
@@ -303,8 +305,8 @@ class TestWithoutRoot(unittest.TestCase):
 
         (self.dir / "lists").write_text("")
         self.start()
-        self.assertEqual([b["target"] for b in self.ask(action="list")["bans"]], ["203.0.113.7/32"])
-        self.assertEqual((self.dir / "lists").read_text(), "203.0.113.7/32\n")
+        self.assertEqual([b["target"] for b in self.ask(action="list")["bans"]], ["203.0.113.7/32", "203.0.113.8/32"])
+        self.assertEqual(sorted((self.dir / "lists").read_text().split()), ["203.0.113.7/32", "203.0.113.8/32"])
         self.assertEqual(sorted(os.listdir(self.dir / "db")), ["bans.json"])
 
     def test_it_ends_when_its_helper_is_gone(self) -> None:

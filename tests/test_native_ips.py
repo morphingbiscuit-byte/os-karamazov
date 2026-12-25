@@ -20,6 +20,7 @@ PKG = REPO_ROOT / "openwrt" / "karamazov"
 IPS = REPO_ROOT / "openwrt" / "karamazov-ips"
 sys.path.insert(0, str(PKG / "files" / "lib"))
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-heuristics"))
+sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-ml"))
 import karamazov_openwrt as kow  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from incidents import Incidents  # noqa: E402

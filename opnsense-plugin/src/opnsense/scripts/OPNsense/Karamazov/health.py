@@ -304,7 +304,7 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
             if failed:
                 parts.append("not available: " + ", ".join(failed[:6]))
             rep.add("feeds", "Threat feeds", "warn", base + " Some feeds did not update: " + "; ".join(parts) + ".",
-                    "Policy & Rollback, Feed status: hover a state for the reason. A feed that keeps failing can be turned off.")
+                    "Policy & Rollback, Feed status shows the reason. A feed that keeps failing can be turned off.")
         else:
             rep.add("feeds", "Threat feeds", "ok", base)
 
@@ -443,7 +443,7 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
     learning = general.get("mlSelfLearning") is True
     if not sha:
         rep.add("ml", "Anomaly model", "warn", "No valid model is installed, so unusual traffic is not scored.",
-                "Settings: Machine learning, Roll back to factory default.")
+                "Policy & Rollback: choose Factory model.")
     else:
         calibrated = sha in _load_service_json(p["model_dir"] / "calibration.json")
         state = _load_service_json(p["model_dir"] / "self-learn.json")

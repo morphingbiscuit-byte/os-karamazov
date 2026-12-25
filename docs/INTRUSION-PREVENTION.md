@@ -73,6 +73,8 @@ five minutes until connections are read from their beginning again.
   root. In `detect` it gives up that right too. A system call filter allows what it needs, without starting programs or
   opening network connections.
 - Every table, buffer and search has a fixed limit. `ips_memory` sets the memory for contents of connections.
+  When it is full, the connections that hold most are forgotten first. An attacker with very many connections can still
+  push out others.
 - If the program is missing, crashes, or cannot keep up, packets pass. If one packet takes it more than two seconds of
   processor time, it ends and is started again.
 - An alert says whether the sender proved that it is at its address. Without that proof, it does not count as evidence

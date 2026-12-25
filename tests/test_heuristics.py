@@ -6,8 +6,11 @@ import socket
 import sqlite3
 import sys
 import tempfile
+import time
+import threading
 from typing import Any
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -789,12 +792,57 @@ class TestResponderEngineAndDB(unittest.TestCase):
                 try:
                     reader_conn.execute("BEGIN;")
                     reader_conn.execute("SELECT COUNT(*) FROM findings;").fetchone()
-                    db.enforce_size_cap(max_bytes=1)
+                    held = count_findings(db)
+                    self.assertEqual((db.enforce_size_cap(max_bytes=1), count_findings(db)), (0, held), "nothing is lost while it cannot help")
                 finally:
                     reader_conn.rollback()
                     reader_conn.close()
             finally:
                 db.close()
+
+    def test_a_database_damaged_while_running_is_replaced(self) -> None:
+        import engine as engine_module  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "k.db"
+            db = TelemetryDB(path)
+            running = engine_module.HeuristicEngine(detectors=HeuristicDetectors(), db=db, db_path=path)
+            db._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            damaged = sqlite3.DatabaseError("database disk image is malformed")
+            running._db_failed("store a finding", sqlite3.OperationalError("database is locked"))
+            self.assertIs(running.db, db)
+            running._db_failed("store a finding", damaged)
+            self.assertIsNone(running.db)
+            path.write_bytes(b"\xff" * 9000)
+            clock, stop = [0.0], threading.Event()
+
+            class Reader:
+                def poll_events(self, max_events: int = 0) -> list:
+                    clock[0] += 400.0
+                    if running.db is not None or clock[0] > 4000:
+                        stop.set()
+                    return []
+
+            running._clock, running.reader = (lambda: clock[0]), Reader()
+            with unittest.mock.patch.object(engine_module, "wait_for_events"):
+                running.run_loop(stop_event=stop)
+            self.assertIsNotNone(running.db)
+            self.assertEqual(count_findings(running.db), 0)
+            running.db.close()
+
+    def test_a_command_that_writes_faster_than_it_is_read_does_not_fill_the_memory(self) -> None:
+        import sources  # noqa: PLC0415
+
+        source = sources.CommandLineSource(["sh", "-c", "exec yes 0123456789abcdef"], lambda line: {"line": line})
+        try:
+            end = time.monotonic() + 5
+            got = 0
+            while got < 5000 and time.monotonic() < end:
+                got += len(source.poll_events(max_events=50))
+                self.assertLess(len(source._buf), 3 * 65536)
+            self.assertGreaterEqual(got, 5000)
+        finally:
+            source.close()
 
     def test_a_flood_of_one_kind_does_not_push_out_other_evidence(self) -> None:
         def finding(detector: str, n: int) -> Finding:

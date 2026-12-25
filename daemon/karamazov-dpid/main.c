@@ -468,7 +468,7 @@ int main(int argc, char **argv) {
 
     flow_table_t *ft = NULL;
     dpi_engine_t *eng = NULL;
-    policy_set_t policy;
+    static policy_set_t policy; /* too big for the stack */
     dpid_stats_t stats;
 
     int capture_fds[CAPTURE_MAX];

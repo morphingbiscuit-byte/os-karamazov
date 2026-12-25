@@ -297,7 +297,11 @@ Every source file was read by hand, and Ruff, Bandit, ShellCheck, cppcheck, the 
   carries its label, and the counters show one finding.
 - The packages were built again from the final code in the 25.12.6 SDK container. `luci-app-karamazov` was not built there, because it needs a
   feed that was not available offline.
-- Not verified: ARM devices, a physical router, a running OpenWrt 25.12, traffic of a real network.
+- Search for faults on 2026-12-25 in six areas (OPNsense, feeds and file scanner, web pages, packet programs, detection and blocking, OpenWrt
+  package), each fault reproduced before it was fixed. On the emulated 23.05.6 router: seven unusual forms of web attacks were cut off, bans
+  lasted through a restart, a full `/tmp` and a full flash did no lasting harm, and the overview page worked in a browser, also at phone width.
+  The OPNsense pages were opened in a browser with simulated answers.
+- Not verified: ARM devices, a running OPNsense (the pf rules were only rendered), a physical router, a running OpenWrt 25.12, traffic of a real network.
 
 ## Next steps
 

@@ -21,7 +21,7 @@ LIBEXEC := /usr/libexec/karamazov
 
 HEURISTICS_MODULES := engine.py detectors.py flow_rules.py login_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py
 ML_MODULES := live_model.py adaptive_model.py training_share.py model_manager.py train_karamazov_ml.py
-SCRIPT_MODULES := update_feeds.py feed_guard.py isolate.py dns_blocklist.py query_db.py false_alarms.py drop_root.py
+SCRIPT_MODULES := update_feeds.py feed_guard.py isolate.py dns_blocklist.py query_db.py false_alarms.py notifier.py drop_root.py
 SCRIPT_DATA := feeds_manifest.json guard_domains.txt
 PLUGIN_SCRIPTS := $(KARAMAZOV_SRC)/opnsense-plugin/src/opnsense/scripts/OPNsense/Karamazov
 
@@ -78,12 +78,14 @@ define Package/karamazov/install
 	$(INSTALL_DIR) $(1)/usr/share/karamazov
 	$(INSTALL_DATA) $(PKG_BUILD_DIR)/factory-default.karamazovml $(1)/usr/share/karamazov/
 
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults $(1)/etc/karamazov $(1)/etc/capabilities
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults $(1)/etc/karamazov $(1)/etc/capabilities $(1)/etc/seccomp $(1)/lib/upgrade/keep.d
 	$(INSTALL_BIN) ./files/usr/sbin/karamazov $(1)/usr/sbin/
 	$(INSTALL_BIN) ./files/etc/init.d/karamazov $(1)/etc/init.d/
 	$(INSTALL_DATA) ./files/etc/capabilities/*.json $(1)/etc/capabilities/
+	$(INSTALL_DATA) ./files/etc/seccomp/karamazov.json $(1)/etc/seccomp/
 	$(INSTALL_CONF) ./files/etc/config/karamazov $(1)/etc/config/
 	$(INSTALL_DATA) ./files/etc/karamazov/dpi-policy.conf $(1)/etc/karamazov/
+	$(INSTALL_DATA) ./files/lib/upgrade/keep.d/karamazov $(1)/lib/upgrade/keep.d/
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-karamazov $(1)/etc/uci-defaults/
 endef
 

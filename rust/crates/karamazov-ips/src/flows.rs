@@ -135,6 +135,31 @@ impl<T> Flows<T> {
         true
     }
 
+    /// Makes room for contents and returns how many entries went. Those that hold most go first, so that many full
+    /// ones cannot push out a small one. It goes down to 7/8 of the limit, so that not every packet looks at all entries.
+    pub fn make_room(&mut self, limit: usize) -> u64 {
+        if self.held <= limit {
+            return 0;
+        }
+        let mut full: Vec<(usize, Key)> = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|s| s.held > 0)
+            .map(|s| (s.held, s.key))
+            .collect();
+        full.sort_unstable_by_key(|(held, _)| std::cmp::Reverse(*held));
+        let mut gone = 0;
+        for (_, key) in full {
+            if self.held <= limit / 8 * 7 {
+                break;
+            }
+            self.remove(&key);
+            gone += 1;
+        }
+        gone
+    }
+
     /// Notes how much memory an entry holds now.
     pub fn account(&mut self, key: &Key, held: usize) {
         if let Some(&at) = self.index.get(key) {

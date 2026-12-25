@@ -31,7 +31,7 @@
                             <span class="fa fa-stop text-danger"></span> {{ lang._('Stop All') }}
                         </button>
                         <button type="button" class="btn btn-primary btn-sm" id="btn-svc-reconfigure" data-karamazov-svc-action="reconfigure">
-                            <span class="fa fa-check"></span> {{ lang._('Apply') }}
+                            <span class="fa fa-check"></span> {{ lang._('Save and apply') }}
                         </button>
                     </div>
                 </div>
@@ -150,7 +150,7 @@
                         <tr>
                             <th>{{ lang._('ID') }}</th>
                             <th>{{ lang._('Zone') }}</th>
-                            <th>{{ lang._('Detector') }}</th>
+                            <th>{{ lang._('Check') }}</th>
                             <th>{{ lang._('Score') }}</th>
                             <th>{{ lang._('Source') }}</th>
                             <th>{{ lang._('Destination') }}</th>
@@ -169,15 +169,18 @@
     <div class="content-box __mb">
         <div class="karamazov-settings-head">
             <h3>{{ lang._('Settings') }}</h3>
-            <p class="text-muted">{{ lang._('Save stores the settings. Validate and Apply checks them and reloads the firewall rules and daemons.') }}</p>
+            <p class="text-muted">{{ lang._('Save and apply stores the settings, checks them and puts them into use. Save only stores them for later.') }}</p>
         </div>
         {{ partial("layout_partials/base_form", ['fields': generalForm, 'id': 'frm_general']) }}
         <div class="content-box-main karamazov-form-actions">
-            <button class="btn btn-primary" id="btn-save-general" type="button">
-                <span class="fa fa-save"></span> {{ lang._('Save Settings') }}
+            <button class="btn btn-primary" id="btn-apply-general" type="button">
+                <span class="fa fa-check"></span> {{ lang._('Save and apply') }}
             </button>
-            <button class="btn btn-default" id="btn-apply-general" type="button">
-                <span class="fa fa-check"></span> {{ lang._('Validate and Apply') }}
+            <button class="btn btn-default" id="btn-save-general" type="button">
+                <span class="fa fa-save"></span> {{ lang._('Save only') }}
+            </button>
+            <button class="btn btn-default" id="btn-test-notify" type="button" title="{{ lang._('Uses the settings that were applied last.') }}">
+                <span class="fa fa-paper-plane"></span> {{ lang._('Send a test notification') }}
             </button>
         </div>
     </div>

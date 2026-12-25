@@ -228,9 +228,9 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
             "Dashboard",
             "Threats",
             "Inspection",
-            "Active DPI",
-            "Heuristics",
-            "Active AV",
+            "Applications",
+            "Behaviour checks",
+            "File scanning",
             "Policy &amp; Rollback",
         ):
             self.assertIn(label, menu_text)
@@ -342,12 +342,13 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         self.assertIn("table <karamazov_allowlist> persist", pf_tpl)
         self.assertIn("table <karamazov_ban> persist", pf_tpl)
         self.assertIn("table <karamazov_feed_ban> persist", pf_tpl)
-        # The allowlist only exempts hosts from bans. A "pass quick" here would skip the
+        # From a listed address nothing gets through, not even to the firewall's own (protected) addresses.
+        # The allowlist only exempts connections that protected hosts begin. A "pass quick" here would skip the
         # site's own default-deny isolation rules for every protected net.
         self.assertNotRegex(pf_tpl, r"(?m)^\s*pass\b")
-        self.assertIn("block drop quick from <karamazov_ban> to ! <karamazov_allowlist>", pf_tpl)
+        self.assertIn("block drop quick from <karamazov_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_ban>", pf_tpl)
-        self.assertIn("block drop quick from <karamazov_feed_ban> to ! <karamazov_allowlist>", pf_tpl)
+        self.assertIn("block drop quick from <karamazov_feed_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_feed_ban>", pf_tpl)
 
         dpid_rc = (SRC_ROOT / "etc" / "rc.d" / "karamazov_dpid").read_text(encoding="utf-8")
@@ -1269,8 +1270,19 @@ namespace {
     \OPNsense\Core\Backend::$responses['karamazov validate'] = json_encode(['ok' => true]);
     \OPNsense\Core\Backend::$responses['karamazov reconfigure'] = json_encode(['ok' => true]);
     $okReconf = $svc->reconfigureAction();
-    if (($okReconf['result'] ?? '') !== 'ok' || count(\OPNsense\Core\Backend::$calls) !== 4) {
+    if (($okReconf['result'] ?? '') !== 'ok' || count(\OPNsense\Core\Backend::$calls) !== 5
+        || \OPNsense\Core\Backend::$calls[4][0] !== 'cron restart') {
         fwrite(STDERR, "reconfigure happy path failed\n"); exit(4);
+    }
+
+    \OPNsense\Core\Backend::$calls = [];
+    \OPNsense\Core\Backend::$responses['karamazov testnotify'] = json_encode(['ok' => false, 'error' => 'no route']);
+    $told = $svc->testNotifyAction();
+    $svc->request->post = false;
+    $refused = $svc->testNotifyAction();
+    $svc->request->post = true;
+    if ($told !== ['ok' => false, 'error' => 'no route'] || !empty($refused['ok']) || count(\OPNsense\Core\Backend::$calls) !== 1) {
+        fwrite(STDERR, "test notification failed\n"); exit(97);
     }
     $badStart = $svc->startAction('evil_daemon;id');
     if (($badStart['result'] ?? '') !== 'failed') { fwrite(STDERR, "invalid service must fail\n"); exit(5); }

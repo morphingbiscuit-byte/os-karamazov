@@ -459,10 +459,13 @@ def member_hashes(data: bytes, unpacked: Unpacked) -> Iterator[str]:
                     if info.flag_bits & 1 or info.file_size < MAX_MEMBER_BYTES or info.compress_type not in (0, 8):
                         continue
                     whole = hashlib.sha256()
-                    with z.open(info) as part:
-                        while left > 0 and (piece := part.read(1 << 18)):
-                            left -= len(piece)
-                            whole.update(piece)
+                    try:
+                        with z.open(info) as part:
+                            while left > 0 and (piece := part.read(1 << 18)):
+                                left -= len(piece)
+                                whole.update(piece)
+                    except _DAMAGED:
+                        continue
                     if left > 0:
                         yield whole.hexdigest()
         elif data.startswith(b"\x1f\x8b"):
@@ -547,6 +550,20 @@ def _open_stream(data: bytes, limit: int, box: Unpacked) -> tuple[bytes, bool]:
     return out[:limit], len(out) > limit
 
 
+def _read_zipped(data: bytes, info: zipfile.ZipInfo, limit: int, box: Unpacked) -> bytes | None:
+    # Not z.read(): it trusts the size that the file states, which may be false.
+    start = info.header_offset + 30 + sum(struct.unpack_from("<HH", data, info.header_offset + 26))
+    raw = data[start:start + info.compress_size]
+    if info.compress_type == zipfile.ZIP_STORED:
+        return raw
+    if info.compress_type != zipfile.ZIP_DEFLATED:
+        return None
+    out = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, limit + 1)
+    if len(out) > max(info.file_size, 1024) and len(out) > MAX_ARCHIVE_RATIO * max(1, len(raw)):
+        box.bomb = True
+    return out
+
+
 def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
     """The files in an archive or disc image."""
     if data.startswith(b"PK\x03\x04"):
@@ -558,18 +575,12 @@ def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
             infos.sort(key=_look_first)  # so that a pile of other files does not use up the limit
             for info in infos[:MAX_MEMBERS]:
                 limit = min(MAX_MEMBER_BYTES, box.left)
-                # Not z.read(): it trusts the size that the file states, which may be false.
-                start = info.header_offset + 30 + sum(struct.unpack_from("<HH", data, info.header_offset + 26))
-                raw = data[start:start + info.compress_size]
-                if info.compress_type == zipfile.ZIP_DEFLATED:
-                    out = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, limit + 1)
-                    if len(out) > max(info.file_size, 1024) and len(out) > MAX_ARCHIVE_RATIO * max(1, len(raw)):
-                        box.bomb = True
-                elif info.compress_type == zipfile.ZIP_STORED:
-                    out = raw
-                else:
-                    continue
-                yield Member(info.filename, out[:limit])
+                try:
+                    out = _read_zipped(data, info, limit, box)
+                except (zlib.error, struct.error):
+                    continue  # one damaged file does not hide the others
+                if out is not None:
+                    yield Member(info.filename, out[:limit])
     elif data.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")):
         limit = min(MAX_MEMBER_BYTES, box.left)
         out, more = _open_stream(data, limit, box)

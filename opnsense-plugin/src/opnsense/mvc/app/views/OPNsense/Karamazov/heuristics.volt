@@ -33,11 +33,11 @@
     <div class="content-box __mb">
         {{ partial("layout_partials/base_form", ['fields': heuristicsForm, 'id': 'frm_heuristics']) }}
         <div class="content-box-main karamazov-actions-row">
-            <button class="btn btn-primary" id="btn-save-heuristics" type="button">
-                <span class="fa fa-save"></span> {{ lang._('Save') }}
+            <button class="btn btn-primary" id="btn-apply-heuristics" type="button">
+                <span class="fa fa-check"></span> {{ lang._('Save and apply') }}
             </button>
-            <button class="btn btn-default" id="btn-apply-heuristics" type="button">
-                <span class="fa fa-check"></span> {{ lang._('Validate and apply') }}
+            <button class="btn btn-default" id="btn-save-heuristics" type="button">
+                <span class="fa fa-save"></span> {{ lang._('Save only') }}
             </button>
             <span class="text-muted small">{{ lang._('Higher sensitivity raises the score of each finding, so more findings reach the alert and block thresholds.') }}</span>
         </div>

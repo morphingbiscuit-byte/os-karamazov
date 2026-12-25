@@ -143,11 +143,13 @@ def _check_models(model_dir: Path) -> dict[str, Any]:
     return {"ok": len(errors) == 0, "errors": errors, "verified_sha256": verified}
 
 
-def _check_feeds_and_yarc(feeds_dir: Path) -> dict[str, Any]:
+def _check_feeds_and_yarc(feeds_dir: Path, scanning: bool = True) -> dict[str, Any]:
     errors: list[str] = []
     yarc_path = feeds_dir / "karamazov-compiled.yarc"
     hashes: dict[str, str] = {}
-    if not yarc_path.is_file():
+    if not scanning:
+        pass  # nothing reads it
+    elif not yarc_path.is_file():
         errors.append(f"Missing compiled YARA bundle: {yarc_path}")
     elif yarc_path.stat().st_size == 0:
         errors.append(f"Empty compiled YARA bundle: {yarc_path}")
@@ -164,6 +166,19 @@ def _check_feeds_and_yarc(feeds_dir: Path) -> dict[str, Any]:
             errors.append(f"Corrupt feeds_metadata.json: {exc}")
 
     return {"ok": len(errors) == 0, "errors": errors, "hashes": hashes}
+
+
+def _scanning_wanted(config_path: Path) -> bool:
+    """False when files are not scanned: turned off, or a lite package without the scanner."""
+    from karamazovctl import installed_components  # noqa: PLC0415
+
+    if "av" not in installed_components():
+        return False
+    try:
+        general = json.loads(config_path.read_text(encoding="utf-8"))["general"]
+        return general.get("enabled") is not False and general.get("modules", {}).get("antivirus", True) is not False
+    except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
+        return True
 
 
 def _findings_wanted(config_path: Path) -> bool:
@@ -220,7 +235,7 @@ def run_self_test(
         suricata_conf_path=suricata_conf_path,
     )
     ml_res = _check_models(model_dir=model_dir)
-    feeds_res = _check_feeds_and_yarc(feeds_dir=feeds_dir)
+    feeds_res = _check_feeds_and_yarc(feeds_dir, _scanning_wanted(config_path))
     db_res = _check_sqlite_db(db_path, wanted=_findings_wanted(config_path), deep=deep)
 
     checks = {

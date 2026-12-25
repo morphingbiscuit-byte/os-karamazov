@@ -302,7 +302,8 @@ class CommandLineSource:
         if not self._ensure_running():
             return []
         try:
-            chunk = self._proc.stdout.read(65536)
+            # What does not fit waits in the pipe, and then in the program that writes to it.
+            chunk = self._proc.stdout.read(65536) if len(self._buf) < 65536 else None
         except (BlockingIOError, OSError):
             chunk = None
         if chunk:

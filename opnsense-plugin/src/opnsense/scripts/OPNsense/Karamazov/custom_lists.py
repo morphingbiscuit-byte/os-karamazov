@@ -259,7 +259,7 @@ def build_custom_lists(
     }
 
 
-def _allow_internal_from_config(config_path: Path) -> bool:
+def allow_internal_from_config(config_path: Path) -> bool:
     try:
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -283,7 +283,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=Path(args.out_dir),
             rules_out=Path(args.rules_out),
             protected_nets_path=Path(args.protected_nets),
-            allow_internal=_allow_internal_from_config(Path(args.config)),
+            allow_internal=allow_internal_from_config(Path(args.config)),
             write=not args.check,
         )
     except (OSError, ValueError) as exc:

@@ -13,7 +13,7 @@ own addresses, DNS servers and default gateways, and writes:
   /var/etc/karamazov/ips.home          the networks behind the router, for karamazov-ips
 
 The other subcommands print JSON for the LuCI app and the command line: status, threats, bans,
-unban, update-feeds, learn, training.
+ban, unban, update-feeds, learn, notify, training.
 """
 
 from __future__ import annotations
@@ -41,6 +41,9 @@ FEEDS_DIR = Path("/var/db/karamazov/feeds")
 CUSTOM_DIR = Path("/var/db/karamazov/custom")
 DPI_STATS = Path("/var/run/karamazov/dpi-stats.json")
 ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
+LEASES = Path("/tmp/dhcp.leases")
+CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
+SERVICE_USER = "karamazov"
 VERSION = "2.6.1"
 
 Runner = Callable[[list[str]], str]
@@ -52,6 +55,7 @@ IPS_MODES = ("off", "detect", "prevent")
 # Packets from the caller go to this queue (or group of copies), answers to the next one.
 IPS_NUMBER = 77
 IPS_PROGRAM = Path("/usr/sbin/karamazov-ipsd")
+DPI_PROGRAM = Path("/usr/sbin/karamazov-dpid")
 IPS_LOCAL_RULES = Path("/etc/karamazov/ips-local.rules")
 MAX_IPS_EXCEPTIONS = 64
 MAX_IPS_DISABLED = 200
@@ -63,7 +67,7 @@ DEFAULTS: dict[str, str] = {
     "enabled": "0",
     "mode": "monitor",
     "dns_blocking": "off",
-    "dns_max_domains": "100000",
+    "dns_max_domains": "200000",
     "flow_events": "1",
     "dns_events": "0",
     "dpi": "0",
@@ -83,6 +87,10 @@ DEFAULTS: dict[str, str] = {
     "syslog_port": "514",
     "db_max_mb": "16",
     "max_devices": "0",
+    "notify_url": "",
+    "notify_format": "text",
+    "notify_score": "70",
+    "notify_details": "0",
 }
 
 
@@ -335,6 +343,21 @@ def upstream_dns(paths: tuple[str, ...] = ("/tmp/resolv.conf.d/resolv.conf.auto"
     return sorted(servers)
 
 
+def dnsmasq_forwards(dhcp: dict[str, Any]) -> list[str]:
+    """The DNS servers in the settings of dnsmasq: "1.2.3.4", "1.2.3.4#53@wan" or "/example.org/1.2.3.4"."""
+    servers: set[str] = set()
+    for section in [*dhcp["typed"].get("dnsmasq", []), *dhcp["named"].values()]:
+        lines = [f"server={v}" for v in _as_list(section.get("server"))]
+        for option in ("serversfile", "resolvfile"):
+            lines += _read(Path(str(section.get(option) or "/nonexistent"))).splitlines()
+        for line in lines:
+            found = re.fullmatch(r"\s*(?:nameserver\s+|server=(?:/.*/)?)([0-9A-Fa-f.:]+)(?:[#@%].*)?\s*", line)
+            # A program on the router itself is protected anyway.
+            if found and _ip(found[1]) and not ipaddress.ip_address(_ip(found[1])).is_loopback:
+                servers.add(_ip(found[1]))
+    return sorted(servers)
+
+
 def lan_dns_ip(addresses: list[str]) -> str:
     """The router's first private IPv4 address: where LAN clients are told to send DNS."""
     for addr in addresses:
@@ -547,8 +570,8 @@ def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str],
         nets.append(str(net))
     domains = []
     for raw in _as_list(opts.get("block_domain")):
-        name = raw.strip().lower().rstrip(".")
-        if name and all(c.isalnum() or c in "-._" for c in name) and "." in name:
+        name = _import("dns_blocklist").normalize_domain(raw)
+        if name:
             domains.append(name)
     return sorted(set(nets)), sorted(set(domains))
 
@@ -654,7 +677,8 @@ def gather_facts(run: Runner = _run) -> dict[str, Any]:
         "wan_devices": wan_devices(ifaces),
         "home": home_networks(ifaces),
         "addresses": router_addresses(ifaces),
-        "dns": sorted(set(interface_dns(ifaces)) | set(upstream_dns())),
+        "dns": sorted({*interface_dns(ifaces), *upstream_dns(),
+                       *dnsmasq_forwards(parse_uci_show(run(["uci", "-q", "show", "dhcp"]), "dhcp"))}),
         "gateways": default_gateways(ifaces),
         "interfaces": interface_networks(ifaces),
     }
@@ -708,7 +732,8 @@ def ips_status(opts: dict[str, Any], run: Runner = _run) -> dict[str, Any]:
     if opts["ips"] == "off":
         return out
     try:
-        stats = json.loads(IPS_STATS.read_text(encoding="utf-8")[:4096])
+        with _import("live_model").open_plain(IPS_STATS) as fh:  # written by the service user
+            stats = json.loads(fh.read(4096))
         # Written every ten seconds; an old file is from a program that does not run any more.
         if abs(time.time() - int(stats["time"])) < 60:
             out.update({k: v for k, v in stats.items() if isinstance(v, (int, bool))})
@@ -787,6 +812,11 @@ def _import(name: str) -> Any:
     return __import__(name)
 
 
+def _as_service() -> None:
+    """The findings, marks and models are files of the service user: root's rights are given up before they are opened."""
+    _import("drop_root").drop_root(SERVICE_USER)
+
+
 def running_services(run: Runner = _run) -> set[str]:
     try:
         data = json.loads(run(["ubus", "call", "service", "list", json.dumps({"name": "karamazov"})]) or "{}")
@@ -801,7 +831,6 @@ def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) 
     told: dict[str, dict[str, Any]] = {}
     if running:
         try:
-            # The service user writes this file and root reads it here.
             with _import("live_model").open_plain(path) as fh:
                 rows = json.loads(fh.read(65536)).get("interfaces")
             told = {r["name"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str)}
@@ -821,6 +850,66 @@ def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) 
     return out
 
 
+def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any],
+                names_logged: bool) -> list[dict[str, Any]]:
+    """Settings that do less than they seem to, and parts that do not work. The web page has a text for each id."""
+    opts = main_options(uci)
+    if not _bool(opts, "enabled"):
+        return []
+    monitor = opts["mode"] != "enforce"
+    asked = uci["named"].get("main", {})
+    notes: list[dict[str, Any]] = []
+
+    def note(when: Any, what: str, items: Optional[list[str]] = None) -> None:
+        if when:
+            notes.append({"id": what, "items": [str(i)[:80] for i in (items or [])[:10]]})
+
+    services = status["services"]
+    note(not services["enforcer"], "enforcer_stopped")
+    note(not services["heuristics"], "engine_stopped")
+    dpi = _bool(opts, "dpi")
+    dns = _bool(opts, "dns_events")
+    note(not (_bool(opts, "flow_events") or dns or dpi or opts["ips"] != "off"), "nothing_watched")
+    note(dpi and not DPI_PROGRAM.exists(), "dpi_missing")
+    note(opts["ips"] != "off" and not IPS_PROGRAM.exists(), "ips_missing")
+    note(str(asked.get("ips")) == "prevent" and monitor, "ips_monitor")
+    note(dns and not names_logged, "dns_log_off")
+    note(opts["dns_blocking"] != "off" and monitor, "dns_monitor")
+    note(monitor and any(z.get("mode") == "enforce" for z in uci["typed"].get("zone", [])), "zone_monitor")
+    alert, short, long = (_int(opts, k, 1, 100) for k in ("alert_threshold", "ban_short_threshold", "ban_long_threshold"))
+    note(short < alert or long < short, "scores_order")
+    left_out = [v for v in _as_list(opts.get("block_ip")) if not custom_lists({"block_ip": [v]}, protected)[0]]
+    left_out += [v for v in _as_list(opts.get("block_domain")) if not custom_lists({"block_domain": [v]}, protected)[1]]
+    note(left_out, "lists_left_out", left_out)
+    wrong = [v for v in _as_list(opts.get("protected_net")) if not protected_networks({"protected_net": [v]}, {})]
+    note(wrong, "protected_left_out", wrong)
+    cut = status.get("dns_left_out")
+    note(cut, "dns_list_cut", [cut])
+    note(status.get("model_missing"), "model_missing")
+    feeds = status.get("feeds") or {}
+    note(not feeds.get("updated_at_utc"), "feeds_never")
+    failed = [str(f.get("name") or f.get("id")) for f in feeds.get("catalog") or [] if f.get("status") in ("failed", "stale_cached")]
+    note(failed, "feeds_failed", failed)
+    return notes
+
+
+def lease_names(path: Optional[Path] = None) -> dict[str, str]:
+    """Address -> name that the device gave when it asked dnsmasq for an address. Anybody can choose any name."""
+    names = {}
+    for line in _read(path or LEASES).splitlines()[:4096]:
+        words = line.split()
+        if len(words) >= 4 and _ip(words[2]) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}", words[3]):
+            names[_ip(words[2])] = words[3]
+    return names
+
+
+def _has_content(path: Path) -> bool:
+    try:
+        return path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def cmd_status(run: Runner = _run) -> dict[str, Any]:
     uci = parse_uci_show(run(["uci", "-q", "show", "karamazov"]))
     opts = main_options(uci)
@@ -834,8 +923,15 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         "ips": ips_status(opts, run),
     }
     out["dpi_interfaces"] = capture_status(opts, out["services"]["dpid"]) if _bool(opts, "dpi") else []
+    facts = gather_facts(run)
     out["zones"] = [{k: z[k] for k in ("name", "mode", "interfaces", "networks")}
-                    for z in zone_list(uci, interface_networks(interface_dump(run)))]
+                    for z in zone_list(uci, facts["interfaces"])]
+    # Not the whole table: nft would read every address of the feeds for it.
+    out["firewall_table_loaded"] = "table inet karamazov" in run(["nft", "list", "chain", "inet", "karamazov", "input"])
+    names_logged = run(["uci", "-q", "get", "dhcp.@dnsmasq[0].logqueries"]).strip() == "1"
+    out["dns_left_out"] = _import("dnsmasq_blocklist").left_out() if opts["dns_blocking"] == "all" else 0
+    out["model_missing"] = _bool(opts, "enabled") and not _has_content(MODEL_DIR / "active.karamazovml")
+    _as_service()  # nothing below needs root
     try:
         qdb = _import("query_db")
         out["summary"] = qdb.query_summary(DB_PATH, FEEDS_DIR)
@@ -855,12 +951,12 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         out["adaptive"] = {**_import("adaptive_model").adaptive_status(MODEL_DIR), "enabled": _bool(opts, "ml_adaptive")}
     except Exception as exc:  # noqa: BLE001
         out["adaptive_error"] = str(exc)[:200]
-    # Not the whole table: nft would read every address of the feeds for it.
-    out["firewall_table_loaded"] = "table inet karamazov" in run(["nft", "list", "chain", "inet", "karamazov", "input"])
+    out["notes"] = setup_notes(uci, protected_networks(opts, facts), out, names_logged)
     return out
 
 
 def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
+    _as_service()
     qdb = _import("query_db")
     return qdb.query_events(DB_PATH, limit=limit, offset=0, search=search)
 
@@ -868,38 +964,70 @@ def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
 def cmd_overview(with_silenced: bool = False) -> dict[str, Any]:
     """What the web page shows, from one program start: on a router the start takes longer than the work."""
     parts: dict[str, Callable[[], dict[str, Any]]] = {
-        "status": cmd_status, "threats": lambda: cmd_threats(50), "bans": lambda: enforcer_call({"action": "list"})}
+        "bans": lambda: enforcer_call({"action": "list"}), "status": cmd_status, "threats": lambda: cmd_threats(50)}
     if with_silenced:
         parts["silenced"] = cmd_silenced
     out: dict[str, Any] = {"ok": True}
+    # Only root may ask for the bans, and status gives root up when its own part is done.
     for name, ask in parts.items():
         try:
             out[name] = ask()
         except Exception as exc:  # noqa: BLE001 - the others are still shown
             out[name] = {"ok": False, "error": str(exc)[:200]}
+    shown = {str(f.get(k)) for f in out["threats"].get("items") or [] for k in ("src_ip", "dst_ip")}
+    out["names"] = {ip: name for ip, name in lease_names().items() if ip in shown}
     return out
 
 
+def cmd_ban(target: str, seconds: int) -> dict[str, Any]:
+    """Block an address by hand, in Monitor too. The enforcer refuses the router's own, protected and private ones."""
+    return enforcer_call({"action": "ban", "ip": target, "ttl": max(60, min(30 * 86400, seconds)), "reason": "manual_ui"})
+
+
+def cmd_notify(test: bool = False, run: Runner = _run) -> dict[str, Any]:
+    """Read the settings as root, then do everything else, the network too, as the service user."""
+    opts = main_options(parse_uci_show(run(["uci", "-q", "show", "karamazov"])))
+    settings = {"url": opts["notify_url"], "format": opts["notify_format"], "minScore": opts["notify_score"],
+                "details": _bool(opts, "notify_details")}
+    notifier = _import("notifier")
+    try:
+        gone = _import("drop_root").drop_root(SERVICE_USER)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+    if not gone and os.geteuid() == 0:
+        return {"ok": False, "error": f"there is no user {SERVICE_USER}"}
+    if test:
+        return notifier.test(settings, CA_BUNDLE)
+    if not _bool(opts, "enabled"):
+        return {"ok": True, "status": "off", "sent": 0}
+    return notifier.run(settings, DB_PATH, ca_bundle=CA_BUNDLE)
+
+
 def cmd_false_alarm(finding_id: int, value: bool) -> dict[str, Any]:
+    _as_service()
     return _import("false_alarms").mark(DB_PATH, finding_id, value, model_dir=MODEL_DIR)
 
 
 def cmd_silenced() -> dict[str, Any]:
+    _as_service()
     return _import("false_alarms").silenced(DB_PATH, model_dir=MODEL_DIR)
 
 
 def cmd_unsilence(silence_id: str) -> dict[str, Any]:
     if not re.fullmatch(r"[0-9a-f]{16}", silence_id):
         return {"ok": False, "error": "Invalid id"}
+    _as_service()
     return _import("false_alarms").unsilence(DB_PATH, silence_id, model_dir=MODEL_DIR)
 
 
 def cmd_confirm_attack(finding_id: int, value: bool) -> dict[str, Any]:
+    _as_service()
     return _import("false_alarms").confirm(DB_PATH, finding_id, value, model_dir=MODEL_DIR)
 
 
 def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
-                     reload: Callable[..., dict[str, Any]] = enforcer_call, out_dir: Path = RUN_ETC) -> dict[str, Any]:
+                     reload: Callable[..., dict[str, Any]] = enforcer_call, out_dir: Path = RUN_ETC,
+                     run: Runner = _run) -> dict[str, Any]:
     script = LIB_DIR / "scripts" / "update_feeds.py"
     wanted = _read(out_dir / "feeds-wanted")
     argv = [sys.executable, str(script),
@@ -909,7 +1037,9 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
             "--protected-nets", str(RUN_ETC / "protected-nets.conf"), "--custom-yara", "",
             "--config", str(RUN_ETC / "karamazov.json"),
             "--firewall", "nft", "--targets", OPENWRT_FEED_TARGETS,
-            "--ca-bundle", "/etc/ssl/certs/ca-certificates.crt", "--dns-backend", "dnsmasq", "--leave-table"]
+            "--ca-bundle", CA_BUNDLE, "--leave-table",
+            # Stopped means not blocking. The next start puts the names into dnsmasq.
+            "--dns-backend", "dnsmasq" if running_services(run) else "none"]
     proc = run_cmd(argv, capture_output=True, text=True, timeout=1800, check=False)
     try:
         res = json.loads((proc.stdout or "").strip().splitlines()[-1])
@@ -935,6 +1065,7 @@ def cmd_training(command: str, code: str = "") -> dict[str, Any]:
 
 
 def cmd_learn() -> dict[str, Any]:
+    _as_service()
     lm = _import("live_model")
     try:
         return lm.self_learn(MODEL_DIR)
@@ -955,6 +1086,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_th.add_argument("--limit", type=int, default=50)
     p_th.add_argument("--search", default="")
     sub.add_parser("bans", help="active bans as JSON")
+    p_ba = sub.add_parser("ban", help="block an address on the internet for a while, in monitor mode too")
+    p_ba.add_argument("target")
+    p_ba.add_argument("seconds", type=int, nargs="?", default=86400, help="60 to 2592000, default one day")
     p_un = sub.add_parser("unban", help="lift a ban")
     p_un.add_argument("target")
     p_fa = sub.add_parser("false-alarm", help="mark a finding as a false alarm, or take the mark back")
@@ -972,6 +1106,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                                            "or use an invitation")
     p_tr.add_argument("action", choices=("preview", "send", "delete", "join"))
     p_tr.add_argument("code", nargs="?", default="")
+    p_no = sub.add_parser("notify", help="tell the address in the settings about new serious findings (normally run by cron)")
+    p_no.add_argument("--test", action="store_true", help="send a test message instead")
     args = parser.parse_args(argv)
 
     if args.cmd == "render":
@@ -986,6 +1122,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = cmd_threats(max(1, min(args.limit, 500)), args.search[:128])
     elif args.cmd == "bans":
         res = enforcer_call({"action": "list"})
+    elif args.cmd == "ban":
+        res = cmd_ban(args.target, args.seconds)
+    elif args.cmd == "notify":
+        res = cmd_notify(args.test)
     elif args.cmd == "unban":
         res = enforcer_call({"action": "unban", "ip": args.target})
     elif args.cmd == "false-alarm":

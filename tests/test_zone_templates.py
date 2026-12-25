@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 try:
     import jinja2
@@ -19,6 +20,7 @@ except ImportError:  # pragma: no cover - CI installs jinja2
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE_ROOT = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "service" / "templates"
 HEURISTICS_DIR = REPO_ROOT / "daemon" / "karamazov-heuristics"
+SCRIPTS_DIR = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "OPNsense" / "Karamazov"
 if str(HEURISTICS_DIR) not in sys.path:
     sys.path.insert(0, str(HEURISTICS_DIR))
 
@@ -102,6 +104,21 @@ class TestZoneTemplates(unittest.TestCase):
                 self.assertEqual(f"block drop quick from <karamazov_{table}>" in text, mode == "enforce", mode)
             self.assertIn("block drop quick from <karamazov_ban>", text)  # banned by hand
 
+    def test_packet_rules_come_in_order_and_fingerprints_in_their_column(self) -> None:
+        cfg = _config(ZONES)
+        ja4 = "t13d1516h2_8daaf6152771_b186095e22b6"
+        rule = lambda pattern, **kw: {"enabled": "1", "action": "alert", "pattern": pattern, **kw}  # noqa: E731
+        cfg["OPNsense"]["Karamazov"]["dpiRules"] = {"rule": [
+            rule("*.late.example", priority="1000"), rule(ja4, priority="90"), rule("saved-first.example"),
+            rule("*.first.example", priority="9", action="allow"), rule("saved-second.example", priority="100"),
+            rule("off.example", priority="1", enabled="0")]}
+        lines = [[c.strip() for c in line.split("|")] for line in self.render("karamazov-policy.rules", cfg).splitlines()
+                 if line.strip() and not line.startswith("#")]
+        self.assertEqual({len(line) for line in lines}, {7})
+        self.assertEqual([(line[0], line[4], line[5]) for line in lines], [
+            ("allow", "*.first.example", "*"), ("alert", "*", ja4), ("alert", "saved-first.example", "*"),
+            ("alert", "saved-second.example", "*"), ("alert", "*.late.example", "*"), ("alert", "*", "*")])
+
     def test_heuristics_json_carries_user_zones(self) -> None:
         data = json.loads(self.render("karamazov-heuristics.json", _config(ZONES)))
         self.assertEqual(data["default_zone_mode"], "monitor")
@@ -143,6 +160,17 @@ class TestZoneTemplates(unittest.TestCase):
     def test_squid_icap_off_when_antivirus_module_off(self) -> None:
         out = self.render("karamazov-squid-icap.conf", _config(ZONES, antivirusEnabled="0"))
         self.assertIn("icap_enable off", out)
+
+    def test_notification_settings_render(self) -> None:
+        with patch.object(sys, "path", [str(SCRIPTS_DIR), *sys.path]):
+            import notifier  # noqa: PLC0415
+
+        cfg = _config([])
+        old = json.loads(self.render("karamazov.json", cfg))["notify"]  # saved before there were notifications
+        self.assertEqual(notifier.settings_from(old), {"url": "", "format": "text", "min_score": 70, "details": False})
+        cfg["OPNsense"]["Karamazov"]["notify"] = {"url": "https://example.com/a?b=1&c=2", "format": "json", "minScore": "85", "details": "1"}
+        self.assertEqual(notifier.settings_from(json.loads(self.render("karamazov.json", cfg))["notify"]),
+                         {"url": "https://example.com/a?b=1&c=2", "format": "json", "min_score": 85, "details": True})
 
     def test_custom_feeds_and_lists_render(self) -> None:
         cfg = _config([])

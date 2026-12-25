@@ -1401,6 +1401,61 @@ class TestRound2Hardening(unittest.TestCase):
                 self.assertFalse(sym_res.ok)
                 self.assertTrue(any("symlink" in e.lower() for e in sym_res.errors))
 
+    def test_snapshots_of_the_user_outlive_the_automatic_ones(self) -> None:
+        ctl = _load_module("karamazovctl_snapshot_order", SCRIPTS_DIR / "karamazovctl.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, snaps = Path(tmp) / "config", Path(tmp) / "snapshots"
+            cfg.mkdir()
+            (cfg / "custom.yar").write_bytes(b"x")
+            mine = ctl.create_snapshot(cfg, snaps, name="mine")["snapshot_id"]
+            for _ in range(ctl.MAX_SNAPSHOTS + 3):
+                newest = ctl.create_snapshot(cfg, snaps, name=ctl.AUTO_LABEL)["snapshot_id"]
+            left = {s[1] for s in ctl._collect_valid_snapshots(snaps)}
+            self.assertEqual((len(left), {mine, newest} <= left), (ctl.MAX_SNAPSHOTS, True))
+
+    def test_no_more_packet_rules_than_the_program_takes(self) -> None:
+        ctl = _load_module("karamazovctl_dpi_rules", SCRIPTS_DIR / "karamazovctl.py")
+        header = (REPO_ROOT / "daemon" / "karamazov-dpid" / "policy.h").read_text(encoding="utf-8")
+        self.assertIn(f"#define KARAMAZOV_MAX_POLICY_RULES {ctl.MAX_DPI_RULES}u", header)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dpi-policy.conf"
+            for count, good in ((ctl.MAX_DPI_RULES, True), (ctl.MAX_DPI_RULES + 1, False)):
+                path.write_text("alert | * | * | * | a.example | * | *\n" * count, encoding="utf-8")
+                self.assertEqual(ctl._validate_dpi_policy(path) == [], good, count)
+
+    def test_a_ban_by_hand_follows_the_setting_for_inside_addresses(self) -> None:
+        ctl = _load_module("karamazovctl_inside", SCRIPTS_DIR / "karamazovctl.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "karamazov.json"
+            for wanted in (False, True):
+                config.write_text(json.dumps({"general": {}, "network": {"internalIsolationOptIn": wanted}}), encoding="utf-8")
+                if ctl.allow_internal_from_config(config) != wanted:
+                    self.fail("the setting is stored elsewhere")
+                with patch.object(ctl, "_handle_ban_or_unban", return_value=(0, {"ok": True})) as call, patch("builtins.print"):
+                    ctl.main(["ban", "--ip", "10.9.9.9", "--config", str(config)])
+                self.assertEqual(call.call_args.kwargs["allow_internal"], wanted)
+
+    def test_rules_for_files_are_missed_only_where_files_are_scanned(self) -> None:
+        checks = _load_module("self_test_lite", SCRIPTS_DIR / "self_test.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIn("Missing compiled YARA bundle", checks._check_feeds_and_yarc(Path(tmp))["errors"][0])
+            self.assertTrue(checks._check_feeds_and_yarc(Path(tmp), False)["ok"])
+            config = Path(tmp) / "karamazov.json"
+            for parts, modules, wanted in (({"core", "av"}, {}, True), ({"core"}, {}, False), ({"core", "av"}, {"antivirus": False}, False)):
+                config.write_text(json.dumps({"general": {"enabled": True, "modules": modules}}), encoding="utf-8")
+                with patch("karamazovctl.installed_components", return_value=parts):
+                    self.assertEqual(checks._scanning_wanted(config), wanted, parts)
+
+    def test_a_failed_action_still_gives_its_answer(self) -> None:
+        import configparser  # noqa: PLC0415
+
+        actions = configparser.RawConfigParser(strict=True, delimiters=(":",))
+        actions.read_string((SCRIPTS_DIR.parents[2] / "service" / "conf" / "actions.d" / "actions_karamazov.conf").read_text(encoding="utf-8"))
+        # Without errors:no OPNsense puts "Execute error" in the place of what a program printed before it ended with 1.
+        for name in actions.sections():
+            if actions[name]["type"] == "script_output":
+                self.assertEqual(actions[name].get("errors"), "no", name)
+
     def test_overlapping_restore_does_not_interleave_files(self) -> None:
         ctl = _load_module("karamazovctl_restore_lock", SCRIPTS_DIR / "karamazovctl.py")
         with tempfile.TemporaryDirectory() as tmp:

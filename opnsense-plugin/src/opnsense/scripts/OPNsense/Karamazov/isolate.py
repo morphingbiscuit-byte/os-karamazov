@@ -47,7 +47,8 @@ def _give_up_root(entry: Any, cpu_sec: int) -> None:
     try:
         import resource  # noqa: PLC0415
 
-        for limit, value in ((resource.RLIMIT_CORE, 0), (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CPU, cpu_sec)):
+        for limit, value in ((resource.RLIMIT_CORE, 0), (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CPU, cpu_sec),
+                             (resource.RLIMIT_AS, 1 << 30)):
             resource.setrlimit(limit, (value, value))
     except (ImportError, ValueError):
         pass  # a smaller Python without the module; the limits are an addition

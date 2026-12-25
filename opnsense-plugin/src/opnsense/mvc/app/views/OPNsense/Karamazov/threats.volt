@@ -33,8 +33,10 @@
                         </select>
                     </div>
                     <div class="karamazov-field">
-                        <label for="filter-detector">{{ lang._('Detector') }}</label>
-                        <input type="text" id="filter-detector" class="form-control" maxlength="64" placeholder="{{ lang._('e.g. dga_dns') }}">
+                        <label for="filter-detector">{{ lang._('Check') }}</label>
+                        <select id="filter-detector" class="form-control">
+                            <option value="">{{ lang._('All checks') }}</option>
+                        </select>
                     </div>
                     <div class="karamazov-field">
                         <label for="filter-search">{{ lang._('Search') }}</label>
@@ -72,7 +74,7 @@
                             <th>{{ lang._('ID') }}</th>
                             <th>{{ lang._('Time (UTC)') }}</th>
                             <th>{{ lang._('Zone') }}</th>
-                            <th>{{ lang._('Detector') }}</th>
+                            <th>{{ lang._('Check') }}</th>
                             <th>{{ lang._('ATT&CK') }}</th>
                             <th>{{ lang._('Score') }}</th>
                             <th>{{ lang._('Source') }}</th>
