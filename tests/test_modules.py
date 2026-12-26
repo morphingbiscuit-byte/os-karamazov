@@ -152,11 +152,12 @@ class TestReconfigureAndStartAll(unittest.TestCase):
 
     def test_networks_of_the_provider_reach_the_engine_and_old_ones_leave(self) -> None:
         path = self.rc.parent / "heuristics.json"
-        path.write_text(json.dumps({"mode": "monitor", "own_networks": ["203.0.113.0/28"]}), encoding="utf-8")
+        path.write_text(json.dumps({"mode": "monitor", "own_networks": ["203.0.113.0/28"], "outside_devices": ["igb2"]}), encoding="utf-8")
         path.chmod(0o644)
         for given in ("2a01:4f8:2::/64", "2a01:4f8:3::/64"):
-            with mock.patch.object(self.ctl, "home_networks", return_value=frozenset({ipaddress.ip_network(given)})):
+            with mock.patch.object(self.ctl, "home_networks", return_value=frozenset({ipaddress.ip_network(given)})) as asked:
                 self.ctl.know_live_networks(path)
+            asked.assert_called_once_with(["igb2"])
             self.assertEqual(json.loads(path.read_text())["own_networks"], ["203.0.113.0/28", given])
             self.assertEqual(path.stat().st_mode & 0o777, 0o644)  # the engine reads it without being root
 

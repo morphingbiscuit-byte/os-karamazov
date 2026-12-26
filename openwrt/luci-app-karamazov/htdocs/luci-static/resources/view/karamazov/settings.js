@@ -42,7 +42,7 @@ function deleteData() {
 	return callDelete().then(function(res) {
 		told(_('Delete my data'), res, res.status === 'working'
 			? _('Deleted on this router. The server has not answered yet. Press the button again in a few minutes to see whether it did.')
-			: _('Your training data was deleted. The server finishes within two days.'));
+			: _('Your training data was deleted. The server finishes within two days, or two weeks when unusually many ask at once.'));
 	});
 }
 

@@ -505,9 +505,33 @@ func TestAFewDeletionsEachNightAreNoticedToo(t *testing.T) {
 	if !held || b.stored() < 10 {
 		t.Error(held, b.stored())
 	}
-	b.now = b.now.AddDate(0, 0, 60) // the held ones are still counted together
+	b.now = b.now.AddDate(0, 0, 8) // the held ones are still counted together
 	if nightly(b.dir, b.now, false) == nil {
 		t.Error("nine deletions were applied without a yes")
+	}
+	b.now = b.now.AddDate(0, 0, 7) // but nobody waits for ever
+	if err := nightly(b.dir, b.now, false); err != nil || b.stored() != 8 {
+		t.Error(err, b.stored())
+	}
+}
+
+func TestOneOwnerOfManyRangesCannotTakeAllPlaces(t *testing.T) {
+	s := start(t).s
+	n := 0
+	for i := 0; i < 100; i++ {
+		if s.enter(netip.MustParsePrefix(fmt.Sprintf("2001:db8:%x::/48", i))) {
+			n++
+		}
+	}
+	other := netip.MustParsePrefix("2001:db9:1::/48")
+	if n != openPerWide || !s.enter(other) {
+		t.Error(n)
+	}
+	for i := 0; i < openPerWide; i++ {
+		s.leave(netip.MustParsePrefix(fmt.Sprintf("2001:db8:%x::/48", i)))
+	}
+	if s.leave(other); len(s.open) != 0 || s.openAll != 0 {
+		t.Error(s.open, s.openAll)
 	}
 }
 

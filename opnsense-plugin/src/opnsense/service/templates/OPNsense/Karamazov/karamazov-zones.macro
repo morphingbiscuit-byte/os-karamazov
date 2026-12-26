@@ -27,6 +27,12 @@
 [{{ networks[2:] }}]
 {%- endmacro %}
 
+{# The other interfaces: they lead to the internet. #}
+{% macro outside_devices_json() -%}
+{%- set devices %}{% for ifn, ifc in (interfaces|default({})).items() if ifn == 'wan' or ifc.gateway|default('') or ifc.gatewayv6|default('') %}, "{{ helpers.physical_interface(ifn) }}"{% endfor %}{% endset -%}
+[{{ devices[2:] }}]
+{%- endmacro %}
+
 {% macro zones_json() -%}
 [
 {%- set ns = namespace(first=true) -%}

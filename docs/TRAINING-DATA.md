@@ -40,7 +40,7 @@ On OpenWrt the page waits 15 seconds for the server and then says that it has no
 again tells whether it worked.
 
 The server deletes the reports of the router within two days. When unusually many routers ask within a week, the maintainer first checks
-that nobody else sent these requests. Without a request, reports are deleted after a year, and so is what is stored about a router that was
+that nobody else sent these requests; this takes 14 days at most. Without a request, reports are deleted after a year, and so is what is stored about a router that was
 not heard of for a year. Of a deleted router only the number, the day of the deletion and whether there were rows of it are kept, for about 400 days, so that
 its rows are removed from every copy too. The maintainer's copy, and the training data made from it, follow with the next fetch.
 A model that was already trained is not changed by a deletion. Your router starts with a new number, and an invitation is given up.

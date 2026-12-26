@@ -1436,6 +1436,7 @@ def _split_kept(target: str, entries: list[str]) -> tuple[
 
 
 CUSTOM_YARA_MARK = "custom-yara.sha256"  # the user's rules that the compiled ones were made from
+ROLLED_BACK = "rolled back "
 
 
 class FeedUpdater:
@@ -1665,8 +1666,10 @@ class FeedUpdater:
         except (OSError, ValueError):
             made_from = ""
         sha = self._custom_yara_sha()
-        if sha == made_from:
+        if sha == made_from.removeprefix(ROLLED_BACK):
             return []
+        if made_from.startswith(ROLLED_BACK):
+            return ["the feeds were rolled back, so your changed rules take effect with the next feed update"]
         opt_in, disabled = load_karamazov_feed_config(config_path)
         cache = feed_guard.FeedCache(self.feeds_dir / "cache")
         errors: list[str] = []
@@ -1730,7 +1733,8 @@ class FeedUpdater:
                 _atomic_write_bytes(dst, src.read_bytes(), mode=0o644)
                 restored.append(fname)
         if "karamazov-compiled.yarc" in restored:
-            self._mark_custom_yara("")  # they were made from older rules of the user's: the next Apply compiles again
+            # The kept copies of the feeds are of the update that is being undone, so nothing is compiled before the next one.
+            self._mark_custom_yara(ROLLED_BACK + self._custom_yara_sha())
         return restored
 
     @staticmethod

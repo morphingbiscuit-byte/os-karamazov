@@ -164,6 +164,7 @@ class TestZoneTemplates(unittest.TestCase):
         cfg["interfaces"]["wan"].update(ipaddr="192.0.2.2", subnet="24")
         data = json.loads(self.render("karamazov-heuristics.json", cfg))
         self.assertEqual(data["own_networks"], ["192.168.1.1/24", "fd00:1::1/64", "203.0.113.1/28"])
+        self.assertCountEqual(data["outside_devices"], [cfg["interfaces"]["wan"]["if"], "igb3"])
         zones = ZoneMap.from_config(data)
         self.assertEqual([zones.is_own(ip) for ip in ("203.0.113.5", "198.51.100.9", "192.0.2.9")], [True, False, False])
 

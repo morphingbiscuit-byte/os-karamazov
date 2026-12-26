@@ -198,13 +198,19 @@ igb1: flags=1008843<UP,BROADCAST> metric 0 mtu 1500
 \tinet6 fe80::1%igb1 prefixlen 64 scopeid 0x2
 \tinet6 2a01:4f8:2:1::1 prefixlen 64
 \tinet6 fd00::1 prefixlen 64
+igb0_vlan77: flags=1008843<UP,BROADCAST> metric 0 mtu 1500
+\tinet6 2a02:8108:9::7 prefixlen 64
 lo0: flags=1008049<UP,LOOPBACK> metric 0 mtu 16384
 \tinet6 ::1 prefixlen 128
 """
         routes = "Destination        Gateway            Flags     Netif Expire\ndefault            fe80::2%igb0       UGS        igb0\n"
-        for table, found in ((routes, self.nets("2a01:4f8:2:1::/64")), ("", frozenset())):
+        wide = "default  fe80::2%igb0_vlan77  UGS  3  1500  igb0_vlan77\n" + routes
+        for table, found in ((wide, self.nets("2a01:4f8:2:1::/64")), ("", frozenset())):
             with mock.patch.object(own_addresses, "_run", side_effect=lambda *a, t=table: t if "netstat" in a[0] else ifconfig):
                 self.assertEqual(own_addresses.home_networks(), found)
+        with mock.patch.object(own_addresses, "_run", side_effect=lambda *a: routes if "netstat" in a[0] else ifconfig):
+            # A second way to the internet has no default route. The settings know it.
+            self.assertEqual(own_addresses.home_networks(["igb0_vlan77"]), self.nets("2a01:4f8:2:1::/64"))
 
     def test_an_attack_seen_on_the_internet_side_blocks_the_attacker(self) -> None:
         sent: list[dict] = []

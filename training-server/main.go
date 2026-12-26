@@ -53,6 +53,7 @@ const (
 	newPerDay      = 500
 	askedPerRange  = 100 // messages an hour from one address range
 	openPerRange   = 8   // requests of one address range that are being read
+	openPerWide    = 64  // and of the ranges around it
 	openAtMost     = 1024
 	maxRouters     = 200_000  // more than newPerDay can fill before the first ones are forgotten
 	maxDayBytes    = 64 << 20 // about 8,000 full reports, and 23 GB in a year
@@ -60,6 +61,7 @@ const (
 	keepDays       = 365
 	keepDeleted    = keepDays + 35 // by then no copy that was tidied can hold a row of the router
 	fewDeletions   = 5             // in a week; more than this and a tenth of all routers needs a yes
+	heldDays       = 14            // after that they are applied: a false alarm must not keep what a user wants deleted
 	dayLayout      = "2006-01-02"
 )
 
@@ -283,11 +285,12 @@ func around(from netip.Prefix) netip.Prefix {
 func (s *server) enter(from netip.Prefix) bool {
 	s.door.Lock()
 	defer s.door.Unlock()
-	if s.openAll >= openAtMost || s.open[from] >= openPerRange {
+	if s.openAll >= openAtMost || s.open[from] >= openPerRange || s.open[around(from)] >= openPerWide {
 		return false
 	}
 	s.openAll++
 	s.open[from]++
+	s.open[around(from)]++
 	return true
 }
 
@@ -295,8 +298,10 @@ func (s *server) leave(from netip.Prefix) {
 	s.door.Lock()
 	defer s.door.Unlock()
 	s.openAll--
-	if s.open[from]--; s.open[from] == 0 {
-		delete(s.open, from)
+	for _, p := range []netip.Prefix{from, around(from)} {
+		if s.open[p]--; s.open[p] <= 0 {
+			delete(s.open, p)
+		}
 	}
 }
 
@@ -617,7 +622,7 @@ func archived(archive string) (map[string]bool, error) {
 }
 
 // nightly runs as another user than the server, so a server that was broken into cannot change earlier days. It could
-// still ask for the deletion of every router. So when many ask within a week, their rows stay until someone has looked.
+// still ask for the deletion of every router. So when many ask within a week, their rows stay for two weeks, in which someone can look.
 func nightly(dir string, now time.Time, confirmed bool) error {
 	incoming, archive := filepath.Join(dir, "incoming"), filepath.Join(dir, "archive")
 	if err := os.MkdirAll(archive, 0o750); err != nil {
@@ -673,7 +678,7 @@ func nightly(dir string, now time.Time, confirmed bool) error {
 	var many error
 	limit := max(fewDeletions, routers/10)
 	for id, d := range held {
-		if d.rows && asked > limit && !confirmed {
+		if d.rows && asked > limit && !confirmed && d.day > before(heldDays) {
 			continue
 		}
 		gone[id] = deletion{day: today, rows: d.rows}
@@ -681,7 +686,7 @@ func nightly(dir string, now time.Time, confirmed bool) error {
 	}
 	if len(held) > 0 {
 		many = fmt.Errorf("DELETIONS HELD: %d of %d routers in the archive asked for deletion within a week, more than %d. "+
-			"The rows of %d are kept until you say that this is right: training-server nightly -confirm-deletions (see README)",
+			"The rows of %d are kept for 14 days, or until you say that this is right: training-server nightly -confirm-deletions (see README)",
 			asked, routers, limit, len(held))
 	}
 	// The deletions are written down before a day is moved, so that a failure below cannot lose one.

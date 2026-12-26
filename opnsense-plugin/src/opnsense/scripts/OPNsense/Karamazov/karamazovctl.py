@@ -181,7 +181,7 @@ def know_live_networks(path: Path) -> None:
             return
         cfg = json.loads(path.read_text(encoding="utf-8"))
         static = cfg.setdefault("static_networks", cfg.get("own_networks") or [])
-        own = [*static, *sorted(str(n) for n in home_networks() if str(n) not in static)]
+        own = [*static, *sorted(str(n) for n in home_networks(cfg.get("outside_devices") or ()) if str(n) not in static)]
     except (OSError, ValueError, AttributeError, TypeError):
         return  # validated elsewhere
     if own != cfg.get("own_networks"):

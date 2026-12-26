@@ -39,7 +39,7 @@ The receiver takes at most 64 MB a day, which is 23 GB in a year, and stops taki
 
 Someone who broke into the receiver could ask for the deletion of every router. So when more than five routers, and more than a tenth of
 all, ask within a week, the nightly job keeps their rows, says `DELETIONS HELD` and ends as failed. `fetch.sh` says so too. Look at it soon,
-because real requests wait as well:
+because real requests wait as well. After 14 days the server applies them by itself:
 
 ```sh
 systemctl status training-nightly; journalctl -u training-nightly -u training-receive     # on the server

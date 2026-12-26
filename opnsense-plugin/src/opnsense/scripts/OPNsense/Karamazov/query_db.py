@@ -266,7 +266,7 @@ def own_networks(etc: Path) -> tuple[frozenset[Any], bool]:
             continue
         nets |= _networks(re.split(r"[\s,]+", re.sub(r"#.*", "", text)))
     zones = settings.get("zones")
-    for zone in zones if isinstance(zones, list) else []:
+    for zone in [{"networks": settings.get("own_networks")}, *(zones if isinstance(zones, list) else [])]:
         listed = zone.get("networks") if isinstance(zone, dict) else None
         nets |= _networks(listed if isinstance(listed, list) else [])
     # A wider one means "everything", not a network of one's own.

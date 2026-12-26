@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import time
+from typing import Iterable
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -26,7 +27,7 @@ _IFCONFIG_RE = re.compile(r"^\s+inet6?\s+([0-9a-fA-F:.]+)", re.M)
 # Only whole addresses: a "local" route for a network, as a transparent proxy sets one, is not an address of ours.
 _FIB_RE = re.compile(r"\|-- ([0-9.]+)\n((?:\s+/\d+ .*\n)+)")
 _DEFAULT_ROUTE_RE = re.compile(r"^(?:default|0\.0\.0\.0/0|::/0)\s+([0-9a-fA-F:.]+)\s", re.M)
-_DEFAULT_DEVICE_RE = re.compile(r"^(?:default|::/0)[^\S\n]+\S+[^\S\n]+\S+[^\S\n]+(\S+)", re.M)
+_DEFAULT_LINE_RE = re.compile(r"^(?:default|::/0)\s.*", re.M)
 _DEVICE_RE = re.compile(r"^(\S+?): flags=[^\n]*\n((?:[^\S\n]+[^\n]*\n?)*)", re.M)
 _PREFIX_RE = re.compile(r"^\s+inet6\s+([0-9a-fA-F:]+)\s+prefixlen\s+(\d+)", re.M)
 _NAMESERVER_RE = re.compile(r"^\s*nameserver\s+([0-9a-fA-F:.]+)\s*$", re.M)
@@ -108,17 +109,23 @@ def upstream_networks(resolv_conf: Path = Path("/etc/resolv.conf")) -> frozenset
     return _networks(found)
 
 
-def home_networks() -> frozenset[IPNetwork]:
+def home_networks(outside: Iterable[str] = ()) -> frozenset[IPNetwork]:
     """The public IPv6 networks behind an OPNsense: of every device that does not lead to the internet. The provider gives
-    them out, so the settings do not have them."""
+    them out, so the settings do not have them.
+
+    outside: devices that the settings know to lead there. More are those with a default route or a gateway from the provider.
+    """
     try:
-        outside = set(_DEFAULT_DEVICE_RE.findall(_run("/usr/bin/netstat", "-rn")))
-        devices = _DEVICE_RE.findall(_run("/sbin/ifconfig", "-a"))
+        routes = _run("/usr/bin/netstat", "-rnW")  # without W long names of devices are cut
+        devices = dict(_DEVICE_RE.findall(_run("/sbin/ifconfig", "-a")))
     except (OSError, subprocess.SubprocessError) as exc:
         LOGGER.warning("The networks behind this machine could not be read: %s", exc)
         return frozenset()
-    if not outside:  # no connection at the moment, so nothing tells the two sides apart
+    # The columns differ between versions of FreeBSD, so any word that is the name of a device counts.
+    leading = {word for line in _DEFAULT_LINE_RE.findall(routes) for word in line.split()} & devices.keys()
+    if not leading:  # no connection at the moment, so nothing tells the two sides apart
         return frozenset()
-    found = (ipaddress.ip_network(f"{addr}/{size}", strict=False) for name, text in devices if name not in outside
+    leading |= set(outside) | {path.name.rsplit("_", 1)[0] for path in ROUTER_FILES.glob("*_router*")}
+    found = (ipaddress.ip_network(f"{addr}/{size}", strict=False) for name, text in devices.items() if name not in leading
              for addr, size in _PREFIX_RE.findall(text) if 48 <= int(size) <= 126)
     return frozenset(net for net in found if net.is_global)

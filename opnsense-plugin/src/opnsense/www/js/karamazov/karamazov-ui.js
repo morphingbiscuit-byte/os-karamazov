@@ -1712,7 +1712,7 @@
             }
             return apiPost("/api/karamazov/training/delete", {}).then(function (res) {
                 report.classList.add("hidden");
-                showBanner(res.ok ? "success" : "danger", res.ok ? "Your training data was deleted. The server finishes within two days." :
+                showBanner(res.ok ? "success" : "danger", res.ok ? "Your training data was deleted. The server finishes within two days, or two weeks when unusually many ask at once." :
                     formatApiError(res, "Deletion failed."));
             });
         });
