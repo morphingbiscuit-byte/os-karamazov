@@ -138,7 +138,17 @@ class TestCollecting(_Case):
         ts.discard(self.dir)
         self.tick()
         self.assertEqual(self.share.days, [])
-        self.assertFalse((self.dir / ts.STATE_FILE).exists())
+        self.assertEqual(json.loads((self.dir / ts.STATE_FILE).read_text())["days"], [])
+        self.rows(10)  # a second time, before the hourly save
+        ts.discard(self.dir)
+        self.tick()
+        self.assertEqual(self.share.days, [])
+
+    def test_deleting_before_the_first_save_empties_the_memory_too(self) -> None:
+        self.rows(10)
+        ts.discard(self.dir)
+        self.share.save()
+        self.assertEqual(self.share.days, [])
 
     def test_what_one_day_can_take_is_limited(self) -> None:
         for i in range(3000):
@@ -272,6 +282,19 @@ class TestSending(_Case):
         self.assertEqual(self.send(), "sent")
         self.assertEqual(ts.describe(self.sent[0][ts.ENVELOPE.size:]), shown["report"])
         self.assertEqual(len(self.sent[0]), shown["report"]["bytes"])
+        # The number that goes with it is shown as well.
+        self.assertEqual({early["router"], shown["router"]}, {ts.ENVELOPE.unpack_from(self.sent[0])[2].hex()})
+
+    def test_what_is_deleted_while_the_server_is_asked_does_not_come_back(self) -> None:
+        self.ready()
+        self.now += 2 * ts.DAY
+
+        def no_answer(_url: str, _data: bytes) -> int:
+            self.assertTrue(ts.delete(self.dir, self.URL, self.post)["ok"])
+            return 0
+
+        self.assertEqual(ts.send(self.dir, self.URL, no_answer)["status"], "not_reached")
+        self.assertFalse((self.dir / ts.REPORT_FILE).exists())
 
     def test_a_failed_report_is_tried_once_more(self) -> None:
         self.ready()

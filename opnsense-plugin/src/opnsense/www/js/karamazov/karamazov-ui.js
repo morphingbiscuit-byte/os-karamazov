@@ -514,8 +514,11 @@
         return /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip) || /^(::1$|f[cd]|fe[89ab])/i.test(ip);
     }
 
-    /** The address of a finding that a block is for: the one outside, whichever side started the connection. */
+    /** The address of a finding that a block is for, as query_db.py tells it. Only a row without that is judged here. */
     function blockableAddress(item) {
+        if (typeof item.block_target === "string") {
+            return isValidIpOrCidr(item.block_target) ? item.block_target : "";
+        }
         var known = [item.dst_ip, item.src_ip].filter(function (ip) {
             return typeof ip === "string" && isValidIpOrCidr(ip);
         });
@@ -1699,6 +1702,7 @@
                 note.textContent = (!res.report ? "Nothing has been collected. The first rows come after a day of learning." :
                     res.ready ? "This report is sent next." :
                         "This is what the oldest day would send now. It waits about " + String(res.days_left) + " more days for your marks.") +
+                    (res.router ? " With it go the random number of this firewall, " + String(res.router) + ", and a secret that proves later messages come from it." : "") +
                     (res.server ? "" : " This version has no server for training data, so nothing leaves the firewall.");
             });
         });

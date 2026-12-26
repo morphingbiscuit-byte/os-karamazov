@@ -24,6 +24,8 @@ function showReport() {
 			!res.report ? _('Nothing has been collected. The first rows come after a day of learning.') :
 			res.ready ? _('This report is sent next.') :
 			_('This is what the oldest day would send now. It waits about %s more days for your marks.').format(res.days_left);
+		if (res.router)
+			text += ' ' + _('With it go the random number of this router, %s, and a secret that proves later messages come from it.').format(res.router);
 		if (res.ok && !res.server)
 			text += ' ' + _('This version has no server for training data, so nothing leaves the router.');
 		ui.showModal(_('What is sent'), [
@@ -38,7 +40,9 @@ function deleteData() {
 	if (!confirm(_('Delete all training data here and on the server? An invitation is given up too.')))
 		return Promise.resolve();
 	return callDelete().then(function(res) {
-		told(_('Delete my data'), res, _('Your training data was deleted. The server finishes within two days.'));
+		told(_('Delete my data'), res, res.status === 'working'
+			? _('Deleted on this router. The server has not answered yet. Press the button again in a few minutes to see whether it did.')
+			: _('Your training data was deleted. The server finishes within two days.'));
 	});
 }
 
@@ -70,6 +74,8 @@ return view.extend({
 
 		m = new form.Map('karamazov', _('Karamazov settings'),
 			_('Start in Monitor mode and watch the Overview page for a few days. Switch to Enforce when the findings look right for your network.'));
+
+		m.chain('karamazov_notify');
 
 		s = m.section(form.NamedSection, 'main', 'karamazov');
 		s.tab('general', _('General'));
@@ -229,7 +235,7 @@ return view.extend({
 		};
 
 		o = s.taboption('training', form.DummyValue, '_invitation', _('Invitation code'),
-			_('Only if you received one from the project.'));
+			_('Only if you received one from the project. Using it sends the code and the random number of this router to the server at once, also while sharing is off.'));
 		o.renderWidget = function() {
 			return E('div', {}, [
 				E('input', { 'id': 'k-training-code', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': 40, 'autocomplete': 'off' }), ' ',
@@ -238,10 +244,13 @@ return view.extend({
 		};
 
 		o = s.taboption('notify', form.Value, 'notify_url', _('Send messages to'),
-			_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name.'));
+			_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name. Users who may only look at these pages do not see it.'));
 		o.placeholder = 'https://ntfy.sh/...';
+		// In a file of its own: whoever knows the address can read the messages, so read-only users do not get it.
+		o.uciconfig = 'karamazov_notify';
 		o.validate = function(section_id, value) {
-			return !value || /^https:\/\/[^\s@\/]+\S*$/.test(value) ? true : _('Use an https:// address without a user name');
+			return !value || /^(?=.{1,500}$)https:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([\/?#][!#-;=?-\[\]-~]*)?$/.test(value) ? true :
+				_('Use an https:// address of at most 500 characters, without a user name, spaces or accented letters');
 		};
 
 		o = s.taboption('notify', form.ListValue, 'notify_format', _('Kind of message'));

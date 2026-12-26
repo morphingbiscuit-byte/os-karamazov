@@ -241,6 +241,18 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         files_text = [el.text for el in suri_meta.findall(".//file") if el.text]
         self.assertIn("karamazov-custom.rules", files_text)
 
+    def test_checking_the_lists_changes_nothing_in_use(self) -> None:
+        php = (SRC_ROOT / "opnsense/mvc/app/controllers/OPNsense/Karamazov/Api/PolicyController.php").read_text(encoding="utf-8")
+        body = php.split("function checkCustomListsAction", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(body.index("throwReadOnly()"), body.index("template reload"))
+        self.assertIn("['OPNsense/KaramazovCheck']", body)
+        actions = (SRC_ROOT / "opnsense/service/conf/actions.d/actions_karamazov.conf").read_text(encoding="utf-8")
+        check = actions.split("[custom.check]", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(re.findall(r"--\w[\w-]*(?: \S+)?", check), [
+            "--check --src-dir", "--protected-nets /usr/local/etc/karamazov/check/protected-nets.conf",
+            "--config /usr/local/etc/karamazov/check/settings.json"])
+        self.assertIn("--src-dir /usr/local/etc/karamazov/check ", check)
+
     def test_actions_karamazov_conf_and_templates_invariants(self) -> None:
         actions_text = (
             SRC_ROOT / "opnsense" / "service" / "conf" / "actions.d" / "actions_karamazov.conf"
@@ -1820,6 +1832,10 @@ assert.strictEqual(ui.blockableAddress({ src_ip: "2001:db8::7", dst_ip: "fd00::1
 assert.strictEqual(ui.blockableAddress({ src_ip: "10.0.0.5", dst_ip: "172.16.0.9" }), "172.16.0.9");
 assert.strictEqual(ui.blockableAddress({ src_ip: "172.32.0.5", dst_ip: "-" }), "172.32.0.5");
 assert.strictEqual(ui.blockableAddress({ src_ip: "<b>", dst_ip: null }), "");
+// The answer of query_db.py counts, also when it is that nothing should be blocked.
+assert.strictEqual(ui.blockableAddress({ src_ip: "198.51.100.9", dst_ip: "203.0.113.7", block_target: "198.51.100.9" }), "198.51.100.9");
+assert.strictEqual(ui.blockableAddress({ src_ip: "198.51.100.9", dst_ip: "203.0.113.7", block_target: "" }), "");
+assert.strictEqual(ui.blockableAddress({ dst_ip: "203.0.113.7", block_target: "<b>" }), "");
 console.log("JS_HELPERS_OK");
 """
         widget_test = r"""

@@ -502,8 +502,8 @@
             <url type="TextField">
                 <Default></Default>
                 <Required>N</Required>
-                <Mask>/^(https:\/\/[^\s@&lt;&gt;&quot;\\]{1,490})?$/D</Mask>
-                <ValidationMessage>Use an https:// address without a user name.</ValidationMessage>
+                <Mask>/^((?=.{1,500}$)https:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([\/?#][!#-;=?-\[\]-~]*)?)?$/D</Mask>
+                <ValidationMessage>Use an https:// address of at most 500 characters, without a user name, spaces or accented letters.</ValidationMessage>
             </url>
             <format type="OptionField">
                 <Required>Y</Required>

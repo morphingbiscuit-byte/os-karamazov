@@ -1,0 +1,2 @@
+{# What was saved, for Save and check on the Rules page. No service reads it. #}
+{% include 'OPNsense/Karamazov/karamazov-custom-domains.txt' %}

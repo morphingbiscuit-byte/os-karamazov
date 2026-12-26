@@ -4,16 +4,21 @@
 from __future__ import annotations
 
 import argparse
+from functools import lru_cache
+import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
+import subprocess
 import tempfile
 import time
 from typing import Any
 
 DEFAULT_DB_PATH = Path("/var/db/karamazov/karamazov.db")
 DEFAULT_FEEDS_DIR = Path("/var/db/karamazov/feeds")
+ETC_DIR = Path(os.environ.get("KARAMAZOV_ETC_DIR") or "/usr/local/etc/karamazov")
 
 MAX_LIMIT = 1000
 MAX_OFFSET = 100000
@@ -223,6 +228,102 @@ def _shown_again(evidence_json: Any) -> dict[str, Any]:
         return {}
 
 
+# Addresses that no block is for. IPv6 on the internet is 2000::/3 only.
+_NOT_OUTSIDE = tuple(map(ipaddress.ip_network, (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/3")))
+_IPV6_OUTSIDE = ipaddress.ip_network("2000::/3")
+# Findings whose source is the attacker outside (flow_rules.py, login_rules.py).
+_FROM_OUTSIDE = frozenset({"outside_scan", "outside_logins", "guessed_login", "slow_outside_logins", "shared_outside_logins"})
+
+
+def _networks(words: Any) -> set[Any]:
+    out = set()
+    for word in words:
+        try:
+            out.add(ipaddress.ip_network(str(word).strip(), strict=False))
+        except ValueError:
+            continue
+    return out
+
+
+def _settings(etc: Path) -> dict[str, Any]:
+    try:
+        data = json.loads((etc / "heuristics.json").read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+@lru_cache(maxsize=8)
+def own_networks(etc: Path) -> tuple[frozenset[Any], bool]:
+    """What belongs to the owner or is never blocked, from the files the services read, and whether own devices may be blocked."""
+    settings = _settings(etc)
+    nets: set[Any] = set()
+    for name in ("protected-nets.conf", "ips.home"):  # the second one is there on OpenWrt only
+        try:
+            text = (etc / name).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        nets |= _networks(re.split(r"[\s,]+", re.sub(r"#.*", "", text)))
+    zones = settings.get("zones")
+    for zone in zones if isinstance(zones, list) else []:
+        listed = zone.get("networks") if isinstance(zone, dict) else None
+        nets |= _networks(listed if isinstance(listed, list) else [])
+    # A wider one means "everything", not a network of one's own.
+    return frozenset(n for n in nets if n.prefixlen >= (8 if n.version == 4 else 16)), settings.get("allow_internal_ban") is True
+
+
+@lru_cache(maxsize=1)
+def interface_networks() -> frozenset[Any]:
+    """The firewall's own addresses now, and its IPv6 networks. OPNsense writes only fixed addresses into its files."""
+    try:
+        text = subprocess.run(["/sbin/ifconfig"], capture_output=True, text=True, timeout=5, check=False).stdout
+    except (OSError, subprocess.SubprocessError):
+        return frozenset()
+    found = re.findall(r"^\s+inet ([0-9.]+) ", text, re.M)
+    found += [f"{ip}/{size}" for ip, size in re.findall(r"^\s+inet6 ([0-9a-f:]+) prefixlen (\d+)", text, re.M)]
+    return frozenset(_networks(found))
+
+
+def _address(raw: Any) -> Any:
+    try:
+        ip = ipaddress.ip_address(str(raw))
+    except ValueError:
+        return None
+    return getattr(ip, "ipv4_mapped", None) or ip  # ::ffff:203.0.113.5
+
+
+def _within(ip: Any, nets: Any) -> bool:
+    return any(ip.version == n.version and ip in n for n in nets)
+
+
+def block_target(src: Any, dst: Any, behaviour: str = "", etc: Path | None = None) -> str:
+    """The address a block for this finding is for, on both platforms: the stranger, whichever side started. "" if nobody can tell."""
+    own, inside_too = own_networks(etc or ETC_DIR)
+    known = [ip for ip in map(_address, (dst, src)) if ip is not None]
+    outside = [ip for ip in known if (not _within(ip, _NOT_OUTSIDE) if ip.version == 4 else ip in _IPV6_OUTSIDE) and not _within(ip, own)]
+    if len(outside) == 2:  # one of the two is a device that no zone covers
+        outside = [ip for ip in outside if not _within(ip, interface_networks())]
+    if len(outside) == 2:
+        # Offering nothing is better than offering the owner's own device.
+        return str(outside[1]) if behaviour in _FROM_OUTSIDE else ""
+    if outside:
+        return str(outside[0])
+    source = _address(src)
+    if inside_too and source is not None and source.is_private and not source.is_loopback:
+        return str(source)  # between two devices of the owner: the one that did it
+    return ""
+
+
+def _behaviour(evidence_json: Any) -> str:
+    if "behaviour" not in str(evidence_json):
+        return ""
+    try:
+        return str(json.loads(evidence_json).get("behaviour") or "")
+    except (ValueError, AttributeError, RecursionError):
+        return ""
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     row = dict(row)
     return {
@@ -253,6 +354,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "block_held": "" if str(row["action"]).startswith(("kill_ban", "monitor_would_ban"))
         else _block_held(row["evidence_json"]),
         "hint": '"hint":true' in str(row["evidence_json"]),
+        "block_target": block_target(row["src_ip"], row["dst_ip"], _behaviour(row["evidence_json"])),
         **_shown_again(row["evidence_json"]),
     }
 

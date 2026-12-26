@@ -132,6 +132,11 @@ class Collector:
         if self.days and self.days[-1]["start"] > model.t:  # the device model started over, with new hashes
             self.days = []
         model.on_window = self.window
+        if not self.written:  # a deletion is seen by this file being gone, so it is there from the start
+            try:
+                self.save()
+            except OSError as exc:
+                LOGGER.warning("Training rows cannot be stored (%s)", type(exc).__name__)
 
     def _today(self) -> dict[str, Any]:
         t = self.model.t
@@ -173,7 +178,7 @@ class Collector:
     def tick(self, marked: Iterable[tuple[str, ...]], attacks: Iterable[tuple[str, ...]], taken_back: Iterable[tuple[str, ...]]) -> None:
         """Take in the marks of the administrator, and make a report of the day that has waited long enough."""
         if self.written and not (self.folder / STATE_FILE).exists():  # the user deleted it
-            self.days, self.written = [], False
+            self.save()
         if any(d["found"] for d in self.days):
             false, real, back = ({self._key(k) for k in keys} for keys in (marked, attacks, taken_back))
             for found in (f for d in self.days for f in d["found"]):
@@ -377,10 +382,10 @@ def send(folder: Path, server: str | None = None, post_: Post = post, now: float
             me["old"] = [*me["old"], {k: me[k] for k in ("id", "secret", "counter")}][-MAX_OLD:]
         me.update(_new_number(), made=now)
     me["next"] = now + random.SystemRandom().uniform(20 / 24, 28 / 24) * DAY
+    # Counted before it is sent: what the user deletes while the server is asked must not come back.
+    _write(path, {"body": report["body"], "tries": tries + 1})
     code = _ask(folder, me, REPORT, server, post_, _with_group(body, me["group"]))
-    if code != 204 and tries + 1 < TRIES:
-        _write(path, {"body": report["body"], "tries": tries + 1})
-    else:
+    if code == 204 or tries + 1 >= TRIES:
         path.unlink(missing_ok=True)
     return {"ok": code == 204, "status": "sent" if code == 204 else "refused" if code else "not_reached"}
 
@@ -390,7 +395,8 @@ def preview(folder: Path, server: str | None = None) -> dict[str, Any]:
     folder, server = Path(folder), SERVER if server is None else server
     out: dict[str, Any] = {"ok": True, "server": server, "ready": False, "report": None}
     try:
-        out.update(ready=True, report=describe(_with_group(bytes.fromhex(_read(folder / REPORT_FILE)["body"]), _identity(folder)["group"])))
+        me = _identity(folder)
+        out.update(ready=True, router=me["id"], report=describe(_with_group(bytes.fromhex(_read(folder / REPORT_FILE)["body"]), me["group"])))
         return out
     except FileNotFoundError:
         out["ready"] = False
@@ -403,8 +409,10 @@ def preview(folder: Path, server: str | None = None) -> dict[str, Any]:
         class Then:  # what pack() asks of the device model
             t, hosts = float(state["t"]), range(int(state["devices"]))
 
-        body = pack(day, Then, random.Random(1), _identity(folder)["group"])
-        out["report"] = describe(body) if body else None
+        me = _identity(folder)
+        body = pack(day, Then, random.Random(1), me["group"])
+        if body:
+            out.update(router=me["id"], report=describe(body))
         out["days_left"] = max(0, round((day["start"] + (1 + WAIT_DAYS) * DAY - Then.t) / DAY, 1))
     except (FileNotFoundError, IndexError):
         pass

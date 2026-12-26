@@ -62,6 +62,10 @@ MAX_IPS_DISABLED = 200
 IPS_STATS = Path("/var/run/karamazov/ips-stats.json")
 # Feed targets a router can use: IP lists (nftables) and domain lists (dnsmasq, heuristics).
 OPENWRT_FEED_TARGETS = "pf_blocklist,domain_list"
+# The address for notifications has a settings file of its own, which read-only users of LuCI cannot read.
+NOTIFY_CONFIG = "karamazov_notify"
+OVERVIEW_ROWS = 50
+SERIOUS_SCORE = 70  # as in the count of high severity
 
 DEFAULTS: dict[str, str] = {
     "enabled": "0",
@@ -961,10 +965,21 @@ def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
     return qdb.query_events(DB_PATH, limit=limit, offset=0, search=search)
 
 
+def recent_findings() -> dict[str, Any]:
+    """The newest findings, and older serious ones, so that many small ones do not push those out."""
+    out = cmd_threats(OVERVIEW_ROWS)
+    rows = out.get("items") or []
+    if (out.get("total") or 0) > len(rows):
+        there = {f["id"] for f in rows}
+        older = _import("query_db").query_events(DB_PATH, limit=OVERVIEW_ROWS, min_score=SERIOUS_SCORE)["items"]
+        out["items"] = rows + [f for f in older if f["id"] not in there]
+    return out
+
+
 def cmd_overview(with_silenced: bool = False) -> dict[str, Any]:
     """What the web page shows, from one program start: on a router the start takes longer than the work."""
     parts: dict[str, Callable[[], dict[str, Any]]] = {
-        "bans": lambda: enforcer_call({"action": "list"}), "status": cmd_status, "threats": lambda: cmd_threats(50)}
+        "bans": lambda: enforcer_call({"action": "list"}), "status": cmd_status, "threats": recent_findings}
     if with_silenced:
         parts["silenced"] = cmd_silenced
     out: dict[str, Any] = {"ok": True}
@@ -987,7 +1002,9 @@ def cmd_ban(target: str, seconds: int) -> dict[str, Any]:
 def cmd_notify(test: bool = False, run: Runner = _run) -> dict[str, Any]:
     """Read the settings as root, then do everything else, the network too, as the service user."""
     opts = main_options(parse_uci_show(run(["uci", "-q", "show", "karamazov"])))
-    settings = {"url": opts["notify_url"], "format": opts["notify_format"], "minScore": opts["notify_score"],
+    # The init script moves an address of older versions out of the main settings; until then it still counts.
+    address = parse_uci_show(run(["uci", "-q", "show", NOTIFY_CONFIG]), NOTIFY_CONFIG)["named"].get("main", {}).get("notify_url")
+    settings = {"url": address or opts["notify_url"], "format": opts["notify_format"], "minScore": opts["notify_score"],
                 "details": _bool(opts, "notify_details")}
     notifier = _import("notifier")
     try:

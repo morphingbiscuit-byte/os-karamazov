@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -83,10 +84,10 @@ ZONES = [
 
 @unittest.skipIf(jinja2 is None, "jinja2 not installed")
 class TestZoneTemplates(unittest.TestCase):
-    def render(self, name: str, cfg: dict) -> str:
+    def render(self, name: str, cfg: dict, folder: str = "Karamazov") -> str:
         env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATE_ROOT)), trim_blocks=True,
                                  extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
-        tpl = env.get_template(f"OPNsense/Karamazov/{name}")
+        tpl = env.get_template(f"OPNsense/{folder}/{name}")
         ctx = dict(cfg)
         ctx["helpers"] = FakeHelpers(cfg)
         return tpl.render(ctx)
@@ -188,6 +189,23 @@ class TestZoneTemplates(unittest.TestCase):
         self.assertIn("203.0.113.7\n# note", ip_txt)
         self.assertNotIn("\r", ip_txt)
         self.assertEqual(self.render("karamazov-custom-local.rules", cfg).strip(), "")
+
+    def test_the_check_of_the_lists_is_rendered_apart(self) -> None:
+        cfg = _config([])
+        cfg["OPNsense"]["Karamazov"]["custom"] = {"ipBlocklist": "203.0.113.7\n10.0.0.9\n"}
+        folder = TEMPLATE_ROOT / "OPNsense" / "KaramazovCheck"
+        targets = dict(line.split(":") for line in (folder / "+TARGETS").read_text(encoding="utf-8").split())
+        self.assertEqual(set(targets), {p.name for p in folder.iterdir()} - {"+TARGETS"})
+        # Nothing that a service reads is written.
+        self.assertEqual({t.rsplit("/", 1)[0] for t in targets.values()}, {"/usr/local/etc/karamazov/check"})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "path", [str(SCRIPTS_DIR), *sys.path]):
+            import custom_lists  # noqa: PLC0415
+            for name in targets:
+                (Path(tmp) / name).write_text(self.render(name, cfg, "KaramazovCheck"), encoding="utf-8")
+            res = custom_lists.build_custom_lists(
+                src_dir=Path(tmp), protected_nets_path=Path(tmp) / "protected-nets.conf", write=False,
+                allow_internal=custom_lists.allow_internal_from_config(Path(tmp) / "settings.json"))
+        self.assertEqual((res["lists"]["ip"]["count"], res["lists"]["ip"]["skipped"]), (1, 1))
 
 
 @unittest.skipIf(jinja2 is None, "jinja2 not installed")

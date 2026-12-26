@@ -49,6 +49,19 @@ old_models() {
 	ls -lAn "$STATE/models" | awk '/^-/ && $2 == 1 && $3 == 0 && $NF != "factory-default.karamazovml" { print $NF }'
 }
 
+# Up to 2.7.0 the address for notifications stood in the main settings, which a read-only user of LuCI can see.
+# At every start, because an older backup brings it back.
+move_notify_address() {
+	local url conf=/etc/config/karamazov_notify
+	[ -s "$conf" ] || (umask 077; echo "config notify 'main'" > "$conf") 2>/dev/null
+	url="$(uci -q get karamazov.main.notify_url)"
+	# Somebody's changes that are not saved yet must not be saved with it.
+	[ -n "$url" ] && [ -z "$(uci -q changes karamazov)" ] || return 0
+	uci -q set karamazov_notify.main=notify && uci -q set "karamazov_notify.main.notify_url=$url" && \
+		uci -q commit karamazov_notify && grep -qF -- "$url" "$conf" || return 0
+	uci -q delete karamazov.main.notify_url && uci -q commit karamazov
+}
+
 prepare_dirs() {
 	local m
 	mkdir -p /var/run/karamazov /var/db/karamazov/feeds /var/db/karamazov/custom \
@@ -213,6 +226,7 @@ confine() {
 
 start_service() {
 	local enabled flow dns dpi dpi_ifs dpi_args i hours notify share ips mode ips_memory ips_args
+	move_notify_address
 	config_load karamazov
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != 1 ]; then
@@ -236,7 +250,8 @@ start_service() {
 	case "$hours" in ''|*[!0-9]*) hours=12 ;; esac
 	[ "$hours" -lt 1 ] && hours=1
 	[ "$hours" -gt 23 ] && hours=23
-	config_get notify main notify_url ""
+	notify="$(uci -q get karamazov_notify.main.notify_url)"
+	[ -n "$notify" ] || config_get notify main notify_url ""
 
 	prepare_dirs
 	if ! /usr/sbin/karamazov render >/dev/null; then
@@ -413,7 +428,7 @@ reload_service() {
 
 service_triggers() {
 	# dhcp: DNS servers that dnsmasq asks must never be blocked.
-	procd_add_reload_trigger "karamazov" "dhcp"
+	procd_add_reload_trigger "karamazov" "karamazov_notify" "dhcp"
 	procd_open_trigger
 	procd_add_config_trigger "config.change" "firewall" /etc/init.d/karamazov offload_later
 	procd_close_trigger
