@@ -177,7 +177,7 @@ return view.extend({
 		o.default = '0';
 
 		o = s.taboption('blocking', form.DynamicList, 'protected_net', _('Never block'),
-			_('The router itself, its DNS servers and its gateways are protected automatically.'));
+			_('These addresses are never blocked and may talk to any address. A device of yours in this list still cannot be called from a blocked address. The router itself, its DNS servers and its gateways are protected automatically.'));
 		o.datatype = 'ipaddr';
 
 		o = s.taboption('dns', form.ListValue, 'dns_blocking', _('DNS blocking'),

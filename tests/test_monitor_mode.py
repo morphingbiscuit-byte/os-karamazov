@@ -25,7 +25,7 @@ def _high_score_finding(zone: str) -> Finding:
         detector="c2_beacon",
         mitre_id="T1071",
         score=95,
-        src_ip="192.0.2.10",
+        src_ip="192.168.1.10",
         dst_ip="198.51.100.77",
         dst_port=443,
         proto="TCP",

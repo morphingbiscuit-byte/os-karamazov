@@ -164,6 +164,23 @@ class TestPersistence(unittest.TestCase):
         enf.follow_clock(monotonic=1.0)  # small corrections are nothing
         self.assertEqual(ends()["203.0.113.6/32"], 569)
 
+    def test_a_new_ban_of_an_old_offender_outlasts_the_setting_of_the_clock(self) -> None:
+        old = self.h.enforcer()
+        old.ban(ATTACKER, ttl=900, escalate=True)
+        old.ban(OTHER, ttl=20000)
+        self.h.now += 1000
+        old.expire_bans()
+        old.flush_state(force=True)
+        enf = self.h.enforcer()
+        enf.restore()
+        enf.follow_clock(monotonic=0.0)
+        self.assertEqual(enf.ban(ATTACKER, ttl=900, escalate=True)["ttl"], 3600)
+        enf.ban(OTHER, ttl=900)  # changes nothing: its saved end is later
+        self.h.now += 10000
+        enf.follow_clock(monotonic=0.0)
+        self.assertEqual(enf.expire_bans(), [])
+        self.assertEqual({b["target"]: b["expires_at"] - self.h.now for b in enf.list_bans()}, {ATTACKER + "/32": 3600, OTHER + "/32": 9000})
+
     def test_restore_with_no_state_empties_the_table(self) -> None:
         res = self.h.enforcer().restore()
         self.assertTrue(res["ok"])
