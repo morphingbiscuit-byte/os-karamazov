@@ -71,6 +71,12 @@
         LOAD(ARG_LOW(n)),                                                \
         BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(value), 0, 1),    \
         RET(SECCOMP_RET_ALLOW), RET(DENY)
+#define ONLY_IF_EITHER(nr, n, value, other)                              \
+    BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(nr), 0, 5),           \
+        LOAD(ARG_LOW(n)),                                                \
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(value), 1, 0),    \
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(other), 0, 1),    \
+        RET(SECCOMP_RET_ALLOW), RET(DENY)
 /* Allow only if none of these bits is set in argument n. */
 #define UNLESS_BITS(nr, n, bits)                                         \
     BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)(nr), 0, 4),           \
@@ -175,7 +181,7 @@ static struct sock_filter g_filter[] = {
 #ifdef __NR_setsockopt
     ON(__NR_setsockopt, SECCOMP_RET_ALLOW), /* pcap_close() */
 #endif
-    ONLY_IF(__NR_ioctl, 1u, SIOCGIFFLAGS), /* libpcap asks if the interface went down */
+    ONLY_IF_EITHER(__NR_ioctl, 1u, SIOCGIFFLAGS, SIOCGIFCONF), /* whether an interface is up, and our own addresses */
 
     /* Signals, locks, stopping. */
     ON(__NR_rt_sigreturn, SECCOMP_RET_ALLOW),

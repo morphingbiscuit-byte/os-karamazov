@@ -28,7 +28,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         abort();
     }
     if (policy_load(&ps, path) != 0 && ps.count != 0u) {
-        abort(); /* a file that is refused must leave no rules behind */
+        abort(); /* a file that cannot be read must leave no rules behind */
+    }
+    if ((ps.left_out == 0u) != (ps.first_left_out == 0u)) {
+        abort();
     }
     if (ps.count > KARAMAZOV_MAX_POLICY_RULES) {
         abort();

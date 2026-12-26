@@ -409,16 +409,18 @@ size_t flow_table_sweep_idle(flow_table_t *ft,
         return 0u;
     }
 
-    while (ft->lru_tail != -1) {
-        int32_t idx = ft->lru_tail;
-        flow_entry_t *e = &ft->entries[idx];
+    for (int32_t idx = ft->lru_tail, next; idx != -1; idx = next) {
+        const flow_entry_t *e = &ft->entries[idx];
+        uint64_t idle = now_ms > e->last_seen_ms ? now_ms - e->last_seen_ms : 0u;
 
-        if (now_ms <= e->last_seen_ms || (now_ms - e->last_seen_ms) <= idle_ms) {
+        if (idle <= idle_ms) {
             break;
         }
-
-        remove_entry(ft, idx);
-        swept++;
+        next = e->lru_prev;
+        if (e->name.state < NAME_STATE_READING || idle / FLOW_UNFINISHED_TIMES > idle_ms) {
+            remove_entry(ft, idx);
+            swept++;
+        }
     }
 
     return swept;

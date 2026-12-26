@@ -10,12 +10,16 @@
 
 #include "packet_parse.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <net/if.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 /* BPF buffer: the default (a few hundred KiB) overflows during short bursts on a busy link. */
@@ -117,6 +121,88 @@ static int is_up(int fd, const char *name) {
     }
     memcpy(req.ifr_name, name, strlen(name));
     return ioctl(fd, SIOCGIFFLAGS, &req) == 0 && (req.ifr_flags & IFF_UP) != 0;
+}
+
+static void add_address(policy_own_t *own, const struct sockaddr *sa) {
+    if (sa->sa_family == AF_INET) {
+        struct sockaddr_in sin;
+        memcpy(&sin, sa, sizeof(sin));
+        policy_own_add(own, 4u, (const uint8_t *)&sin.sin_addr);
+    } else if (sa->sa_family == AF_INET6) { /* only on FreeBSD */
+        struct sockaddr_in6 sin6;
+        memcpy(&sin6, sa, sizeof(sin6));
+        policy_own_add(own, 6u, (const uint8_t *)&sin6.sin6_addr);
+    }
+}
+
+#ifdef __linux__
+/* The kernel lists IPv6 addresses only here or through a socket that the sandbox does not allow. */
+static int add_ipv6_addresses(policy_own_t *own) {
+    int fd = open("/proc/net/if_inet6", O_RDONLY | O_CLOEXEC);
+    char buf[2048];
+    uint8_t ip[16];
+    unsigned at = 0u; /* in the line, which begins with 32 digits */
+    ssize_t n;
+
+    if (fd < 0) {
+        return errno == ENOENT ? 0 : -1; /* without IPv6 there is no such file */
+    }
+    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; i++) {
+            char c = buf[i];
+            unsigned digit = c >= '0' && c <= '9' ? (unsigned)(c - '0') : (unsigned)(c - 'a') + 10u;
+            if (c == '\n') {
+                at = 0u;
+                continue;
+            }
+            if (at < 32u) {
+                ip[at / 2u] = (uint8_t)((at & 1u) != 0u ? ip[at / 2u] << 4 | digit : digit);
+                if (at == 31u) {
+                    policy_own_add(own, 6u, ip);
+                }
+            }
+            at++;
+        }
+    }
+    close(fd);
+    return n < 0 ? -1 : 0;
+}
+#endif
+
+int capture_own_addresses(const capture_set_t *set, policy_own_t *own) {
+    static union {
+        struct ifreq align;
+        char bytes[(KARAMAZOV_OWN_MAX + 8u) * sizeof(struct ifreq)];
+    } list;
+    static policy_own_t now;
+    struct ifconf conf;
+    size_t used, step;
+
+    memset(&now, 0, sizeof(now));
+    conf.ifc_len = (int)sizeof(list);
+    conf.ifc_buf = list.bytes;
+    if (set->probe_fd < 0 || ioctl(set->probe_fd, SIOCGIFCONF, &conf) != 0 || conf.ifc_len < 0) {
+        return -1;
+    }
+    used = (size_t)conf.ifc_len;
+    /* The kernel leaves out what does not fit and does not say so. */
+    now.incomplete = used + 2u * sizeof(struct ifreq) > sizeof(list);
+    for (size_t at = 0u; at + sizeof(struct ifreq) <= used; at += step) {
+        const struct ifreq *req = (const struct ifreq *)(const void *)(list.bytes + at);
+#ifdef __linux__
+        step = sizeof(*req);
+#else
+        step = _SIZEOF_ADDR_IFREQ(*req);
+#endif
+        add_address(&now, &req->ifr_addr);
+    }
+#ifdef __linux__
+    if (add_ipv6_addresses(&now) != 0) {
+        return -1;
+    }
+#endif
+    *own = now;
+    return 0;
 }
 
 size_t capture_open(capture_set_t *set, uint64_t ram_bytes, uint64_t now_ms) {

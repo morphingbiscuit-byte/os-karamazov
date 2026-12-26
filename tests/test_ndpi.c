@@ -337,11 +337,17 @@ static int questions_from_one_port(void) {
 int main(void) {
     static const char http[] = "GET / HTTP/1.1\r\nHost: web.example\r\nUser-Agent: test\r\n\r\n";
     static const uint8_t dns[] = "\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
+    static const uint8_t over_tcp[] = "\0\35\0\1\1\0\0\1\0\0\0\0\0\0\3dns\7example\0\0\1\0\1";
     uint8_t hello[512];
     size_t n = client_hello(hello, "tls.example");
     int bad = recognised("TLS", 6, 443, hello, n, "TLS", "tls.example") +
               recognised("HTTP", 6, 80, (const uint8_t *)http, sizeof(http) - 1u, "HTTP", "web.example") +
-              recognised("DNS", 17, 53, dns, sizeof(dns) - 1u, "DNS", "dns.example");
+              recognised("DNS", 17, 53, dns, sizeof(dns) - 1u, "DNS", "dns.example") +
+              recognised("DNS over TCP", 6, 53, over_tcp, sizeof(over_tcp) - 1u, "DNS", "dns.example") +
+              recognised("DNS over TCP, length alone", 6, 53, dns, sizeof(dns) - 1u, "DNS", "dns.example");
+    n = client_hello(hello, "www.facebook.com");
+    bad += recognised("application in TLS", 6, 443, hello, n, "Facebook", "www.facebook.com");
+    n = client_hello(hello, "tls.example");
     unusual_ipv6_header(60u, hello);
     unusual_ipv6_header(139u, hello);
     unusual_ipv6_header(140u, hello);

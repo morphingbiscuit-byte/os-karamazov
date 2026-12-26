@@ -255,7 +255,8 @@ fn scan_tls(p: &[u8]) -> Scan {
                 break;
             }
         }
-        if !matches!(rest, [0x16] | [0x16, 3, ..]) {
+        // OpenSSL wants version 3.x here, servers in Go only one below 0x1000.
+        if !matches!(rest, [0x16] | [0x16, 0..=0x0f, ..]) {
             broken = true;
             break;
         }
@@ -282,7 +283,7 @@ fn scan_tls(p: &[u8]) -> Scan {
     if have == 0 {
         return if passed && at == p.len() { Scan::No } else { early };
     }
-    if hello[0] != 1 || (have > 1 && hello[1] > 3) || (have > 4 && hello[4] < 3) {
+    if hello[0] != 1 || (have > 1 && hello[1] > 3) {
         return Scan::No;
     }
     if have <= 5 {
@@ -306,7 +307,7 @@ fn between(p: &[u8]) -> Option<usize> {
         [0x15, ..] => &[0x15, 3, 0, 0, 2, 1, 0],
         _ => return Some(0),
     };
-    let same = |(i, (a, b)): (usize, (&u8, &u8))| a == b || i == 2 || i == 6;
+    let same = |(i, (a, b)): (usize, (&u8, &u8))| a == b || i == 2 || i == 6 || (i == 1 && *a < 0x10);
     if !p.iter().zip(whole).enumerate().all(same) {
         return Some(0);
     }
@@ -925,6 +926,16 @@ mod tests {
 
     fn record(p: &[u8]) -> Vec<u8> {
         [&[0x16, 3, 1][..], &(p.len() as u16).to_be_bytes(), p].concat()
+    }
+
+    #[test]
+    fn a_record_of_any_version_that_a_server_in_go_takes() {
+        for version in 0..=0xff {
+            let mut message = record(&hello(NAME));
+            message[1] = version;
+            let line = Line::parts(&message, &[(0, message.len())]);
+            assert_eq!(line.names.len(), usize::from(version < 0x10), "{version}");
+        }
     }
 
     fn request(name: &[u8]) -> Vec<u8> {

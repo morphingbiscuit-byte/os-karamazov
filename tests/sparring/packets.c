@@ -158,7 +158,7 @@ static void random_plan(rng_t *r, plan_t *p, uint8_t *data) {
     p->vlans = (uint8_t)below(r, 3u);
     p->vlan = (uint16_t)(1u + below(r, 4094u));
     p->options = (uint8_t)(below(r, 3u) == 0u ? below(r, 11u) : 0u);
-    p->exts = (uint8_t)(below(r, 3u) == 0u ? below(r, 8u) : 0u);
+    p->exts = (uint8_t)(below(r, 3u) == 0u ? below(r, 12u) : 0u);
     p->tcp_words = (uint8_t)(below(r, 2u) == 0u ? below(r, 11u) : 0u);
     p->fragment = below(r, 12u) == 0u;
     p->trailer = (uint8_t)below(r, 40u);
@@ -173,20 +173,19 @@ static void random_plan(rng_t *r, plan_t *p, uint8_t *data) {
 static const char *lie(rng_t *r, plan_t *p, frame_t *f, truth_t *t) {
     static const char *const names[] = { "cut short", "header length under 20", "wrong version", "longer than the frame",
         "shorter than its header", "later fragment", "TCP header under 20", "TCP header past the end", "UDP length under 8",
-        "UDP length past the end", "three VLAN tags", "nine extension headers", "extension past the end", "unknown type" };
+        "UDP length past the end", "three VLAN tags", "extension past the end", "unknown type" };
     for (;;) {
-        uint32_t kind = below(r, 14u);
+        uint32_t kind = below(r, 13u);
         uint32_t len_at = 0u, end;
         plan_t q = *p;
         if (kind == 6u || kind == 7u) { q.proto = 6u; }
         if (kind == 8u || kind == 9u) { q.proto = 17u; }
         if (kind == 1u || kind == 4u) { q.version = 4u; }
-        if (kind == 11u || kind == 12u) { q.version = 6u; }
+        if (kind == 11u) { q.version = 6u; }
         if (kind == 5u) { q.fragment = 1u; }
-        if (kind == 9u) { q.fragment = 0u; } /* the rest of a first fragment comes later: that is no lie */
+        if (kind == 7u || kind == 9u) { q.fragment = 0u; } /* the rest of a first fragment comes later: that is no lie */
         if (kind == 10u) { q.vlans = 3u; }
-        if (kind == 11u) { q.exts = (uint8_t)(9u + below(r, 4u)); }
-        if (kind == 12u && q.exts == 0u) { q.exts = 1u; }
+        if (kind == 11u && q.exts == 0u) { q.exts = 1u; }
         if (q.version != p->version) { address(r, q.version, 1, q.src); address(r, q.version, 0, q.dst); }
         build(&q, r, f, t);
         end = t->payload + t->payload_len;
@@ -204,11 +203,12 @@ static const char *lie(rng_t *r, plan_t *p, frame_t *f, truth_t *t) {
         case 6u: f->b[t->l4 + 12u] = (uint8_t)(below(r, 5u) << 4); break;
         case 7u: { uint32_t have = (end - t->l4) / 4u; if (have >= 15u) { continue; }
                    f->b[t->l4 + 12u] = (uint8_t)((have + 1u + below(r, 15u - have)) << 4); break; }
-        case 8u: set16(f, t->l4 + 4u, below(r, 8u)); break;
+        case 8u: { uint32_t least = q.version == 6u ? 1u : 0u; /* over IPv6 zero means up to the end */
+                   set16(f, t->l4 + 4u, least + below(r, 8u - least)); break; }
         case 9u: { uint32_t have = end - t->l4; set16(f, t->l4 + 4u, have + 1u + below(r, 65535u - have)); break; }
-        case 12u: { uint32_t have = end - t->l3 - 40u; if (have >= 2040u) { continue; }
+        case 11u: { uint32_t have = end - t->l3 - 40u; if (have >= 2040u) { continue; }
                     f->b[t->l3 + 41u] = (uint8_t)(have / 8u + below(r, 256u - have / 8u)); break; }
-        case 13u: set16(f, t->l3 - 2u, 0x0801u + below(r, 0x78FFu)); break;
+        case 12u: set16(f, t->l3 - 2u, 0x0801u + below(r, 0x78FFu)); break;
         default: break;
         }
         return names[kind];
@@ -284,7 +284,7 @@ static policy_action_t receive(const frame_t *f, int *local_ban) {
     if (parse_frame(KARAMAZOV_LINK_ETHERNET, exact, f->n, &k) == 0) {
         flow = flow_table_get_or_insert(table, &k.key, now_ms, &fresh);
         flow->packets++;
-        policy_watch_peer(table, flow, &k, exact);
+        policy_watch_peer(table, flow, &k, exact, NULL);
         if ((policy_needs_inspection(flow) || dpi_engine_begins_again(engine, flow, &k, exact)) && dpi_engine_inspect(engine, flow, &k, exact, now_ms, &res) == 0) {
             act = policy_match(&rules, &res, &rule);
             flow->action = (uint8_t)act;
@@ -300,7 +300,7 @@ static policy_action_t receive(const frame_t *f, int *local_ban) {
                     ours->peer_ack = ((uint32_t)a[0] << 24) | ((uint32_t)a[1] << 16) | ((uint32_t)a[2] << 8) | a[3];
                     ours = flow_table_get_or_insert(table, &back.key, now_ms, &fresh);
                 }
-                const uint8_t *who = policy_ban_address(table, flow, &k, exact);
+                const uint8_t *who = policy_ban_address(table, flow, &k, exact, NULL);
                 *local_ban = who != NULL && k.ip_version == 4u && (who[0] == 10u || who[0] == 127u || who[0] >= 224u || who[0] == 0u);
             }
         }

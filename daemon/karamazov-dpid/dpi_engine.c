@@ -288,6 +288,15 @@ static int hides_quic(const parsed_packet_t *pkt, const uint8_t *frame) {
 }
 #endif
 
+/* A fragment without a single byte of data, which no system makes, or one that leaves out the rest of a message; and what
+ * no system sends at all. A packet that is only large, with a whole name or none, is not meant. */
+static int hides_name(const parsed_packet_t *pkt, int found) {
+    if ((pkt->form & KARAMAZOV_FORM_ODD) != 0u) {
+        return pkt->l4_proto == 17u || (pkt->l4_proto == 6u && pkt->payload_len != 0u);
+    }
+    return pkt->l4_proto == 6u && (pkt->form & KARAMAZOV_FORM_CUT) != 0u && (pkt->payload_len == 0u || found == NAME_READING);
+}
+
 /* The server name of a TLS or HTTP connection over TCP, also from several segments, or of a QUIC connection. */
 static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame, dpi_result_t *out) {
     char name[256];
@@ -304,6 +313,7 @@ static int find_name(dpi_engine_t *eng, flow_entry_t *flow, const parsed_packet_
         if (hides_quic(pkt, frame)) { found = NAME_UNREADABLE; }
     }
 #endif
+    if (hides_name(pkt, found)) { found = NAME_UNREADABLE; }
     if (found == NAME_FOUND) {
         copy_host(out->sni, sizeof(out->sni), name, strlen(name));
     } else if (found == NAME_UNREADABLE) {
@@ -317,6 +327,49 @@ static int begins_with_tls(const dpi_engine_t *eng, const flow_entry_t *flow, co
     const name_slot_t *s = &eng->names.slot[flow->name.slot % NAME_SLOTS];
     int several = flow->name.ticket != 0u && s->used != 0u && s->ticket == flow->name.ticket && s->start == flow->name.start;
     return (several ? s->data[0] : payload[0]) - 0x14u <= 2u;
+}
+
+static uint16_t read_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+/* The name in the question of a DNS message. Returns 0 if this is none. */
+static int read_dns_question(const uint8_t *p, size_t len, char *out, size_t cap) {
+    size_t pos = 12u, used = 0u;
+
+    /* A question: the bit for an answer and the kind are 0. One name, and nothing else before the additional records. */
+    if (len < 12u || (p[2] & 0xF8u) != 0u || read_be16(p + 4u) != 1u || read_be16(p + 6u) != 0u || read_be16(p + 8u) != 0u) {
+        return 0;
+    }
+    while (pos < len && p[pos] != 0u) {
+        size_t label = p[pos++];
+        if (label > 63u || label >= len - pos || used + label + 2u > cap) {
+            return 0;
+        }
+        if (used > 0u) {
+            out[used++] = '.';
+        }
+        memcpy(out + used, p + pos, label);
+        used += label;
+        pos += label;
+    }
+    out[used] = '\0';
+    return pos < len;
+}
+
+/* DNS over TCP: two bytes say how long the message is, and may come in a packet of their own. nDPI reads neither that nor the
+ * second question of a connection. */
+static int find_dns_name(const parsed_packet_t *pkt, const uint8_t *frame, dpi_result_t *out) {
+    const uint8_t *p = frame + pkt->payload_offset;
+    char name[256];
+
+    if (pkt->l4_proto != 6u || pkt->dst_port != 53u ||
+        !((pkt->payload_len > 2u && read_dns_question(p + 2u, pkt->payload_len - 2u, name, sizeof(name))) ||
+          read_dns_question(p, pkt->payload_len, name, sizeof(name)))) {
+        return 0;
+    }
+    copy_host(out->sni, sizeof(out->sni), name, strlen(name));
+    return out->sni[0] != '\0';
 }
 
 int dpi_engine_quic_close(const dpi_engine_t *eng, const flow_entry_t *flow, int to_server, uint8_t out[QUIC_CLOSE_BYTES]) {
@@ -351,6 +404,7 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
     const uint8_t *p = frame + pkt->payload_offset;
     uint32_t behind, letters = 0u;
 
+    if (hides_name(pkt, NAME_NOTHING)) { return 1; }
 #ifdef KARAMAZOV_QUIC
     if (pkt->l4_proto == 17u) { /* a new connection on the same ports, or one that is not read to its end */
         return flow->name.len != 0u || quic_may_begin(p, pkt->payload_len) || hides_quic(pkt, frame);
@@ -521,9 +575,10 @@ int dpi_engine_inspect(dpi_engine_t *eng,
     nflow = (struct ndpi_flow_struct *)keeper->ndpi_flow;
     /* nDPI keeps what it allocated for a TCP flow only while it reads every packet as TCP. It does not skip
      * two IPv6 headers that parse_ipv6() skips (HIP, Shim6), and then forgets that memory. Such a packet
-     * is not given to nDPI, which could not look into it anyway. */
-    if (ndpi_detection_get_l4(frame + pkt->l3_offset, pkt->l3_len, NULL, NULL, &seen_proto, 0u) == 0u &&
-        seen_proto != pkt->l4_proto) {
+     * is not given to nDPI, which could not look into it anyway. Nor is one that it may read in another way than a server. */
+    if ((pkt->form & (KARAMAZOV_FORM_ODD | KARAMAZOV_FORM_HEADER_CUT)) != 0u ||
+        (ndpi_detection_get_l4(frame + pkt->l3_offset, pkt->l3_len, NULL, NULL, &seen_proto, 0u) == 0u &&
+         seen_proto != pkt->l4_proto)) {
         memset(&proto, 0, sizeof(proto));
     } else {
         /* Pass L3 IP header pointer (post-Ethernet/VLAN stripping via pkt->l3_offset). */
@@ -550,6 +605,13 @@ int dpi_engine_inspect(dpi_engine_t *eng,
                             : begins_with_tls(eng, flow, frame + pkt->payload_offset) ? NDPI_PROTOCOL_TLS
                                                                                       : NDPI_PROTOCOL_HTTP;
     }
+    if (found != NAME_FOUND && find_dns_name(pkt, frame, out)) {
+        found = NAME_FOUND;
+        if (out->master_proto != NDPI_PROTOCOL_DNS && out->app_proto != NDPI_PROTOCOL_DNS) {
+            out->master_proto = NDPI_PROTOCOL_DNS;
+            out->app_proto = 0u;
+        }
+    }
     category = proto.category;
     host = (const char *)KZ_FLOW_CORE(nflow)->host_server_name;
     copy_host(ndpi_name, sizeof(ndpi_name), host, host != NULL ? KZ_HOST_SCAN_MAX : 0u);
@@ -574,6 +636,9 @@ int dpi_engine_inspect(dpi_engine_t *eng,
                        pname != NULL ? strlen(pname) : 0u);
     copy_sanitized_str(out->category, sizeof(out->category), cname,
                        cname != NULL ? strlen(cname) : 0u);
+
+    pname = out->master_proto != 0u ? ndpi_get_proto_name(eng->ndpi, out->master_proto) : NULL;
+    copy_sanitized_str(out->master_name, sizeof(out->master_name), pname, pname != NULL ? strlen(pname) : 0u);
 
     /* nDPI reads the name of the first request only, and with some ports or records only in one segment. What it has
      * while a message is not complete may be cut short. */
@@ -601,61 +666,6 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 }
 
 #else /* Portable mode without libndpi-dev */
-
-static uint16_t read_be16(const uint8_t *p) {
-    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static int inspect_dns_qname(const uint8_t *p,
-                             size_t len,
-                             uint8_t proto,
-                             char *qname_out,
-                             size_t qname_cap) {
-    size_t off = 0u;
-    size_t pos;
-    uint16_t qdcount;
-    size_t out_i = 0u;
-
-    if (proto == 6u) {
-        if (len < 2u) {
-            return 0;
-        }
-        off = 2u;
-    }
-    if (len - off < 12u) {
-        return 0;
-    }
-
-    qdcount = read_be16(p + off + 4u);
-    if (qdcount == 0u || qdcount > 64u) {
-        return 0;
-    }
-
-    pos = off + 12u;
-    while (pos < len) {
-        uint8_t lab_len = p[pos++];
-        if (lab_len == 0u) {
-            break;
-        }
-        if (lab_len > 63u || pos + (size_t)lab_len > len) {
-            return 0;
-        }
-        if (out_i > 0u && out_i + 1u < qname_cap) {
-            qname_out[out_i++] = '.';
-        }
-        for (uint8_t j = 0u; j < lab_len && out_i + 1u < qname_cap; j++) {
-            unsigned char c = p[pos + j];
-            if (c >= 0x20u && c < 0x7Fu && c != '"' && c != '\\') {
-                qname_out[out_i++] = (char)c;
-            }
-        }
-        pos += (size_t)lab_len;
-    }
-    if (qname_cap > 0u) {
-        qname_out[out_i] = '\0';
-    }
-    return 1;
-}
 
 dpi_engine_t *dpi_engine_create(void) {
     dpi_engine_t *eng = (dpi_engine_t *)calloc(1u, sizeof(*eng));
@@ -740,10 +750,14 @@ int dpi_engine_inspect(dpi_engine_t *eng,
 
     if (out->detection_done == 0u &&
         (pkt->dst_port == 53u || pkt->src_port == 53u) &&
-        (pkt->l4_proto == 17u || pkt->l4_proto == 6u) &&
-        plen > 0u) {
-        if (inspect_dns_qname(payload, plen, pkt->l4_proto,
-                              out->sni, sizeof(out->sni))) {
+        (pkt->l4_proto == 17u || pkt->l4_proto == 6u)) {
+        char name[256];
+        int is_dns = find_dns_name(pkt, frame, out);
+        if (pkt->l4_proto == 17u && read_dns_question(payload, plen, name, sizeof(name))) {
+            copy_host(out->sni, sizeof(out->sni), name, strlen(name));
+            is_dns = 1;
+        }
+        if (is_dns || (pkt->src_port == 53u && plen >= 12u)) { /* an answer */
             out->master_proto = 5u;
             out->app_proto = 5u;
             snprintf(out->app_name, sizeof(out->app_name), "DNS");
@@ -771,6 +785,8 @@ int dpi_engine_inspect(dpi_engine_t *eng,
             snprintf(out->category, sizeof(out->category), "Unspecified");
         }
     }
+
+    memcpy(out->master_name, out->app_name, sizeof(out->master_name)); /* this engine tells no application from its protocol */
 
     if (out->payload_entropy > 7.5f && out->master_proto != 91u &&
         out->master_proto != 92u && out->master_proto != 188u) {

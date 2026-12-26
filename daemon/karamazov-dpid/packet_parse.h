@@ -24,12 +24,19 @@ typedef struct parsed_packet {
     uint8_t tcp_flags;
     uint8_t src_ip[16];
     uint8_t dst_ip[16];
+    uint8_t form; /* KARAMAZOV_FORM_ */
     flow_key_t key;
 } parsed_packet_t;
 
+#define KARAMAZOV_FORM_CUT 1u /* the first of several IP fragments: the rest of the payload is not seen */
+/* The same, but it ends inside the TCP header. Only its first 8 bytes (ports and sequence number) can be read. */
+#define KARAMAZOV_FORM_HEADER_CUT 2u
+/* No system sends it, but servers may take it: UDP over IPv6 with a length of zero, more than 8 extension headers. */
+#define KARAMAZOV_FORM_ODD 4u
+
 /* The Rust parser (rust/crates/karamazov-packet-ffi) fills this struct: change both together. */
 _Static_assert(sizeof(flow_key_t) == 40 && sizeof(parsed_packet_t) == 94 && offsetof(parsed_packet_t, src_ip) == 21 &&
-               offsetof(parsed_packet_t, key) == 54, "layout shared with Rust");
+               offsetof(parsed_packet_t, form) == 53 && offsetof(parsed_packet_t, key) == 54, "layout shared with Rust");
 
 /* What comes before the IP packet, as in libpcap's DLT_ numbers. */
 #define KARAMAZOV_LINK_NULL 0 /* FreeBSD: WireGuard, OpenVPN, PPPoE */
@@ -50,13 +57,13 @@ int parse_knows_link(int link);
  * Strictly bounds-checked L2/VLAN/L3/L4 parser for a frame of that kind of interface.
  *
  * Parses Ethernet II + up to 2 stacked 802.1Q / 802.1ad (0x8100 / 0x88A8)
- * VLAN tags and PPPoE, IPv4 (0x0800) or IPv6 (0x86DD) with up to 8 extension headers
- * (ext_depth <= 8), and TCP (6) / UDP (17) / ICMP (1) / ICMPv6 (58).
+ * VLAN tags and PPPoE, IPv4 (0x0800) or IPv6 (0x86DD) with extension headers
+ * (KARAMAZOV_FORM_ODD from the ninth on), and TCP (6) / UDP (17) / ICMP (1) / ICMPv6 (58).
  *
  * Returns 0 on success and populates *out (including out->key).
  * Returns -1 on NULL input, invalid bounds, unsupported EtherType,
- * malformed header lengths, ext_depth > 8, or a fragment other than the first.
- * The first fragment of a UDP packet has only the payload that is in it.
+ * malformed header lengths, or a fragment other than the first.
+ * The first fragment of a packet has only the payload that is in it.
  */
 int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t *out);
 
@@ -93,12 +100,12 @@ typedef struct name_reader {
 _Static_assert(sizeof(name_flow_t) == 12 && sizeof(name_slot_t) == 4624 && sizeof(name_reader_t) == 4u + 64u * 4624u, "layout shared with Rust");
 
 enum { NAME_NOTHING = 0, NAME_FOUND = 1, NAME_UNREADABLE = 2, NAME_READING = 3 };
-#define NAME_STATE_READING 7u /* name_flow_t.state from here on: the message is not complete */
 #define NAME_NEXT_START (1u << 20)
 /* Whether a SYN whose first byte will be `start` begins a real connection on the ports of one that has ended (state 1).
  * Systems count its number up from the last one (RFC 6528, RFC 9293). */
 #define NAME_USED_AGAIN(f, start_) ((f)->state == 1u && (start_) - (f)->start >= NAME_NEXT_START && (start_) - (f)->start < (1u << 31))
 #define NAME_STATE_BEGINS(state) ((state) == 2u || (state) == 3u) /* a SYN came, and nothing after it yet */
+#define NAME_STATE_READ(state) ((state) == 4u || (state) == 5u) /* start and len are those of what was read last */
 #define NAME_STATE_CUT 6u /* a FIN or RST came after what may have been the first letters of a message */
 
 /* tcp: a TCP segment from its header on, without what follows the IP packet. name: filled only for NAME_FOUND. */
