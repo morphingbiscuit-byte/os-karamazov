@@ -216,7 +216,7 @@ At a cut-off of 9, as in Fig. 6, one strange kind of behaviour is therefore neve
 - A server that three infected devices use counts as known to the rules after a day, unless they reported it.
 - An attacker who changes a device's behaviour slowly enough can stay under the alarm level. The weekly limits make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
-- Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.
+- Devices with public IPv6 addresses are watched only if a zone lists their network. On OPNsense, nothing they do or suffer leads to an automatic block without such a zone. Also, IPv6 privacy addresses make one device look like several.
 
 </details>
 

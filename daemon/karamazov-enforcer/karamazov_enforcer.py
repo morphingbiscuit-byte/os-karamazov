@@ -255,14 +255,20 @@ def load_protected_nets(
     return frozenset(loaded)
 
 
-def may_ban_inside(path: str | os.PathLike[str] | None) -> bool:
-    """Whether the user allowed automatic bans of devices of their own. The services say so too, but they read hostile data."""
+def _setting_is(path: str | os.PathLike[str] | None, name: str, value: Any) -> bool:
+    """Whether the settings of the behaviour engine say so now. Without a file to ask, yes."""
     if path is None:
         return True
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8")).get("allow_internal_ban") is True
+        found = json.loads(Path(path).read_text(encoding="utf-8")).get(name)
     except (OSError, ValueError, AttributeError, RecursionError):
         return False
+    return type(found) is type(value) and found == value
+
+
+def may_ban_inside(path: str | os.PathLike[str] | None) -> bool:
+    """Whether the user allowed automatic bans of devices of their own. The services say so too, but they read hostile data."""
+    return _setting_is(path, "allow_internal_ban", True)
 
 
 def peer_is_root(conn: socket.socket) -> bool:
@@ -277,11 +283,13 @@ def peer_is_root(conn: socket.socket) -> bool:
 
 
 def load_own_nets(path: str | os.PathLike[str] = DEFAULT_ZONES_PATH) -> frozenset[IPNetwork]:
-    """Networks of the configured zones. Devices in them can have public addresses and still are not strangers."""
+    """Networks of the configured zones and, on OpenWrt, all networks behind the router. Devices in them can have public
+    addresses and still are not strangers."""
     own: set[IPNetwork] = set()
     try:
-        zones = json.loads(Path(path).read_text(encoding="utf-8")).get("zones")
-        for zone in zones if isinstance(zones, list) else []:
+        cfg = json.loads(Path(path).read_text(encoding="utf-8"))
+        zones = cfg.get("zones")
+        for zone in [{"networks": cfg.get("own_networks")}, *(zones if isinstance(zones, list) else [])]:
             for raw in zone.get("networks") or []:
                 net = ipaddress.ip_network(str(raw).strip(), strict=False)
                 if net.prefixlen >= (8 if net.version == 4 else 16):  # wider means "everything", not a network of one's own
@@ -871,9 +879,10 @@ class KaramazovEnforcer:
     # The nftables sets refuse a network and an address inside it at the same time. Then only the wider one is in
     # the set, and what lies inside comes back when the wider one goes. _active_bans always has all of them.
 
-    def _wider_ban(self, net: IPNetwork) -> bool:
-        return any(str(net.supernet(new_prefix=length)) in self._active_bans
-                   for length in range(24 if net.version == 4 else 64, net.prefixlen))
+    def _wider_ban(self, net: IPNetwork) -> str:
+        """The banned network around this one, or ""."""
+        around = (str(net.supernet(new_prefix=length)) for length in range(24 if net.version == 4 else 64, net.prefixlen))
+        return next((n for n in around if n in self._active_bans), "")
 
     def _bans_inside(self, net: IPNetwork) -> list[str]:
         """The widest of the bans inside a network."""
@@ -889,7 +898,8 @@ class KaramazovEnforcer:
             return self._run_all(self._backend.add_cmds(target))
         if self._wider_ban(net):
             return True, ""
-        inside = self._bans_inside(net)
+        # Banned already: it is in the set, and what lies inside is not.
+        inside = [] if target in self._active_bans else self._bans_inside(net)
         for other in inside:
             ok, err = self._run_all(self._backend.delete_cmds(other))
             if not ok:
@@ -988,14 +998,15 @@ class KaramazovEnforcer:
                 expired.append(target)
         return expired
 
-    def _evict_if_full_locked(self, now: float) -> tuple[bool, str]:
+    def _evict_if_full_locked(self, now: float, root: bool) -> tuple[bool, str]:
         self._sweep_expired_locked(now)
 
         while len(self._active_bans) >= self.max_active_bans:
-            oldest_target, _ = min(
-                self._active_bans.items(),
-                key=lambda item: item[1]["expires_at"],
-            )
+            # Only root may lift a ban of root's, so a service cannot push one out with many of its own.
+            oldest_target = min((t for t, meta in self._active_bans.items() if root or not meta["by_root"]),
+                                key=lambda t: self._active_bans[t]["expires_at"], default=None)
+            if oldest_target is None:
+                return False, "all of them were made by root"
             ok_del, err_del = self._delete_target(oldest_target)
             if not ok_del:
                 return False, err_del
@@ -1017,6 +1028,7 @@ class KaramazovEnforcer:
         crowdsec_sync: bool = False,
         now: float | None = None,
         escalate: bool = False,
+        root: bool = True,
     ) -> dict[str, Any]:
         """Validate target and add to pf karamazov_ban table + kill existing states.
 
@@ -1075,7 +1087,7 @@ class KaramazovEnforcer:
                 crowdsec = {"crowdsec": "told" if ok_cs else "failed"}
 
             if target_str not in self._active_bans and len(self._active_bans) >= self.max_active_bans:
-                ok_evict, err_evict = self._evict_if_full_locked(ts)
+                ok_evict, err_evict = self._evict_if_full_locked(ts, root)
                 if not ok_evict:
                     if not already_banned:
                         self._rollback_pf_ban(target_str)
@@ -1088,6 +1100,9 @@ class KaramazovEnforcer:
             if previous is not None and previous["expires_at"] > expires_at:
                 expires_at = previous["expires_at"]
                 clamped_ttl = int(expires_at - ts)
+            else:
+                # Its end was reckoned from the clock of now, so it moves with it like that of any new ban.
+                self._restored.discard(target_str)
             self._active_bans[target_str] = {
                 "target": target_str,
                 "ttl": clamped_ttl,
@@ -1096,6 +1111,7 @@ class KaramazovEnforcer:
                 "expires_at": expires_at,
                 "allow_internal": bool(allow_internal),
                 "repeat": repeat,
+                "by_root": root or previous is not None and previous["by_root"],
             }
             if escalate:
                 self._record_offence_locked(target_str, repeat, expires_at)
@@ -1223,6 +1239,8 @@ class KaramazovEnforcer:
                 "expires_at": expires_at,
                 "allow_internal": allow_internal,
                 "repeat": max(0, min(MAX_ESCALATION_STEPS, meta["repeat"])) if isinstance(meta.get("repeat"), int) else 0,
+                # Up to 2.7.0 only the reason told who made it.
+                "by_root": meta.get("by_root", meta.get("reason") == "manual_ui") is True,
             }
 
         offenders: dict[str, dict[str, float]] = {}
@@ -1284,8 +1302,9 @@ class KaramazovEnforcer:
             # A manual unban is a judgement that the address is fine: forget its history too.
             self._offenders.pop(target_str, None)
             self._dirty = True
+            around = self._wider_ban(net)
 
-        return {"ok": True, "status": "unbanned", "target": target_str}
+        return {"ok": True, "status": "unbanned", "target": target_str, **({"still_blocked_by": around} if around else {})}
 
     def kill_state(self, raw_target: Any) -> dict[str, Any]:
         """Validate target and kill active pf states if not in protected nets."""
@@ -1349,7 +1368,9 @@ class KaramazovEnforcer:
         ok, err = self._replace_from_file(kind, path)
         if not ok:
             return {"ok": False, "status": self._fail_status, "error": err}
-        return {"ok": True, "status": status, "connections_cut": self._cut_listed(path)}
+        # In Monitor the lists block nothing, so they close nothing either.
+        cut = self._cut_listed(path) if _setting_is(self._zones_path, "mode", "enforce") else 0
+        return {"ok": True, "status": status, "connections_cut": cut}
 
     def _cut_listed(self, path: str) -> int:
         """Close the open connections of addresses on a list that was just loaded.
@@ -1424,6 +1445,7 @@ class KaramazovEnforcer:
                 crowdsec_sync=bool(cmd.get("crowdsec_sync", False)),
                 now=now,
                 escalate=cmd.get("escalate") is True,
+                root=root,
             )
         if action == "unban":
             return self.unban(cmd.get("ip"))

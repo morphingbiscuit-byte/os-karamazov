@@ -12,6 +12,7 @@ LIB=/usr/libexec/karamazov
 RUN_ETC=/var/etc/karamazov
 STATE=/etc/karamazov/state
 RUNTIME_BANS=/var/db/karamazov/enforcer/bans.json
+BANS_NOT_READ="$RUN_ETC/bans-not-read"
 SVC_USER=karamazov
 CRON_TAG="# karamazov"
 # Forwarding comes first. On a busy router the kernel forwards packets in a process of its own
@@ -78,8 +79,7 @@ prepare_dirs() {
 	done
 	hand_over_models
 	rm -f /var/db/karamazov/karamazov.db.summary.json
-	# Bans are written often, so they are kept in RAM and copied to flash hourly and at stop.
-	[ -f "$RUNTIME_BANS" ] || { [ -f "$STATE/bans.json" ] && cp "$STATE/bans.json" "$RUNTIME_BANS"; }
+	load_bans
 	# Root writes in these folders too. They belong to root and are sticky, so the service user can
 	# add its own files but cannot swap one of root's for a link. Settings are read-only for it.
 	chown -h "root:$SVC_USER" /var/run/karamazov /var/db/karamazov "$STATE/models"
@@ -91,8 +91,25 @@ prepare_dirs() {
 		/var/db/karamazov/staging /var/db/karamazov/enforcer
 }
 
+# Bans are written often, so they are kept in RAM and copied to flash hourly and at stop.
+load_bans() {
+	[ -f "$STATE/bans.json" ] || return 0
+	[ -f "$RUNTIME_BANS" ] && { [ ! -e "$BANS_NOT_READ" ] || running; } && return 0
+	# In its place only when complete: the enforcer starts with no bans when it cannot read the file.
+	if cp "$STATE/bans.json" "$RUNTIME_BANS.new" 2>/dev/null && mv "$RUNTIME_BANS.new" "$RUNTIME_BANS"; then
+		rm -f "$BANS_NOT_READ"
+	else
+		rm -f "$RUNTIME_BANS.new"
+		: > "$BANS_NOT_READ"
+		log "no room in memory for the saved bans; they stay in $STATE for the next start"
+	fi
+}
+
 save_state() {
 	[ -f "$RUNTIME_BANS" ] || return 0
+	# The copy on flash is worth more than one that began without it, or than one that is cut off.
+	[ ! -e "$BANS_NOT_READ" ] || return 0
+	[ "$(tail -c 1 "$RUNTIME_BANS")" = "}" ] || return 0
 	mkdir -p "$STATE"
 	cmp -s "$RUNTIME_BANS" "$STATE/bans.json" && return 0
 	# On a full flash the older copy is worth more than half a new one.
@@ -147,6 +164,12 @@ remove_dns() {
 	[ -z "$found" ] || /etc/init.d/dnsmasq restart >/dev/null 2>&1
 }
 
+# What the settings for the engine and the firewall depend on: addresses, networks, gateways and DNS servers.
+network_state() {
+	ubus call network.interface dump 2>/dev/null | \
+		grep -E '"(address|mask|nexthop)": |^[[:space:]]*"[0-9A-Fa-f.:]+",?$' | sort
+}
+
 load_table() {
 	# One chain stands for the table: to list that, nft reads every address of the feeds.
 	if nft list chain inet karamazov input >/dev/null 2>&1; then
@@ -188,6 +211,7 @@ ips_offload() {
 
 # "nft flush ruleset" and "fw4 reload" typed by hand tell nobody, so cron looks every five minutes.
 check() {
+	local now
 	if ! running; then
 		# A start that failed, because /tmp was full for example. Who stops the service takes this job away too.
 		[ "$(uci -q get karamazov.main.enabled)" = 1 ] && start
@@ -195,6 +219,13 @@ check() {
 	fi
 	if ! nft list chain inet karamazov input >/dev/null 2>&1; then
 		log "the firewall table was gone; loading it again"
+		reload
+		return
+	fi
+	# A provider can change the IPv6 network behind the router while the connection stays up. Nothing calls this then.
+	now="$(network_state)"
+	if [ -n "$now" ] && [ -s "$RUN_ETC/network" ] && [ "$now" != "$(cat "$RUN_ETC/network")" ]; then
+		log "the addresses of the network changed; applying the settings again"
 		reload
 		return
 	fi
@@ -230,6 +261,7 @@ start_service() {
 	config_load karamazov
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != 1 ]; then
+		mark_stopped
 		offload_at_once
 		nft delete table inet karamazov 2>/dev/null
 		remove_dns
@@ -254,6 +286,8 @@ start_service() {
 	[ -n "$notify" ] || config_get notify main notify_url ""
 
 	prepare_dirs
+	rm -f "$RUN_ETC/stopped"
+	network_state > "$RUN_ETC/network"
 	if ! /usr/sbin/karamazov render >/dev/null; then
 		# Whatever runs would be stopped by giving up here, so the files of the last start are better than nothing.
 		if ! [ -s "$RUN_ETC/karamazov.nft" ] || ! [ -s "$RUN_ETC/heuristics.json" ]; then
@@ -410,7 +444,13 @@ start_service() {
 	update_cron "$hours" "$notify" "$share"
 }
 
+# For a feed update that still runs: it must not put the DNS list back.
+mark_stopped() {
+	mkdir -p "$RUN_ETC" && : > "$RUN_ETC/stopped"
+}
+
 stop_service() {
+	mark_stopped
 	save_state
 	update_cron ""
 }
