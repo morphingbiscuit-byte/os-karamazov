@@ -156,7 +156,8 @@ static int parse_ipv6(const uint8_t *frame,
     while (is_ipv6_ext_hdr(next_hdr)) {
         ext_depth++;
         if (ext_depth > KARAMAZOV_MAX_IPV6_EXT_DEPTH) {
-            return -1;
+            out->form |= KARAMAZOV_FORM_ODD; /* each header has 8 bytes or more, so the packet ends the loop */
+            ext_depth = KARAMAZOV_MAX_IPV6_EXT_DEPTH;
         }
 
         if (next_hdr == PROTO_FRAGMENT) {
@@ -204,26 +205,32 @@ static int parse_l4(const uint8_t *frame,
 
     out->l4_proto = l4_proto;
     out->l4_offset = (uint16_t)l4_offset;
+    out->form |= cut != 0 ? KARAMAZOV_FORM_CUT : 0u;
 
     if (l4_proto == PROTO_TCP) {
         uint8_t doff;
         uint32_t tcp_hdr_len;
 
-        if (l4_avail < TCP_MIN_HDR_LEN) {
+        if (l4_avail < TCP_MIN_HDR_LEN && (cut == 0 || l4_avail < 8u)) {
             return -1;
         }
-        doff = (uint8_t)(frame[l4_offset + 12u] >> 4);
+        doff = l4_avail > 12u ? (uint8_t)(frame[l4_offset + 12u] >> 4) : 15u;
         if (doff < 5u) {
             return -1;
         }
         tcp_hdr_len = (uint32_t)doff * 4u;
-        if (tcp_hdr_len > l4_avail) {
+        if (tcp_hdr_len > l4_avail && cut == 0) {
             return -1;
         }
 
         out->src_port = read_be16(frame + l4_offset);
         out->dst_port = read_be16(frame + l4_offset + 2u);
-        out->tcp_flags = frame[l4_offset + 13u];
+        if (tcp_hdr_len > l4_avail) {
+            out->form |= KARAMAZOV_FORM_HEADER_CUT;
+            tcp_hdr_len = l4_avail;
+        } else {
+            out->tcp_flags = frame[l4_offset + 13u];
+        }
         out->payload_offset = (uint16_t)(l4_offset + tcp_hdr_len);
         out->payload_len = (uint16_t)(l4_avail - tcp_hdr_len);
     } else if (l4_proto == PROTO_UDP) {
@@ -233,6 +240,10 @@ static int parse_l4(const uint8_t *frame,
             return -1;
         }
         udp_len = read_be16(frame + l4_offset + 4u);
+        if (udp_len == 0u && out->ip_version == 6u) { /* RFC 2675. Linux takes it in small packets too */
+            out->form |= KARAMAZOV_FORM_ODD;
+            udp_len = (uint16_t)l4_avail;
+        }
         if (udp_len < UDP_HDR_LEN || (cut == 0 && (uint32_t)udp_len > l4_avail)) {
             return -1;
         }
@@ -397,7 +408,7 @@ int parse_frame(int link, const uint8_t *frame, uint32_t caplen, parsed_packet_t
 /* ENDED: after a FIN or RST. CUT: the same, after what may have been the first letters of a message. ODD: a second
  * beginning, which may be made up. */
 enum { FLOW_NEW, FLOW_ENDED, FLOW_FIRST, FLOW_ODD, FLOW_PLAIN, FLOW_NAMED, FLOW_CUT, FLOW_READING = NAME_STATE_READING, FLOW_SURE };
-_Static_assert(FLOW_ENDED == 1 && FLOW_FIRST == 2 && FLOW_ODD == 3 && FLOW_CUT == NAME_STATE_CUT, "NAME_STATE_ in packet_parse.h");
+_Static_assert(FLOW_ENDED == 1 && FLOW_FIRST == 2 && FLOW_ODD == 3 && FLOW_PLAIN == 4 && FLOW_NAMED == 5 && FLOW_CUT == NAME_STATE_CUT, "NAME_STATE_ in packet_parse.h");
 /* In name_flow_t.slot, the higher the stricter: a message of several segments has been read, and another one after it,
  * and there was a second beginning, after which only a whole message in one segment says something. */
 #define ONE_READ 0x40u
@@ -463,6 +474,8 @@ static int hello_name(const uint8_t *p, uint32_t have, uint32_t total, char name
 }
 
 #define NOT_WHOLE UINT32_MAX
+/* The version of a record is below 0x1000. OpenSSL wants 3.x there, but servers in Go only this for the first ones. */
+#define ANY_VERSION 0x10u
 
 /* The size of a record that a server passes over in front of a second ClientHello and between its parts: a change of
  * ciphers or a warning. 0: another record. NOT_WHOLE: it is not complete. */
@@ -474,7 +487,7 @@ static uint32_t between(const uint8_t *p, uint32_t n) {
     kind = p[0] - 0x14u;
     size = 6u + kind;
     for (i = 1u; i < n && i < size; i++) {
-        if (p[i] != whole[kind][i] && i != 2u && i != 6u) { return 0u; }
+        if (i == 1u ? p[i] >= ANY_VERSION : p[i] != whole[kind][i] && i != 2u && i != 6u) { return 0u; }
     }
     return n < size ? NOT_WHOLE : size;
 }
@@ -509,7 +522,7 @@ static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
             passed = 1;
             continue;
         }
-        if (p[at] != 0x16u || (n - at > 1u && p[at + 1u] != 3u)) { broken = 1; break; }
+        if (p[at] != 0x16u || (n - at > 1u && p[at + 1u] >= ANY_VERSION)) { broken = 1; break; }
         if (n - at < 5u) { break; }
         size = read_be16(p + at + 3u);
         if (size > 16640u) { broken = 1; break; }
@@ -523,7 +536,7 @@ static int scan_tls(const uint8_t *p, uint32_t n, char name[256]) {
         at += part;
     }
     if (have == 0u) { return broken || (passed && at == n) ? SCAN_NO : SCAN_MORE; }
-    if (hello[0] != 1u || (have > 1u && hello[1] > 3u) || (have > 4u && hello[4] < 3u)) { return SCAN_NO; }
+    if (hello[0] != 1u || (have > 1u && hello[1] > 3u)) { return SCAN_NO; }
     sure = have > 5u;
     if (!sure) { return broken ? SCAN_NO : SCAN_MORE; }
     total = 4u + (((uint32_t)hello[1] << 16) | ((uint32_t)hello[2] << 8) | hello[3]);

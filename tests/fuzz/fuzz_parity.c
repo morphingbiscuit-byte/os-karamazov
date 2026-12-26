@@ -27,7 +27,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         fprintf(stderr, "the parsers disagree about interfaces of kind %d\n", link);
         abort();
     }
-    ((uint8_t *)&c)[53] = ((uint8_t *)&rust)[53] = 0; /* padding before the key */
     /* The contents mean nothing after a failure. */
     if (a != b || (a == 0 && (memcmp(&c, &rust, sizeof(c)) != 0))) {
         fprintf(stderr, "the parsers disagree: C %d, Rust %d\n", a, b);

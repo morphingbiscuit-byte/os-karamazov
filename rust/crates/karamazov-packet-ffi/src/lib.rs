@@ -37,6 +37,7 @@ pub struct ParsedPacket {
     pub tcp_flags: u8,
     pub src_ip: [u8; 16],
     pub dst_ip: [u8; 16],
+    pub form: u8,
     pub key: FlowKey,
 }
 
@@ -81,6 +82,7 @@ pub unsafe extern "C" fn parse_frame(
         tcp_flags: p.tcp_flags,
         src_ip: p.src_ip,
         dst_ip: p.dst_ip,
+        form: p.form,
         key: FlowKey {
             src_ip: p.src_ip,
             dst_ip: p.dst_ip,

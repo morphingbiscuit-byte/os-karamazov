@@ -2,6 +2,18 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
+## New in the next version
+
+**Application rules**
+
+- A blocked connection can no longer go on because its first message came in an unusual order, in IP fragments, with an odd version number, or
+  slowly. Such a connection is ended, or reported as `unreadable.invalid` if its server name cannot be told. A rule for that name closes the rest.
+- A rule for a protocol such as TLS now also covers the applications in it, for example Facebook. If you have a Drop or Ban rule for a protocol,
+  it will match more than before. An Allow rule still means only what is shown under that name.
+- A Ban rule never blocks an address of the firewall itself. It still blocks whichever server a device reaches with a listed name; prefer Drop.
+- OpenWrt: one wrong line in `dpi-policy.conf` no longer turns off all rules. It is left out, and the overview and `karamazov status` say so.
+- Questions of DNS over TCP are read, also the second one of a connection.
+
 ## New in 2.7.0
 
 **New**

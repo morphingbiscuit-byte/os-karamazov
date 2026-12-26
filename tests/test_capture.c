@@ -210,12 +210,33 @@ static void test_new_start(void) {
     capture_close(&g_set);
 }
 
+/* Our own addresses: 127.0.0.1 is on every machine. */
+static void test_own_addresses(void) {
+    static const char *const names[] = { "a" };
+    static const uint8_t loopback[16] = { 127u, 0u, 0u, 1u };
+    static policy_own_t own;
+    size_t i = 0u;
+
+    start(names, 1u);
+    CHECK(capture_own_addresses(&g_set, &own) == -1); /* not open yet */
+    CHECK(capture_open(&g_set, 1ULL << 32, 0u) == 1u);
+    for (int again = 0; again < 2; again++) {
+        CHECK(capture_own_addresses(&g_set, &own) == 0 && own.count > 0u && !own.incomplete);
+    }
+    while (i < own.count && (own.addr[i].version != 4u || memcmp(own.addr[i].ip, loopback, 16u) != 0)) {
+        i++;
+    }
+    CHECK(i < own.count);
+    capture_close(&g_set);
+}
+
 int main(void) {
     test_names();
     test_buffers();
     test_turns();
     test_missing();
     test_new_start();
+    test_own_addresses();
     puts("test_capture: all passed");
     return 0;
 }

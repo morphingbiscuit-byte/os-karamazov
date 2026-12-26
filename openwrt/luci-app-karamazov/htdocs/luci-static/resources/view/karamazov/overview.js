@@ -48,6 +48,7 @@ var NOTES = {
 	engine_stopped: _('The behaviour engine is not running, so nothing new is found. The system log says why.'),
 	nothing_watched: _('Nothing is being watched. Turn on "Finished connections" under What to watch.'),
 	dpi_missing: _('Deep packet inspection is on, but the package karamazov-dpid is not installed.'),
+	dpi_rules_left_out: _('Lines of /etc/karamazov/dpi-policy.conf that are not used because they are no valid rule (how many, and the number of the first; the system log names each):'),
 	ips_missing: _('Intrusion prevention is on, but the package karamazov-ips is not installed.'),
 	ips_monitor: _('Intrusion prevention is set to Prevent, but it only detects while the mode is Monitor.'),
 	dns_log_off: _('DNS questions are to be watched, but dnsmasq does not log them. Turn on "Log queries" under Network > DHCP and DNS.'),

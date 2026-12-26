@@ -45,9 +45,9 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **DPI Policy Rules Grid (`UIBootgrid`):** Add, edit, toggle, or delete Layer-7 `libndpi` policy rules (`dpiRule.xml` dialog):
   - `enabled` (`Enabled` checkbox)
   - `sid` (`Rule SID`, `9000000` to `9999999`)
-  - `protocol` (`Application / Protocol`, `libndpi` protocol/category such as `TLS`, `QUIC`, `BitTorrent`, `SSH`, or `*`)
-  - `pattern` (`SNI / JA4 Match Pattern`, glob for TLS SNI / HTTP host, exact JA4 fingerprint, or `*`). `unreadable.invalid` matches connections whose server name cannot be told, for example because a part of it was sent twice with different content. In simulated web connections with 1 % packet loss this happened in about 1 of 1,500, and in about 1 of 200 connections that change from SMTP to TLS; use `alert` first.
-  - `action` (`Action`: `allow`, `alert`, `drop_rst`, `ban`)
+  - `protocol` (`Application / Protocol`, `libndpi` protocol/category such as `TLS`, `QUIC`, `BitTorrent`, `SSH`, or `*`). The name of a protocol also means the applications that nDPI finds in it: a Drop rule for `TLS` covers Facebook over TLS. An Allow rule for `TLS` does not, so that it opens nothing that a later rule blocks.
+  - `pattern` (`SNI / JA4 Match Pattern`, glob for TLS SNI / HTTP host, exact JA4 fingerprint, or `*`). `unreadable.invalid` matches connections whose server name cannot be told, for example because a part of it was sent twice with different content, or because its first packet came in IP fragments. In simulated web connections with 1 % packet loss this happened in about 1 of 1,500, and in about 1 of 200 connections that change from SMTP to TLS; use `alert` first.
+  - `action` (`Action`: `allow`, `alert`, `drop_rst`, `ban`). `ban` blocks, for everybody and 15 minutes, whichever server a device reaches with that name. One device, or the owner of a listed domain, can thereby get an unrelated server blocked, so prefer `drop_rst`. An address of the firewall itself is never the target.
   - `priority` (`Priority`, `1` highest to `1000` lowest)
   - `vlanId` (`VLAN Tag Filter`, `1` to `4095`, or `0` for all VLANs)
   - `minRisk` (`Minimum nDPI Risk`, `0` to `65535`)

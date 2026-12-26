@@ -423,6 +423,24 @@ class TestUciAndRenderers(unittest.TestCase):
                 path.write_text(bad, encoding="utf-8")
                 self.assertEqual(states(), ["starting"] * 3)
 
+    def test_dpi_rules_that_are_left_out(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-ml"))
+        self.addCleanup(sys.path.remove, str(REPO_ROOT / "daemon" / "karamazov-ml"))
+        uci = kow.parse_uci_show("karamazov.main=karamazov\nkaramazov.main.enabled='1'\nkaramazov.main.dpi='1'\n")
+
+        def note() -> list[str]:
+            status = {"services": {"enforcer": True, "heuristics": True}, "dpi_rules_left_out": kow.dpi_rules_left_out(path)}
+            return [i for n in kow.setup_notes(uci, [], status, True) if n["id"] == "dpi_rules_left_out" for i in n["items"]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dpi-stats.json"
+            self.assertEqual(note(), [])
+            path.write_text('{"rules":3,"rules_left_out":2,"first_left_out":7}', encoding="utf-8")
+            self.assertEqual(note(), ["2", "7"])
+            for fine in ('{"rules_left_out":0,"first_left_out":0}', "[]", '{"rules_left_out":"<b>"}', "{"):
+                path.write_text(fine, encoding="utf-8")
+                self.assertEqual(note(), [])
+
     def test_disabled_means_monitor(self) -> None:
         uci = kow.parse_uci_show(UCI_SHOW.replace("enabled='1'", "enabled='0'"))
         self.assertEqual(kow.render_heuristics(uci, self.facts)["mode"], "monitor")

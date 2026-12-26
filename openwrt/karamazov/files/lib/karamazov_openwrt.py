@@ -826,28 +826,38 @@ def running_services(run: Runner = _run) -> set[str]:
     return {name for name, i in inst.items() if i.get("running")} if isinstance(inst, dict) else set()
 
 
+def dpid_stats(path: Path = DPI_STATS) -> dict[str, Any]:
+    """What karamazov-dpid wrote last, or nothing."""
+    try:
+        with _import("live_model").open_plain(path) as fh:
+            stats = json.loads(fh.read(65536))
+        return stats if isinstance(stats, dict) else {}
+    except (OSError, ValueError, RecursionError, ImportError):
+        return {}
+
+
+def _count(value: Any) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
 def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) -> list[dict[str, Any]]:
     """Each chosen adapter and whether karamazov-dpid reads it now: watching, missing, unreadable or stopped."""
-    told: dict[str, dict[str, Any]] = {}
-    if running:
-        try:
-            with _import("live_model").open_plain(path) as fh:
-                rows = json.loads(fh.read(65536)).get("interfaces")
-            told = {r["name"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str)}
-        except (OSError, ValueError, TypeError, AttributeError, RecursionError, ImportError):
-            pass
-
-    def count(value: Any) -> int:
-        return value if type(value) is int and value > 0 else 0
-
+    rows = dpid_stats(path).get("interfaces") if running else None
+    told = {r["name"]: r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and isinstance(r.get("name"), str)}
     out = []
     for name in dpi_interfaces(opts):
         row = told.get(name, {})
         state = row.get("state")
         out.append({"name": name, "state": state if state in ("watching", "missing", "unreadable") else
                     "starting" if running else "stopped",
-                    "packets": count(row.get("packets")), "dropped": count(row.get("dropped"))})
+                    "packets": _count(row.get("packets")), "dropped": _count(row.get("dropped"))})
     return out
+
+
+def dpi_rules_left_out(path: Path = DPI_STATS) -> dict[str, int]:
+    """How many lines of dpi-policy.conf karamazov-dpid could not use, and the number of the first one."""
+    stats = dpid_stats(path)
+    return {"count": _count(stats.get("rules_left_out")), "first": _count(stats.get("first_left_out"))}
 
 
 def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any],
@@ -871,6 +881,9 @@ def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any
     dns = _bool(opts, "dns_events")
     note(not (_bool(opts, "flow_events") or dns or dpi or opts["ips"] != "off"), "nothing_watched")
     note(dpi and not DPI_PROGRAM.exists(), "dpi_missing")
+    rules = status.get("dpi_rules_left_out") or {}
+    unused = [rules["count"], rules["first"]] if rules.get("count") else []
+    note(dpi and unused, "dpi_rules_left_out", unused)
     note(opts["ips"] != "off" and not IPS_PROGRAM.exists(), "ips_missing")
     note(str(asked.get("ips")) == "prevent" and monitor, "ips_monitor")
     note(dns and not names_logged, "dns_log_off")
@@ -923,6 +936,7 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         "ips": ips_status(opts, run),
     }
     out["dpi_interfaces"] = capture_status(opts, out["services"]["dpid"]) if _bool(opts, "dpi") else []
+    out["dpi_rules_left_out"] = dpi_rules_left_out() if out["services"]["dpid"] else {}
     facts = gather_facts(run)
     out["zones"] = [{k: z[k] for k in ("name", "mode", "interfaces", "networks")}
                     for z in zone_list(uci, facts["interfaces"])]

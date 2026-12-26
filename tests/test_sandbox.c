@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <net/if.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/ptrace.h>
@@ -44,6 +45,14 @@ static int make_executable(void) {
     return p == MAP_FAILED ? WRONG : denied(mprotect(p, 4096u, PROT_READ | PROT_EXEC) != 0);
 }
 static int other_ioctl(void) { return denied(ioctl(0, 0x5412 /* TIOCSTI */, "x") != 0); }
+static int g_probe; /* opened before, as in capture.c */
+static int own_addresses(void) {
+    char list[1024];
+    struct ifconf conf = { .ifc_len = (int)sizeof(list), .ifc_buf = list };
+    struct ifreq req = { .ifr_name = "lo" };
+    int fd = open("/proc/net/if_inet6", O_RDONLY | O_CLOEXEC);
+    return ioctl(g_probe, SIOCGIFCONF, &conf) == 0 && ioctl(g_probe, SIOCGIFFLAGS, &req) == 0 && (fd >= 0 || errno == ENOENT) ? FINE : WRONG;
+}
 static int kill_other(void) { return denied(kill(getppid() > 1 ? getppid() : 1, 0) != 0); }
 
 static int needed_calls(void) {
@@ -97,6 +106,8 @@ int main(void) {
 
     setvbuf(stdout, NULL, _IONBF, 0u);
     bad += check("the calls the capture loop needs work", needed_calls, 0);
+    g_probe = socket(AF_INET, SOCK_DGRAM, 0);
+    bad += check("our own addresses can be read", own_addresses, 0);
     bad += check("starting a program ends the process", run_program, SIGSYS);
     bad += check("tracing ends the process", trace, SIGSYS);
     bad += check("no new process", new_process, 0);

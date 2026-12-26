@@ -15,7 +15,7 @@
         <id>dpiRule.protocol</id>
         <label>Application</label>
         <type>text</type>
-        <help>nDPI application name such as Tor, BitTorrent, AnyDesk or TLS. Use * for any application.</help>
+        <help>nDPI application name such as Tor, BitTorrent, AnyDesk or TLS. A protocol such as TLS also means the applications that use it, except in an Allow rule. Use * for any application.</help>
         <hint>*</hint>
     </field>
     <field>
@@ -29,7 +29,7 @@
         <id>dpiRule.action</id>
         <label>Action</label>
         <type>dropdown</type>
-        <help>Allow lets matching traffic through without an alert. Alert only logs it. Drop resets the connection in both directions. Drop and ban also blocks the remote address.</help>
+        <help>Allow lets matching traffic through without an alert. Alert only logs it. Drop resets the connection in both directions. Drop and ban also blocks the remote address for 15 minutes for everybody, whichever server a device reached with that name, so one device can get an unrelated server blocked. Prefer Drop.</help>
     </field>
     <field>
         <id>dpiRule.priority</id>
