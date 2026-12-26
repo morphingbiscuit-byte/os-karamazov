@@ -59,6 +59,11 @@ case "$1" in
 		json_close_object
 		json_add_object feeds; json_close_object
 		json_add_object update_feeds; json_close_object
+		json_add_object training_preview; json_close_object
+		json_add_object training_delete; json_close_object
+		json_add_object training_join
+		json_add_string code ""
+		json_close_object
 		json_add_object test_notify; json_close_object
 		json_dump
 		;;
@@ -114,6 +119,21 @@ case "$1" in
 				feed_field name
 				json_dump
 				rm -f "$FEEDS_TMP"
+				;;
+			training_preview)
+				run_json training preview
+				;;
+			training_delete)
+				run_json training delete
+				;;
+			training_join)
+				json_load "$input" 2>/dev/null
+				json_get_var code code
+				case "$code" in
+					''|*[!A-Za-z0-9-]*) fail "invalid code" ;;
+				esac
+				[ "${#code}" -le 40 ] || fail "invalid code"
+				run_json training join "$code"
 				;;
 			test_notify)
 				run_json notify --test

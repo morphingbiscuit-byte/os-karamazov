@@ -97,6 +97,16 @@
     </field>
     <field>
         <type>header</type>
+        <label>Training data</label>
+    </field>
+    <field>
+        <id>karamazov.general.mlShareTraining</id>
+        <label>Do you want to share training data?</label>
+        <type>checkbox</type>
+        <help>Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. The receiver is run by morphingbiscuit-byte (https://github.com/morphingbiscuit-byte), who also answers questions. The buttons below the settings show the next report exactly as it is sent, and delete everything. Needs "Watch every device for unusual behaviour".</help>
+    </field>
+    <field>
+        <type>header</type>
         <label>Threat feeds</label>
     </field>
     <field>

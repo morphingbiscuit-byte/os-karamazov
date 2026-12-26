@@ -13,7 +13,7 @@ own addresses, DNS servers and default gateways, and writes:
   /var/etc/karamazov/ips.home          the networks behind the router, for karamazov-ips
 
 The other subcommands print JSON for the LuCI app and the command line: status, threats, bans,
-ban, unban, update-feeds, learn, notify.
+ban, unban, update-feeds, learn, notify, training.
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
 LEASES = Path("/tmp/dhcp.leases")
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 SERVICE_USER = "karamazov"
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 
 Runner = Callable[[list[str]], str]
 
@@ -74,7 +74,7 @@ DEFAULTS: dict[str, str] = {
     "dpi_interface": "br-lan",
     "ips": "off",
     "ips_memory": "4",
-    "ml_adaptive": "1", "ml_self_learning": "0",
+    "ml_adaptive": "1", "ml_self_learning": "0", "ml_share_training": "0",
     "include_opt_in": "0",
     "alert_threshold": "40",
     "ban_short_threshold": "70",
@@ -626,6 +626,7 @@ def render_heuristics(uci: dict[str, Any], facts: dict[str, Any]) -> dict[str, A
             "model_path": str(MODEL_DIR / "active.karamazovml"),
             "self_learning": _bool(opts, "ml_self_learning"),
             "adaptive": _bool(opts, "ml_adaptive"),
+            "share_training": _bool(opts, "ml_share_training"),
             "adaptive_max_hosts": device_limit(opts),
             # Flash storage: save the learning sample hourly, not every 10 minutes.
             "reservoir_save_sec": 3600,
@@ -1055,6 +1056,14 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
     return res
 
 
+def cmd_training(command: str, code: str = "") -> dict[str, Any]:
+    """The training data that the user agreed to share. Its files belong to the service user, and so does this job."""
+    _import("drop_root").drop_root("karamazov")
+    if command != "preview":  # that one contacts nobody
+        _import("update_feeds").ensure_idna()  # python3-light cannot look up any name without it
+    return _import("training_share").run(command, MODEL_DIR, code)
+
+
 def cmd_learn() -> dict[str, Any]:
     _as_service()
     lm = _import("live_model")
@@ -1093,6 +1102,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     p_ca.add_argument("set", nargs="?", choices=("yes", "no"), default="yes")
     sub.add_parser("update-feeds", help="download feeds now and refresh the firewall and DNS lists")
     sub.add_parser("learn", help="one self-learning attempt (normally run daily by cron)")
+    p_tr = sub.add_parser("training", help="shared training data: show the next report, send it when due, delete everything, "
+                                           "or use an invitation")
+    p_tr.add_argument("action", choices=("preview", "send", "delete", "join"))
+    p_tr.add_argument("code", nargs="?", default="")
     p_no = sub.add_parser("notify", help="tell the address in the settings about new serious findings (normally run by cron)")
     p_no.add_argument("--test", action="store_true", help="send a test message instead")
     args = parser.parse_args(argv)
@@ -1125,6 +1138,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         res = cmd_confirm_attack(args.id, args.set == "yes")
     elif args.cmd == "update-feeds":
         res = cmd_update_feeds()
+    elif args.cmd == "training":
+        res = cmd_training(args.action, args.code[:64])
     else:
         res = cmd_learn()
     print(json.dumps(res, default=str))

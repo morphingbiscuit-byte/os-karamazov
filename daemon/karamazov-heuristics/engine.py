@@ -768,8 +768,11 @@ class HeuristicEngine:
         marks_path: Path | None = None,
         db_path: Path | None = None,
         block_behaviour: bool = False,
+        share: Any = None,
     ) -> None:
         self.detectors = detectors or HeuristicDetectors()
+        self.share = share  # training_share.Collector when the user agreed to share training data
+        self._confirmed: tuple[list[Any], list[Any]] = ([], [])  # and what was taken back
         self.responder = responder or GraduatedResponder()
         zones = getattr(self.detectors, "zone_map", None)
         if zones is not None:
@@ -859,6 +862,7 @@ class HeuristicEngine:
             self._db_failed("read the confirmed attacks", exc)
             return
         rules = self.detectors.flow_rules
+        self._confirmed = [finding_key(f) for f in attacks], [finding_key(f) for f in taken_back]
         self.incidents.use_attacks(attacks)
         rules.memory.forget(str(f.evidence["resembles"]) for f, *_ in marked if "resembles" in f.evidence)
         rules.confirm(attacks, taken_back)
@@ -887,8 +891,16 @@ class HeuristicEngine:
             return
         try:
             adaptive.save()
+            if self.share is not None:
+                self.share.save()
         except Exception as exc:  # noqa: BLE001 - a full disk must not end detection
             LOGGER.warning("Could not save the adaptive model: %s", exc)
+
+    def _share_finding(self, finding: Finding, told: bool, blocked: bool) -> None:
+        if self.share is None:
+            return
+        device = finding.dst_ip if self._outside(finding) else finding.src_ip
+        self.share.finding(device, finding.detector, str(finding.evidence.get("behaviour") or ""), finding_key(finding), told, blocked)
 
     def process_event(self, event: dict[str, Any]) -> list[Finding]:
         """Score one telemetry event, dispatch graduated responses, and persist findings."""
@@ -896,6 +908,11 @@ class HeuristicEngine:
             self._next_marks_read = self._clock() + MARKS_READ_INTERVAL_SEC
             self.read_marks()
             self.read_attacks()
+            if self.share is not None:
+                try:
+                    self.share.tick(self.incidents.marks.marks, *self._confirmed)
+                except OSError as exc:
+                    LOGGER.warning("Could not store the training data: %s", exc)
         findings = self.detectors.process_event(event)
         for finding in findings:
             verdict = self.incidents.judge(finding, self.responder.ban_target(finding), self._outside(finding))
@@ -903,10 +920,12 @@ class HeuristicEngine:
             if not verdict.hold and SOURCES.get(finding.detector) == "traffic" and "block_reason" not in finding.evidence:
                 self.detectors.flow_rules.remember(finding)  # a list, a signature or a virus match agrees
             if repeat and not verdict.write:
+                self._share_finding(finding, False, False)
                 continue
             if verdict.hold and finding.score >= self.responder.short_ban_threshold:
                 finding.evidence["block_held"] = verdict.hold
             decision = self.responder.handle_finding(finding, hold=verdict.hold, ship=not repeat)
+            self._share_finding(finding, not repeat and not verdict.silence, decision.get("enforced") is True)
             if self.db is None:
                 continue
             action = str(decision.get("action", "alert"))
@@ -1099,6 +1118,22 @@ def build_adaptive_model(cfg: dict[str, Any], zone_map: ZoneMap) -> Any:
         return None
 
 
+def build_share(cfg: dict[str, Any], adaptive: Any) -> Any:
+    """What collects training data when the user agreed to share it. Otherwise nothing, and earlier rows are deleted."""
+    ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
+    folder = Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent
+    try:
+        _import_live_model()
+        import training_share  # noqa: PLC0415
+
+        if adaptive is not None and ml_cfg.get("share_training", False) is True:
+            return training_share.Collector(folder, adaptive)
+        training_share.discard(folder)
+    except Exception as exc:  # noqa: BLE001 - detection runs without it
+        LOGGER.warning("Sharing of training data unavailable (%s: %s)", type(exc).__name__, exc)
+    return None
+
+
 def _load_heuristics_config(config_path: Path) -> dict[str, Any]:
     if not config_path.is_file():
         return {}
@@ -1229,8 +1264,10 @@ def main(argv: list[str] | None = None) -> int:
     db = open_findings_db(db_path)
     reader = build_reader(cfg)
     ml_cfg = cfg.get("ml", {}) if isinstance(cfg.get("ml"), dict) else {}
+    detectors = build_detectors_from_config(cfg)
     engine = HeuristicEngine(
-        detectors=build_detectors_from_config(cfg),
+        detectors=detectors,
+        share=build_share(cfg, getattr(detectors, "adaptive", None)),
         marks_path=Path(str(ml_cfg.get("model_path") or DEFAULT_MODEL_PATH)).parent / MARKS_FILE,
         responder=responder,
         db=db,

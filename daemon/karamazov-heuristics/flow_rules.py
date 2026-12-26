@@ -77,6 +77,8 @@ CONTACTS = frozenset({"beacon", "upload", "lasting_contact", "calls_dead_address
 # all of its own history, but not that of the others. A source address that appeared after the learning day counts only
 # when it is a week old, since a hostile device can make up others.
 VOUCHERS, VOUCHER_AGE = 3, 7 * DAY
+# Ports of other outside addresses in use within the hour, and how much one of these addresses may get without a notice.
+SWARM, SWARM_BYTES = 10, 5e8
 LOGINS, LOGINS_SETTLED = 10, 30  # connections to one login service within ten minutes, to a new one and a familiar one
 # When most devices suddenly talk mainly to new addresses, the network changed (a new provider, say).
 MOVED_SHARE, MOVED_MIN_DEVICES, ACTIVE_FLOWS = 0.5, 3, 50
@@ -169,7 +171,7 @@ class _Users:
 
 class _Device:
     __slots__ = ("born", "known", "ports", "hosts", "flows", "sent", "dns", "admin", "sessions", "silent", "novel", "answered", "good",
-                 "seen", "logins", "near")
+                 "seen", "logins", "near", "peers")
 
     def __init__(self, t: float, max_known: int) -> None:
         self.born = self.seen = t
@@ -185,6 +187,7 @@ class _Device:
         self.sessions: SmallCapped = SmallCapped(32)       # (destination, port) -> recent (time, duration, bytes)
         self.silent: SmallCapped = SmallCapped(64)         # (destination, port) that never answers -> [since, last, tries]
         self.good: SmallCapped = SmallCapped(64)           # port -> [time, answered connections to outside, fading]
+        self.peers: SmallCapped = SmallCapped(64)          # outside address with a high port that answered -> (last time, port)
         self.logins: dict = {}  # local address tried for remote administration -> time
         self.novel, self.answered = 0.0, 0       # share of its connections that go to unusual addresses
 
@@ -419,7 +422,7 @@ class FlowRules:
             self.t += min(step, MAX_CLOCK_STEP)
         if step < -MAX_CLOCK_STEP:  # clock set back: old time stamps would never leave the windows
             for d in self.devices.values():
-                for table in (d.good, d.ports, d.hosts, d.flows, d.sent, d.dns, d.admin, d.logins, d.sessions, d.silent):
+                for table in (d.good, d.ports, d.hosts, d.flows, d.sent, d.dns, d.admin, d.logins, d.sessions, d.silent, d.peers):
                     table.clear()
             self.outside.clear()
             self.last = ts
@@ -528,6 +531,16 @@ class FlowRules:
                 return [self._found("lateral_recon", "T1078", 88, behaviour, f, "An outside address that was guessing passwords here "
                                     f"less than a day ago now had a {evidence['service']} session that moved {evidence['bytes'] / 1e6:.1f} MB. "
                                     f"It may have found a password{made_up}", evidence)]
+            if behaviour == "slow_outside_logins":
+                return [self._found("lateral_recon", "T1110", 72, behaviour, f, f"An outside address opened {evidence['connections']} short "
+                                    f"{evidence['service']} connections here within a day and never got more than a refused login does, as when "
+                                    f"passwords are tried slowly{'. A script of your own can look the same' if 'may_be_work' in evidence else ''}{made_up}",
+                                    evidence, about="logins")]
+            if behaviour == "shared_outside_logins":
+                return [self._found("lateral_recon", "T1110", 74, behaviour, f, f"Outside addresses from {evidence['networks']} networks each "
+                                    f"opened several short {evidence['service']} connections to this device within a day and never got more "
+                                    "than a refused login does, as when many computers share the guessing of a password. This one is the last of them",
+                                    evidence, about=f"{f['dst_ip']}|{evidence['service']}")]
             return [self._found("lateral_recon", "T1110", 82, behaviour, f, f"An outside address opened {evidence['connections']} short "
                                 f"{evidence['service']} connections here within ten minutes and altogether to {evidence['devices']} local "
                                 f"{'address' if evidence['devices'] == 1 else 'addresses'} within the hour, as when passwords are guessed{made_up}",
@@ -609,6 +622,8 @@ class FlowRules:
             self._used(self.users, where, me)
             if port:
                 self._used(self.port_users, port, me)
+            if port >= 1024:
+                dev.peers.put(where, (ts, port))
             dev.good.put(port, [ts, self._good(dev, port, ts) + 1])
             dev.answered += 1
             dev.novel += 0.02 * ((not aged) - dev.novel)
@@ -732,7 +747,7 @@ class FlowRules:
             if n:
                 say("lateral_recon", "T1071.003", 76, "mail_burst", summary=f"This device sent mail directly to {n} new mail "
                     "servers within an hour, as devices that spread spam do", evidence={"mail_servers": n}, about="25")
-        if failed and not common and not ntp:
+        if failed and not common and not ntp and not settled:  # one that answered for a day is a service with a fault
             calls = dev.silent.get(key)
             if calls is None or ts - calls[1] > 3600:
                 calls = dev.silent.put(key, [ts, ts, 0])
@@ -856,9 +871,15 @@ class FlowRules:
         usual = self._usual_transfer(me, total_up) if len(sent) < 15 else 0.0  # in one or two slots
         if total_up <= usual or not self._upload_is_news(me, target, dst, total_up):
             return []
+        # A file sharing program sends to many addresses at once, each with a port of its own.
+        swarm = like is None and target in dev.peers and len({
+            p for who, (at, p) in dev.peers.items() if who != target and f["ts"] - at < 3600}) >= SWARM
+        sharing = swarm and total_up <= SWARM_BYTES
+        others = ", while it exchanged data with many others as file sharing programs do" if sharing else ""
         return [self._found("exfil_asymmetry", "T1041", 72 + int(min(16.0, ratio)), "upload", f, summary=f"This device sent "
-                f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back", evidence={
-                    "bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1), "shape": form, **(like or {})}, about=dst)]
+                f"{total_up / 1e6:.1f} MB to a new address within an hour and got little back{others}", evidence={
+                    "bytes_out": total_up, "bytes_in": total_down, "ratio": round(ratio, 1), "shape": form, **(like or {}),
+                    **({"may_be_work": True} if sharing else {})}, about=dst if sharing or not swarm else f"{dst}|large")]
 
     def _logins(self, dev: _Device, target: str, failed: bool, ts: float, say: Callable[..., None]) -> None:
         """Looking for a way into other devices: many that do not answer, or very many one after another."""

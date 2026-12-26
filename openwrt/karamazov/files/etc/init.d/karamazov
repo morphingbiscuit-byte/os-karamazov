@@ -115,6 +115,7 @@ cron_jobs() {
 	*/5 * * * * /etc/init.d/karamazov check $CRON_TAG
 	EOF
 	[ -z "$2" ] || echo "*/5 * * * * nice -n $NICE /usr/sbin/karamazov notify >/dev/null 2>&1 $CRON_TAG"
+	[ "$3" != 1 ] || echo "23 * * * * nice -n $NICE /usr/sbin/karamazov training send >/dev/null 2>&1 $CRON_TAG"
 }
 
 # dnsmasq block list: written by the feed updater; applied (or removed) here when settings change.
@@ -211,7 +212,7 @@ confine() {
 }
 
 start_service() {
-	local enabled flow dns dpi dpi_ifs dpi_args i hours notify ips mode ips_memory ips_args
+	local enabled flow dns dpi dpi_ifs dpi_args i hours notify share ips mode ips_memory ips_args
 	config_load karamazov
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" != 1 ]; then
@@ -226,6 +227,7 @@ start_service() {
 	config_get_bool dpi main dpi 0
 	config_get ips main ips off
 	config_get mode main mode monitor
+	config_get_bool share main ml_share_training 0
 	config_get ips_memory main ips_memory 4
 	case "$ips_memory" in ''|*[!0-9]*) ips_memory=4 ;; esac
 	# Monitor never blocks, so there is no reason to hold packets.
@@ -390,7 +392,7 @@ start_service() {
 		procd_set_param stderr 1
 		procd_close_instance
 	fi
-	update_cron "$hours" "$notify"
+	update_cron "$hours" "$notify" "$share"
 }
 
 stop_service() {

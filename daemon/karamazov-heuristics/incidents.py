@@ -19,6 +19,7 @@ REPEAT_WRITE_SEC = 300.0   # how often a raised count is written, to spare flash
 SIZE_STEP = 1.5            # a repeat this much larger than what is stored is written at once
 # A regular contact with a neighbouring address (/24 in IPv4, /64 in IPv6) on the same port is the same story when it
 # was told for the same device or for this many others within REPEAT_SEC.
+# What several devices have done since the first day is one story from the second device on.
 # Large transfers only count for the same device, and only while they do not grow by SIZE_STEP.
 CONTACT_STORIES, PLACE_DEVICES = frozenset({"beacon", "lasting_contact", "steady_contact", "transfer"}), 3
 # A quiet contact uses up nothing: the device's next finding elsewhere is still news. When many devices follow, that is
@@ -218,8 +219,10 @@ class Incidents:
             (behaviour not in inc.behaviours or again) and (group == f.src_ip or behaviour == "guessed_login") and f.evidence.get("slow") is not True) else ""
         alone = self._alone(f, behaviour) and bool(news) and not again and not went_on
         quiet = self._told_nearby(f, bool(news) and not alone and group == f.src_ip) and not again or alone
-        if alone:
-            f.evidence["hint"] = True  # the pages and the log say so
+        if f.evidence.get("may_be_work") is True:
+            quiet = True  # nothing tells it from a script of the administrator, or from file sharing
+        if alone or quiet and any(f.evidence.get(k) is True for k in ("may_be_work", "since_start")):
+            f.evidence["hint"] = True  # the pages, the log and the notifications say so or leave it out
         if quiet:
             news = ""  # listed, but no notice of its own
         inc.last = max(inc.last, f.ts)
@@ -237,7 +240,7 @@ class Incidents:
         hints = {b: t for b, t in (self.hints.get(f.src_ip) or {}).items() if abs(f.ts - t) < QUIET_SEC}
         others = hints.keys() - {behaviour}
         # What was so from the start, or is so for the whole network, supports nothing.
-        if not any(ev.get(k) is True for k in ("learning", "since_start", "shared", "widespread", "offline")):
+        if not any(ev.get(k) is True for k in ("learning", "since_start", "shared", "widespread", "offline", "may_be_work")):
             hints[behaviour] = f.ts
         if hints:
             self.hints.put(f.src_ip, hints)
@@ -279,7 +282,8 @@ class Incidents:
         near = {d: x for d, x in (self.places.get(place) or {}).items() if f.ts - x[0] < keep}
         size, mine, alone = size_of(f), near.get(f.src_ip), place[0] == "transfer"
         told_before = mine is not None and mine[1] >= 0 and not (alone and size > SIZE_STEP * mine[1])
-        followed = not alone and sum(x[1] >= 0 for x in near.values()) >= PLACE_DEVICES and not (
+        followed = not alone and sum(x[1] >= 0 for x in near.values()) >= (
+            1 if f.evidence.get("since_start") is True else PLACE_DEVICES) and not (
             mine is None and len(near) + 1 in MANY_FOLLOW)
         known = (told_before or followed) and place[1] not in self.attacker_places and f.dst_ip not in self.attackers
         return near, known, told_before
@@ -331,7 +335,9 @@ class Incidents:
                     inc = self.open.put(group, Incident(incident, f.ts))
                 inc.last = max(inc.last, f.ts)
                 self._alone(f, str(f.evidence.get("behaviour") or f.detector))
-                if f.evidence.get("hint") is True:
+                if f.evidence.get("hint") is True and f.detector != MODEL:
+                    self._told_nearby(f)
+                elif f.evidence.get("hint") is True:
                     self._told_nearby(f)
                     self.seen[_told_key(f)].hint, self.seen[_told_key(f)].unsaid = True, told[0] if told else f.ts
                 elif self._told_nearby(f, group == f.src_ip):
@@ -342,7 +348,7 @@ class Incidents:
     # Blocking -----------------------------------------------------------------------------------
 
     def _note(self, target: str, source: str, f: Any) -> None:
-        if not target or any(f.evidence.get(k) is True for k in ("learning", "tunnelled", "victim")):
+        if not target or any(f.evidence.get(k) is True for k in ("learning", "tunnelled", "victim", "one_of_many")):
             return  # a tunnelled or encapsulated packet carries a source the sender outside chose
         if source == "antivirus" and f.evidence.get("exact") is not True:
             source = "file check"  # a guess from the shape of a file, not a known piece of malware
@@ -358,6 +364,8 @@ class Incidents:
             return MADE_UP
         if f.evidence.get("victim") is True:
             return VICTIM
+        if f.evidence.get("one_of_many") is True:
+            return "one of many addresses, each with a few tries"
         if f.evidence.get("behaviour") in OUTSIDE_LOGINS and f.evidence.get("since_start") is True:
             return "has done so since the first day"
         if f.evidence.get("widespread") is True or f.evidence.get("behaviour") == "network_change":

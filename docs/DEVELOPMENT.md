@@ -22,6 +22,7 @@ os-karamazov/
 │   ├── build_pkg.sh                # build, stage, factory model, tarball + SHA256SUMS
 │   ├── install.sh                  # installer that runs on the firewall
 │   └── uninstall.sh                # remover that runs on the firewall
+├── training-server/                # receiver for shared training data (Go), sorting and training
 ├── docs/                           # architecture, security model, runbook, UI guide, this file
 └── tests/                          # C tests (ASan/UBSan), Python unit and static tests, harness
 ```

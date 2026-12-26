@@ -72,7 +72,7 @@ DEFAULT_SNAPSHOTS_DIR = Path("/var/db/karamazov/snapshots")
 DEFAULT_MODEL_DIR = Path("/var/db/karamazov/models")
 # These open the database, the marks, the models or the quarantine, which belong to the service user.
 SERVICE_USER_COMMANDS = frozenset({
-    "false-alarm", "confirm-attack", "silenced", "unsilence", "ml-rollback",
+    "false-alarm", "confirm-attack", "silenced", "unsilence", "ml-rollback", "training",
     "quarantine-list", "quarantine-delete", "quarantine-purge",
 })
 DEFAULT_RUN_DIR = Path("/var/run/karamazov")
@@ -911,6 +911,11 @@ def main(argv: list[str] | None = None) -> int:
     p_ca.add_argument("--db", default=str(false_alarms.DEFAULT_DB_PATH))
     p_ca.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
 
+    p_tr = sub.add_parser("training")
+    p_tr.add_argument("--action", required=True, choices=["preview", "send", "delete", "join"])
+    p_tr.add_argument("--code", default="")
+    p_tr.add_argument("--model-dir", default=str(DEFAULT_MODEL_DIR))
+
     p_ql = sub.add_parser("quarantine-list")
     p_ql.add_argument("--vault-dir", default=str(DEFAULT_VAULT_DIR))
 
@@ -1152,6 +1157,13 @@ def main(argv: list[str] | None = None) -> int:
             _print_json({"ok": False, "error": "Invalid id"})
             return 1
         res = false_alarms.unsilence(Path(args.db), args.id, model_dir=Path(args.model_dir))
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+
+    if args.command == "training":
+        import training_share  # noqa: PLC0415
+
+        res = training_share.run(args.action, Path(args.model_dir), args.code[:64])
         _print_json(res)
         return 0 if res.get("ok") else 1
 

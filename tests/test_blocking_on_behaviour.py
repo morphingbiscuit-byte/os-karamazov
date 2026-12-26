@@ -26,6 +26,7 @@ from sources import parse_conntrack_line  # noqa: E402
 
 PC, NAS, TV, USUAL, BAD, OTHER = "10.9.0.5", "10.9.0.9", "10.9.0.11", "198.51.100.7", "203.0.113.66", "203.0.113.90"
 NEEDS = "needs a second kind of evidence"
+DAY = 86400.0
 
 
 def flow(ts, src=PC, dst=USUAL, port=443, up=500, down=5000, pkts_in=6, proto="TCP", age=2):
@@ -265,11 +266,101 @@ class TestGuessingFromOutside(unittest.TestCase):
         for kind in inbound_sim.HONEST:
             self.assertEqual({inbound_sim.told(kind, f"t{i}", flags) for i in range(20) for flags in (False, True)}, {""}, kind)
 
+    def test_slow_kinds_are_reported_and_cannot_block(self):
+        for kind, behaviour in zip(inbound_sim.SLOW_ATTACKS, ("slow_outside_logins?", "shared_outside_logins?"), strict=True):
+            for i in range(10):
+                self.assertEqual(inbound_sim.told(kind, f"t{i}", i % 2 == 0), behaviour, kind)
+
+    def test_slow_guessing_from_one_address(self):
+        """At SSH a script of the administrator can look the same, so it is listed without a notice. Nobody scripts a remote desktop."""
+        for port, size, notice in ((22, 3500, ""), (3389, 60_000, "incident")):
+            net = Net()
+            self.assertEqual(net.guess(39, port=port, size=size, every=900), [])
+            found = net.guess(1, port=port, size=size, every=900)
+            self.assertEqual((found, net.last[1].news), ([("slow_outside_logins", NEEDS)], notice))
+            self.assertEqual(net.last[0].evidence.get("hint", False), not notice)  # so no page counts it and no message is sent
+            net.guess(20, port=port, size=size, every=900)
+            self.assertEqual(net.last[1].news, "repeat")
+            self.assertEqual(net.see(flow(net.t + 60, BAD, NAS, port, 5e4, 9e6, 900)), [("guessed_login", NEEDS)])  # it may have got in
+            self.assertEqual(net.last[1].news, "incident")
+            self.assertEqual(net.banned(), set())
+
+    def test_who_was_served_before_does_not_guess(self):
+        net = Net()
+        net.see(flow(net.t, BAD, NAS, 22, 3000, 6000, 20))  # more than a refusal, less than a real session
+        self.assertEqual(net.guess(200, every=600), [])
+
+    def shared(self, net, networks, tries=6, days=1.0, **kw):
+        out = []
+        for _ in range(int(tries * days)):
+            for i in range(networks):
+                net.t += DAY / tries / networks
+                out += net.see(flow(net.t, f"2001:db8:{i:x}::7", NAS, 22, 1600, 2000, 9) | kw)
+        return out
+
+    def test_guessing_shared_by_many_addresses(self):
+        net = Net()
+        self.assertEqual(self.shared(net, 30), [])  # the first day shows who else uses the service
+        self.assertEqual(self.shared(net, 30, days=3), [("shared_outside_logins", "one of many addresses, each with a few tries")])
+        self.assertEqual(net.last[1].news, "incident")
+        self.assertFalse(any(net.inc.pointing.get(f"2001:db8:{i:x}::7") for i in range(30)))  # no evidence about the last address
+        self.assertEqual(net.banned(), set())
+        self.assertEqual(self.shared(Net(), 19, days=3), [])
+
+    def test_a_service_with_many_users_is_not_guessed_at(self):
+        net = Net()
+        for i in range(12):
+            net.see(flow(net.t, f"2001:db8:{i + 500:x}::7", NAS, 22, 3000, 90_000, 90))
+        self.assertEqual(self.shared(net, 30, days=3), [])
+
     def test_tables_have_a_limit(self):
+        rules = LoginRules(Capped)
+        for i in range(3000):
+            rules.observe(flow(i, f"2001:db8:{i:x}::1", NAS, 22, 1500, 2000, 9), False)
+        self.assertLessEqual(len(rules.shared[(NAS, "ssh")][1]), 256)
+        for i in range(200):
+            rules.observe(flow(3000, OTHER, f"10.9.1.{i}", 22, 1500, 2000, 9), False)
+        self.assertLessEqual(len(rules.slow[OTHER][1]), 16)
         rules = LoginRules(Capped)
         for i in range(5000):
             rules.observe(flow(i, f"2001:db8::{i:x}", NAS, 22, 1500, 2000, 9), False)
         self.assertLessEqual(len(rules.visits), 1024)
+
+
+class TestNoticesWithoutAnAttack(unittest.TestCase):
+    def upload(self, net, size, peers, port=40_000):
+        """[news] of an upload to one address while the device exchanges data with so many others."""
+        for i in range(peers):
+            net.t += 5
+            net.see(flow(net.t, PC, f"192.0.2.{i + 1}", port + i, 40_000, 60_000))
+        out = []
+        for _ in range(4):
+            net.t += 20
+            if net.see(flow(net.t, PC, BAD, 51_413, size / 4, 9000, 900)):
+                out.append(net.last[1].news)
+        return out
+
+    def test_file_sharing_is_listed_without_a_notice(self):
+        self.assertEqual(set(self.upload(Net(), 6e7, 12)), {"", "repeat"})
+        for few in (0, 5):
+            self.assertIn("incident", self.upload(Net(), 6e7, few))
+
+    def test_a_very_large_upload_among_others_is_told(self):
+        net = Net()
+        self.assertEqual(set(self.upload(net, 6e7, 12)), {"", "repeat"})
+        self.assertIn("incident", self.upload(net, 2e9, 12))  # also when a smaller one was listed before
+
+    def test_a_service_with_a_fault_is_no_dead_control_server(self):
+        for known in (True, False):
+            net = Net()
+            for i in range(2 * 96):
+                net.t += 900 + i % 7 * 60
+                net.see(flow(net.t, TV, BAD if known else USUAL, 8443, 400, 600))
+            seen = []
+            for _ in range(200):
+                net.t += 30
+                seen += net.see(flow(net.t, TV, BAD, 8443, 60, 0, 0))
+            self.assertEqual("calls_dead_address" in {b for b, _ in seen}, not known)
 
 
 class TestAttacksOnStrangers(unittest.TestCase):

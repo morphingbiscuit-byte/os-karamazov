@@ -20,7 +20,7 @@
 
 Karamazov tells you when a device on your network starts to behave like an infected one, and can block the address it talks to. It looks at which servers your devices contact, which domains they look up, how often and how much they send. Fixed rules catch the patterns that malware is known for. A small model learns the habits of each device and notices when one breaks with its own past.
 
-All of it runs on your own firewall or router, from open-source parts, without a cloud service or a subscription.
+All of it runs on your own firewall or router, from open-source parts, without a cloud service or a subscription. Nothing about your network leaves it unless you set up [notifications](#notifications) or agree to [share training data](docs/TRAINING-DATA.md).
 
 <p align="center">
   <img src="docs/figures/system.svg" width="640" alt="Two rows inside the firewall or router. In the upper row every connection from your devices to the internet passes DNS lists, IP lists and Suricata, which stop bad names, bad addresses and known attacks. In the lower row the rules and the model search a copy. What they find becomes one incident per device, which is reported to you. In Enforce mode the enforcer can ban an address, which adds it to the IP lists.">
@@ -96,6 +96,7 @@ For the first 24 hours the rules note which servers and ports each device uses. 
 | Port scan | tries 8 ports of one address within 2 hours without an answer |
 | Address sweep | tries one port on 8 addresses within an hour without an answer |
 | Repeated logins | opens a login service of one local address 10 times within 10 minutes, or 30 times if it has used that service for a day |
+| Slow password guessing | is guessed at from the internet: 40 refused logins from one address within a day, or 4 each from 20 networks that share the work |
 | Reaching sideways | contacts 4 local addresses it has not used before for remote administration within 2 hours, or crosses from one zone to another on such a port for the first time |
 | Lasting contact | stays connected to a new address for 90 minutes out of 3 hours, almost silent, on a port that hardly any other device uses |
 | Flood | opens 64 connections to one address within a minute and gets no answer |
@@ -516,7 +517,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.6.1.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.7.0.tar.gz   # on the firewall
 ```
 
 | Option | Effect |
@@ -554,6 +555,7 @@ On Linux, `make test` runs the full test suite without building anything.
 | --- | --- |
 | [Architecture](docs/ARCHITECTURE.md) | How the parts fit together, memory use and file layout |
 | [Security model](docs/SECURITY-MODEL.md) | Trust boundaries, rule order, DNS blocking, ban persistence and feed handling |
+| [Shared training data](docs/TRAINING-DATA.md) | What is sent if you agree, who gets it and how to delete it |
 | [Operations runbook](docs/OPERATIONS-RUNBOOK.md) | Moving from Monitor to Enforce, feeds, rollback and troubleshooting |
 | Security audits [1.5.2](docs/SECURITY-AUDIT-1.5.2.md), [1.5.1](docs/SECURITY-AUDIT-1.5.1.md) | Findings, fixes and known limits |
 | [Benchmarks](docs/BENCHMARKS.md) | How the measurements are made, and what they cannot show |

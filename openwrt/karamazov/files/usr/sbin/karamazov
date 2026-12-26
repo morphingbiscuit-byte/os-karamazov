@@ -1,7 +1,7 @@
 #!/bin/sh
 # Karamazov command line: render, status, overview, threats, bans, ban <ip> [seconds], unban <ip>, false-alarm <id> [yes|no],
 # confirm-attack <id> [yes|no], silenced, unsilence <id>, update-feeds, learn,
-# notify [--test].
+# notify [--test], training preview|send|delete|join <code>.
 LIB=/usr/libexec/karamazov
 export KARAMAZOV_LIBEXEC_DIR="$LIB" KARAMAZOV_ETC_DIR=/var/etc/karamazov
 # Imported, so that Python keeps the compiled file: a script is compiled anew at each start.

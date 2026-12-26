@@ -322,7 +322,7 @@ function karamazov_syslog()
 }
 
 /**
- * Register the periodic feed update when autoUpdate is on, and notifications when an address is set.
+ * Register the periodic jobs that the user switched on: feed updates, notifications and sharing of training data.
  */
 function karamazov_cron()
 {
@@ -341,6 +341,10 @@ function karamazov_cron()
             '*',
             '*',
         ];
+    }
+    if ($node !== null && isset($node->general->mlShareTraining) && (string)$node->general->mlShareTraining === '1') {
+        // Sends at most one report a day, at a time of its own choice.
+        $jobs[]['autocron'] = ['/usr/local/sbin/configctl karamazov training send', '23', '*', '*', '*', '*'];
     }
     if ($node !== null && isset($node->notify->url) && trim((string)$node->notify->url) !== '') {
         $jobs[]['autocron'] = [

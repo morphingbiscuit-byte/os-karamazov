@@ -13,7 +13,7 @@ versions on the same traffic. They do not predict how many notices a real networ
 | Can hostile traffic make the engine slow, large or blind? | `tests/bench_worst.py` | 11 scenarios, each on an engine that has learned two ordinary days |
 | Are attacks reported that no rule or list names? | `tests/bench_zero_day.py --networks SEEDS --attacks N` | Generated attacks of 22 families, each different, and harmless look-alikes. Eight families are held out of the tuning |
 | Are quiet bots reported, also behind a service in use? | `tests/bench_zero_day.py --quiet --held-out --networks SEEDS --attacks N` | Bots active for two days among ordinary traffic, 20 families, and 10 harmless look-alikes. Five and four families are held out |
-| Is somebody who works from outside taken for a password guesser? | `tests/inbound_sim.py SEED CASES` | 6 kinds of guessing, 9 of honest use, 2 known limits |
+| Is somebody who works from outside taken for a password guesser? | `tests/inbound_sim.py SEED CASES` | 8 kinds of guessing, 11 of honest use, 4 known limits |
 | Can a packet crash the packet inspection? | `tests/fuzz/run.sh SECONDS` | Generated packets and policy files, with memory and undefined behaviour checks |
 
 ## Rules for a measurement
@@ -112,6 +112,20 @@ Three further changes were measured for 2.3 and not made (simulated on 2026-12-2
 Not seen: calls to a service in use whose size changes every time or that rest for more than 5 hours, a single long connection to a new
 address, uploads below 500 MB to a service in use, and a back door that is woken by ICMP or a high UDP port.
 
+### Fewer notices without an attack
+
+Three changes: an upload during file sharing with many others is listed without a notice (up to 500 MB to one address), devices that have
+called the same neighbourhood since the first day are one story, and an address that answered for more than a day is no longer called one that
+never answers. Eight simulated home networks without any attack, 20 days each, with power cuts, outages and damaged files:
+
+| Networks | False notices before | After |
+| --- | --- | --- |
+| 811 to 814, used to find the causes | 64 | 49 |
+| 821 to 824, not used before | 74 | 61 |
+
+Of 978 attacks on six other networks (641, 642, 651 to 654) 817 were told and 845 listed, before and after. What is left is mostly the
+first use of file shares, large uploads and habits of a device that change.
+
 ### Harmless changes: measured for 2.4 and not made
 
 About half of the harmless changes in the scenarios of the sparring tests get a notice. Several narrower rules were tried on 2026-12-23. All
@@ -180,10 +194,14 @@ A second set of scenarios, developed apart from the rules, with networks not use
 be blocked, among them 13 of 16 SYN floods and 16 of 16 cases of password guessing. So would 7 of 1,200 harmless cases, all of one kind:
 somebody works on several servers here from a new address with many short SSH commands (7 of 16).
 
-`tests/inbound_sim.py 9 200`: all 1,200 cases of guessing are reported, and with the records of the kernel 499 would be blocked, those
-at SSH and RDP that are fast enough. None of 1,800 cases of honest use is reported. The sizes of the honest cases are assumed. Two known
-limits: guessing with long pauses is never found (0 of 200), and a script that opens many short SSH connections from an address without
-an earlier session with data is taken for guessing and would be blocked (200 of 200).
+`tests/inbound_sim.py 61 200`: all 1,200 cases of fast guessing are reported, and with the records of the kernel 518 would be blocked,
+those at SSH and RDP that are fast enough. Of 400 cases of slow guessing 398 are reported
+(1 with the rules before). None of 2,200 cases of honest use is reported. The sizes of the honest cases are assumed. Known limits:
+
+- guessing with fewer than 40 tries a day from one address is not found (0 of 200), and guessing by many addresses that try once or twice
+  a day each is mostly not (42 of 200), because search engines for devices look the same;
+- a script that opens many short SSH connections from an address without an earlier session with data is taken for guessing. A fast one
+  would be blocked (200 of 200). A slow one is listed without a notice (200 of 200), with a notice if a large session follows within a day.
 
 Forged addresses, checked in a closed test network with OpenSSH 9.6, vsftpd 3.0.5, the connection tracking of Linux and Suricata 7.0.3:
 

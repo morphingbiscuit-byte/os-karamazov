@@ -1,0 +1,58 @@
+# Shared training data
+
+Karamazov asks every user once whether they want to share training data. Nothing is sent until the user says yes, and the
+answer can be changed at any time. Reports go over HTTPS to `training.sirkits.tech`, port 8443, a server of the maintainer
+(`SERVER` in `daemon/karamazov-ml/training_share.py`), and to nobody else.
+
+## What is in a report
+
+The device model describes what each device did in ten minutes and in two hours with 25 numbers: connections, failed
+connections, bytes up and down, how regular the contact was and so on. A report is one day of one router:
+
+| Part | Content |
+|---|---|
+| Rows | At most 128: the 64 that surprised the model most and 64 drawn at random. Each has the 25 numbers as measured and against the device's own past, one byte each |
+| Label of a row | None, a rule fired, marked as a false alarm, confirmed as an attack |
+| Rule counts | How often each rule fired, was told, marked or led to a block |
+| Router | Version, platform, rough sizes of memory, devices and days learned, test group 0 to 9 |
+
+It has no address, name, domain, port, time or text. The layout has no place for them: every field is a number of fixed size,
+and the server refuses anything else. A report has at most about 7.8 kB. It leaves three days later, so that marks can be included, once a day at a random time.
+
+The report carries a random router number and a secret that proves later messages come from the same router. Both are made for this
+purpose and replaced after about half a year. A router with an invitation keeps its number.
+The connection itself shows the server your internet address. The server uses it for its limits, in memory, and stores it nowhere.
+
+## Your choices
+
+| | OPNsense | OpenWrt |
+|---|---|---|
+| Say yes or no | Settings, General | Services, Karamazov, Settings, Training data |
+| See the next report | Dashboard, Shared training data | the same tab, or `karamazov training preview` |
+| Delete what was sent | Dashboard, Shared training data | the same tab, or `karamazov training delete` |
+| Use an invitation | Dashboard, Shared training data | the same tab, or `karamazov training join CODE` |
+
+The server deletes everything of the router within two days, and everything after a year at the latest. The maintainer's copy follows
+with its next fetch. A model that was already trained is not changed by a deletion.
+
+Questions about this data: [morphingbiscuit-byte on GitHub](https://github.com/morphingbiscuit-byte), who runs the receiver. Issues there are public, so leave out addresses and names.
+
+## Why false data does little harm
+
+Anyone can run the program, change it and send invented numbers, so nothing here relies on a report being true.
+
+- Reports are sorted. **Known** routers were invited by the maintainer. **Open** ones are everyone else after 30 days.
+  **Held back** are new routers, rows whose numbers contradict each other and copies of another router's rows.
+- Every router counts the same, however much it sends. An address range can start three new routers a day.
+- Two models are trained, one on known routers only. A shared model may quiet a weak notice only when both call it ordinary. False data can bring
+  notices back but cannot take one away.
+- Marks "false alarm" from open routers teach nothing. A row where a rule fired and nobody answered counts as unknown.
+- The routers of two test groups are never trained on. A model is not released if it notices less there, or if too little could be tested.
+- Reports are data only. Nothing in them is run, and the server answers with a status code only, so it cannot tell a router to do anything.
+
+Someone who is invited and lies can still harm the first model. Invite only people you know.
+The shared models are not part of Karamazov yet; this version only collects.
+
+## For the maintainer
+
+`training-server/` has the receiver (Go, no other packages) and the tools. See [its guide](../training-server/README.md).
