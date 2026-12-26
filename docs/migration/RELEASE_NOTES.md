@@ -4,6 +4,54 @@
 
 ## New in the next version
 
+This version fixes the faults that a search of the whole code found. Please update, above all OPNsense in Enforce with an internet address from
+the provider (DHCP or PPPoE): there, somebody on the internet could make Karamazov block the firewall's own address.
+
+**Blocking**
+
+- The internet address of the router itself is never blocked, also when the provider changes it, whether a rule, a threat list or your own list asks for it.
+- Devices with public IPv6 addresses are treated as your own devices. They are no longer blocked, and attacks from them are judged like those of others.
+- A listed address can no longer open a connection to a device under "Never block". Answers to that device still pass.
+- In Monitor nothing is closed: no connections, and no QUIC.
+- What you stopped stays stopped.
+- A Karamazov service can no longer push an address that you blocked out of a full table.
+
+**Threat lists**
+
+- A faulty or hostile list can no longer block large parts of the internet, push the other lists out or switch rules off, and a list that blocks
+  its own downloads goes away when you switch it off.
+- Undoing an update holds until the next update, also after Apply.
+- Your YARA rules take effect with Apply. Importing settings no longer damages them.
+
+**Files**
+
+- More kinds of archives are read, and damaged or oddly built ones no longer hide what is in them. When something could not be looked at, the log says so.
+- Archives built to keep the scanner busy are recognised.
+- Downloads through the web proxy are always scanned whole, so a download that is resumed may begin again. Over plain HTTP, files larger than the
+  scan limit are refused.
+- Ordinary searches are no longer taken for attacks. Files with a password and damaged ones are no longer called known malware.
+
+**Intrusion prevention**
+
+- Blanks before a request, unknown methods, a missing slash and very long first lines no longer hide an attack.
+
+**Behaviour checks**
+
+- Names with unusual characters no longer stop a check, and made-up packets from outside no longer count as proof.
+- Password guessing is remembered over a restart.
+
+**Web pages and settings**
+
+- The Block button blocks the attacker, not the device that was attacked. Users who may only look can open the settings page and do not see the
+  notification address.
+- Uninstalling keeps the learned model.
+
+**Shared training data**
+
+- "Delete my data" also removes what was not saved or was just being sent. The preview shows the router number.
+- The receiver withstands clients that stall, forgets routers after a year, and applies a deletion within two days, or two weeks when unusually many ask at once.
+  Whoever runs a receiver has to update it with the steps in `training-server/README.md`.
+
 **Application rules**
 
 - A blocked connection can no longer go on because its first message came in an unusual order, in IP fragments, with an odd version number, or
@@ -13,6 +61,9 @@
 - A Ban rule never blocks an address of the firewall itself. It still blocks whichever server a device reaches with a listed name; prefer Drop.
 - OpenWrt: one wrong line in `dpi-policy.conf` no longer turns off all rules. It is left out, and the overview and `karamazov status` say so.
 - Questions of DNS over TCP are read, also the second one of a connection.
+
+**Not tested:** a running OPNsense, a real router, and upgrading either of them. The changes were checked with the test suite, simulated attacks
+and random input on Linux.
 
 ## New in 2.7.0
 
