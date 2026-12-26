@@ -93,7 +93,7 @@
         <id>karamazov.general.mlSelfLearning</id>
         <label>Learn what normal traffic looks like here</label>
         <type>checkbox</type>
-        <help>Off by default. When on, Karamazov keeps a small sample of flows that no check flagged (no addresses stored, and no single device can fill more than 2% of it). Once it has about 2,000 flows covering a day, it fits a new anomaly model to your network once a day. The new model goes live only if it raises under 5% false alarms on traffic it has not seen and still catches at least 80% of test anomalies; otherwise the current model stays. Unusual-flow findings only ever alert, they never block by themselves. The False alarm button and automatic rollback still apply. Leave it off if the network may already be compromised, because whatever is normal during learning is treated as normal.</help>
+        <help>Off by default. When on, Karamazov keeps a small sample of flows that no check flagged (no addresses stored, and no single address can fill more than 2% of it). Once it has about 2,000 flows covering a day, it fits a new anomaly model to your network once a day. The new model goes live only if it raises under 5% false alarms on traffic it has not seen and still catches at least 80% of test anomalies; otherwise the current model stays. Unusual-flow findings only ever alert, they never block by themselves. The False alarm button and automatic rollback still apply. Leave it off if the network may already be compromised, because whatever is normal during learning is treated as normal.</help>
     </field>
     <field>
         <type>header</type>

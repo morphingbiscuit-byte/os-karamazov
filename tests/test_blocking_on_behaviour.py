@@ -5,6 +5,7 @@ Offline tests: no sockets, no services, no attack traffic. Public addresses are 
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -240,6 +241,69 @@ class TestGuessingFromOutside(unittest.TestCase):
 
     def test_connections_between_outside_addresses_say_nothing(self):
         self.assertEqual(Net().guess(dst=OTHER), [])
+
+    def test_a_restart_makes_no_stranger_of_who_worked_here(self):
+        admin, script, guesser = "203.0.113.70", "203.0.113.71", "2001:db8:7::9"
+
+        def reload(net, tmp, change=None):
+            net.rules.state_path = Path(tmp) / "state.json"
+            net.rules.save(lambda path, text: path.write_text(text))
+            text = net.rules.state_path.read_text()
+            self.assertFalse([ip for ip in (admin, script, guesser, NAS, "2001:db8:7:") if ip in text])
+            if change:
+                net.rules.state_path.write_text(json.dumps(change(json.loads(text))))
+            net.rules = FlowRules(lambda ip: ip.startswith("10."), state_path=net.rules.state_path)
+            net.inc = Incidents(known_destination=net.rules.known_destination, is_own=net.rules.is_inside, block_behaviour=True)
+
+        for change in (None, lambda st: {k: v for k, v in st.items() if k != "logins"}):  # and the state of 2.7.0
+            net = Net(days=.2)
+            net.guess(src=script)
+            net.t += DAY
+            for _ in range(100):
+                net.t += 900
+                net.see(flow(net.t))
+            net.see(flow(net.t, admin, NAS, 22, 5e4, 4e6, 900))
+            net.guess(src=guesser)
+            net.sent.clear()
+            with tempfile.TemporaryDirectory() as tmp:
+                reload(net, tmp, change)
+            self.assertFalse(net.rules.learning)
+            later = net.see(flow(net.t + 60, guesser, NAS, 22, 5e4, 4e6, 900))
+            net.t += 3600
+            net.guess(src=admin)
+            net.guess(src=script)
+            self.assertEqual(net.banned() & {admin, script}, set() if change is None else {admin, script})
+            self.assertEqual(later, [("guessed_login", "")] if change is None else [])
+
+    def test_the_saved_state_is_small_and_damage_is_noticed(self):
+        rules = LoginRules(Capped)
+        rules.load({"workers": [[f"{i}", 9e9] for i in range(5000)], "served": [[f"{i}", "a", "ssh", 1] for i in range(5000)]}, 1000.0)
+        self.assertLessEqual(len(rules.workers) + len(rules.served), 2048)
+        self.assertEqual(set(rules.workers.values()), {1000.0})  # not in the future
+        for bad in (7, {"workers": [["x"]]}, {"workers": [["x", float("nan")]]}, {"workers": [["x", "1"]]}, {"guessed": [[1, 2]]}):
+            with self.assertRaises((ValueError, TypeError, AttributeError)):
+                rules.load(bad, 1000.0)
+
+    def test_only_ftp_that_moves_files_excuses_short_visits(self):
+        ftp = {"port": 21, "size": 1700, "answers": 7}
+        net = Net()
+        net.guess(3, **ftp)
+        net.see(flow(net.t, BAD, TV, 8443, 300, 300, 4))  # another device
+        self.assertIn("outside_logins", {b for b, _ in net.guess(60, **ftp)})
+        net = Net()
+        net.guess(3, **ftp)
+        net.see(flow(net.t, BAD, NAS, 8443, 300, 300, 4))  # one look at a port does not excuse a night of guessing
+        self.assertIn("outside_logins", {b for b, _ in net.guess(60, **ftp)})
+        net = Net()
+        for _ in range(100):
+            self.assertEqual(net.guess(2, **ftp), [])
+            net.see(flow(net.t, BAD, NAS, 40000, 3000, 200, 5))
+
+    def test_what_one_service_sent_excuses_no_other(self):
+        net = Net()
+        net.see(flow(net.t, BAD, NAS, 21, 900, 4000, 20))  # many wrong commands, each answered
+        for dst, port, size in ((NAS, 3389, 60_000), (TV, 22, 3500)):
+            self.assertIn("slow_outside_logins", {b for b, _ in net.guess(45, dst=dst, port=port, size=size, every=900)}, port)
 
     def test_protected_addresses_stay_open(self):
         net = Net(protected={BAD})

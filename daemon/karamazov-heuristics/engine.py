@@ -268,7 +268,9 @@ class RotatingJsonFileTailer:
         try:
             st = os.stat(self.file_path)
         except FileNotFoundError:
-            self._close_handle()
+            if self._fh is not None:  # renamed by the log rotation, and the new file is not there yet
+                self._drain_current_handle(max_lines=max_events)
+                return self._pop_pending(max_events)
             self._dev = -1
             self._ino = -1
             self._offset = 0
@@ -295,8 +297,10 @@ class RotatingJsonFileTailer:
             except OSError:
                 return self._pop_pending(max_events)
         elif (cur_dev, cur_ino) != (self._dev, self._ino):
-            # Drain remaining lines from the rotated old file descriptor before switching.
-            self._drain_current_handle(max_lines=max(max_events, 1024))
+            # Read the old file to its end before switching.
+            self._drain_current_handle(max_lines=max_events)
+            if len(self._pending) >= max_events:
+                return self._pop_pending(max_events)
             self._close_handle()
             try:
                 self._fh = self.file_path.open("rb")
