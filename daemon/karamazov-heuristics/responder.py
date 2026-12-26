@@ -79,13 +79,14 @@ def _select_ban_target(
 ) -> tuple[str | None, bool]:
     """Select malicious target IP, preferring external IP over internal RFC 1918.
 
-    is_inside: true for an address of the network's own zones. Own devices can have public addresses.
+    is_inside: true for an address of the network's own. Own devices can have public addresses, so when neither side is
+    known as one's own, nothing says which of them is the device, and nothing is blocked.
     """
-    for ip in (dst_ip, src_ip):
-        # is_own: to a sensor on the internet side, this machine is the target of every attack on what is behind it.
-        if _is_external_ip(ip) and not is_inside(ip) and not is_own(ip):
-            return ip, False
-    if allow_internal_ban and src_ip and not is_own(src_ip):
+    # is_own: to a sensor on the internet side, this machine is one end of every connection of what is behind it.
+    outside = [ip for ip in (dst_ip, src_ip) if _is_external_ip(ip) and not is_inside(ip) and not is_own(ip)]
+    if len(outside) == 1 and src_ip and dst_ip:
+        return outside[0], False
+    if allow_internal_ban and src_ip and not outside and not is_own(src_ip):
         return src_ip, True
     return None, False
 

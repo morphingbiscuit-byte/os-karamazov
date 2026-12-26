@@ -21,6 +21,12 @@
 {%- if ifc.ipaddrv6|default('', true) not in ('', 'none') and ':' not in ifc.ipaddrv6 %}, "{{ ifn }} (IPv6)"{% endif -%}
 {%- endmacro %}
 
+{# Networks behind the firewall, in a zone or not: devices there can have public addresses and are no strangers. #}
+{% macro own_networks_json() -%}
+{%- set networks %}{% for ifn, ifc in (interfaces|default({})).items() if ifn != 'wan' and not ifc.gateway|default('') and not ifc.gatewayv6|default('') %}{{ iface_networks(ifn) }}{% endfor %}{% endset -%}
+[{{ networks[2:] }}]
+{%- endmacro %}
+
 {% macro zones_json() -%}
 [
 {%- set ns = namespace(first=true) -%}

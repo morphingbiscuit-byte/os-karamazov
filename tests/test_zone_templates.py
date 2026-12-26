@@ -157,6 +157,16 @@ class TestZoneTemplates(unittest.TestCase):
         self.assertEqual(zm.resolve({"src_ip": "192.168.1.50"}), "HOME")
         self.assertEqual(zm.resolve({"in_iface": "igb0", "src_ip": "203.0.113.1"}), UNZONED)
 
+    def test_networks_without_a_zone_are_own_too_and_those_of_the_provider_are_not(self) -> None:
+        cfg = _config([])
+        cfg["interfaces"]["opt1"].update(ipaddr="203.0.113.1", subnet="28")
+        cfg["interfaces"]["opt3"] = {"if": "igb3", "ipaddr": "198.51.100.2", "subnet": "24", "gateway": "WAN2"}
+        cfg["interfaces"]["wan"].update(ipaddr="192.0.2.2", subnet="24")
+        data = json.loads(self.render("karamazov-heuristics.json", cfg))
+        self.assertEqual(data["own_networks"], ["192.168.1.1/24", "fd00:1::1/64", "203.0.113.1/28"])
+        zones = ZoneMap.from_config(data)
+        self.assertEqual([zones.is_own(ip) for ip in ("203.0.113.5", "198.51.100.9", "192.0.2.9")], [True, False, False])
+
     def test_karamazov_json_parses_with_modules_and_no_zones(self) -> None:
         data = json.loads(self.render("karamazov.json", _config([], dpiEnabled="0")))
         self.assertEqual(data["zones"], [])

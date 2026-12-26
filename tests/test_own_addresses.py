@@ -61,6 +61,28 @@ class OwnPublicAddresses(unittest.TestCase):
         self.assertEqual(self.banned("203.0.113.5", "203.0.113.6"), [])
         self.assertEqual(self.banned("192.168.1.5", "2001:db8:1::5"), [])
 
+    def test_when_neither_side_is_known_as_ones_own_nothing_is_blocked(self) -> None:
+        for allowed in (False, True):
+            self.engine.responder.allow_internal_ban = allowed
+            for src, dst in (("198.51.100.9", "198.51.100.10"), ("2001:db8:9::9", "2001:db8:8::8"), ("198.51.100.9", ""), ("", "198.51.100.9")):
+                self.assertEqual(self.banned(src, dst), [], (src, dst))
+                self.assertEqual(self.engine.responder.ban_target(finding(src, dst)), "")
+        self.assertEqual(self.banned("192.168.1.5", "198.51.100.9"), ["198.51.100.9"] * 2)
+
+    def test_networks_behind_the_router_need_no_zone(self) -> None:
+        cfg = {"zones": [], "default_zone_mode": "monitor", "own_networks": ["2001:db8:1::/64", "203.0.113.5/32", "0.0.0.0/0", "x"]}
+        zones = ZoneMap.from_config(cfg)
+        self.assertEqual([zones.is_own(a) for a in ("2001:db8:1::5", "203.0.113.5", "203.0.113.6", "2001:db8:9::9")], [True, True, False, False])
+        # They are no zone: nothing is watched or blocked because of them.
+        self.assertEqual((zones.zone_for_ip("2001:db8:1::5"), zones.modes), ("", {}))
+        self.engine.responder.is_inside = zones.is_own
+        self.assertEqual(self.banned("2001:db8:9::9", "2001:db8:1::5"), ["2001:db8:9::9"] * 2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "heuristics.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            enforcer = KaramazovEnforcer(protected_nets_path=Path(tmp) / "none", zones_path=path, cmd_runner=lambda _argv: (True, ""))
+            self.assertEqual(enforcer.ban("2001:db8:1::5")["status"], "blocked_internal_default")
+            self.assertTrue(enforcer.ban("2001:db8:9::9")["ok"])
 
     def test_a_zone_that_covers_everything_does_not_switch_blocking_off(self) -> None:
         zones = ZoneMap.from_config({"zones": [{"name": "ALL", "mode": "enforce", "networks": ["0.0.0.0/0", "::/0"]}]})

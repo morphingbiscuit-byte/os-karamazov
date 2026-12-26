@@ -1,4 +1,4 @@
-{% from 'OPNsense/Karamazov/karamazov-zones.macro' import zones_json with context %}
+{% from 'OPNsense/Karamazov/karamazov-zones.macro' import own_networks_json, zones_json with context %}
 {
   "eve_sock": "/var/run/karamazov/eve.sock",
   "eve_json": "/var/log/suricata/eve.json",
@@ -9,6 +9,7 @@
   "mode": "{{ OPNsense.Karamazov.general.mode|default('monitor') }}",
   "default_zone_mode": "{{ OPNsense.Karamazov.zones.defaultMode|default('monitor') }}",
   "zones": {{ zones_json() }},
+  "own_networks": {{ own_networks_json() }},
   "thresholds": {
     "alert": {{ OPNsense.Karamazov.heuristics.alertThreshold|default('40')|int }},
     "ban_short": {{ OPNsense.Karamazov.heuristics.banShortThreshold|default('70')|int }},

@@ -85,6 +85,8 @@ class ZoneMap:
             prefixes.extend((net, zone.name) for net in zone.networks)
         # Longest prefix first, so a /24 inside a /16 wins.
         self._prefixes = sorted(prefixes, key=lambda p: p[0].prefixlen, reverse=True)
+        # Networks behind the router that belong to no zone. They only say whose an address is, not what to watch or block.
+        self.own_networks: list[Network] = []
         self._zone_of = lru_cache(maxsize=4096)(self._find_zone)  # the same few hosts repeat on every flow
 
     @classmethod
@@ -114,7 +116,10 @@ class ZoneMap:
                     networks=tuple(_parse_networks(networks)),
                 ))
         default = cfg.get("default_zone_mode", "monitor") if isinstance(cfg, dict) else "monitor"
-        return cls(zones, default_mode=default)
+        found = cls(zones, default_mode=default)
+        own = cfg.get("own_networks") if isinstance(cfg, dict) else None
+        found.own_networks = _parse_networks(own) if isinstance(own, list) else []
+        return found
 
     @property
     def modes(self) -> dict[str, str]:
@@ -133,14 +138,15 @@ class ZoneMap:
         return self._zone_of(raw_ip)
 
     def is_own(self, raw_ip: str) -> bool:
-        """True for an address in a zone's network. A zone that covers everything says nothing about who owns an address."""
+        """True for an address in a zone's network or another one behind the router. A zone that covers everything says
+        nothing about who owns an address."""
         try:
             addr = ipaddress.ip_address(raw_ip)
         except ValueError:
             return False
         addr = getattr(addr, "ipv4_mapped", None) or addr  # ::ffff:203.0.113.5
         return any(net.version == addr.version and addr in net and net.prefixlen >= (8 if addr.version == 4 else 16)
-                   for net, _name in self._prefixes)
+                   for net in (*(net for net, _name in self._prefixes), *self.own_networks))
 
     def _find_zone(self, raw_ip: str) -> str:
         try:
