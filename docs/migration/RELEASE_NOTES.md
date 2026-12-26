@@ -13,6 +13,15 @@
 - This version only collects. No model has been trained on shared data yet, so sharing does not change what your firewall finds.
 - The receiver and the training tools are in `training-server/`.
 
+**Finding attacks**
+
+- Slow password guessing from the internet is reported: one address that is refused 40 times within a day, or many networks that share the work
+  with a few tries each. It never blocks by itself. From one address at SSH or FTP it is only a hint, because an administrator's own script looks
+  the same. Of 400 simulated cases 398 were reported, before it was 1. Fewer than 40 tries a day from one address are still not found.
+- Fewer false notices: 61 instead of 74 on four simulated home networks without an attack, 20 days each, that were not used for tuning. On six
+  other networks 978 attacks were noticed as before. An upload of up to 500 MB during file sharing is a hint, devices that have called the same
+  neighbourhood since the first day are one notice, and a service that answered for a day is no longer called one that never answers.
+
 **Documentation**
 
 - The README explains the rules and the device model step by step, with figures and their limits.

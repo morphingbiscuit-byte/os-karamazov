@@ -189,7 +189,7 @@ class TestNothingPrivate(_Case):
         for path in (REPO_ROOT / "daemon" / "karamazov-heuristics").glob("*.py"):
             text = path.read_text(encoding="utf-8")
             found |= set(re.findall(r'(?:say|_found)\((?:f, )?"[a-z0-9_]+", "T[\d.]+", [^,]+, "([a-z_]+)"', text))
-            found |= set(re.findall(r'"behaviour": "([a-z_]+)"', text))
+            found |= set(re.findall(r'behaviour(?:":| ==) "([a-z_]+)"', text))
         self.assertGreater(len(found), 25)
         self.assertEqual(found - set(ts.BEHAVIOURS), set())
         self.assertEqual(len(set(ts.BEHAVIOURS)), len(ts.BEHAVIOURS))

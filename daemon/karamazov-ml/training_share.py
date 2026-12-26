@@ -60,7 +60,9 @@ BEHAVIOURS = (
     "ping_first", "port_scan", "probe", "repeated_login", "risky_traffic", "service_calls", "service_upload",
     "settled_contact", "signature", "slow_logins", "spread_upload", "upload", "zone_crossing",
     # of the device model
-    "connections", "spread", "port_sweep", "unanswered", "transfer", "rare_port", "steady_contact")
+    "connections", "spread", "port_sweep", "unanswered", "transfer", "rare_port", "steady_contact",
+    # new ones go last, so that the numbers of the others stay
+    "slow_outside_logins", "shared_outside_logins")
 LABELS = ("none", "rule fired", "marked as a false alarm", "confirmed as an attack")
 NONE, FIRED, FALSE_ALARM, ATTACK = range(4)
 PLATFORMS = ("other", "OpenWrt", "OPNsense")

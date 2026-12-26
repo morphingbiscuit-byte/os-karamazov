@@ -96,6 +96,7 @@ For the first 24 hours the rules note which servers and ports each device uses. 
 | Port scan | tries 8 ports of one address within 2 hours without an answer |
 | Address sweep | tries one port on 8 addresses within an hour without an answer |
 | Repeated logins | opens a login service of one local address 10 times within 10 minutes, or 30 times if it has used that service for a day |
+| Slow password guessing | is guessed at from the internet: 40 refused logins from one address within a day, or 4 each from 20 networks that share the work |
 | Reaching sideways | contacts 4 local addresses it has not used before for remote administration within 2 hours, or crosses from one zone to another on such a port for the first time |
 | Lasting contact | stays connected to a new address for 90 minutes out of 3 hours, almost silent, on a port that hardly any other device uses |
 | Flood | opens 64 connections to one address within a minute and gets no answer |
