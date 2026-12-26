@@ -229,8 +229,8 @@ class TestLiveModel(unittest.TestCase):
         self.assertEqual(live.model["sha256_hex"], good)
 
 
-def _flow_event() -> dict:
-    return {"event_type": "flow", "src_ip": "192.0.2.10", "dst_ip": "198.51.100.5", "dst_port": 443,
+def _flow_event(src: str = "192.168.7.10") -> dict:
+    return {"event_type": "flow", "src_ip": src, "dst_ip": "198.51.100.5", "dst_port": 443,
             "proto": "TCP", "vlan_zone": "LAN", "ts": time.time()}
 
 
@@ -258,8 +258,20 @@ class TestAnomalyFindingsOnlyAlert(unittest.TestCase):
         det = HeuristicDetectors(ml_scorer=lambda _v: (0.20, 0.30), ml_sample_sink=lambda v, s: offered.append((v, s)))
         self.assertEqual(det.process_event(_flow_event()), [])
         self.assertEqual(len(offered), 1)
-        self.assertEqual(offered[0][1], "192.0.2.10")
+        self.assertEqual(offered[0][1], "192.168.7.10")
         self.assertEqual(len(offered[0][0]), 16)
+
+    def test_only_devices_that_something_answered_are_learned(self) -> None:
+        offered: list = []
+        det = HeuristicDetectors(ml_sample_sink=lambda v, s: offered.append(s))
+        unanswered = {"flow": {"pkts_toserver": 1, "pkts_toclient": 0, "bytes_toserver": 60, "bytes_toclient": 0}}
+        for i in range(50):  # made up, or on the internet
+            det.process_event(_flow_event(f"192.168.7.{100 + i}") | unanswered)
+            det.process_event(_flow_event(f"203.0.113.{i}") | {"dst_ip": "192.168.7.9"})
+        self.assertEqual(offered, [])
+        for i in range(5):  # one computer can take all addresses of its network
+            det.process_event(_flow_event(f"fd00:1:2:3::{i + 1:x}"))
+        self.assertEqual(offered, ["fd00:1:2:3::/64"] * 5)
 
     def test_flagged_flows_are_never_learned(self) -> None:
         offered: list = []

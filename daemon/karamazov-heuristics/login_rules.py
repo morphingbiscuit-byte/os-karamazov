@@ -18,7 +18,7 @@ import ipaddress
 import math
 from pathlib import Path
 import time
-from typing import Any
+from typing import Any, Callable
 
 OUTSIDE_LOGINS = frozenset({"outside_logins", "guessed_login"})
 DAY = 86400.0
@@ -65,12 +65,17 @@ def neighbours(ip: str) -> str:
         return ip
 
 
-def talked(f: dict[str, Any]) -> bool:
+def has_content(f: dict[str, Any]) -> bool:
     """Whether the side that was called sent content, not only empty packets. It does so when the caller acknowledged its
     first number, which somebody who made up the address never sees. The count of packets proves nothing: a server repeats
     its first answer several times and also answers wrong acknowledgements, and a caller can make those answers larger with
-    IP options. Only records of the kernel's connection table count."""
-    return f.get("kernel") is True and f["bytes_in"] > EMPTY * (f.get("pkts_in") or math.inf)
+    IP options."""
+    return f["bytes_in"] > EMPTY * (f.get("pkts_in") or math.inf)
+
+
+def talked(f: dict[str, Any]) -> bool:
+    """The same as proof for a block without other evidence: only records of the kernel's connection table count."""
+    return f.get("kernel") is True and has_content(f)
 
 
 class OpenTunnels:
@@ -108,42 +113,47 @@ class OpenTunnels:
 class LoginRules:
     """Fed with the finished connections that outside addresses opened."""
 
-    def __init__(self, table: Any) -> None:
-        """table: a dict that forgets its oldest entry, made with its size."""
+    def __init__(self, table: Any, name: Callable[[str], str] = str) -> None:
+        """table: a dict that forgets its oldest entry, made with its size. name: what to call an address, as the state is saved."""
+        self.name = name
         self.visits = table(1024)    # outside address -> (time, local address, full address) of its short visits
         self.doubtful = table(512)   # the same for visits by an address that may be made up
-        self.workers = table(512)    # outside address, or that and a service -> last session with data
-        self.guessed = table(1024)   # outside address -> (when it was found guessing, which full address certainly did, if any)
+        self.workers = table(512)    # outside address -> last session with data
+        self.files = table(512)      # (outside address, local address) -> (last file moved after a login at FTP, short visits since)
+        self.guessed = table(1024)   # outside address -> (when it was found guessing, which full address certainly did, or "")
         self.from_start = table(512)  # did so on the learning day already
         self.slow = table(1024)      # outside address -> ({hour: short visits}, {local address: last hour}, all proven)
         self.guessed_slowly = table(512)  # the same address -> (last time, proven)
-        self.served = table(512)     # outside address -> last time a service gave it more than a refusal
+        self.served = table(1024)    # (outside address, local address, service) -> last time it gave more than a refusal
         self.shared = table(64)      # (local address, service) -> (first visit, {outside network: its last tries, or one time when it was served})
         self.told = table(64)        # (local address, service) -> when shared guessing was reported
 
     def observe(self, f: dict[str, Any], learning: bool) -> tuple[str, dict[str, Any]] | None:
         """Behaviour and evidence, or None."""
-        replies, up, down, src, ts = f.get("pkts_in"), f["bytes_out"], f["bytes_in"], caller(f["src_ip"]), f["ts"]
+        replies, up, down, src, ts = f.get("pkts_in"), f["bytes_out"], f["bytes_in"], self.name(caller(f["src_ip"])), f["ts"]
+        full, dst = self.name(f["src_ip"]), self.name(f["dst_ip"])
         if f["proto"] != "TCP" or replies is None or replies < 3 or not up or not down:
             return None
         real = talked(f)
         kind = APPS.get(f.get("app_proto") or "") or PORTS.get(f["dst_port"])
         if kind is None:
-            if f["dst_port"] >= 1024 and 0 < self._short(src) < DOUBT:
-                self.workers.put((src, "ftp"), ts)  # which moves its files over connections of their own
+            # FTP moves its files over connections of their own, to the same device. Whoever got in needs one for each list and
+            # file, so they excuse only the next few visits; otherwise one look at any port would hide a month of guessing.
+            if f["dst_port"] >= 1024 and (self._excused(src, dst) or 0 < self._short(src, device=f["dst_ip"]) < DOUBT):
+                self.files.put((src, dst), (ts, 0))
             return None
         if up + down < LOOK[kind]:
             return None
         if down - HEADERS * replies > SERVED[kind]:
-            self.served.put(src, ts)
-            self._callers(f, kind)[neighbours(src)] = (ts,)
+            self.served.put((src, dst, kind), ts)
+            self._callers(f, kind)[neighbours(f["src_ip"])] = (ts,)
         if up + down > SMALL[kind]:
             if up + down <= REAL_TIMES * SMALL[kind]:
                 return None
             when, sure = self.guessed.get(src, (-SESSION_AFTER, ""))
             if ts - when < SESSION_AFTER:
                 return "guessed_login", {"bytes": up + down, "service": kind, **({} if real and sure else {"unconfirmed": True}),
-                                         **({} if sure in ("", f["src_ip"]) else {"by_this_address": 0})}
+                                         **({} if sure in ("", full) else {"by_this_address": 0})}
             when, sure = self.guessed_slowly.get(src, (-SESSION_AFTER, False))
             if ts - when < SESSION_AFTER:
                 return "guessed_login", {"bytes": up + down, "service": kind, "by_this_address": 0,
@@ -156,18 +166,21 @@ class LoginRules:
         visits = self._recent(table, src, ts)
         visits.append((ts, f["dst_ip"], f["src_ip"]))
         table.put(src, visits)
-        if ts - max(self.workers.get(src, -KNOWN_FOR), self.workers.get((src, kind), -KNOWN_FOR)) < KNOWN_FOR:
+        if ts - self.workers.get(src, -KNOWN_FOR) < KNOWN_FOR:
+            return None
+        if kind == "ftp" and (excused := self._excused(src, dst)):
+            self.files.put((src, dst), (excused[0], excused[1] + 1))
             return None
         lately = [who for at, _, who in visits if ts - at < WINDOW]
         devices = len({ip for _, ip, _ in visits})
         if len(lately) < TRIES and (devices < SPREAD or len(visits) < SPREAD_TRIES):
-            return self._slowly(f, src, kind, real, learning)
+            return self._slowly(f, src, dst, kind, real, learning)
         if learning:
             self.from_start.put(src, True)
         own = lately.count(f["src_ip"])
         # Several devices in an hour may be somebody at work, whose next session is no break-in.
         if len(lately) >= TRIES and (real or not self.guessed.get(src, (0.0, ""))[1]):
-            self.guessed.put(src, (ts, f["src_ip"] if real else ""))
+            self.guessed.put(src, (ts, full if real else ""))
         return "outside_logins", {"connections": len(lately), "devices": devices, "service": kind,
                                   **({} if own == len(lately) else {"by_this_address": own}),
                                   **({} if real else {"unconfirmed": True}),
@@ -183,9 +196,10 @@ class LoginRules:
         self.shared.put(key, (first, callers))
         return callers
 
-    def _slowly(self, f: dict[str, Any], src: str, kind: str, real: bool, learning: bool) -> tuple[str, dict[str, Any]] | None:
-        ts, dst = f["ts"], f["dst_ip"]
-        if ts - self.served.get(src, -KNOWN_FOR) < KNOWN_FOR:
+    def _slowly(self, f: dict[str, Any], src: str, dst: str, kind: str, real: bool, learning: bool) -> tuple[str, dict[str, Any]] | None:
+        ts = f["ts"]
+        # Only for this service of this device: one FTP server that answers many wrong commands says nothing about SSH elsewhere.
+        if ts - self.served.get((src, dst, kind), -KNOWN_FOR) < KNOWN_FOR:
             return None
         hour = int(ts // 3600)
         hours, devices, proven = self.slow.get(src) or ({}, {}, True)
@@ -207,7 +221,7 @@ class LoginRules:
                                            **({"since_start": True} if src in self.from_start and not learning else {})}
         if kind == "ftp":  # files go over connections of their own, so honest visits look refused
             return None
-        callers, net, key = self._callers(f, kind), neighbours(src), (dst, kind)
+        callers, net, key = self._callers(f, kind), neighbours(f["src_ip"]), (f["dst_ip"], kind)
         tries = callers.setdefault(net, deque(maxlen=SHARED_TRIES))
         if type(tries) is tuple:
             return None
@@ -221,8 +235,12 @@ class LoginRules:
         self.told.put(key, ts)
         return "shared_outside_logins", {"networks": refused, "service": kind, "one_of_many": True}
 
-    def _short(self, src: str, ts: float = 0.0) -> int:
-        return sum(len(self._recent(table, src, ts)) for table in (self.visits, self.doubtful))
+    def _excused(self, src: str, dst: str) -> tuple[float, int] | None:
+        moved = self.files.get((src, dst))
+        return moved if moved and moved[1] < DOUBT else None
+
+    def _short(self, src: str, ts: float = 0.0, device: str = "") -> int:
+        return sum(not device or ip == device for table in (self.visits, self.doubtful) for _, ip, _ in self._recent(table, src, ts))
 
     @staticmethod
     def _recent(table: Any, src: str, ts: float) -> deque:
@@ -232,3 +250,35 @@ class LoginRules:
         while visits and ts - visits[0][0] >= SPREAD_WINDOW:
             visits.popleft()
         return visits
+
+    # State ------------------------------------------------------------------------------------
+
+    def state(self) -> dict[str, Any]:
+        """Who worked here, who guessed, and who did so from the start: a restart must not make a stranger of an administrator.
+        Counts of visits begin anew. The names are hashes, see FlowRules."""
+        return {"workers": [[k, round(at)] for k, at in self.workers.items()],
+                "files": [[*k, round(at), n] for k, (at, n) in self.files.items()],
+                "served": [[*k, round(at)] for k, at in self.served.items()],
+                "guessed": [[k, round(at), sure] for k, (at, sure) in self.guessed.items()],
+                "guessed_slowly": [[k, round(at), sure] for k, (at, sure) in self.guessed_slowly.items()],
+                "from_start": list(self.from_start)}
+
+    def load(self, state: dict[str, Any], now: float) -> None:
+        """Raises on damage. The tables keep their size, and no time lies in the future, where it would never end."""
+        def when(at: Any) -> float:
+            if type(at) not in (int, float) or not math.isfinite(at):
+                raise ValueError("bad time")
+            return min(float(at), now)
+
+        for k, at in state.get("workers", ()):
+            self.workers.put(str(k), when(at))
+        for k, dst, at, n in state.get("files", ()):
+            self.files.put((str(k), str(dst)), (when(at), int(n)))
+        for k, dst, kind, at in state.get("served", ()):
+            self.served.put((str(k), str(dst), str(kind)), when(at))
+        for k, at, who in state.get("guessed", ()):
+            self.guessed.put(str(k), (when(at), str(who)))
+        for k, at, sure in state.get("guessed_slowly", ()):
+            self.guessed_slowly.put(str(k), (when(at), sure is True))
+        for k in state.get("from_start", ()):
+            self.from_start.put(str(k), True)

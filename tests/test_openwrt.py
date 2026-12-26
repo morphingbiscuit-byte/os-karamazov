@@ -1131,9 +1131,22 @@ class TestSources(unittest.TestCase):
         clock[0] += 60
         self.assertIsNone(p.parse("dnsmasq[1]: reply late.example is NXDOMAIN"))
 
+    def test_dnsmasq_names_with_unusual_characters_are_read(self) -> None:
+        """Tunnels ask for such names. The lines are those of dnsmasq 2.91, which writes a name as the client sent it."""
+        p = sources.DnsmasqLogParser()
+        for name in ("a+b/c=.tunnel.example", "a:b.tunnel.example", "a b.tunnel.example", 'q"<;.tunnel.example', "<name unprintable>",
+                     "a from 192.0.2.9", "a from 192.0.2.9 is nxdomain"):
+            with self.subTest(name):
+                ev = p.parse(f"dnsmasq[12445]: query[TXT] {name} from 192.168.1.2")
+                self.assertEqual((ev["src_ip"], ev["dns"]["rrname"]), ("192.168.1.2", name))
+                self.assertIsNone(p.parse(f"dnsmasq[12445]: config {name} is 192.0.2.9"))
+                answer = p.parse(f"dnsmasq[12445]: reply {name} is NXDOMAIN (EDE: DNSSEC bogus)")
+                self.assertEqual((answer["src_ip"], answer["dns"]["rrname"]), ("192.168.1.2", name))
+
     def test_dnsmasq_rejects_odd_names_and_clients(self) -> None:
         p = sources.DnsmasqLogParser()
-        self.assertIsNone(p.parse("dnsmasq[1]: query[A] bad;name from 192.168.1.2"))
+        self.assertIsNone(p.parse("dnsmasq[1]: query[A] bad\x07name from 192.168.1.2"))
+        self.assertIsNone(p.parse(f"dnsmasq[1]: query[A] {'a' * 300} from 192.168.1.2"))
         self.assertIsNone(p.parse("dnsmasq[1]: query[A] ok.example from not-an-ip"))
         self.assertIsNone(p.parse("kernel: something else"))
 

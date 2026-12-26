@@ -315,7 +315,7 @@ It gets more useful when it learns from your own traffic. Turn on "Learn what no
 <details>
 <summary><b>How it learns, and when a new model is used</b></summary>
 
-1. It keeps a rolling sample of finished connections that no check flagged. Devices are stored as salted hashes, never as addresses, and no single device may make up more than 2% of the sample, so one busy machine cannot define "normal".
+1. It keeps a rolling sample of finished connections that no check flagged. Devices are stored as salted hashes, never as addresses, and no single address may make up more than 2% of the sample, so one busy machine cannot define "normal".
 2. When it has at least 2,000 connections collected over at least a day, it trains a new model, at most once a day.
 3. It sets the new model's alarm cut-off from part of your own traffic, so that only the most unusual sliver of normal traffic would cross it.
 4. It tests the new model on traffic it did not train on, plus anomalies it plants into that traffic. The new model is used only if it raises false alarms on under 5% of the held-back traffic and catches at least 80% of the planted anomalies. Otherwise the current model stays and the reason is shown.

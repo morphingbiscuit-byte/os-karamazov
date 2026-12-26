@@ -33,6 +33,7 @@ from engine import (  # noqa: E402
     TelemetryDB,
 )
 from findings_db import count_findings, recent_findings  # noqa: E402
+from intel import DomainIntel  # noqa: E402
 from responder import (  # noqa: E402
     MAX_SYSLOG_UDP_BYTES,
     GraduatedResponder,
@@ -272,6 +273,25 @@ class TestHeuristicDetectors(unittest.TestCase):
             self.assertEqual(hits(version=version), ["ech_tls_downgrade"], version)
         for version in ("TLS 1.2", "TLS 1.3", "UNDETERMINED"):
             self.assertEqual(hits(version=version), [], version)
+
+    def test_unusual_characters_hide_no_name(self) -> None:
+        det = HeuristicDetectors(domain_intel=DomainIntel.from_sets(feed={"listed.example"}))
+        for field in ("dns_query", "sni", "http_host"):
+            for name, told in (("a:b.listed.example", True), ("a+b.listed.example", True), ("listed.example", True),
+                               ("listed.example:443", field == "http_host"), ("listed.example.:", field == "http_host"), ("[::1]:80", False)):
+                with self.subTest(field=field, name=name):
+                    found = det.process_event({"event_type": "dns", "src_ip": "172.16.20.5", "dst_ip": "172.16.20.1", field: name})
+                    self.assertEqual("threat_intel_domain" in {f.detector for f in found}, told)
+
+    def test_many_names_that_cannot_be_read_are_told(self) -> None:
+        det = HeuristicDetectors()
+        def ask(ts: float) -> list:
+            return det.process_event({"event_type": "dns", "timestamp": ts, "src_ip": "172.16.20.5", "dest_port": 53, "proto": "UDP",
+                                      "dns": {"type": "query", "rrname": "<name unprintable>", "rrtype": "A"}})
+        self.assertFalse([f for i in range(60) for f in ask(1000.0 + 60 * i)])  # a few now and then
+        found = [f for i in range(20) for f in ask(9000.0 + i)]
+        self.assertEqual({f.detector for f in found}, {"dga_dns_tunnel"})
+        self.assertIn("unreadable_names", found[-1].evidence["about"])
 
     def test_detector_06_port_proto_mismatch_positive_and_negative(self) -> None:
         det = HeuristicDetectors()

@@ -809,6 +809,17 @@ class TestIncidents(unittest.TestCase):
         # One forged packet is enough for a touch.
         self.assertTrue(Incidents().judge(finding("deception_canary", "", src=BAD, dst=NAS), BAD, True).hold)
 
+    def test_a_wrong_protocol_does_not_confirm_a_listed_name(self) -> None:
+        """A web page can load http://NAME:443/ from any address, if somebody lets a listed name point there."""
+        for first, second in (("threat_intel_domain", "port_proto_mismatch"), ("port_proto_mismatch", "threat_intel_domain")):
+            i = Incidents()
+            i.judge(finding(first, "", src=PC, dst=BAD), BAD)
+            self.assertIn("second kind", i.judge(finding(second, "", src=PC, dst=BAD), BAD).hold)
+            self.assertEqual(i.judge(finding("ids_alert", "", src=PC, dst=BAD), BAD).hold, "")  # a third one that read the traffic
+        i = Incidents()
+        i.judge(finding("ids_alert", "", src=PC, dst=BAD), BAD)
+        self.assertEqual(i.judge(finding("port_proto_mismatch", "", src=PC, dst=BAD), BAD).hold, "")
+
     def test_evidence_of_the_day_before_does_not_count(self) -> None:
         self.i.judge(finding())
         self.assertTrue(self.i.judge(finding("threat_intel_domain", "", ts=NOW + 2 * DAY)).hold)
@@ -816,6 +827,47 @@ class TestIncidents(unittest.TestCase):
 
 class TestEngine(unittest.TestCase):
     """Events in, stored findings and enforcer calls out."""
+
+    def test_forged_packets_from_outside_block_nobody(self) -> None:
+        def scan(t: float) -> None:
+            for i in range(20):
+                self.engine.process_event({"event_type": "flow", "timestamp": t + i, "src_ip": BAD, "vlan_zone": "LAN", "dest_ip": NAS, "dest_port": 2000 + i,
+                                           "proto": "TCP", "flow": {"pkts_toserver": 1, "pkts_toclient": 0, "bytes_toserver": 60, "bytes_toclient": 0}})
+
+        def alert(t: float, proto: str = "UDP", **more) -> None:
+            self.engine.process_event({"event_type": "alert", "timestamp": t, "src_ip": BAD, "vlan_zone": "LAN", "dest_ip": NAS, "dest_port": 53,
+                                       "proto": proto, "alert": {"severity": 1, "signature_id": 7, "signature": "x"}, **more})
+
+        def visit(t: float, content: int) -> None:
+            self.engine.process_event({"event_type": "flow", "timestamp": t, "src_ip": BAD, "vlan_zone": "LAN", "dest_ip": NAS, "dest_port": 80, "proto": "TCP",
+                                       "flow": {"pkts_toserver": 6, "pkts_toclient": 5, "bytes_toserver": 700, "bytes_toclient": 5 * 52 + content}})
+
+        t = time.time() - 9 * DAY
+        for i in range(60):  # two and a half ordinary days
+            self.engine.process_event({"event_type": "flow", "timestamp": t + 3600 * i, "src_ip": PC, "dest_ip": WEB, "dest_port": 443, "proto": "TCP",
+                                       "flow": {"pkts_toserver": 6, "pkts_toclient": 5, "bytes_toserver": 700, "bytes_toclient": 5000}})
+        t += 61 * 3600
+        alert(t)
+        scan(t)
+        alert(t + 30)
+        self.assertEqual(self.calls, [])
+        alert(t + 40, "TCP")  # an alert of a connection is one kind; the scan proves nothing yet
+        scan(t + 100)
+        self.assertEqual(self.calls, [])
+        visit(t + 150, 100)  # as large as repeated first answers
+        scan(t + 200)
+        self.assertEqual(self.calls, [])
+        visit(t + 300, 5000)  # the scanner really was here
+        scan(t + 400)
+        self.assertIn(BAD, {c["ip"] for c in self.calls})
+
+    def test_an_alert_about_an_answer_over_udp_counts(self) -> None:
+        for more, proven in (({}, False), ({"flow": {"src_ip": BAD}}, False), ({"direction": "to_server"}, False), ({"flow": {"src_ip": NAS}}, True),
+                             ({"direction": "to_client"}, True), ({"src_ip": NAS, "dest_ip": BAD}, True)):
+            found = self.engine.detectors.process_event({
+                "event_type": "alert", "timestamp": 1e9, "src_ip": BAD, "dest_ip": NAS, "dest_port": 5000, "proto": "UDP",
+                "alert": {"severity": 1, "signature_id": 7, "signature": "x"}, **more})
+            self.assertEqual([f.evidence.get("unconfirmed") is not True for f in found if f.detector == "ids_alert"], [proven], more)
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

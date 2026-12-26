@@ -95,6 +95,22 @@ class EventsOnce(unittest.TestCase):
             path.write_text(line(51) + line(52), encoding="utf-8")  # a new file is read from its start
             self.assertEqual([e["timestamp"] for e in reader.poll_events()], [51.0, 52.0])
 
+    def test_nothing_is_lost_when_the_file_is_rotated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path, lines = Path(tmp) / "eve.json", [f'{{"timestamp": {n}.0}}\n' for n in range(9000)]
+            reader = DualEveReader(sock_path=Path(tmp) / "no" / "eve.sock", eve_json_path=path)
+            self.addCleanup(reader.close)
+            path.write_text(lines[0], encoding="utf-8")
+            seen = reader.poll_events()
+            with path.open("a", encoding="utf-8") as fh:
+                fh.writelines(lines[1:8990])
+            path.rename(path.with_suffix(".1"))
+            seen += reader.poll_events()  # the new file is made a moment later
+            path.write_text("".join(lines[8990:]), encoding="utf-8")
+            for _ in range(60):
+                seen += reader.poll_events()
+            self.assertEqual([e["timestamp"] for e in seen], [float(n) for n in range(9000)])
+
     def test_a_file_that_appears_later_is_read_whole(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "eve.json"

@@ -45,7 +45,7 @@ SOURCES = {
     "c2_beacon": "traffic", "lateral_recon": "traffic", "exfil_asymmetry": "traffic", "automated_recon": "traffic",
     "ml_adaptive_device": "traffic", "ml_zeroday_flow": "traffic",
     "threat_intel_domain": "threat list", "nrd_nod": "name", "dga_dns_tunnel": "name", "rogue_doh_dot": "name",
-    "ja4_anomaly": "fingerprint", "ech_tls_downgrade": "fingerprint", "port_proto_mismatch": "fingerprint",
+    "ja4_anomaly": "fingerprint", "ech_tls_downgrade": "fingerprint", "port_proto_mismatch": "port",
     "deception_canary": "decoy", "av_verdict": "antivirus", "ids_alert": "signature", "dpi_verdict": "packet inspection",
 }
 CONFIRMING = frozenset({"threat list", "antivirus", "signature"})
@@ -390,6 +390,9 @@ class Incidents:
             return ""
         agree = {s for s, ts in self.pointing.get(target, {}).items() if abs(f.ts - ts) < QUIET_SEC}
         agree.discard("name")  # the lists judge the same server name, so this would count it twice
+        if "threat list" in agree and len(agree & CONFIRMING) == 1:
+            # The list knows the name, not the address. A web page can load http://NAME:443/ with NAME pointing anywhere.
+            agree.discard("port")
         return "" if len(agree) > 1 and agree & CONFIRMING else "needs a second kind of evidence"
 
     def _proven(self, f: Any, target: str) -> str:

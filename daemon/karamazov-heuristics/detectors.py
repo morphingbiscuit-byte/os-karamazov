@@ -17,7 +17,7 @@ import time
 from typing import Any, Callable, Sequence
 
 from flow_rules import FlowRules, plain_ping
-from login_rules import OUTSIDE_LOGINS, OpenTunnels
+from login_rules import OUTSIDE_LOGINS, OpenTunnels, caller
 from stealth_rules import STATE_FILE as STEALTH_RULES_FILE, StealthRules
 from zones import ZoneMap
 from intel import SOURCE_CUSTOM, DomainIntel
@@ -27,6 +27,7 @@ LOGGER = logging.getLogger("karamazov-heuristics.detectors")
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 # Printable ASCII without the characters the patterns below look for. Only "javascript:" can still be in it.
 _HARMLESS_RE = re.compile(r"""[^\x00-\x1f"'<=>\\\x7f-\U0010ffff]*""")
+_HOST_PORT_RE = re.compile(r":[0-9]*\s*\Z")
 _XSS_CHAR_RE = re.compile(r'[<>"\'\\]')
 _EVENT_HANDLER_RE = re.compile(r"(?i)\b(on[a-z]+)\s*=")
 _JS_URI_RE = re.compile(r"(?i)javascript\s*:")
@@ -51,6 +52,8 @@ _OOB_DNS_MARKERS = (
     ".ceye.io",
     ".canarytokens.",
 )
+# What dnsmasq logs for a name with bytes that cannot be printed, or with a dot inside a label. Tunnels ask for many of them.
+UNREADABLE_NAME, UNREADABLE_BURST = "<name unprintable>", 20
 _HEX_OOB_LABEL_RE = re.compile(r"^[0-9a-f]{16,}\Z")
 _KNOWN_DOH_RESOLVER_IPS = frozenset(
     {
@@ -300,10 +303,12 @@ def _is_external(raw_ip: str) -> bool:
 def _normalize_domain(raw_domain: str) -> str:
     if not raw_domain:
         return ""
-    dom = raw_domain.strip().lower().rstrip(".")
-    if ":" in dom and not dom.startswith("["):
-        dom = dom.split(":", 1)[0]
-    return dom
+    return raw_domain.strip().lower().rstrip(".")
+
+
+def _without_port(http_host: str) -> str:
+    """Only a Host header has a port. In a DNS name or an SNI a colon is part of the name."""
+    return http_host if http_host.startswith("[") else _HOST_PORT_RE.sub("", http_host)
 
 
 def _extract_apex(domain: str) -> str:
@@ -471,7 +476,7 @@ _NO_DETAILS: dict[str, Any] = {
     **dict.fromkeys((
         "sni", "http_host", "http_uri", "http_content_type", "user_agent", "http_method", "dns_query", "dns_rrtype",
         "dns_rcode", "ja4", "tls_version", "tls_subject", "tls_issuer", "dns_type"), ""),
-    "http_status": 0, "verdict": {}, "ndpi_risk_score": 0.0,
+    "http_status": 0, "verdict": {}, "ndpi_risk_score": 0.0, "asked": False,
 }
 
 
@@ -580,6 +585,7 @@ class HeuristicDetectors:
         self._nxdomain_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._dga_names: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._txt_null_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
+        self._unreadable_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._http_post_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._http_error_windows: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
         self._hex_oob_subdomains: _BoundedLRU = _BoundedLRU(max_tracked_hosts)
@@ -630,7 +636,7 @@ class HeuristicDetectors:
 
     @staticmethod
     def _extract_details(event: dict[str, Any], f: dict[str, Any]) -> None:
-        get = event.get
+        get, flow = event.get, event.get("flow")
         tls_obj, http_obj, dns_obj = (x if isinstance(x, dict) else {} for x in (get("tls"), get("http"), get("dns")))
         dns_query = get("dns_query") or dns_obj.get("rrname") or ""
         if not dns_query and isinstance(dns_obj.get("query"), list) and dns_obj["query"]:
@@ -645,7 +651,7 @@ class HeuristicDetectors:
             ndpi_risk = 0.0
         f.update({
             "sni": str(get("sni") or tls_obj.get("sni") or "")[:256],
-            "http_host": str(get("http_host") or http_obj.get("hostname") or "")[:256],
+            "http_host": _without_port(str(get("http_host") or http_obj.get("hostname") or "")[:256]),
             "http_uri": str(get("http_uri") or http_obj.get("url") or get("uri") or get("url") or "")[:512],
             "http_status": _parse_int(get("http_status") if "http_status" in event else (http_obj.get("status") or 0)),
             "http_content_type": str(
@@ -663,6 +669,9 @@ class HeuristicDetectors:
             # Verdicts other parts of the system already reached; only the matching event types carry them.
             "verdict": next((event[k] for k in ("alert", "av", "dpi") if isinstance(get(k), dict)), {}),
             "ndpi_risk_score": ndpi_risk,
+            # Suricata: this packet answers a call of the other side, so its sender is real. Without a connection, as in
+            # UDP, anybody can write any sender on the first packet.
+            "asked": get("direction") == "to_client" or isinstance(flow, dict) and bool(f["dst_ip"]) and flow.get("src_ip") == f["dst_ip"],
         })
 
     def _mk_finding(
@@ -719,11 +728,13 @@ class HeuristicDetectors:
             stopped = " and the traffic was stopped" if v.get("action") == "blocked" else ""
             category = str(v.get("category") or "")[:64]
             # A device here attacks somebody outside. The other end is the victim, so nothing may be held against it.
-            victim = category.lower() in ATTEMPTS and self.is_inside(f["src_ip"]) and not self.is_inside(f["dst_ip"])
+            inside = self.is_inside(f["src_ip"])
+            victim = category.lower() in ATTEMPTS and inside and not self.is_inside(f["dst_ip"])
             return self._mk_finding(
                 f, "ids_alert", "T1071", 75, f"Intrusion rule matched{stopped}: {str(v.get('signature') or 'no name')[:160]} (rule {sid})",
                 {"behaviour": "signature", "signature_id": sid, "category": category, "about": f"{sid}|{f['dst_ip']}",
-                 **({} if v.get("proven", True) is True else {"unconfirmed": True}), **({"victim": True} if victim else {})})
+                 **({} if v.get("proven", inside or f["proto"] == "TCP" or f["asked"]) is True else {"unconfirmed": True}),
+                 **({"victim": True} if victim else {})})
         if kind == "av":
             # Told from the device's side: Suricata names the sender of a file first.
             inside = f["src_ip"] if self.is_inside(f["src_ip"]) else f["dst_ip"]
@@ -830,6 +841,16 @@ class HeuristicDetectors:
             if len(nx_win) > self.nxdomain_burst:
                 reasons.append(f"nxdomain_burst={len(nx_win)}")
                 score = max(score, 78)
+
+        if f["src_ip"] and qname == UNREADABLE_NAME and f["dns_type"] == "query":
+            hidden: deque[float] = self._unreadable_windows.get_or_create(f["src_ip"], lambda: deque(maxlen=128))
+            hidden.append(ts)
+            while ts - hidden[0] > 600.0:
+                hidden.popleft()
+            if len(hidden) >= UNREADABLE_BURST:
+                reasons.append(f"unreadable_names={len(hidden)}")
+                mitre_id = "T1071.004"
+                score = max(score, 76)
 
         if f["src_ip"] and qname and f["dns_rrtype"] in ("TXT", "NULL"):
             apex = _extract_apex(qname)
@@ -1241,10 +1262,11 @@ class HeuristicDetectors:
         findings += self._detect_flow_rules(f)
         if self.adaptive is not None:
             findings += self._detect_adaptive(f)
-        # Self-learning only ever sees flows that nothing flagged.
-        if not findings and self.ml_sample_sink is not None and f.get("_ml_vector") is not None and f.get("src_ip"):
+        # Self-learning only ever sees flows that nothing flagged, of local devices that something has answered: a made-up
+        # address gets no answer. The sample takes little from each source, and one device can have all addresses of a /64.
+        if not findings and self.ml_sample_sink is not None and f.get("_ml_vector") is not None and self.flow_rules.is_real(f["src_ip"]):
             try:
-                self.ml_sample_sink(f["_ml_vector"], str(f["src_ip"]))
+                self.ml_sample_sink(f["_ml_vector"], caller(f["src_ip"]))
             except Exception:  # noqa: BLE001 - learning must never break detection
                 pass
         return findings
