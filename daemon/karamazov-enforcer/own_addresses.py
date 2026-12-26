@@ -26,6 +26,9 @@ _IFCONFIG_RE = re.compile(r"^\s+inet6?\s+([0-9a-fA-F:.]+)", re.M)
 # Only whole addresses: a "local" route for a network, as a transparent proxy sets one, is not an address of ours.
 _FIB_RE = re.compile(r"\|-- ([0-9.]+)\n((?:\s+/\d+ .*\n)+)")
 _DEFAULT_ROUTE_RE = re.compile(r"^(?:default|0\.0\.0\.0/0|::/0)\s+([0-9a-fA-F:.]+)\s", re.M)
+_DEFAULT_DEVICE_RE = re.compile(r"^(?:default|::/0)[^\S\n]+\S+[^\S\n]+\S+[^\S\n]+(\S+)", re.M)
+_DEVICE_RE = re.compile(r"^(\S+?): flags=[^\n]*\n((?:[^\S\n]+[^\n]*\n?)*)", re.M)
+_PREFIX_RE = re.compile(r"^\s+inet6\s+([0-9a-fA-F:]+)\s+prefixlen\s+(\d+)", re.M)
 _NAMESERVER_RE = re.compile(r"^\s*nameserver\s+([0-9a-fA-F:.]+)\s*$", re.M)
 
 _last: tuple[float, frozenset[IPNetwork]] = (float("-inf"), frozenset())
@@ -103,3 +106,19 @@ def upstream_networks(resolv_conf: Path = Path("/etc/resolv.conf")) -> frozenset
         except OSError:
             continue
     return _networks(found)
+
+
+def home_networks() -> frozenset[IPNetwork]:
+    """The public IPv6 networks behind an OPNsense: of every device that does not lead to the internet. The provider gives
+    them out, so the settings do not have them."""
+    try:
+        outside = set(_DEFAULT_DEVICE_RE.findall(_run("/usr/bin/netstat", "-rn")))
+        devices = _DEVICE_RE.findall(_run("/sbin/ifconfig", "-a"))
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOGGER.warning("The networks behind this machine could not be read: %s", exc)
+        return frozenset()
+    if not outside:  # no connection at the moment, so nothing tells the two sides apart
+        return frozenset()
+    found = (ipaddress.ip_network(f"{addr}/{size}", strict=False) for name, text in devices if name not in outside
+             for addr, size in _PREFIX_RE.findall(text) if 48 <= int(size) <= 126)
+    return frozenset(net for net in found if net.is_global)

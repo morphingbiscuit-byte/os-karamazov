@@ -46,7 +46,7 @@ from karamazov_enforcer import (  # noqa: E402
     sanitize_reason,
     validate_target_network,
 )
-from own_addresses import own_networks, upstream_networks  # noqa: E402
+from own_addresses import home_networks, own_networks, upstream_networks  # noqa: E402
 from model_manager import ModelManager  # noqa: E402
 from quarantine import (  # noqa: E402
     DEFAULT_VAULT_DIR,
@@ -145,6 +145,14 @@ def _atomic_write_json(dest: Path, data: dict[str, Any], mode: int = 0o640) -> N
     _atomic_write_bytes(dest, raw, mode=mode)
 
 
+def _rewrite(path: Path, raw: bytes) -> None:
+    """New content, with owner and rights as before: the services read these files without being root."""
+    before = path.stat()
+    _atomic_write_bytes(path, raw, mode=before.st_mode & 0o777)
+    if os.geteuid() == 0:
+        os.chown(path, before.st_uid, before.st_gid)
+
+
 LIVE_MARK = b"# In use at the last start or change of address, written by karamazovctl:\n"
 
 
@@ -163,7 +171,22 @@ def protect_live_addresses(path: Path) -> None:
     nets = sorted(own_networks(0) | upstream_networks(), key=lambda n: (n.version, n))
     new = _without_live(raw) + LIVE_MARK + "".join(f"{n}\n" for n in nets).encode("ascii")
     if new != raw:
-        _atomic_write_bytes(path, new)
+        _rewrite(path, new)
+
+
+def know_live_networks(path: Path) -> None:
+    """Tell the behaviour engine and the enforcer which networks the provider gave out for the inside."""
+    try:
+        if path.is_symlink():
+            return
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        static = cfg.setdefault("static_networks", cfg.get("own_networks") or [])
+        own = [*static, *sorted(str(n) for n in home_networks() if str(n) not in static)]
+    except (OSError, ValueError, AttributeError, TypeError):
+        return  # validated elsewhere
+    if own != cfg.get("own_networks"):
+        cfg["own_networks"] = own
+        _rewrite(path, json.dumps(cfg, indent=2, sort_keys=True).encode("utf-8") + b"\n")
 
 
 def clean_feed_list(path: Path, enforcer_sock: Path) -> dict[str, Any] | None:
@@ -1075,6 +1098,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "reconfigure":
         cfg_path = Path(args.config)
         protect_live_addresses(Path(args.protected_nets))
+        know_live_networks(cfg_path.parent / "heuristics.json")
         res = validate_config_bundle(
             cfg_path,
             Path(args.protected_nets),

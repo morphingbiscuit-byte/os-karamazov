@@ -150,6 +150,16 @@ class TestReconfigureAndStartAll(unittest.TestCase):
             self.assertIn(ipaddress.ip_network(own), self.ctl.load_protected_nets(self.prot))
         self.assertEqual((feeds / "karamazov-blocklist.txt").read_text(encoding="utf-8"), "203.0.113.9\n2001:db8::/64\n")
 
+    def test_networks_of_the_provider_reach_the_engine_and_old_ones_leave(self) -> None:
+        path = self.rc.parent / "heuristics.json"
+        path.write_text(json.dumps({"mode": "monitor", "own_networks": ["203.0.113.0/28"]}), encoding="utf-8")
+        path.chmod(0o644)
+        for given in ("2a01:4f8:2::/64", "2a01:4f8:3::/64"):
+            with mock.patch.object(self.ctl, "home_networks", return_value=frozenset({ipaddress.ip_network(given)})):
+                self.ctl.know_live_networks(path)
+            self.assertEqual(json.loads(path.read_text())["own_networks"], ["203.0.113.0/28", given])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)  # the engine reads it without being root
+
     def test_another_address_does_not_stand_in_the_way_of_a_restore(self) -> None:
         self.cfg.write_text(json.dumps(_cfg()), encoding="utf-8")
         snapshots = self.rc.parent / "snapshots"

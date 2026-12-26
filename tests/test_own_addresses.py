@@ -189,6 +189,23 @@ class AddressesInUse(unittest.TestCase):
                     self.assertEqual(own_addresses.upstream_networks(root / "resolv.conf"),
                                      self.nets("198.51.100.1", "198.51.100.53", *found))
 
+    def test_networks_that_the_provider_gave_out_for_the_inside(self) -> None:
+        ifconfig = """igb0: flags=1008843<UP,BROADCAST> metric 0 mtu 1500
+\toptions=4e527bb<RXCSUM>
+\tinet6 2a01:4f8:1::7 prefixlen 64
+\tinet 198.51.100.7 netmask 0xffffff00 broadcast 198.51.100.255
+igb1: flags=1008843<UP,BROADCAST> metric 0 mtu 1500
+\tinet6 fe80::1%igb1 prefixlen 64 scopeid 0x2
+\tinet6 2a01:4f8:2:1::1 prefixlen 64
+\tinet6 fd00::1 prefixlen 64
+lo0: flags=1008049<UP,LOOPBACK> metric 0 mtu 16384
+\tinet6 ::1 prefixlen 128
+"""
+        routes = "Destination        Gateway            Flags     Netif Expire\ndefault            fe80::2%igb0       UGS        igb0\n"
+        for table, found in ((routes, self.nets("2a01:4f8:2:1::/64")), ("", frozenset())):
+            with mock.patch.object(own_addresses, "_run", side_effect=lambda *a, t=table: t if "netstat" in a[0] else ifconfig):
+                self.assertEqual(own_addresses.home_networks(), found)
+
     def test_an_attack_seen_on_the_internet_side_blocks_the_attacker(self) -> None:
         sent: list[dict] = []
         responder = GraduatedResponder(default_mode="enforce", global_mode="enforce", allow_internal_ban=True,
