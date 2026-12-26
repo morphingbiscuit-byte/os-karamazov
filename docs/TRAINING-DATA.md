@@ -1,8 +1,9 @@
 # Shared training data
 
 Karamazov asks every user once whether they want to share training data. Nothing is sent until the user says yes, and the
-answer can be changed at any time. Reports go over HTTPS to `training.sirkits.tech`, port 8443, a server of the maintainer
-(`SERVER` in `daemon/karamazov-ml/training_share.py`), and to nobody else.
+answer can be changed at any time. The buttons for an invitation and for deleting send one short message each, without a report.
+Everything goes over HTTPS to `training.sirkits.tech`, port 8443, a server of the maintainer (`SERVER` in
+`daemon/karamazov-ml/training_share.py`), and to nobody else.
 
 ## What is in a report
 
@@ -19,9 +20,12 @@ connections, bytes up and down, how regular the contact was and so on. A report 
 It has no address, name, domain, port, time or text. The layout has no place for them: every field is a number of fixed size,
 and the server refuses anything else. A report has at most about 7.8 kB. It leaves three days later, so that marks can be included, once a day at a random time.
 
-The report carries a random router number and a secret that proves later messages come from the same router. Both are made for this
-purpose and replaced after about half a year. A router with an invitation keeps its number.
+In front of the report stand a random router number, a secret that proves later messages come from the same router, and a counter of the
+messages. Number and secret are made for this purpose and replaced after about half a year. A router with an invitation keeps them.
+The test group is drawn once and stays. The preview shows everything except the secret and the counter.
 The connection itself shows the server your internet address. The server uses it for its limits, in memory, and stores it nowhere.
+What it does store: the reports with the day they came, and for each router the number, a fingerprint of the secret, the counter, the day
+of the first message, the hour of the last report and whether it was invited.
 
 ## Your choices
 
@@ -32,8 +36,12 @@ The connection itself shows the server your internet address. The server uses it
 | Delete what was sent | Dashboard, Shared training data | the same tab, or `karamazov training delete` |
 | Use an invitation | Dashboard, Shared training data | the same tab, or `karamazov training join CODE` |
 
-The server deletes everything of the router within two days, and everything after a year at the latest. The maintainer's copy follows
-with its next fetch. A model that was already trained is not changed by a deletion.
+The server deletes the reports of the router within two days. When unusually many routers ask within a week, the maintainer first checks
+that nobody else sent these requests. Without a request, reports are deleted after a year, and so is what is stored about a router that was
+not heard of for a year. Of a deleted router only the number, the day of the deletion and whether there were rows of it are kept, for about 400 days, so that
+its rows are removed from every copy too. The maintainer's copy, and the training data made from it, follow with the next fetch.
+A model that was already trained is not changed by a deletion. Your router starts with a new number, and an invitation is given up.
+If the server does not confirm the deletion, Karamazov says so, and you can ask again.
 
 Questions about this data: [morphingbiscuit-byte on GitHub](https://github.com/morphingbiscuit-byte), who runs the receiver. Issues there are public, so leave out addresses and names.
 
@@ -43,7 +51,8 @@ Anyone can run the program, change it and send invented numbers, so nothing here
 
 - Reports are sorted. **Known** routers were invited by the maintainer. **Open** ones are everyone else after 30 days.
   **Held back** are new routers, rows whose numbers contradict each other and copies of another router's rows.
-- Every router counts the same, however much it sends. An address range can start three new routers a day.
+- Every router counts the same, however much it sends. An address range can start three new routers a day, and
+  the many ranges of one owner 50.
 - Two models are trained, one on known routers only. A shared model may quiet a weak notice only when both call it ordinary. False data can bring
   notices back but cannot take one away.
 - Marks "false alarm" from open routers teach nothing. A row where a rule fired and nobody answered counts as unknown.
