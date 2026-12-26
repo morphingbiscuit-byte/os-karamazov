@@ -1702,7 +1702,7 @@
                 note.textContent = (!res.report ? "Nothing has been collected. The first rows come after a day of learning." :
                     res.ready ? "This report is sent next." :
                         "This is what the oldest day would send now. It waits about " + String(res.days_left) + " more days for your marks.") +
-                    (res.router ? " With it go the random number of this firewall, " + String(res.router) + ", and a secret that proves later messages come from it." : "") +
+                    (res.report ? " With it goes a secret that proves later messages come from the same router number." : "") +
                     (res.server ? "" : " This version has no server for training data, so nothing leaves the firewall.");
             });
         });

@@ -24,8 +24,8 @@ function showReport() {
 			!res.report ? _('Nothing has been collected. The first rows come after a day of learning.') :
 			res.ready ? _('This report is sent next.') :
 			_('This is what the oldest day would send now. It waits about %s more days for your marks.').format(res.days_left);
-		if (res.router)
-			text += ' ' + _('With it go the random number of this router, %s, and a secret that proves later messages come from it.').format(res.router);
+		if (res.report)
+			text += ' ' + _('With it goes a secret that proves later messages come from the same router number.');
 		if (res.ok && !res.server)
 			text += ' ' + _('This version has no server for training data, so nothing leaves the router.');
 		ui.showModal(_('What is sent'), [
@@ -226,7 +226,7 @@ return view.extend({
 		o.datatype = 'hostname';
 
 		o = s.taboption('training', form.Flag, 'ml_share_training', _('Do you want to share training data?'),
-			_('Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. The receiver is run by morphingbiscuit-byte (https://github.com/morphingbiscuit-byte), who also answers questions. Needs "Watch every device for unusual behaviour".'));
+			_('Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. With them go a random router number, replaced about every half year, the version and platform, and rough sizes: memory, devices and days learned. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. The receiver is run by morphingbiscuit-byte (https://github.com/morphingbiscuit-byte), who also answers questions. Needs "Watch every device for unusual behaviour".'));
 		o.default = '0';
 
 		o = s.taboption('training', form.DummyValue, '_training', _('Your data'));

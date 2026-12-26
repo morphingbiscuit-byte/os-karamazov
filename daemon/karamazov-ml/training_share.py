@@ -12,7 +12,10 @@ A report leaves only for SERVER, over HTTPS. Nothing in the answer is read excep
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
+import fcntl
 import heapq
+import http.client
 import json
 import logging
 import os
@@ -21,8 +24,9 @@ import random
 import secrets
 import ssl
 import struct
+import threading
 import time
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
 import urllib.error
 import urllib.request
 
@@ -36,6 +40,8 @@ VERSION = "2.7.0"
 STATE_FILE = "training-rows.json"
 REPORT_FILE = "training-report.json"
 IDENTITY_FILE = "training-identity.json"
+DELETED_FILE = "training-deleted"  # new text in it at each deletion; the engine forgets its rows then
+LOCK_FILE = "training-lock"        # one job at a time that sends or changes the identity
 STATE_VERSION = 1
 MAX_FILE_BYTES = 4 * 1024 * 1024
 
@@ -46,8 +52,12 @@ MAX_FOUND = 512   # findings of a day that can label a row
 MAX_RULES = 64
 FOUND_LATE = 900  # a finding about a window can come this long after its end
 RENEW_SEC = 182 * DAY
-MAX_OLD = 3       # earlier numbers, kept so that their data can be deleted too; the server keeps a year
+MAX_OLD = 20      # earlier numbers, kept so that their data can be deleted too; the server keeps a year
+MAX_UNSURE = 3    # the same, when no message with this number was ever confirmed
 TRIES = 2
+DEADLINE = 25     # seconds for one message, from the name lookup to the answer
+AHEAD = 1 << 16   # a router that went back to an older backup is behind the counter that the server knows
+CLOCK_FROM = 1_798_000_000  # December 2026. A router without a battery starts in an older year.
 
 # Both lists only ever grow at the end: a number in a report must mean the same in every version. 0 is "other".
 RULES = ("", "c2_beacon", "lateral_recon", "exfil_asymmetry", "automated_recon", "ml_adaptive_device", "ml_zeroday_flow",
@@ -110,6 +120,27 @@ def discard(folder: Path) -> None:
         (Path(folder) / name).unlink(missing_ok=True)
 
 
+def _deleted(folder: Path) -> bytes:
+    """Changes with every deletion."""
+    try:
+        with open_plain(folder / DELETED_FILE) as fh:
+            return bytes(fh.read(64))
+    except FileNotFoundError:
+        return b""
+
+
+@contextmanager
+def _one_job(folder: Path) -> Iterator[None]:
+    """Sending, deleting and joining wait for each other. The engine never takes this lock, so it never waits."""
+    folder.mkdir(parents=True, exist_ok=True)
+    fd = os.open(folder / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 # ---------------------------------------------------------------- collecting, inside the engine
 
 class Collector:
@@ -119,12 +150,11 @@ class Collector:
         self.folder, self.model = Path(folder), model
         self.rng = rng or random.SystemRandom()
         self.days: list[dict[str, Any]] = []
-        self.written = False
+        self.deleted = _deleted(self.folder)
         try:
             state = _read(self.folder / STATE_FILE)
             if state["version"] == STATE_VERSION:
                 self.days = [_check_day(d) for d in state["days"]][-WAIT_DAYS - 2:]
-                self.written = True
         except FileNotFoundError:
             pass
         except Exception as exc:  # noqa: BLE001 - a damaged file costs these rows only
@@ -132,11 +162,6 @@ class Collector:
         if self.days and self.days[-1]["start"] > model.t:  # the device model started over, with new hashes
             self.days = []
         model.on_window = self.window
-        if not self.written:  # a deletion is seen by this file being gone, so it is there from the start
-            try:
-                self.save()
-            except OSError as exc:
-                LOGGER.warning("Training rows cannot be stored (%s)", type(exc).__name__)
 
     def _today(self) -> dict[str, Any]:
         t = self.model.t
@@ -177,8 +202,7 @@ class Collector:
 
     def tick(self, marked: Iterable[tuple[str, ...]], attacks: Iterable[tuple[str, ...]], taken_back: Iterable[tuple[str, ...]]) -> None:
         """Take in the marks of the administrator, and make a report of the day that has waited long enough."""
-        if self.written and not (self.folder / STATE_FILE).exists():  # the user deleted it
-            self.save()
+        self._heed_deletion()
         if any(d["found"] for d in self.days):
             false, real, back = ({self._key(k) for k in keys} for keys in (marked, attacks, taken_back))
             for found in (f for d in self.days for f in d["found"]):
@@ -193,11 +217,17 @@ class Collector:
                 _write(self.folder / REPORT_FILE, {"body": body.hex(), "tries": 0})
             self.save()
 
+    def _heed_deletion(self) -> None:
+        """Drop the rows when the user deleted them since the last look, also those that no file ever held."""
+        now = _deleted(self.folder)
+        if now != self.deleted:
+            self.days, self.deleted = [], now
+            discard(self.folder)
+
     def save(self) -> None:
-        if self.written and not (self.folder / STATE_FILE).exists():
-            self.days, self.written = [], False
+        self._heed_deletion()
         _write(self.folder / STATE_FILE, {"version": STATE_VERSION, "t": self.model.t, "devices": len(self.model.hosts), "days": self.days})
-        self.written = True
+        self._heed_deletion()  # it may have come while this was written
 
 
 def _check_day(d: dict[str, Any]) -> dict[str, Any]:
@@ -294,7 +324,9 @@ def describe(body: bytes) -> dict[str, Any]:
 # ---------------------------------------------------------------- sending, as a job of its own
 
 def _new_number() -> dict[str, Any]:
-    return {"id": secrets.token_hex(16), "secret": secrets.token_hex(32), "counter": 0, "made": time.time(), "invited": False, "known": False}
+    """known: the server may have it. stored: the server confirmed a message with it."""
+    return {"id": secrets.token_hex(16), "secret": secrets.token_hex(32), "counter": 0, "made": time.time(), "invited": False, "known": False,
+            "stored": False, "refused": False}
 
 
 def _identity(folder: Path) -> dict[str, Any]:
@@ -304,7 +336,9 @@ def _identity(folder: Path) -> dict[str, Any]:
         if len(bytes.fromhex(me["id"])) != 16 or len(bytes.fromhex(me["secret"])) != 32 or me["group"] not in range(10):
             raise ValueError("bad identity")
         int(me["counter"]), float(me["made"]), float(me["next"]), me["invited"], me["known"]
-        me["old"] = [{k: o[k] for k in ("id", "secret", "counter")} for o in me["old"]][-MAX_OLD:]
+        # 2.7.0 did not note whether the server confirmed a number, so it may have.
+        me = {"refused": False, "stored": me["known"], **me}
+        me["old"] = [{"stored": True, **{k: o[k] for k in ("id", "secret", "counter", "stored") if k in o}} for o in me["old"]]
         return me
     except FileNotFoundError:
         pass
@@ -315,26 +349,50 @@ def _identity(folder: Path) -> dict[str, Any]:
     return me
 
 
+def _change_number(me: dict[str, Any]) -> None:
+    """Go on with a new number. The earlier one is kept, because its data can still be deleted."""
+    if me["known"]:
+        old = [*me["old"], {k: me[k] for k in ("id", "secret", "counter", "stored")}]
+        # One that no answer ever came for must not push out one that has data on the server.
+        unsure = [o for o in old if not o["stored"]][:-MAX_UNSURE]
+        me["old"] = [o for o in old if o not in unsure][-MAX_OLD:]
+    me.update(_new_number())
+
+
+def _due_for_change(me: dict[str, Any], now: float) -> bool:
+    return not me["invited"] and now - me["made"] >= RENEW_SEC
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *_args: Any, **_kw: Any) -> None:
         return None
 
 
 def post(url: str, data: bytes) -> int:
-    """The status code of the server, 0 when it was not reached."""
+    """The status code of the server, 0 when there was none in time."""
     if not url.startswith("https://"):
         raise ValueError("only https")
+    # The timeout of a connection begins anew with every byte, and a name lookup has none. So this waits for a thread,
+    # and a server that never comes to an end is left behind.
+    code = [0]
+    worker = threading.Thread(target=lambda: code.append(_exchange(url, data)), daemon=True)
+    worker.start()
+    worker.join(DEADLINE)
+    return code[-1]
+
+
+def _exchange(url: str, data: bytes) -> int:
     context = ssl.create_default_context()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(), urllib.request.HTTPSHandler(context=context))
     request = urllib.request.Request(url, data=data, method="POST", headers={
         "Content-Type": "application/octet-stream", "User-Agent": "karamazov"})
     try:
-        with opener.open(request, timeout=30) as answer:
+        with opener.open(request, timeout=DEADLINE) as answer:
             return int(answer.status)
     except urllib.error.HTTPError as exc:
         exc.close()
         return int(exc.code)
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         return 0
 
 
@@ -350,7 +408,11 @@ def _ask(folder: Path, me: dict[str, Any], kind: int, server: str, post_: Post, 
     me["counter"] += 1
     me["known"] = True  # the server may have it from now on
     _write(folder / IDENTITY_FILE, me)
-    return post_(server + "/message", _message(kind, me, body))
+    code = post_(server + "/message", _message(kind, me, body))
+    if code == 204:
+        me["stored"], me["refused"] = True, False
+        _write(folder / IDENTITY_FILE, me)
+    return code
 
 
 def _with_group(body: bytes, group: int) -> bytes:
@@ -364,7 +426,14 @@ def send(folder: Path, server: str | None = None, post_: Post = post, now: float
     server, now, folder = SERVER if server is None else server, time.time() if now is None else now, Path(folder)
     if not server:
         return {"ok": True, "status": "no_server"}
-    path = folder / REPORT_FILE
+    if now < CLOCK_FROM:  # no certificate is valid then, and the number would look half a year old afterwards
+        return {"ok": True, "status": "clock_not_set"}
+    with _one_job(folder):
+        return _send(folder, server, post_, now)
+
+
+def _send(folder: Path, server: str, post_: Post, now: float) -> dict[str, Any]:
+    path, deleted = folder / REPORT_FILE, _deleted(folder)
     try:
         report = _read(path)
         body, tries = bytes.fromhex(report["body"]), int(report["tries"])
@@ -377,15 +446,25 @@ def send(folder: Path, server: str | None = None, post_: Post = post, now: float
     me = _identity(folder)
     if now < me["next"] <= now + 2 * DAY:  # further away than that, the clock was wrong
         return {"ok": True, "status": "not_yet"}
-    if not me["invited"] and not 0 <= now - me["made"] < RENEW_SEC:
-        if me["known"]:
-            me["old"] = [*me["old"], {k: me[k] for k in ("id", "secret", "counter")}][-MAX_OLD:]
-        me.update(_new_number(), made=now)
+    if _due_for_change(me, now):
+        _change_number(me)
+    me["made"] = min(me["made"], now)  # made while the clock was ahead
     me["next"] = now + random.SystemRandom().uniform(20 / 24, 28 / 24) * DAY
-    # Counted before it is sent: what the user deletes while the server is asked must not come back.
-    _write(path, {"body": report["body"], "tries": tries + 1})
+    if _deleted(folder) != deleted:
+        return {"ok": True, "status": "nothing_to_send"}
     code = _ask(folder, me, REPORT, server, post_, _with_group(body, me["group"]))
-    if code == 204 or tries + 1 >= TRIES:
+    if code == 403:
+        # Behind the server after a backup was restored, or the server deleted this number and the answer was lost.
+        if me["refused"]:
+            _change_number(me)
+        else:
+            me["counter"], me["refused"] = me["counter"] + AHEAD, True
+        _write(folder / IDENTITY_FILE, me)
+    if _deleted(folder) != deleted:  # meanwhile; the deletion waits for this job and asks the server next
+        path.unlink(missing_ok=True)
+    elif code != 204 and tries + 1 < TRIES:
+        _write(path, {"body": report["body"], "tries": tries + 1})
+    else:
         path.unlink(missing_ok=True)
     return {"ok": code == 204, "status": "sent" if code == 204 else "refused" if code else "not_reached"}
 
@@ -394,12 +473,22 @@ def preview(folder: Path, server: str | None = None) -> dict[str, Any]:
     """The next report. Until a day has waited, what the oldest day would give now."""
     folder, server = Path(folder), SERVER if server is None else server
     out: dict[str, Any] = {"ok": True, "server": server, "ready": False, "report": None}
+
+    def shown(body: bytes) -> dict[str, Any]:
+        """With the number that goes in front of the report. The secret behind it is not shown."""
+        number = "a new one is made for this report" if _due_for_change(me, time.time()) else me["id"]
+        return {"router_number": number, **describe(_with_group(body, me["group"]))}
+
     try:
-        me = _identity(folder)
-        out.update(ready=True, router=me["id"], report=describe(_with_group(bytes.fromhex(_read(folder / REPORT_FILE)["body"]), me["group"])))
+        if (folder / IDENTITY_FILE).exists():
+            me = _identity(folder)
+        else:
+            with _one_job(folder):
+                me = _identity(folder)
+        out.update(report=shown(bytes.fromhex(_read(folder / REPORT_FILE)["body"])), ready=True)
         return out
     except FileNotFoundError:
-        out["ready"] = False
+        pass
     except (OSError, ValueError, KeyError, TypeError, IndexError, struct.error) as exc:
         return {"ok": False, "error": f"The report cannot be read ({type(exc).__name__})"}
     try:
@@ -409,10 +498,8 @@ def preview(folder: Path, server: str | None = None) -> dict[str, Any]:
         class Then:  # what pack() asks of the device model
             t, hosts = float(state["t"]), range(int(state["devices"]))
 
-        me = _identity(folder)
-        body = pack(day, Then, random.Random(1), me["group"])
-        if body:
-            out.update(router=me["id"], report=describe(body))
+        body = pack(day, Then, random.Random(1))
+        out["report"] = shown(body) if body else None
         out["days_left"] = max(0, round((day["start"] + (1 + WAIT_DAYS) * DAY - Then.t) / DAY, 1))
     except (FileNotFoundError, IndexError):
         pass
@@ -422,26 +509,40 @@ def preview(folder: Path, server: str | None = None) -> dict[str, Any]:
 
 
 def delete(folder: Path, server: str | None = None, post_: Post = post) -> dict[str, Any]:
-    """Forget everything here and ask the server to delete what this router sent. A new number starts afterwards."""
+    """Forget everything here and ask the server to delete what this router sent. A new number starts at once."""
     folder, server = Path(folder), SERVER if server is None else server
+    _write(folder / DELETED_FILE, secrets.token_hex(8))  # first, so that a job that sends right now keeps nothing
     discard(folder)
     if not (folder / IDENTITY_FILE).exists():
         return {"ok": True, "status": "deleted"}
-    me = _identity(folder)
-    done = not me["known"] or bool(server) and _ask(folder, me, DELETE, server, post_) == 204
-    if done:
-        me.update(_new_number())
-    for old in me["old"][:]:
-        old["counter"] += 1
+    with _one_job(folder):
+        discard(folder)
+        me = _identity(folder)
+        # Also when no answer comes below: the server may have deleted the number, and takes nothing with it any more.
+        _change_number(me)
         _write(folder / IDENTITY_FILE, me)
-        if server and post_(server + "/message", _message(DELETE, old)) == 204:
-            me["old"].remove(old)
-    if not done or me["old"]:
-        _write(folder / IDENTITY_FILE, me)
-        return {"ok": False, "status": "not_deleted_there",
-                "error": "Deleted on this router. The server did not confirm the deletion there, so please try again later."}
-    _write(folder / IDENTITY_FILE, me)
+        for old in me["old"][:]:
+            code = _delete_there(folder, me, old, server, post_) if server else 0
+            if code == 204:
+                me["old"].remove(old)
+                _write(folder / IDENTITY_FILE, me)
+            elif not code:
+                break  # it will not answer the next one either, and someone waits in front of the page
+        if me["old"]:
+            return {"ok": False, "status": "not_deleted_there",
+                    "error": "Deleted on this router. The server did not confirm the deletion there, so please try again later."}
     return {"ok": True, "status": "deleted"}
+
+
+def _delete_there(folder: Path, me: dict[str, Any], old: dict[str, Any], server: str, post_: Post) -> int:
+    code = 0
+    for step in (1, AHEAD):  # up to 2.7.0 the server refused a deletion with a counter that it had seen
+        old["counter"] += step
+        _write(folder / IDENTITY_FILE, me)
+        code = post_(server + "/message", _message(DELETE, old))
+        if code != 403:
+            break
+    return code
 
 
 def join(folder: Path, code: str, server: str | None = None, post_: Post = post) -> dict[str, Any]:
@@ -455,13 +556,14 @@ def join(folder: Path, code: str, server: str | None = None, post_: Post = post)
         return {"ok": False, "error": "This is not an invitation code"}
     if not server:
         return {"ok": False, "status": "no_server", "error": "This version has no server for training data"}
-    me = _identity(folder)
-    answer = _ask(folder, me, JOIN, server, post_, raw)
-    if answer != 204:
-        return {"ok": False, "status": "refused" if answer else "not_reached",
-                "error": "The server refused the code" if answer else "The server was not reached"}
-    me["invited"] = True
-    _write(folder / IDENTITY_FILE, me)
+    with _one_job(folder):
+        me = _identity(folder)
+        answer = _ask(folder, me, JOIN, server, post_, raw)
+        if answer != 204:
+            return {"ok": False, "status": "refused" if answer else "not_reached",
+                    "error": "The server refused the code" if answer else "The server did not answer. Please use the same code again"}
+        me["invited"] = True
+        _write(folder / IDENTITY_FILE, me)
     return {"ok": True, "status": "joined"}
 
 
@@ -471,4 +573,3 @@ def run(command: str, folder: Path, code: str = "") -> dict[str, Any]:
         return {"preview": preview, "send": send, "delete": delete}[command](folder) if command != "join" else join(folder, code)
     except OSError as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc.strerror or 'failed'}"}
-

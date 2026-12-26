@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import http.client
 import json
+import os
 from pathlib import Path
 import random
 import re
@@ -10,16 +13,19 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-for _d in ("daemon/karamazov-ml", "daemon/karamazov-heuristics"):
+for _d in ("daemon/karamazov-ml", "daemon/karamazov-heuristics", "training-server"):
     if str(REPO_ROOT / _d) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT / _d))
 
 import adaptive_model  # noqa: E402
 import engine  # noqa: E402
+import tidy  # noqa: E402
 import training_share as ts  # noqa: E402
 from detectors import Finding, HeuristicDetectors  # noqa: E402
 from marks import Marks, finding_key  # noqa: E402
@@ -135,20 +141,33 @@ class TestCollecting(_Case):
     def test_deleting_the_files_empties_the_memory_of_the_engine(self) -> None:
         self.rows(10)
         self.share.save()
-        ts.discard(self.dir)
+        ts.delete(self.dir, "")
         self.tick()
         self.assertEqual(self.share.days, [])
-        self.assertEqual(json.loads((self.dir / ts.STATE_FILE).read_text())["days"], [])
-        self.rows(10)  # a second time, before the hourly save
-        ts.discard(self.dir)
-        self.tick()
-        self.assertEqual(self.share.days, [])
-
-    def test_deleting_before_the_first_save_empties_the_memory_too(self) -> None:
-        self.rows(10)
-        ts.discard(self.dir)
+        self.assertFalse((self.dir / ts.STATE_FILE).exists())
+        self.rows(5)  # the engine saves every six hours, so no file has these
+        ts.delete(self.dir, "")
         self.share.save()
         self.assertEqual(self.share.days, [])
+        self.rows(5)
+        self.tick()
+        self.assertEqual(len(self.share.days[0]["top"]), 5)  # and goes on afterwards
+
+    def test_a_deletion_while_the_engine_writes(self) -> None:
+        self.rows(10)
+        real = ts._write
+
+        def late(path: Path, data: object) -> None:
+            if path.name == ts.STATE_FILE:
+                with mock.patch.object(ts, "_write", real):
+                    ts.delete(self.dir, "")
+            real(path, data)
+
+        self.later(4.01 * ts.DAY)
+        with mock.patch.object(ts, "_write", late):
+            self.tick()
+        self.assertEqual(self.share.days, [])
+        self.assertFalse((self.dir / ts.STATE_FILE).exists() or (self.dir / ts.REPORT_FILE).exists())
 
     def test_what_one_day_can_take_is_limited(self) -> None:
         for i in range(3000):
@@ -280,21 +299,12 @@ class TestSending(_Case):
         self.assertTrue(shown["ready"])
         self.now += 2 * ts.DAY
         self.assertEqual(self.send(), "sent")
-        self.assertEqual(ts.describe(self.sent[0][ts.ENVELOPE.size:]), shown["report"])
-        self.assertEqual(len(self.sent[0]), shown["report"]["bytes"])
-        # The number that goes with it is shown as well.
-        self.assertEqual({early["router"], shown["router"]}, {ts.ENVELOPE.unpack_from(self.sent[0])[2].hex()})
-
-    def test_what_is_deleted_while_the_server_is_asked_does_not_come_back(self) -> None:
+        number = ts.ENVELOPE.unpack_from(self.sent[0])[2].hex()
+        self.assertEqual({"router_number": number, **ts.describe(self.sent[0][ts.ENVELOPE.size:])}, shown["report"])
+        self.now += 200 * ts.DAY
         self.ready()
-        self.now += 2 * ts.DAY
-
-        def no_answer(_url: str, _data: bytes) -> int:
-            self.assertTrue(ts.delete(self.dir, self.URL, self.post)["ok"])
-            return 0
-
-        self.assertEqual(ts.send(self.dir, self.URL, no_answer)["status"], "not_reached")
-        self.assertFalse((self.dir / ts.REPORT_FILE).exists())
+        self.assertIn("new", ts.preview(self.dir, self.URL)["report"]["router_number"])
+        self.assertEqual(len(self.sent[0]), shown["report"]["bytes"])
 
     def test_a_failed_report_is_tried_once_more(self) -> None:
         self.ready()
@@ -335,6 +345,117 @@ class TestSending(_Case):
         self.assertEqual(ts.ENVELOPE.unpack_from(self.sent[-1])[2].hex(), me["id"])
         self.assertNotEqual(json.loads((self.dir / ts.IDENTITY_FILE).read_text())["id"], me["id"])
         self.assertEqual(ts.delete(self.dir, self.URL, self.post)["ok"], True)
+
+    def me(self) -> dict:
+        return json.loads((self.dir / ts.IDENTITY_FILE).read_text())
+
+    def test_a_deletion_during_the_sending(self) -> None:
+        """The other job waits for the lock, so here only its first step happens while the message is on its way."""
+        self.ready()
+        self.now += 2 * ts.DAY
+        waiting = []
+
+        def slow(url: str, data: bytes) -> int:
+            job = threading.Thread(target=lambda: waiting.append(ts.delete(self.dir, self.URL, self.post)))
+            job.start()
+            while (self.dir / ts.REPORT_FILE).exists():
+                time.sleep(0.01)
+            self.assertEqual(self.sent, [])
+            waiting.append(job)
+            return 0
+
+        self.assertEqual(ts.send(self.dir, self.URL, slow)["status"], "not_reached")
+        waiting[0].join()
+        self.assertTrue(waiting[1]["ok"])
+        self.assertFalse((self.dir / ts.REPORT_FILE).exists())
+        self.assertEqual([ts.ENVELOPE.unpack_from(m)[1] for m in self.sent], [ts.DELETE])
+
+    def test_a_lost_answer_to_a_deletion_does_not_end_the_sharing(self) -> None:
+        self.ready()
+        self.now += 2 * ts.DAY
+        self.send()
+        self.answer = 0
+        self.assertFalse(ts.delete(self.dir, self.URL, self.post)["ok"])
+        self.answer = 204
+        self.now += 2 * ts.DAY
+        self.tick()  # the engine looks every minute
+        self.ready()
+        self.assertEqual(self.send(), "sent")
+        ids = [ts.ENVELOPE.unpack_from(m)[2] for m in self.sent]
+        self.assertEqual(ids[0], ids[1])
+        self.assertNotEqual(ids[1], ids[2])
+
+    def test_a_restored_backup_catches_up_with_the_receiver_of_270(self) -> None:
+        self.ready()
+        seen = 60  # the counter that the server has
+
+        def strict(_url: str, data: bytes) -> int:
+            nonlocal seen
+            counter = ts.ENVELOPE.unpack_from(data)[4]
+            seen, ok = max(seen, counter), counter > seen
+            return 204 if ok else 403
+
+        ts._write(self.dir / ts.IDENTITY_FILE, {**self.me(), "known": True, "counter": 20})
+        copy = (self.dir / ts.IDENTITY_FILE).read_bytes()
+        self.assertTrue(ts.delete(self.dir, self.URL, strict)["ok"])
+        (self.dir / ts.IDENTITY_FILE).write_bytes(copy)
+        self.now += 2 * ts.DAY
+        self.tick()
+        self.ready()
+        seen = 60
+        said = []
+        for _ in range(2):
+            said.append(ts.send(self.dir, self.URL, strict)["status"])
+            self.now += 2 * ts.DAY
+        self.assertEqual(said, ["refused", "sent"])
+
+    def test_a_number_that_the_server_never_takes_is_given_up(self) -> None:
+        self.ready()
+        ts._write(self.dir / ts.IDENTITY_FILE, {**self.me(), "known": True, "invited": True})
+        first, self.answer = self.me()["id"], 403
+        for _ in range(2):
+            self.now += 2 * ts.DAY
+            self.send()
+        self.assertNotEqual(self.me()["id"], first)
+        self.assertEqual([o["id"] for o in self.me()["old"]], [first])
+
+    def test_a_wrong_clock_loses_no_number_with_data(self) -> None:
+        self.ready()
+        self.now += 2 * ts.DAY
+        self.send()
+        first, right = self.me()["id"], self.now
+        for boot in range(6):
+            self.answer = 0
+            for wrong in (1.26e9, 2.5e9 + boot * 1e8):
+                self.ready()
+                self.now = wrong
+                self.assertEqual(self.send(), "clock_not_set" if wrong < 1.3e9 else "not_reached")
+        self.now, self.answer = right + 3 * ts.DAY, 204
+        self.assertTrue(ts.delete(self.dir, self.URL, self.post)["ok"])
+        self.assertIn((ts.DELETE, bytes.fromhex(first)), {ts.ENVELOPE.unpack_from(m)[1:3] for m in self.sent})
+        self.assertEqual(self.me()["old"], [])
+
+    def test_the_identity_of_270_goes_on(self) -> None:
+        old = {"id": "ab" * 16, "secret": "cd" * 32, "counter": 7}
+        me = {**old, "id": "ef" * 16, "made": self.now, "invited": False, "known": True, "group": 3, "old": [old], "next": 0}
+        ts._write(self.dir / ts.IDENTITY_FILE, me)
+        read = ts._identity(self.dir)
+        self.assertEqual({k: read[k] for k in me if k != "old"}, {k: v for k, v in me.items() if k != "old"})
+        self.assertTrue(read["stored"] and read["old"][0]["stored"])
+        self.assertTrue(ts.delete(self.dir, self.URL, self.post)["ok"])
+        self.assertEqual({ts.ENVELOPE.unpack_from(m)[2].hex() for m in self.sent}, {"ab" * 16, "ef" * 16})
+
+    def test_a_server_that_never_comes_to_an_end(self) -> None:
+        done = threading.Event()
+        with mock.patch.object(ts, "_exchange", lambda *_: done.wait(30)), mock.patch.object(ts, "DEADLINE", 0.05):
+            begin = time.monotonic()
+            self.assertEqual(ts.post(self.URL, b""), 0)
+            self.assertLess(time.monotonic() - begin, 10)
+        done.set()
+
+    def test_an_answer_that_is_no_http(self) -> None:
+        with mock.patch("urllib.request.OpenerDirector.open", side_effect=http.client.BadStatusLine("x")):
+            self.assertEqual(ts._exchange(self.URL, b""), 0)
 
     def test_invitation(self) -> None:
         code = "AEAQ-CAIB-AEAQ-CAIB-AEAQ-CAIB-AE"
@@ -406,6 +527,118 @@ class TestSwitch(_Case):
 
     def test_the_server_is_reached_over_https_only(self) -> None:
         self.assertRegex(ts.SERVER, r"^https://[a-z0-9.-]+(:[0-9]+)?/v1$")
+
+    def test_both_questions_name_everything_that_is_sent(self) -> None:
+        for path in ("openwrt/luci-app-karamazov/htdocs/luci-static/resources/view/karamazov/settings.js",
+                     "opnsense-plugin/src/opnsense/mvc/app/controllers/OPNsense/Karamazov/forms/general.xml"):
+            text = (REPO_ROOT / path).read_text(encoding="utf-8")
+            self.assertIn("With them go a random router number, replaced about every half year, the version and platform, and rough sizes: "
+                          "memory, devices and days learned.", text)
+
+
+class TestTidy(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        self.day = self.dir / datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        self.day.write_bytes(b"".join(tidy.HEAD.pack(24, 1, 20000, bytes([i]) * 16) + bytes(3) for i in range(30)))
+        self.sorted = self.dir / "sorted"
+        self.sorted.mkdir()
+        (self.sorted / "known.npz").write_text("rows")
+        (self.sorted / "mine.txt").write_text("")
+        (self.dir / tidy.SETS).write_text(f"{self.sorted}\n")
+
+    def ask(self, count: int) -> None:
+        (self.dir / "deleted").write_text("".join(f"{i:02x}" * 16 + (" 2027-01-10 rows" if i % 2 else "") + "\n" for i in range(count)))
+
+    def routers(self) -> int:
+        return len({r for r, _ in tidy.records(self.day.read_bytes())})
+
+    def test_deleted_rows_leave_the_sorted_data_too(self) -> None:
+        self.assertEqual(tidy.main(self.dir), 0)
+        self.assertTrue((self.sorted / "known.npz").exists())
+        self.ask(5)
+        self.assertEqual((tidy.main(self.dir), self.routers()), (5, 25))
+        self.assertEqual([p.name for p in self.sorted.iterdir()], ["mine.txt"])
+
+    def test_a_server_that_was_broken_into_cannot_empty_the_copy(self) -> None:
+        self.ask(30)
+        with self.assertRaisesRegex(SystemExit, "DELETIONS HELD"):
+            tidy.main(self.dir)
+        self.assertEqual(self.routers(), 30)
+        self.assertEqual((tidy.main(self.dir, True), self.routers()), (30, 0))
+
+
+class TestSetup(unittest.TestCase):
+    """setup.sh in a folder of its own: its paths are moved there, and the programs of the system are stand-ins that only write down."""
+
+    PROGRAMS = {
+        "id": "[ \"$*\" != -u ] || echo 0", "ufw": "echo \"$*\" >> $T/ufw; [ \"$1\" != status ] || echo Status: inactive",
+        "install": "a=; while [ $# -gt 0 ]; do case $1 in -o|-g) shift;; *) a=\"$a $1\";; esac; shift; done; mkdir -p $T/bin; "
+                   "exec $(PATH=${PATH#*:} command -v install) $a",
+        "apt-get": "[ \"$1\" = update ] || [ -f $T/etc/caddy/Caddyfile ] || echo default > $T/etc/caddy/Caddyfile; $APT",
+        "ss": "case $1 in *u*) echo \"UNCONN 0 0 0.0.0.0:68 0.0.0.0:*\"; [ ! -f $T/vpn ] || echo \"UNCONN 0 0 0.0.0.0:51820 0.0.0.0:*\";; "
+              "*) echo \"LISTEN 0 9 0.0.0.0:22 0.0.0.0:*\"; echo \"LISTEN 0 9 127.0.0.1:25 0.0.0.0:*\";; esac",
+        **dict.fromkeys(("getent", "useradd", "groupadd", "systemctl", "sshd"), ":")}
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
+        for name in ("bin", "etc/caddy", "etc/systemd/system", "var/lib", "usr/local/bin"):
+            (self.dir / name).mkdir(parents=True)
+        for name, text in self.PROGRAMS.items():
+            (self.dir / "bin" / name).write_text(f"#!/bin/sh\n{text}\n")
+            (self.dir / "bin" / name).chmod(0o755)
+        (self.dir / "training-server").write_text("")
+        text = (REPO_ROOT / "training-server" / "setup.sh").read_text(encoding="utf-8")
+        (self.dir / "setup.sh").write_text(re.sub(r"/(etc|var/lib|usr/local/bin)/", rf"{self.dir}/\1/", text))
+        self.caddy, self.data = self.dir / "etc/caddy/Caddyfile", self.dir / "var/lib/karamazov-training"
+
+    def run_it(self, *args: str, ok: bool = True, **env: str) -> str:
+        res = subprocess.run(["sh", "./setup.sh", *args], cwd=self.dir, capture_output=True, text=True, check=False, env={
+            **os.environ, "PATH": f"{self.dir}/bin:{os.environ['PATH']}", "T": str(self.dir), "APT": ":", **env})
+        self.assertEqual(res.returncode == 0, ok, res.stdout + res.stderr)
+        return res.stdout + res.stderr
+
+    def test_running_it_again(self) -> None:
+        self.assertIn("https://t.example.org:8443/v1", self.run_it("t.example.org", "8443"))
+        self.assertIn("--force enable", (self.dir / "ufw").read_text())
+        ours = self.caddy.read_text()
+        self.assertIn("https://t.example.org:8443/v1", self.run_it("t.example.org"))
+        self.assertEqual(self.caddy.read_text(), ours)
+        self.assertIn("port 8443", self.run_it("t.example.org", "443", ok=False))
+        self.assertIn("another domain", self.run_it("u.example.org", ok=False))
+        self.run_it("u.example.org", "9443", MOVE="yes")
+        self.assertIn("https_port 9443", self.caddy.read_text())
+        self.assertIn(ours, [p.read_text() for p in self.caddy.parent.glob("Caddyfile.before-*")])
+
+    def test_another_site_is_kept(self) -> None:
+        self.run_it("t.example.org", "8443")
+        self.caddy.write_text(more := self.caddy.read_text() + "other.example.org {\n}\n")
+        self.assertIn("Nothing was changed", self.run_it("t.example.org", ok=False))
+        self.assertIn(":8443/v1", self.run_it("t.example.org", "443", KEEP_CADDY="yes"))
+        self.assertEqual((self.caddy.read_text(), (self.data / "port").read_text()), (more, "8443\n"))
+
+    def test_after_270_which_noted_nothing(self) -> None:
+        self.run_it("t.example.org", "8443")
+        for name in ("port", "caddyfile.sum"):
+            (self.data / name).unlink()
+        self.assertIn(":8443/v1", self.run_it("t.example.org"))
+
+    def test_after_a_first_run_that_broke_off(self) -> None:
+        self.run_it("t.example.org", "8443", ok=False, APT="false")
+        self.caddy.unlink(missing_ok=True)
+        self.run_it("t.example.org", "8443")
+
+    def test_the_firewall_does_not_cut_a_vpn(self) -> None:
+        (self.dir / "vpn").write_text("")
+        self.assertIn("0.0.0.0:51820 udp", said := self.run_it("t.example.org"))
+        self.assertNotIn(":68", said)
+        self.assertNotIn("--force enable", (self.dir / "ufw").read_text())
+        self.run_it("t.example.org", FIREWALL="yes")
+        self.assertIn("--force enable", (self.dir / "ufw").read_text())
 
 
 if __name__ == "__main__":
