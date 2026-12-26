@@ -64,9 +64,7 @@ class BuildResult:
 
 def normalize_domain(raw: str) -> str | None:
     """Return a lower-case hostname, or None when the value is not a safe domain name."""
-    name = raw.strip().lower().rstrip(".")
-    if name.startswith("*."):
-        name = name[2:]
+    name = raw.strip().lower().rstrip(".").removeprefix("*").removeprefix(".")
     if not name or name in _NEVER_BLOCK or not _DOMAIN_RE.match(name):
         return None
     return name
@@ -114,20 +112,20 @@ def build_zones(
     allowlist: set[str],
     max_domains: int = DEFAULT_MAX_DOMAINS,
 ) -> BuildResult:
-    """Merge the lists: your entries first, then feeds, minus allowlisted names, up to the cap."""
+    """Merge the lists: your entries first, then feeds in the order they come, minus allowlisted names, up to the cap."""
     res = BuildResult()
     cap = max(1, min(int(max_domains), HARD_MAX_DOMAINS))
     allowed: set[str] = set()
 
-    def wanted(names: Iterable[str], known: Container[str]) -> set[str]:
-        chosen: set[str] = set()
+    def wanted(names: Iterable[str], known: Container[str]) -> dict[str, None]:
+        chosen: dict[str, None] = {}  # a set that keeps the order
         for name in names:
             if name in chosen or name in known:
                 continue
             if name in allowlist or allowlist and _covered(name, allowlist):
                 allowed.add(name)
                 continue
-            chosen.add(name)
+            chosen[name] = None
         return chosen
 
     yours = wanted(custom, ())
@@ -139,11 +137,12 @@ def build_zones(
     res.collapsed = len(yours) + len(feeds) - len(first) - len(rest)
     res.allowlisted = len(allowed)
     del feeds
-    rest.sort()
     res.truncated = max(0, len(first) + len(rest) - cap)
+    del rest[max(0, cap - len(first)):]
+    rest.sort()
     res.blocked = first[:cap]
     res.custom_count = len(res.blocked)
-    res.blocked += rest[:cap - res.custom_count]
+    res.blocked += rest
     res.feed_count = len(res.blocked) - res.custom_count
 
     # An allowlisted name under a blocked parent needs its own transparent zone to resolve.

@@ -315,7 +315,7 @@ def _extract_apex(domain: str) -> str:
 
 def _is_domain_allowlisted(domain: str, allowlist: frozenset[str]) -> bool:
     for suffix in allowlist:
-        s = suffix.lower().lstrip(".")
+        s = suffix.lower().removeprefix("*").lstrip(".")
         if domain == s or domain.endswith("." + s):
             return True
     return False

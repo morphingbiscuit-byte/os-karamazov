@@ -555,6 +555,7 @@ def cmd_ips_offload(reading: Optional[bool] = None, run: Runner = _run) -> dict[
 def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str], list[str]]:
     """Your own block lists from UCI: (networks, domains). Protected networks are dropped."""
     prot = [ipaddress.ip_network(n) for n in protected]
+    feeds = _import("update_feeds")
     nets: list[str] = []
     for raw in _as_list(opts.get("block_ip")):
         try:
@@ -563,7 +564,10 @@ def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str],
             continue
         # Public addresses only: private, CGNAT (the ISP's own gateways), documentation,
         # link-local and multicast ranges are never yours to block from a router list.
-        if not net.is_global or net.is_multicast:
+        if not net.is_global or net.is_multicast or net.prefixlen < (8 if net.version == 4 else 32):
+            continue
+        # A wide range is "global" even with a private network in it.
+        if any(net.overlaps(p) for p in feeds.PRIVATE_INTERNAL_NETS | feeds.IMMUTABLE_PROTECTED_NETS if p.version == net.version):
             continue
         if any(net.overlaps(p) for p in prot if p.version == net.version):
             continue
@@ -1048,6 +1052,7 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
     if res.get("ok"):
         # Until this is the same as feeds-wanted, the service starts another download.
         _write(out_dir / "feeds-used", wanted, 0o644)
+    if res.get("ok") or res.get("rebuilt"):
         # Only now that the updater has given its memory back: both together, with nft, ran a router
         # with 256 MB out of memory.
         loaded = reload({"action": "reload_feed_table"}, timeout=150.0)

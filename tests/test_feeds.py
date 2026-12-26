@@ -1,14 +1,17 @@
 import ast
 import ipaddress
+import io
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -1580,6 +1583,118 @@ class TestFeedGuards(unittest.TestCase):
         self.payloads["https://feeds.example.org/ips.txt"] = self._big_ip_list(300)
         self.assertEqual(self._run().metadata["feeds"]["ips"]["status"], "updated")
         self.assertEqual(len(self._ips()), 300)
+
+
+import update_feeds  # noqa: E402
+
+
+class TestHostileFeeds(unittest.TestCase):
+    """What a feed may not do to the network, whoever runs it."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / "nets").write_text("", encoding="utf-8")
+
+    def _run(self, bodies: dict, targets: dict | None = None, **kwargs):
+        feeds = [{"id": fid, "enabled": True, "target": (targets or {}).get(fid, "pf_blocklist"), "format": "cidr_txt",
+                  "url": f"https://{fid}.example.org/list"} for fid in bodies]
+        (self.tmp / "manifest.json").write_text(json.dumps({"feeds": feeds}), encoding="utf-8")
+
+        def fetch(url, max_bytes, headers=None):
+            body = bodies[url.split("/")[2].split(".")[0]]
+            if body is None:
+                raise OSError("Connection refused")
+            return body
+
+        self.updater = update_feeds.FeedUpdater(
+            manifest_path=self.tmp / "manifest.json", feeds_dir=self.tmp / "feeds", clamav_dir=self.tmp / "clam",
+            staging_root=self.tmp / "stage", suricata_rules_dir=self.tmp / "rules", protected_nets_path=self.tmp / "nets",
+            custom_yara_path=None, base_yara_path=None, opnsense_rules_dir=self.tmp / "ids", fetcher=fetch,
+            cmd_runner=lambda argv: types.SimpleNamespace(returncode=0, stdout="", stderr=""),
+            dns_resolver=lambda host: ["203.0.113.9"], enforcer_notifier=lambda: {"ok": True})
+        return self.updater.run(**kwargs)
+
+    def _list(self, name: str = "karamazov-blocklist.txt") -> list[str]:
+        return (self.tmp / "feeds" / name).read_text(encoding="utf-8").split()
+
+    def test_a_list_of_half_the_internet_is_refused(self) -> None:
+        wide = "\n".join(f"{n}.0.0.0/8" for n in range(40, 60)).encode()
+        res = self._run({"good": b"198.51.100.0/24\n", "bad": wide})
+        self.assertEqual((res.failed_feeds, self._list()), (["bad"], ["198.51.100.0/24"]))
+        six = "\n".join(f"2600:{n:x}::/32" for n in range(5000)).encode()
+        self.assertEqual(self._run({"good": b"198.51.100.0/24\n", "six": six}).failed_feeds, ["six"])
+        self.assertEqual(self._run({"good": b"203.0.113.0/24\n40.0.0.0/8\n2600:1f00::/32\n"}).failed_feeds, [])
+
+    def test_a_list_that_blocks_the_downloads_does_not_stay(self) -> None:
+        self._run({"bad": b"104.0.0.0/8\n", "good": b"198.51.100.1\n"})
+        res = self._run({"bad": None, "good": None}, disabled_feeds={"bad"})
+        self.assertEqual((res.ok, res.rebuilt, self._list()), (False, True, ["198.51.100.1/32"]))
+        meta = self.tmp / "feeds" / "feeds_metadata.json"
+        data = json.loads(meta.read_text(encoding="utf-8"))
+        data["updated_at_utc"] = "2026-01-01T00:00:00+00:00"
+        meta.write_text(json.dumps(data), encoding="utf-8")
+        for kept in (self.tmp / "feeds" / "cache").glob("*.json"):
+            copy = json.loads(kept.read_text(encoding="utf-8"))
+            kept.write_text(json.dumps({**copy, "fetched_at": 1.0}), encoding="utf-8")
+        self._run({"bad": None, "good": None})
+        self.assertEqual(self._list(), [])  # too old for any copy
+        self.assertEqual(json.loads(meta.read_text(encoding="utf-8"))["updated_at_utc"], "2026-01-01T00:00:00+00:00")
+
+    def test_rules_feeds_may_not_shrink_or_switch_others_off(self) -> None:
+        def rules(count):
+            return "\n".join(f'alert tcp any any -> any any (msg:"x"; content:"a"; sid:{n};)' for n in range(1, count + 1)).encode()
+
+        kind = {"suri": "suricata_rules"}
+        self._run({"suri": rules(500)}, kind)
+        self.assertEqual(self._run({"suri": rules(1), "ip": b"198.51.100.1\n"}, kind).failed_feeds, ["suri"])
+        self.assertEqual(len((self.tmp / "rules" / "karamazov-feeds.rules").read_text().splitlines()), 500)
+        good = ['alert smtp any any -> any any (msg:"a"; sid:1;)', 'drop http any any -> any any (msg:"b"; content:"evil"; sid:2;)',
+                'drop ip 198.51.100.1 any -> any any (msg:"c"; sid:3;)']
+        bad = ['alert ip any any -> any any (msg:"d"; bypass; noalert; sid:4;)', 'drop ip any any -> any any (msg:"content:x;"; sid:5;)',
+               'alert newproto any any -> any any (msg:"e"; sid:6;)']
+        with self.assertLogs(update_feeds.LOGGER, "WARNING"):
+            read = update_feeds.validate_suricata_rule_syntax("\n".join(good + bad), skip_unknown=True)
+            self.assertEqual(update_feeds.drop_pass_rules(read, "x"), good)
+        with self.assertRaises(update_feeds.FeedValidationError):
+            update_feeds.validate_suricata_rule_syntax(bad[2])
+
+    def test_one_domain_feed_does_not_push_out_the_others(self) -> None:
+        import dns_blocklist
+        one, two = [f"0{n:05d}.example.net" for n in range(3000)], [f"z{n}.example.org" for n in range(200)]
+        self._run({"one": "\n".join(one).encode(), "two": "\n".join(two).encode()}, dict.fromkeys(("one", "two"), "domain_list"))
+        res = dns_blocklist.build_zones((), self._list("karamazov-domains.txt"), set(), max_domains=1000)
+        self.assertEqual((len(res.blocked), len(set(two) & set(res.blocked)), res.truncated), (1000, 200, 2200))
+        self.assertEqual(res.blocked, sorted(res.blocked))
+
+    def test_names_that_many_sites_share_are_not_blocked(self) -> None:
+        self._run({"doms": b"co.uk\ncom.au\ngithub.io\nwww.paypal.com\nother.example.org\nevil.co.uk\nevil.github.io\n",
+                   "other": b"198.51.100.1\n"}, {"doms": "domain_list"})
+        self.assertEqual(self._list("karamazov-domains.txt"), ["evil.co.uk", "evil.github.io"])
+
+    def test_the_way_back_outlives_an_update_without_a_change(self) -> None:
+        for body in (b"198.51.100.1\n", b"198.51.100.2\n", b"198.51.100.2\n"):
+            self._run({"one": body})
+        self.updater.rollback_feeds()
+        self.assertEqual(self._list(), ["198.51.100.1/32"])
+
+    def test_the_body_of_a_redirect_is_not_read(self) -> None:
+        body = io.BytesIO(b"x" * 100)
+        handler = update_feeds._SSRFGuardedRedirectHandler(dns_resolver=lambda host: ["93.184.216.34"])
+        handler.redirect_request(update_feeds.urllib.request.Request("https://a.example.org/"), body, 302, "Found", {}, "https://b.example.org/")
+        self.assertTrue(body.closed)
+
+    def test_odd_lines(self) -> None:
+        self.assertEqual(update_feeds.parse_and_filter_ip_blocklist("Start\tEnd\tNetmask\n198.51.100.0\t198.51.100.255\t24\n",
+                                                                    fmt="dshield_tsv")[0], ["198.51.100.0/24"])
+        digest = "ab" * 32
+        self.assertEqual(update_feeds.parse_sha256_hashes(f'"2026-01-01", "{digest}", "x"\n', "csv"), [digest])
+        ips: list[str] = []
+        for value in ("2a00::1%x", "2a00::2"):
+            update_feeds._classify_ioc_value("ipv6", value, ips, [], [])
+        self.assertEqual(ips, ["2a00::2"])
+        for end in "\r\v\x85\u2028":
+            self.assertIn(f'// x{end}include "/etc/passwd"', update_feeds.hoist_yara_imports([f'// x{end}include "/etc/passwd"\nrule a {{}}']))
 
 
 class TestClamavSignatureFiles(unittest.TestCase):
