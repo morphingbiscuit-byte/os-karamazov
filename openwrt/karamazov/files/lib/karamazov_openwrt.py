@@ -44,7 +44,7 @@ ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
 LEASES = Path("/tmp/dhcp.leases")
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 SERVICE_USER = "karamazov"
-VERSION = "2.6.1"
+VERSION = "2.7.0"
 
 Runner = Callable[[list[str]], str]
 

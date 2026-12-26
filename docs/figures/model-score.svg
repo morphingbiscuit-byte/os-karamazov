@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="470" viewBox="0 0 720 470" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
+<title id="t">Score of one device over a day</title>
+<desc id="d">Line plot from 12 hours before to 12 hours after the start of an attack. In ordinary hours the score of a simulated phone stays between 0 and 7, below a cut-off near 9. When it starts to try its neighbours, the score jumps to 16 within an hour, which gives a hint, and again to 15.</desc>
+<rect width="720" height="470" stroke="none"/>
+<rect x="66" y="50" width="634" height="336" rx="0"/>
+<path d="M 66 386.0 h 8 M 700 386.0 h -8" fill="none"/>
+<path d="M 66 302.0 h 8 M 700 302.0 h -8" fill="none"/>
+<path d="M 66 218.0 h 8 M 700 218.0 h -8" fill="none"/>
+<path d="M 66 134.0 h 8 M 700 134.0 h -8" fill="none"/>
+<path d="M 66 50.0 h 8 M 700 50.0 h -8" fill="none"/>
+<path d="M 66.0 386 v -8 M 66.0 50 v 8" fill="none"/>
+<path d="M 171.7 386 v -8 M 171.7 50 v 8" fill="none"/>
+<path d="M 277.3 386 v -8 M 277.3 50 v 8" fill="none"/>
+<path d="M 383.0 386 v -8 M 383.0 50 v 8" fill="none"/>
+<path d="M 488.7 386 v -8 M 488.7 50 v 8" fill="none"/>
+<path d="M 594.3 386 v -8 M 594.3 50 v 8" fill="none"/>
+<path d="M 700.0 386 v -8 M 700.0 50 v 8" fill="none"/>
+<path d="M 66.3 228.6 L 70.5 228.2 L 74.7 228.2 L 79.5 228.6 L 84.0 228.6 L 88.2 228.6 L 92.7 229.1 L 97.2 229.1 L 101.4 229.6 L 105.9 229.6 L 110.1 230.1 L 114.6 230.1 L 118.8 230.1 L 123.6 230.8 L 127.8 230.8 L 132.3 230.8 L 136.8 231.3 L 141.0 231.3 L 145.2 231.3 L 150.0 231.8 L 154.2 231.8 L 158.7 231.6 L 162.9 231.6 L 167.4 231.6 L 171.9 231.3 L 176.2 231.3 L 180.6 231.1 L 185.4 231.1 L 189.4 230.3 L 194.1 230.3 L 198.1 230.3 L 202.6 230.4 L 207.1 230.4 L 211.3 230.4 L 215.8 228.1 L 220.0 228.1 L 224.8 228.2 L 229.3 228.2 L 233.2 228.2 L 237.7 229.4 L 242.5 229.4 L 247.0 229.1 L 251.4 229.1 L 255.4 226.7 L 259.6 226.7 L 264.1 226.7 L 268.6 227.6 L 273.1 227.6 L 277.3 227.6 L 282.1 229.8 L 286.3 229.8 L 290.8 231.1 L 295.3 231.1 L 299.3 231.1 L 304.0 230.6 L 308.5 230.6 L 312.7 231.6 L 317.2 231.6 L 321.7 231.6 L 325.9 231.6 L 330.4 231.6 L 334.9 232.6 L 339.1 232.6 L 343.6 232.6 L 348.1 232.6 L 352.6 232.6 L 356.6 232.6 L 361.3 233.0 L 365.8 233.5 L 370.1 233.5 L 374.5 233.5 L 378.5 233.5 L 383.0 232.8 L 387.8 232.8 L 392.2 232.8 L 396.7 232.8 L 400.7 233.6 L 405.2 233.6 L 409.9 233.6 L 413.9 222.4 L 418.4 222.4 L 422.6 222.4 L 427.1 217.0 L 431.6 217.0 L 436.1 215.3 L 440.3 215.3 L 444.8 213.8 L 449.3 213.8 L 453.8 212.1 L 458.3 212.1 L 462.2 212.1 L 466.7 210.3 L 471.2 210.3 L 475.5 210.3 L 479.9 210.3 L 484.4 210.3 L 488.9 210.1 L 493.2 210.1 L 497.6 202.7 L 502.1 202.7 L 506.4 202.7 L 510.9 201.9 L 515.3 201.9 L 519.8 201.9 L 523.8 196.5 L 528.3 196.5 L 533.0 195.8 L 537.3 195.8 L 541.5 195.8 L 546.0 193.1 L 550.5 193.1 L 555.0 192.3 L 559.2 192.3 L 563.7 192.3 L 567.9 192.5 L 572.4 192.5 L 577.2 193.1 L 581.1 193.1 L 585.6 193.1 L 590.1 193.6 L 594.6 193.6 L 599.1 194.3 L 603.3 194.3 L 607.8 194.3 L 612.3 194.6 L 616.5 194.6 L 621.0 195.3 L 625.2 195.3 L 629.7 195.3 L 634.2 196.3 L 638.4 196.3 L 642.9 196.3 L 647.4 197.0 L 651.7 197.0 L 656.4 196.8 L 660.4 196.8 L 664.9 196.8 L 669.6 196.5 L 673.6 196.5 L 678.1 197.5 L 682.8 197.5 L 687.3 197.5 L 691.3 197.8 L 695.8 197.8" fill="none" stroke-dasharray="6 4"/>
+<path d="M 66.3 363.0 L 70.5 349.7 L 74.7 362.3 L 79.5 355.9 L 84.0 354.4 L 88.2 361.0 L 92.7 368.2 L 97.2 363.3 L 101.4 362.1 L 105.9 330.2 L 110.1 370.9 L 114.6 368.4 L 118.8 361.5 L 123.6 368.0 L 127.8 375.9 L 132.3 349.4 L 136.8 367.4 L 141.0 361.8 L 145.2 332.2 L 150.0 368.5 L 154.2 290.7 L 158.7 360.8 L 162.9 367.4 L 167.4 355.6 L 171.9 341.1 L 176.2 366.3 L 180.6 368.7 L 185.4 368.7 L 189.4 371.2 L 194.1 367.4 L 198.1 362.8 L 202.6 362.8 L 207.1 311.4 L 211.3 321.0 L 215.8 357.8 L 220.0 344.0 L 224.8 355.4 L 229.3 361.1 L 233.2 353.9 L 237.7 367.2 L 242.5 367.2 L 247.0 334.6 L 251.4 313.9 L 255.4 340.0 L 259.6 346.9 L 264.1 327.4 L 268.6 355.1 L 273.1 331.1 L 277.3 357.4 L 282.1 276.8 L 286.3 362.6 L 290.8 368.4 L 295.3 370.0 L 299.3 363.7 L 304.0 326.7 L 308.5 308.4 L 312.7 321.0 L 317.2 335.1 L 321.7 366.7 L 325.9 350.0 L 330.4 357.6 L 334.9 368.4 L 339.1 363.8 L 343.6 370.0 L 348.1 355.3 L 352.6 361.5 L 356.6 363.8 L 361.3 368.9 L 365.8 357.9 L 370.1 344.3 L 374.5 339.0 L 378.5 325.4 L 383.0 347.0 L 387.8 366.3 L 392.2 367.9 L 396.7 361.3 L 400.7 118.0 L 405.2 361.3 L 409.9 355.1 L 413.9 355.1 L 418.4 362.3 L 422.6 131.0 L 427.1 356.6 L 431.6 369.2 L 436.1 335.1 L 440.3 364.2 L 444.8 229.1 L 449.3 358.3 L 453.8 329.9 L 458.3 333.6 L 462.2 267.6 L 466.7 300.8 L 471.2 353.6 L 475.5 361.0 L 479.9 301.2 L 484.4 327.0 L 488.9 371.7 L 493.2 361.0 L 497.6 290.6 L 502.1 364.8 L 506.4 369.5 L 510.9 370.9 L 515.3 340.0 L 519.8 254.0 L 523.8 336.1 L 528.3 343.5 L 533.0 321.0 L 537.3 340.3 L 541.5 282.8 L 546.0 332.4 L 550.5 337.8 L 555.0 319.8 L 559.2 332.9 L 563.7 361.0 L 567.9 365.5 L 572.4 368.7 L 577.2 346.5 L 581.1 341.0 L 585.6 360.0 L 590.1 350.7 L 594.6 349.4 L 599.1 358.8 L 603.3 366.5 L 607.8 365.5 L 612.3 360.5 L 616.5 367.9 L 621.0 356.8 L 625.2 368.7 L 629.7 339.1 L 634.2 343.5 L 638.4 367.7 L 642.9 354.4 L 647.4 360.6 L 651.7 367.5 L 656.4 364.5 L 660.4 360.8 L 664.9 362.5 L 669.6 367.7 L 673.6 365.8 L 678.1 366.0 L 682.8 362.0 L 687.3 336.9 L 691.3 366.2 L 695.8 367.7" fill="none"/>
+<circle cx="400.7" cy="118" r="5" fill="#000"/>
+<circle cx="422.6" cy="131" r="5" fill="#000"/>
+<path d="M 383.0 50 V 386 M 541.5 50 V 386" fill="none" stroke-dasharray="6 4"/>
+<text stroke="none" fill="#000" x="8" y="28" text-anchor="start">Score: how unusual the last 10 minutes were</text>
+<text stroke="none" fill="#000" x="56" y="393" text-anchor="end">0</text>
+<text stroke="none" fill="#000" x="56" y="309" text-anchor="end">5</text>
+<text stroke="none" fill="#000" x="56" y="225" text-anchor="end">10</text>
+<text stroke="none" fill="#000" x="56" y="141" text-anchor="end">15</text>
+<text stroke="none" fill="#000" x="56" y="57" text-anchor="end">20</text>
+<text stroke="none" fill="#000" x="66" y="412" text-anchor="middle">−12</text>
+<text stroke="none" fill="#000" x="171.7" y="412" text-anchor="middle">−8</text>
+<text stroke="none" fill="#000" x="277.3" y="412" text-anchor="middle">−4</text>
+<text stroke="none" fill="#000" x="383" y="412" text-anchor="middle">0</text>
+<text stroke="none" fill="#000" x="488.7" y="412" text-anchor="middle">4</text>
+<text stroke="none" fill="#000" x="594.3" y="412" text-anchor="middle">8</text>
+<text stroke="none" fill="#000" x="700" y="412" text-anchor="end">12</text>
+<text stroke="none" fill="#000" x="383" y="448" text-anchor="middle">Hours before and after the attack begins</text>
+<text stroke="none" fill="#000" x="81.9" y="216.1" text-anchor="start">cut-off: ordinary hours stay below</text>
+<text stroke="none" fill="#000" x="224.5" y="167.6" text-anchor="middle" font-style="italic">ordinary hours</text>
+<text stroke="none" fill="#000" x="462.2" y="78" text-anchor="middle" font-style="italic">attack</text>
+<text stroke="none" fill="#000" x="412.7" y="114" text-anchor="start">hint</text>
+<text stroke="none" fill="#000" x="620.8" y="167.6" text-anchor="middle" font-style="italic">quiet again</text>
+</svg>

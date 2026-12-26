@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="402" viewBox="0 0 720 402" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
+<title id="t">How something is detected</title>
+<desc id="d">Block diagram. Three checks ask one question each. Lists and signatures: is it known to be bad, such as an address on a threat list? Heuristic rules: does it look like an attack, such as a call every 5 minutes? Device model: is it unusual for this device, such as a camera that contacts 40 addresses? The answers become one incident per device. It is always reported to you, and leads to a block only with proof.</desc>
+<rect width="720" height="402" stroke="none"/>
+<rect x="8" y="16" width="280" height="110" rx="0"/>
+<rect x="8" y="146" width="280" height="110" rx="0"/>
+<rect x="8" y="276" width="280" height="110" rx="0"/>
+<rect x="350" y="166" width="130" height="70" rx="0"/>
+<path d="M 288 71 L 415 71 L 415 166" fill="none"/>
+<path d="M 415 166 L 418.1 156.5 L 411.9 156.5 Z" fill="#000"/>
+<path d="M 288 201 L 350 201" fill="none"/>
+<path d="M 350 201 L 340.5 197.9 L 340.5 204.1 Z" fill="#000"/>
+<path d="M 288 331 L 415 331 L 415 236" fill="none"/>
+<path d="M 415 236 L 411.9 245.5 L 418.1 245.5 Z" fill="#000"/>
+<rect x="592" y="76" width="120" height="70" rx="0"/>
+<rect x="592" y="256" width="120" height="70" rx="0" stroke-dasharray="6 4"/>
+<path d="M 480 188 L 500 188 L 500 111 L 592 111" fill="none"/>
+<path d="M 592 111 L 582.5 107.9 L 582.5 114.1 Z" fill="#000"/>
+<path d="M 480 214 L 500 214 L 500 291 L 592 291" fill="none" stroke-dasharray="6 4"/>
+<path d="M 592 291 L 582.5 287.9 L 582.5 294.1 Z" fill="#000"/>
+<text stroke="none" fill="#000" x="148" y="48" text-anchor="middle">Lists and signatures</text>
+<text stroke="none" fill="#000" x="148" y="76" text-anchor="middle">Is it known to be bad?</text>
+<text stroke="none" fill="#000" x="148" y="104" text-anchor="middle" font-style="italic">an address on a threat list</text>
+<text stroke="none" fill="#000" x="148" y="178" text-anchor="middle">Heuristic rules</text>
+<text stroke="none" fill="#000" x="148" y="206" text-anchor="middle">Does it look like an attack?</text>
+<text stroke="none" fill="#000" x="148" y="234" text-anchor="middle" font-style="italic">a call every 5 minutes</text>
+<text stroke="none" fill="#000" x="148" y="308" text-anchor="middle">Device model</text>
+<text stroke="none" fill="#000" x="148" y="336" text-anchor="middle">Is it unusual for this device?</text>
+<text stroke="none" fill="#000" x="148" y="364" text-anchor="middle" font-style="italic">a camera contacts 40 addresses</text>
+<text stroke="none" fill="#000" x="415" y="196.5" text-anchor="middle">One incident</text>
+<text stroke="none" fill="#000" x="415" y="219.5" text-anchor="middle">per device</text>
+<text stroke="none" fill="#000" x="652" y="106.5" text-anchor="middle">Report</text>
+<text stroke="none" fill="#000" x="652" y="129.5" text-anchor="middle">to you</text>
+<text stroke="none" fill="#000" x="652" y="298" text-anchor="middle">Block</text>
+<text stroke="none" fill="#000" x="542" y="102" text-anchor="middle" font-style="italic">always</text>
+<text stroke="none" fill="#000" x="542" y="311.5" text-anchor="middle">only with</text>
+<text stroke="none" fill="#000" x="542" y="334.5" text-anchor="middle">proof</text>
+</svg>
