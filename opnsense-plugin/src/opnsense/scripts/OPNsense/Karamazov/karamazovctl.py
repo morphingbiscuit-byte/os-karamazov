@@ -7,6 +7,7 @@ import argparse
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -36,12 +37,16 @@ for _candidate in (
 from karamazov_enforcer import (  # noqa: E402
     DEFAULT_PROTECTED_NETS_PATH,
     DEFAULT_SOCKET_PATH as DEFAULT_ENFORCER_SOCK,
+    FEED_BLOCKLIST_PATH,
     clamp_ttl,
     classify_target_block,
+    list_lines,
+    listed_addresses,
     load_protected_nets,
     sanitize_reason,
     validate_target_network,
 )
+from own_addresses import own_networks, upstream_networks  # noqa: E402
 from model_manager import ModelManager  # noqa: E402
 from quarantine import (  # noqa: E402
     DEFAULT_VAULT_DIR,
@@ -59,6 +64,7 @@ import dns_blocklist  # noqa: E402
 from drop_root import drop_root  # noqa: E402
 import false_alarms  # noqa: E402
 from update_feeds import (  # noqa: E402
+    FeedUpdater,
     FeedValidationError,
     strip_yara_comments,
     validate_yara_source_syntax,
@@ -137,6 +143,44 @@ def _atomic_write_bytes(dest: Path, raw: bytes, mode: int = 0o640) -> None:
 def _atomic_write_json(dest: Path, data: dict[str, Any], mode: int = 0o640) -> None:
     raw = (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8")
     _atomic_write_bytes(dest, raw, mode=mode)
+
+
+LIVE_MARK = b"# In use at the last start or change of address, written by karamazovctl:\n"
+
+
+def _without_live(raw: bytes) -> bytes:
+    return raw.split(LIVE_MARK, 1)[0]
+
+
+def protect_live_addresses(path: Path) -> None:
+    """Add the addresses, gateways and name servers in use to the protected networks.
+
+    The template only knows those in the settings, not what DHCP, PPPoE or a tracked prefix gave out.
+    """
+    if not path.is_file() or path.is_symlink():
+        return
+    raw = path.read_bytes()
+    nets = sorted(own_networks(0) | upstream_networks(), key=lambda n: (n.version, n))
+    new = _without_live(raw) + LIVE_MARK + "".join(f"{n}\n" for n in nets).encode("ascii")
+    if new != raw:
+        _atomic_write_bytes(path, new)
+
+
+def clean_feed_list(path: Path, enforcer_sock: Path) -> dict[str, Any] | None:
+    """Take the machine's own addresses off the feed list: it was made before the last change of address."""
+    own = {net.network_address for net in own_networks()}
+    if not path.is_file() or path.is_symlink() or not listed_addresses(own, list_lines(str(path))):
+        return None
+    kept = []
+    for line in list_lines(str(path)):
+        try:
+            net = ipaddress.ip_network(line, strict=False)
+        except ValueError:
+            continue
+        if not any(addr in net for addr in own):
+            kept.append(line)
+    _atomic_write_bytes(path, "".join(f"{line}\n" for line in kept).encode("ascii"), mode=0o644)
+    return _send_enforcer_ipc(enforcer_sock, {"action": "reload_feed_table"})
 
 
 def _validate_custom_yara(yara_path: Path) -> list[str]:
@@ -411,7 +455,7 @@ def _restore_locked(clean_id: str, config_dir: Path, snapshots_dir: Path) -> dic
         seen_names.add(fname)
         if fname == "protected-nets.conf" and dest_path.exists():
             # A restore must never undo site protections used by subsequent feed syncs.
-            if not dest_path.is_file() or dest_path.read_bytes() != raw:
+            if not dest_path.is_file() or _without_live(dest_path.read_bytes()) != _without_live(raw):
                 return {"ok": False, "error": "Protected networks changed. Reconcile site protections before restoring."}
             continue
         verified_payloads.append((fname, raw))
@@ -1030,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "reconfigure":
         cfg_path = Path(args.config)
+        protect_live_addresses(Path(args.protected_nets))
         res = validate_config_bundle(
             cfg_path,
             Path(args.protected_nets),
@@ -1056,6 +1101,12 @@ def main(argv: list[str] | None = None) -> int:
         dpid_conf = Path(args.dpid_conf) if args.dpid_conf else cfg_path.parent / "dpid.conf"
         wanted = wanted_services(cfg_data, dpid_conf)
         rc_conf_dir = Path(args.rc_conf_dir)
+        # Before the scanner starts again, so that it reads the new rules.
+        feeds_dir = Path(args.feed_domains).parent
+        yara_errors = FeedUpdater(
+            feeds_dir=feeds_dir, staging_root=feeds_dir.parent / "staging",
+            custom_yara_path=Path(args.custom_yara) if args.custom_yara else cfg_path.parent / "custom.yar",
+        ).apply_custom_yara(cfg_path) if wanted["karamazov_avd"][0] else []
         results: list[dict[str, Any]] = []
         for svc in ALLOWED_SERVICES:
             svc_enabled, why = wanted[svc]
@@ -1082,6 +1133,12 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=Path(args.custom_out),
             rules_out=Path(args.local_rules),
         )
+        feed_table = clean_feed_list(feeds_dir / Path(FEED_BLOCKLIST_PATH).name, Path(args.enforcer_sock))
+        try:  # pf read the file before the addresses in use were in it
+            subprocess.run(["/sbin/pfctl", "-a", "karamazov", "-t", "karamazov_allowlist", "-T", "replace", "-f",
+                            str(args.protected_nets)], capture_output=True, timeout=30, check=False)
+        except (OSError, subprocess.SubprocessError):
+            pass  # no pf here, or its rules are not loaded yet
         # After the custom lists, so a domain you just added is in the DNS block list too.
         # Reported, not gating: a resolver problem must not undo the rest of the apply.
         dns_results = dns_blocklist.apply(
@@ -1092,7 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         # Parts that did not take effect. They do not undo the apply, but Apply must not say
         # "done" while they are outstanding.
-        warnings: list[str] = []
+        warnings: list[str] = [f"YARA rules: {why}" for why in yara_errors]
         if isinstance(dns_results, dict) and dns_results.get("ok") is False:
             warnings.append("DNS blocking: " + str(dns_results.get("error") or "not applied"))
         _print_json(
@@ -1105,6 +1162,7 @@ def main(argv: list[str] | None = None) -> int:
                 "results": results,
                 "clamav": clamav_results,
                 "custom": custom_results,
+                "feed_table": feed_table,
                 "dns": dns_results,
             }
         )

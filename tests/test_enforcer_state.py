@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-enforcer"))
 
 import karamazov_enforcer as ke  # noqa: E402
+import own_addresses  # noqa: E402
 
 # RFC 5737 documentation addresses only.
 ATTACKER = "203.0.113.7"
@@ -232,6 +235,45 @@ class TestPersistence(unittest.TestCase):
         self.assertEqual(enf.restore()["status"], "persistence_off")
         self.assertFalse(self.h.state.exists())
 
+
+
+class TestOwnAddress(unittest.TestCase):
+    """An address that the provider gives to this machine must not stay banned, or its connections stop."""
+
+    def own(self, *texts: str):
+        nets = frozenset(map(ipaddress.ip_network, texts))
+        return mock.patch.object(own_addresses, "_last", (float("inf"), nets))
+
+    def test_refused_when_asked_and_after_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp))
+            enf = h.enforcer()
+            with self.own():
+                self.assertTrue(enf.ban("203.0.113.9", ttl=900)["ok"])
+                self.assertTrue(enf.ban("198.51.100.9", ttl=900)["ok"])
+                enf.flush_state(force=True)
+            with self.own("203.0.113.9", "2001:db8::9"):
+                calls = len(h.calls)
+                for target in ("203.0.113.9", "203.0.113.0/24", "2001:db8::9", "2001:db8::/64"):
+                    self.assertEqual(enf.ban(target, allow_internal=True)["status"], "blocked_protected", target)
+                self.assertFalse(enf.kill_state("203.0.113.9")["ok"])
+                self.assertEqual(len(h.calls), calls)
+                h.enforcer().restore()
+                self.assertEqual(h.replaced[-1], ["198.51.100.9/32"])
+
+    def test_an_earlier_ban_ends_by_itself(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp))
+            enf = h.enforcer()
+            with self.own():
+                for target in ("203.0.113.9", "203.0.113.0/24", "198.51.100.9", "2001:db8::/64"):
+                    self.assertTrue(enf.ban(target, ttl=900)["ok"])
+                self.assertEqual(enf.lift_own(), [])
+            with self.own("203.0.113.9", "2001:db8::9"):
+                self.assertEqual(enf.lift_own(), [])  # looked a moment ago
+                enf._next_own_check = 0.0
+                self.assertEqual(sorted(enf.lift_own()), ["2001:db8::/64", "203.0.113.0/24", "203.0.113.9/32"])
+            self.assertEqual(enf.handle_command({"action": "ping"})["active_bans"], 1)
 
 
 class TestPing(unittest.TestCase):

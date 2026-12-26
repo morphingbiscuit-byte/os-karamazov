@@ -174,7 +174,9 @@ class TestServiceScripts(unittest.TestCase):
                 self.assertIn("install -d -m 1770 /var/run/karamazov /var/db/karamazov\n", text)
                 self.assertIn("chown -h root:_karamazov /var/run/karamazov /var/db/karamazov\n", text)
                 self.assertNotRegex(text, r"chown -h _karamazov:_karamazov /var/(run|db)/karamazov( |\n)")
-                self.assertIn('    rm -f "${pidfile}"\n    (set -C; : > "${pidfile}") || return 1\n', text)
+                self.assertIn('    karamazov_pidfile "${pidfile}" || return 1\n', text)
+                self.assertIn("    . /usr/local/libexec/karamazov/service-user.sh\n" if path.name == "karamazov_dpid"
+                              else "\n. /usr/local/libexec/karamazov/service-user.sh\n", text)
                 self.assertEqual(subprocess.run(["sh", "-n", str(path)], check=False).returncode, 0)
 
     def test_a_pidfile_is_never_made_through_a_link(self) -> None:
@@ -187,6 +189,19 @@ class TestServiceScripts(unittest.TestCase):
                 run = subprocess.run(["sh", "-c", '(set -C; : > "$1") || exit 1', "sh", str(path)],
                                      check=False, capture_output=True)
                 self.assertNotEqual(run.returncode, 0)
+            self.assertEqual(target.read_text(encoding="utf-8"), "kept")
+
+    def test_a_folder_in_place_of_a_pidfile_does_not_stop_a_service(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            target, pid = Path(tmp) / "target", Path(tmp) / "run" / "karamazov_enforcer.pid"
+            target.write_text("kept", encoding="utf-8")
+            for prepare in ("", 'mkdir "$2"', 'mkdir "$2"; : >"$2/x"', 'ln -s "$3" "$2"', 'echo 1 >"$2"'):
+                pid.parent.mkdir(exist_ok=True)
+                run = subprocess.run(["sh", "-c", f'. "$1"; {prepare}\nkaramazov_pidfile "$2"', "sh", str(SERVICE_USER), str(pid),
+                                      str(target)], check=False, capture_output=True, text=True)
+                self.assertEqual((run.returncode, run.stderr), (0, ""), prepare)
+                self.assertTrue(pid.is_file() and not pid.is_symlink() and pid.stat().st_size == 0, prepare)
+                pid.unlink()
             self.assertEqual(target.read_text(encoding="utf-8"), "kept")
 
     def test_opnsense_parsers_do_not_run_as_root(self) -> None:

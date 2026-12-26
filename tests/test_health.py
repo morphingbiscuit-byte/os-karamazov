@@ -194,6 +194,12 @@ class TestHealth(unittest.TestCase):
         self.assertEqual(out["dns"]["status"], "info")
         self.assertIn("Enforce", out["dns"]["detail"])
 
+    def test_devices_that_the_proxy_leaves_out_are_told(self) -> None:
+        zones = [{"name": "LAN", "mode": "enforce", "icap": True, "dynamic": ["lan (IPv6)"]}]
+        for on in (True, False):
+            (self.root / "karamazov.json").write_text(json.dumps({**_cfg(zones=zones), "inspection": {"enableIcap": on}}), encoding="utf-8")
+            self.assertEqual("lan (IPv6)" in self._run().get("icap_zones", {}).get("detail", ""), on)
+
     def test_lite_build_does_not_nag_about_ndpi(self) -> None:
         self._healthy()
         (self.root / "libndpi.so.6").unlink()

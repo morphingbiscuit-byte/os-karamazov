@@ -216,15 +216,15 @@ function karamazov_rule_placement($karamazovNode)
 }
 
 /**
- * Interfaces that belong to an enabled, non-disabled user-defined zone.
+ * Interfaces of the enabled zones in Enforce, none while the global mode is Monitor.
  *
  * @return array<int, string>
  */
-function karamazov_inspected_interfaces($karamazovNode)
+function karamazov_enforced_interfaces($karamazovNode)
 {
     $cfg = Config::getInstance()->object();
     $interfaces = [];
-    if ($karamazovNode === null || !isset($karamazovNode->zones)) {
+    if ($karamazovNode === null || !isset($karamazovNode->zones) || (string)($karamazovNode->general->mode ?? '') !== 'enforce') {
         return $interfaces;
     }
 
@@ -234,7 +234,7 @@ function karamazov_inspected_interfaces($karamazovNode)
     foreach ($karamazovNode->zones->zone as $zone) {
         $enabled = isset($zone->enabled) ? (string)$zone->enabled : '1';
         $mode = isset($zone->mode) ? trim((string)$zone->mode) : 'monitor';
-        if ($enabled !== '1' || $mode === 'disabled') {
+        if ($enabled !== '1' || $mode !== 'enforce') {
             continue;
         }
         $ifList = isset($zone->interfaces) ? (string)$zone->interfaces : '';
@@ -260,8 +260,8 @@ function karamazov_firewall($fw)
     }
 
     $node = karamazov_get_config_node();
-    // Only interfaces in an active zone are touched; with no zones defined, no QUIC rules are added.
-    $inspectedIfs = karamazov_inspected_interfaces($node);
+    // Only interfaces of zones in Enforce are touched: Monitor blocks nothing by itself.
+    $enforcedIfs = karamazov_enforced_interfaces($node);
 
     // 1. Register the Karamazov pf anchor. "head" puts it before every OPNsense filter rule on every
     // interface, so a ban or blocklist entry cannot be bypassed by an earlier "pass quick" rule; "quick"
@@ -277,7 +277,7 @@ function karamazov_firewall($fw)
     $blockQuic = $node !== null && isset($node->inspection->blockQuic) && (string)$node->inspection->blockQuic === '1';
     if ($blockQuic) {
         $cfgObj = Config::getInstance()->object();
-        foreach ($inspectedIfs as $ifName) {
+        foreach ($enforcedIfs as $ifName) {
             // Internet-facing interfaces (the wan slot, or any with an upstream gateway) are skipped:
             // blocking inbound QUIC there does nothing for inspection.
             $ifCfg = $cfgObj->interfaces->$ifName ?? null;

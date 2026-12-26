@@ -46,7 +46,7 @@
         <id>karamazov.inspection.blockQuic</id>
         <label>Block QUIC (UDP 443)</label>
         <type>checkbox</type>
-        <help>Browsers then fall back to normal HTTPS over TCP, which Suricata and Karamazov can inspect. Pages still load.</help>
+        <help>Browsers then fall back to normal HTTPS over TCP, which Suricata and Karamazov can inspect. Pages still load. Applies to zones in Enforce, while the global mode is Enforce too.</help>
     </field>
     <field>
         <id>karamazov.inspection.enableIcap</id>

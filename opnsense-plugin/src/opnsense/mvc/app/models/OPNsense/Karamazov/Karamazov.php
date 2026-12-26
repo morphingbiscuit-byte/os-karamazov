@@ -133,6 +133,14 @@ class Karamazov extends BaseModel
             ));
         }
 
+        // Both end up in the protected networks, and the enforcer does not start with a line it cannot read.
+        foreach (['dnsResolverIp', 'syslogServerIp'] as $field) {
+            $address = (string)$this->zones->$field;
+            if ($address !== '' && filter_var($address, FILTER_VALIDATE_IP) === false) {
+                $messages->appendMessage(new Message(sprintf(gettext('%s is not an IP address.'), $address), 'zones.' . $field));
+            }
+        }
+
         // 4. Protected CIDRs validation (if configured).
         $rawCidrs = trim((string)$this->zones->protectedCidrs);
         if ($rawCidrs !== '') {

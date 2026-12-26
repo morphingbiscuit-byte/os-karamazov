@@ -136,7 +136,23 @@ if [ -d "${ROOT}/var/db/karamazov" ]; then
   done
 fi
 install -d -m 0755 /usr/local/share/karamazov
-tar -tzf "${TARBALL}" | sed -n 's|^\./|/|p' | grep -v '/$' > /usr/local/share/karamazov/installed-files.txt
+LIST=/usr/local/share/karamazov/installed-files.txt
+tar -tzf "${TARBALL}" | sed -n 's|^\./|/|p' | grep -v '/$' > "${WORKDIR}/installed-files.txt"
+# What the version before had and this one has not, such as the services that the lite package leaves out.
+if [ -f "${LIST}" ]; then
+  grep -vxF -f "${WORKDIR}/installed-files.txt" "${LIST}" | while IFS= read -r old; do
+    case "${old}" in
+      *..*) continue ;;
+      /usr/local/etc/rc.d/karamazov_*)
+        "${old}" onestop </dev/null >/dev/null 2>&1 || true
+        rm -f -- "/etc/rc.conf.d/${old##*/}" ;;
+      /usr/local/*) ;;
+      *) continue ;;
+    esac
+    rm -f -- "${old}"
+  done
+fi
+cp "${WORKDIR}/installed-files.txt" "${LIST}"
 echo "${VERSION:-local}" > /usr/local/share/karamazov/VERSION
 # Root writes in the shared folders too. They belong to root and are sticky, so the service account
 # can add its own files but cannot swap one of root's for a link.

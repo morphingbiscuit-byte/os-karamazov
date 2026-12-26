@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -1542,6 +1543,74 @@ class TestFeedGuards(unittest.TestCase):
             self.assertEqual(update_feeds.main(["--rollback", "--feeds-dir", str(self.feeds_dir),
                                                 "--staging-root", str(self.feeds_dir / "staging")]), 0)
         self.assertEqual(calls, ["table", ["reload"]])
+
+    def test_changed_rules_of_the_user_are_compiled_with_the_last_feeds(self) -> None:
+        import update_feeds  # noqa: E402
+
+        def rule(name: str) -> str:
+            return f'rule {name} {{\n  strings:\n    $a = "text of {name}"\n  condition:\n    $a\n}}\n'
+
+        self.manifest.write_text(json.dumps({"version": 1, "feeds": [
+            {"id": "yar", "target": "yara_compiled", "format": "yara", "enabled": True,
+             "url": "https://feeds.example.org/a.yar", "max_bytes": 1048576}]}), encoding="utf-8")
+        custom, base, config = self.root / "custom.yar", self.root / "base.yar", self.root / "karamazov.json"
+        base.write_text(rule("built_in"), encoding="utf-8")
+        config.write_text("{}", encoding="utf-8")
+        runs: list[str] = []
+        refuse = ""
+
+        def runner(argv: list[str]) -> object:
+            text = "".join(Path(arg).read_text(encoding="utf-8") for arg in argv[1:] if arg.endswith(".yar"))
+            runs.append(argv[0])
+            bad = bool(refuse) and refuse in text
+            if argv[0] == "yarac" and not bad:
+                Path(argv[-1]).write_text(text, encoding="utf-8")
+            return type("Proc", (), {"returncode": int(bad), "stdout": "", "stderr": "no"})()
+
+        updater = update_feeds.FeedUpdater(
+            manifest_path=self.manifest, feeds_dir=self.feeds_dir, staging_root=self.root / "staging",
+            suricata_rules_dir=self.root / "rules", clamav_dir=self.root / "clamav", protected_nets_path=self.root / "none.conf",
+            custom_yara_path=custom, base_yara_path=base, fetcher=lambda *_a, **_kw: rule("from_feed").encode(), cmd_runner=runner,
+            enforcer_notifier=lambda: {"ok": True}, dns_resolver=lambda host: ["203.0.113.10"])
+
+        def compiled() -> list[str]:
+            text = (self.feeds_dir / "karamazov-compiled.yarc").read_text(encoding="utf-8")
+            return [name for name in ("built_in", "from_feed", "mine", "second") if f"rule {name} " in text]
+
+        self.assertTrue(updater.run().ok)
+        runs.clear()
+        self.assertEqual((updater.apply_custom_yara(config), runs), ([], []))  # nothing changed
+        custom.write_text(rule("mine"), encoding="utf-8")
+        self.assertEqual(updater.apply_custom_yara(config), [])
+        self.assertEqual(compiled(), ["built_in", "from_feed", "mine"])
+        runs.clear()
+        self.assertEqual((updater.apply_custom_yara(config), runs), ([], []))
+        custom.write_text(rule("second"), encoding="utf-8")
+        refuse = "rule second "
+        for _ in range(2):  # told at every Apply until it is mended
+            self.assertIn("your YARA rules", " ".join(updater.apply_custom_yara(config)))
+        self.assertEqual(compiled(), ["built_in", "from_feed"])
+        custom.unlink()
+        self.assertEqual(updater.apply_custom_yara(config), [])
+        self.assertEqual(compiled(), ["built_in", "from_feed"])
+        self.assertEqual(list((self.root / "staging").glob("karamazov-stage-*")), [])
+
+    def test_the_address_in_use_never_gets_into_a_list(self) -> None:
+        import custom_lists  # noqa: E402
+        import own_addresses  # noqa: E402
+
+        nets = frozenset({ipaddress.ip_network("45.0.0.7")})
+        with mock.patch.object(own_addresses, "_last", (float("inf"), nets)):
+            self.payloads = {"https://feeds.example.org/ips.txt": b"45.0.0.7\n45.0.0.8\n",
+                             "https://feeds.example.org/doms.txt": b"bad.example\n", "https://feeds.example.org/empty.txt": b""}
+            self._run()
+            self.assertEqual(self._ips(), {"45.0.0.8/32"})
+            src = self.root / "custom"
+            src.mkdir()
+            (src / custom_lists.SRC_IP).write_text("45.0.0.7\n45.0.0.9\n", encoding="utf-8")
+            custom_lists.build_custom_lists(src_dir=src, out_dir=self.root / "out", rules_out=self.root / "local.rules",
+                                            protected_nets_path=self.root / "none.conf")
+            self.assertEqual((self.root / "out" / "blocklist.txt").read_text(encoding="utf-8").split(), ["45.0.0.9/32"])
 
     def test_the_built_in_yara_rules_are_where_the_package_puts_them(self) -> None:
         import update_feeds  # noqa: E402

@@ -313,6 +313,8 @@ cp "${REPO_ROOT}/daemon/karamazov-enforcer/karamazov_enforcer.py" \
 chmod 0755 "${STAGE_DIR}/usr/local/libexec/karamazov/karamazov_enforcer.py"
 cp "${REPO_ROOT}/daemon/karamazov-enforcer/root_helper.py" "${STAGE_DIR}/usr/local/libexec/karamazov/root_helper.py"
 chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/root_helper.py"
+cp "${REPO_ROOT}/daemon/karamazov-enforcer/own_addresses.py" "${STAGE_DIR}/usr/local/libexec/karamazov/own_addresses.py"
+chmod 0644 "${STAGE_DIR}/usr/local/libexec/karamazov/own_addresses.py"
 
 if [[ "${WITH_HEUR}" == "1" ]]; then
 for mod in detectors.py engine.py flow_rules.py login_rules.py attack_memory.py stealth_rules.py incidents.py marks.py responder.py zones.py intel.py sources.py; do

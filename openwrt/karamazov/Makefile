@@ -67,7 +67,7 @@ endef
 define Package/karamazov/install
 	$(INSTALL_DIR) $(1)$(LIBEXEC)/enforcer $(1)$(LIBEXEC)/heuristics \
 		$(1)$(LIBEXEC)/karamazov-ml $(1)$(LIBEXEC)/scripts
-	$(INSTALL_DATA) $(KARAMAZOV_SRC)/daemon/karamazov-enforcer/karamazov_enforcer.py $(1)$(LIBEXEC)/enforcer/
+	$(INSTALL_DATA) $(addprefix $(KARAMAZOV_SRC)/daemon/karamazov-enforcer/,karamazov_enforcer.py own_addresses.py) $(1)$(LIBEXEC)/enforcer/
 	$(INSTALL_DATA) $(addprefix $(KARAMAZOV_SRC)/daemon/karamazov-heuristics/,$(HEURISTICS_MODULES)) \
 		$(1)$(LIBEXEC)/heuristics/
 	$(INSTALL_DATA) $(addprefix $(KARAMAZOV_SRC)/daemon/karamazov-ml/,$(ML_MODULES)) $(1)$(LIBEXEC)/karamazov-ml/

@@ -309,7 +309,7 @@ class PolicyController extends ApiControllerBase
     }
 
     /**
-     * Import a rules file. mode=merge adds what is new; mode=replace swaps every list, feed and DPI rule.
+     * Import a rules file. mode=merge adds what is new; mode=replace swaps the lists, feeds and DPI rules the file has.
      * Nothing is saved unless the whole result passes the model validation. Apply afterwards.
      *
      * @return array<string, mixed>
@@ -337,7 +337,11 @@ class PolicyController extends ApiControllerBase
 
         foreach ($bundle['lists'] as $key => $text) {
             $node = $key === 'yara' ? $mdl->antivirus->customYaraRules : $mdl->custom->{RulesBundle::LISTS[$key]};
-            $value = $mode === 'replace' ? $text : RulesBundle::mergeText((string)$node, $text);
+            if ($mode === 'replace') {
+                $value = $text;
+            } else {  // rules share lines such as "condition:", so they are not merged line by line
+                $value = $key === 'yara' ? RulesBundle::mergeYara((string)$node, $text) : RulesBundle::mergeText((string)$node, $text);
+            }
             if ($key === 'yara' && trim($value) !== '') {
                 $yaraCheck = YaraValidator::validate($value);
                 if (empty($yaraCheck['ok'])) {

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,9 @@ SCRIPTS_DIR = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "
 if str(HEURISTICS_DIR) not in sys.path:
     sys.path.insert(0, str(HEURISTICS_DIR))
 
+sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-enforcer"))
+
+from karamazov_enforcer import load_own_nets  # noqa: E402
 from zones import UNZONED, ZoneMap  # noqa: E402
 
 
@@ -101,8 +105,16 @@ class TestZoneTemplates(unittest.TestCase):
             text = self.render("karamazov-pf.conf", cfg)
             for table in ("feed_ban", "custom_ban"):
                 self.assertIn(f"table <karamazov_{table}> persist file", text)
-                self.assertEqual(f"block drop quick from <karamazov_{table}>" in text, mode == "enforce", mode)
-            self.assertIn("block drop quick from <karamazov_ban>", text)  # banned by hand
+                self.assertEqual(f"block drop in quick from <karamazov_{table}>" in text, mode == "enforce", mode)
+            self.assertIn("block drop in quick from <karamazov_ban>", text)  # banned by hand
+
+    def test_virtual_addresses_are_protected(self) -> None:
+        cfg = _config(ZONES)
+        cfg["virtualip"] = {"vip": [{"mode": "carp", "subnet": "203.0.113.9", "subnet_bits": "29"}, {"subnet": "2001:db8::9"},
+                                    {"subnet": "name.example"}, {}]}
+        lines = self.render("protected-nets.conf", cfg).splitlines()
+        self.assertTrue({"203.0.113.9", "2001:db8::9"} <= set(lines))
+        self.assertNotIn("name.example", lines)
 
     def test_packet_rules_come_in_order_and_fingerprints_in_their_column(self) -> None:
         cfg = _config(ZONES)
@@ -131,6 +143,14 @@ class TestZoneTemplates(unittest.TestCase):
         self.assertTrue(iot["icap"])
         home = data["zones"][0]
         self.assertIn("fd00:1::1/64", home["networks"])
+
+        for zone in data["zones"]:  # a blank one made the enforcer give up on all of them
+            self.assertNotIn("", zone["networks"] + zone["devices"])
+        self.assertEqual((home["dynamic"], iot["dynamic"]), ([], ["opt2 (IPv4)"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "heuristics.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual({str(n) for n in load_own_nets(path)}, {"192.168.1.0/24", "fd00:1::/64", "10.20.0.0/24"})
 
         zm = ZoneMap.from_config(data)
         self.assertEqual(zm.resolve({"in_iface": "igb2", "src_ip": "100.64.1.1"}), "IOT")

@@ -11,9 +11,15 @@ import os
 from pathlib import Path
 import re
 import socket
+import sys
 from typing import Any, Callable
 
 from detectors import Finding, sanitize_telemetry_text
+
+# own_addresses.py lies beside the enforcer: in the sources, on OPNsense and on OpenWrt.
+for _dir in ("karamazov-enforcer", ".", "enforcer"):
+    sys.path.append(str(Path(__file__).resolve().parent.parent / _dir))
+from own_addresses import is_own  # noqa: E402
 
 LOGGER = logging.getLogger("karamazov-heuristics.responder")
 ALERT_ONLY_DETECTOR_PREFIX = "ml_"
@@ -76,9 +82,10 @@ def _select_ban_target(
     is_inside: true for an address of the network's own zones. Own devices can have public addresses.
     """
     for ip in (dst_ip, src_ip):
-        if _is_external_ip(ip) and not is_inside(ip):
+        # is_own: to a sensor on the internet side, this machine is the target of every attack on what is behind it.
+        if _is_external_ip(ip) and not is_inside(ip) and not is_own(ip):
             return ip, False
-    if allow_internal_ban and src_ip:
+    if allow_internal_ban and src_ip and not is_own(src_ip):
         return src_ip, True
     return None, False
 
