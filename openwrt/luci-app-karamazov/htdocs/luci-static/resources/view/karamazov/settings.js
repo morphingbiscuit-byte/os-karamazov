@@ -65,7 +65,9 @@ function notBelow(option, other, fallback, text) {
 return view.extend({
 	load: function() {
 		// Without the names, an ID can still be typed.
-		return Promise.all([ callFeeds().catch(function() { return {}; }), uci.load('karamazov') ]);
+		return Promise.all([ callFeeds().catch(function() { return {}; }), uci.load('karamazov'),
+			// A user who may only look is refused this file. The other settings are shown all the same.
+			uci.load('karamazov_notify').then(function() { return true; }, function() { return false; }) ]);
 	},
 
 	render: function(data) {
@@ -75,7 +77,8 @@ return view.extend({
 		m = new form.Map('karamazov', _('Karamazov settings'),
 			_('Start in Monitor mode and watch the Overview page for a few days. Switch to Enforce when the findings look right for your network.'));
 
-		m.chain('karamazov_notify');
+		if (data[2])
+			m.chain('karamazov_notify');
 
 		s = m.section(form.NamedSection, 'main', 'karamazov');
 		s.tab('general', _('General'));
@@ -243,15 +246,17 @@ return view.extend({
 			]);
 		};
 
-		o = s.taboption('notify', form.Value, 'notify_url', _('Send messages to'),
-			_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name. Users who may only look at these pages do not see it.'));
-		o.placeholder = 'https://ntfy.sh/...';
-		// In a file of its own: whoever knows the address can read the messages, so read-only users do not get it.
-		o.uciconfig = 'karamazov_notify';
-		o.validate = function(section_id, value) {
-			return !value || /^(?=.{1,500}$)https:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([\/?#][!#-;=?-\[\]-~]*)?$/.test(value) ? true :
-				_('Use an https:// address of at most 500 characters, without a user name, spaces or accented letters');
-		};
+		if (data[2]) {
+			o = s.taboption('notify', form.Value, 'notify_url', _('Send messages to'),
+				_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name. Users who may only look at these pages do not see it.'));
+			o.placeholder = 'https://ntfy.sh/...';
+			// In a file of its own: whoever knows the address can read the messages, so read-only users do not get it.
+			o.uciconfig = 'karamazov_notify';
+			o.validate = function(section_id, value) {
+				return !value || /^(?=.{1,500}$)https:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([\/?#][!#-;=?-\[\]-~]*)?$/.test(value) ? true :
+					_('Use an https:// address of at most 500 characters, without a user name, spaces or accented letters');
+			};
+		}
 
 		o = s.taboption('notify', form.ListValue, 'notify_format', _('Kind of message'));
 		o.value('text', _('Plain text (ntfy)'));
