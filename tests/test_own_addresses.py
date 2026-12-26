@@ -18,7 +18,7 @@ if str(HEURISTICS_DIR) not in sys.path:
 sys.path.insert(0, str(HEURISTICS_DIR.parent / "karamazov-enforcer"))
 
 from detectors import Finding, HeuristicDetectors  # noqa: E402
-from engine import DualEveReader, HeuristicEngine  # noqa: E402
+from engine import DualEveReader, HeuristicEngine, build_detectors_from_config  # noqa: E402
 from karamazov_enforcer import KaramazovEnforcer  # noqa: E402
 import own_addresses  # noqa: E402
 from responder import GraduatedResponder  # noqa: E402
@@ -83,6 +83,23 @@ class OwnPublicAddresses(unittest.TestCase):
             enforcer = KaramazovEnforcer(protected_nets_path=Path(tmp) / "none", zones_path=path, cmd_runner=lambda _argv: (True, ""))
             self.assertEqual(enforcer.ban("2001:db8:1::5")["status"], "blocked_internal_default")
             self.assertTrue(enforcer.ban("2001:db8:9::9")["ok"])
+
+    def test_devices_with_public_addresses_are_judged_like_the_others(self) -> None:
+        own = "2001:db8:1::/64"
+        engine = build_detectors_from_config({"zones": [], "own_networks": [own, "203.0.113.5/32"]})
+        self.assertEqual([engine.is_inside(a) for a in ("192.168.1.5", "2001:db8:1::5", "203.0.113.5", "2001:db8:9::9")],
+                         [True, True, True, False])
+        # Behind the router's own address are all devices at once: it has no habits to learn.
+        self.assertEqual([engine.flow_rules.is_inside(a) for a in ("192.168.1.5", "2001:db8:1::5", "203.0.113.5", "2001:db8:9::9")],
+                         [True, True, False, False])
+        for device, server in (("192.168.1.5", "198.51.100.9"), ("2001:db8:1::5", "2001:db8:9::9")):
+            for proto, category, mark in (("UDP", "A Network Trojan was detected", "unconfirmed"),
+                                          ("TCP", "Web Application Attack", "victim")):
+                found = [f for f in engine.process_event({
+                    "event_type": "alert", "timestamp": 1000.0, "src_ip": device, "dest_ip": server, "src_port": 40000,
+                    "dest_port": 5555, "proto": proto, "alert": {"severity": 1, "signature_id": 1, "signature": "x", "category": category}})
+                    if f.detector == "ids_alert"]
+                self.assertEqual([bool(f.evidence.get(mark)) for f in found], [mark == "victim"], (device, proto))
 
     def test_a_zone_that_covers_everything_does_not_switch_blocking_off(self) -> None:
         zones = ZoneMap.from_config({"zones": [{"name": "ALL", "mode": "enforce", "networks": ["0.0.0.0/0", "::/0"]}]})

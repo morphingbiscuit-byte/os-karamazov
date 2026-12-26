@@ -227,6 +227,13 @@ fn an_odd_form_of_a_request_does_not_hide_the_attack() {
             text.replacen(from, to, 1).as_bytes(),
         );
     }
+    for size in [40, 1000] {
+        check("long method", text.replacen("GET", &"G".repeat(size), 1).as_bytes());
+    }
+    for size in [2, 1500, 3000, 6000] {
+        let target = format!("GET {}/../", "a".repeat(size));
+        check(&format!("no slash, address of {size}"), text.replacen("GET /", &target, 1).as_bytes());
+    }
     for scheme in ["x", "ws", "a+b.c-d"] {
         check(
             "another scheme",

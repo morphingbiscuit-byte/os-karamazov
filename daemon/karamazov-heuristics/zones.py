@@ -137,15 +137,17 @@ class ZoneMap:
             return ""
         return self._zone_of(raw_ip)
 
-    def is_own(self, raw_ip: str) -> bool:
+    def is_own(self, raw_ip: str, *, router: bool = True) -> bool:
         """True for an address in a zone's network or another one behind the router. A zone that covers everything says
-        nothing about who owns an address."""
+        nothing about who owns an address. Without router, single addresses do not count: they are the router's own, and
+        the traffic of every device can carry them."""
         try:
             addr = ipaddress.ip_address(raw_ip)
         except ValueError:
             return False
         addr = getattr(addr, "ipv4_mapped", None) or addr  # ::ffff:203.0.113.5
         return any(net.version == addr.version and addr in net and net.prefixlen >= (8 if addr.version == 4 else 16)
+                   and (router or net.num_addresses > 1)
                    for net in (*(net for net, _name in self._prefixes), *self.own_networks))
 
     def _find_zone(self, raw_ip: str) -> str:

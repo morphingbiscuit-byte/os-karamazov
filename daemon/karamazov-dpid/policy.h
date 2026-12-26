@@ -50,8 +50,9 @@ int policy_load(policy_set_t *ps, const char *path);
 /*
  * Evaluate rules in order against *res.
  * Sets *matched_rule_id (when non-NULL) to the matched rule's rule_id, or -1 if none matched.
- * Defaults to KARAMAZOV_ACT_ALLOW if no rule matches. A rule for a protocol (TLS) also means the applications in it
- * (Facebook), but a rule that allows only what is shown under that name: "allow TLS" does not open a blocked application.
+ * Defaults to KARAMAZOV_ACT_ALLOW if no rule matches. A Drop or Ban rule for a protocol (TLS) also means the
+ * applications in it (Facebook). A rule that allows or only reports means what is shown under that name: "alert TLS" in
+ * front of "drop Facebook" does not open it.
  */
 policy_action_t policy_match(const policy_set_t *ps,
                              const dpi_result_t *res,
@@ -70,13 +71,16 @@ int policy_should_report(flow_entry_t *flow, policy_action_t act, uint64_t now_m
  * dpi_engine_begins_again() still finds the packets that may bring another server name. */
 int policy_needs_inspection(const flow_entry_t *flow);
 
+/* So long: enough for the answers to the first resets. */
+#define KARAMAZOV_ENDED_MS 10000u
+
 /*
  * A connection that a rule ended stays ended. The first resets may miss the number that the server waits for, and its answer to
  * them says which one that is. So every packet near that place, in both directions, is answered with new ones. One that
  * lies elsewhere is not: a single made-up packet must not end the connection of somebody else.
  */
 void policy_note_end(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
-int policy_stays_ended(const flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
+int policy_stays_ended(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);
 
 /* The number that the receiver of this TCP packet waits for next. */
 uint32_t policy_next_number(const flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame);

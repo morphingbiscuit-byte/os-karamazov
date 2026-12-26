@@ -72,8 +72,8 @@ fn gap(b: u8) -> bool {
     matches!(b, b'\t' | 0x0b | 0x0c | 0x1c..=0x20 | 0x85 | 0xa0)
 }
 
-/// The longest method.
-const MAX_METHOD: usize = 32;
+/// The longest method. Servers that take any word limit it at their buffer at most.
+const MAX_METHOD: usize = 1024;
 /// How much of a first line is waited for to see its version.
 const MAX_LINE: usize = 2048;
 
@@ -101,10 +101,13 @@ pub fn is_request(data: &[u8]) -> Option<bool> {
         .any(|w| gap(w[0]) && w[1..].eq_ignore_ascii_case(b"http/"))
     {
         Some(true)
-    } else if line.len() == target.len() && target.len() < MAX_LINE {
+    } else if line.len() < target.len() {
+        Some(false)
+    } else if target.len() < MAX_LINE {
         None
     } else {
-        Some(false)
+        // No end in sight. What is readable so far can only be a long address.
+        Some(line.iter().all(|b| b.is_ascii_graphic() || gap(*b)))
     }
 }
 

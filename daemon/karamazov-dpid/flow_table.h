@@ -62,6 +62,7 @@ typedef struct flow_entry {
     name_flow_t name;
     uint32_t ended_at; /* policy_note_end(): the sequence number at which a rule ended the connection */
     uint8_t ended;
+    uint16_t ended_when; /* in steps of 256 ms: starts again after 4 hours, long after the mark was cleared */
 } flow_entry_t;
 
 typedef struct flow_table flow_table_t;

@@ -922,6 +922,15 @@ static void test_ended_connections(void) {
     policy_note_end(flow, &pkt, frame); /* one made up elsewhere does not hide the real place */
     CHECK(flow->ended_at == 130u);
 
+    /* Only for a short while: a long transfer passes every number at some time. */
+    frame[38] = 0u; frame[39] = 0u;
+    CHECK(policy_stays_ended(flow, &pkt, frame));
+    flow->last_seen_ms += KARAMAZOV_ENDED_MS + 1u;
+    CHECK(!policy_stays_ended(flow, &pkt, frame));
+    write_be16(frame + 38u, 0x7777u);
+    policy_note_end(flow, &pkt, frame); /* and then the old place does not count either */
+    CHECK(flow->ended_at != 130u && policy_stays_ended(flow, &pkt, frame));
+
     /* A first fragment that ends inside the TCP header, or right after it: no system makes one. */
     for (unsigned size = 0u; size <= 24u; size += 4u) {
         memset(frame + 34u, 0, 60u);
@@ -1016,14 +1025,16 @@ static void test_rules_for_protocols(void) {
     CHECK(policy_add_rule(ps, &rule) == 0);
     CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALLOW && id == -1);
     rule.action = KARAMAZOV_ACT_ALERT;
+    CHECK(policy_add_rule(ps, &rule) == 0);
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALLOW && id == -1); /* "alert TLS" hides no later rule */
     snprintf(rule.app, sizeof(rule.app), "Facebook");
     CHECK(policy_add_rule(ps, &rule) == 0);
     rule.action = KARAMAZOV_ACT_DROP_RST;
     snprintf(rule.app, sizeof(rule.app), "TLS");
     CHECK(policy_add_rule(ps, &rule) == 0);
-    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALERT && id == 2); /* the first one that fits, as always */
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALERT && id == 3); /* the first one that fits, as always */
     snprintf(res.app_name, sizeof(res.app_name), "Netflix");
-    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_DROP_RST && id == 3);
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_DROP_RST && id == 4);
     snprintf(res.app_name, sizeof(res.app_name), "TLS");
     CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALLOW && id == 1);
     snprintf(res.app_name, sizeof(res.app_name), "Netflix");

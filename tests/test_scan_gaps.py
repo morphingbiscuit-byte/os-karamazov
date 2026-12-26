@@ -6,16 +6,19 @@ Offline only: loopback sockets, harmless stand-ins, no live malware.
 from __future__ import annotations
 
 import gzip
+import io
 from pathlib import Path
 import random
 import re
 import socket
+import struct
 import sys
 import tarfile
 import threading
 import time
 import unittest
 from unittest import mock
+import zipfile
 import zlib
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -243,6 +246,38 @@ class TestDamagedTar(unittest.TestCase):
             # As in a Python without the fix for this.
             with self.subTest(kind=kind), mock.patch.object(tarfile.TarInfo, "_block", lambda _self, n: (n + 511) // 512 * 512):
                 self.assertLessEqual(len(unpack(first + header(kind, -512) + b"\0" * 1024).members), file_heuristics.MAX_MEMBERS)
+
+
+class TestSharedData(unittest.TestCase):
+    """Hundreds of files in a ZIP archive that share one long run of packed data that unpacks to nothing."""
+
+    def test_reading_ends_soon_and_the_archive_is_no_ordinary_one(self) -> None:
+        body, files = b"\x02\x08\x20\x80\x00" * (4 * 1024 * 1024 // 5), 300
+        out, listed = bytearray(), bytearray()
+        for i in range(files):  # each one begins with the headers of those behind it
+            name = b"%05d.exe" % i
+            extra = (files - 1 - i) * 39
+            listed += struct.pack("<4sHHHHHHIIIHHHHHII", b"PK\1\2", 20, 20, 0, 8, 0, 0, 0, len(body), 4 << 20, len(name),
+                                  0, 0, 0, 0, 0, len(out)) + name
+            out += struct.pack("<4sHHHHHIIIHH", b"PK\3\4", 20, 0, 8, 0, 0, 0, len(body), 4 << 20, len(name), extra) + name
+        out += body
+        data = bytes(out + listed + struct.pack("<4sHHHHIIH", b"PK\5\6", 0, 0, files, files, len(listed), len(out), 0))
+        box = unpack(data)
+        self.assertLessEqual(box.packed, 0)
+        self.assertTrue(box.bomb)
+        room, real = [], file_heuristics._zip_pieces
+        with mock.patch.object(file_heuristics, "_zip_pieces", lambda d, i, r: room.append(r) or real(d, i, r)):
+            list(file_heuristics.member_hashes(data, box))
+        self.assertLessEqual(room[-1].packed, 0)
+
+    def test_every_packing_is_read_in_pieces(self) -> None:
+        text = random.Random(1).randbytes(1_500_000)
+        for kind in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED, zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            for content in (text, b"a" * 1_500_000):
+                file = io.BytesIO()
+                with zipfile.ZipFile(file, "w", kind) as z:
+                    z.writestr("a.bin", content)
+                self.assertEqual(unpack(file.getvalue()).members[0].data, content, kind)
 
 
 class TestOwnSuricataRules(unittest.TestCase):

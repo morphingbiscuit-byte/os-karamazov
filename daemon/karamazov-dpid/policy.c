@@ -281,7 +281,7 @@ policy_action_t policy_match(const policy_set_t *ps,
             continue;
         }
         if (!is_wildcard_field(r->app) && !ci_equals(r->app, res->app_name) &&
-            (r->action == KARAMAZOV_ACT_ALLOW || !ci_equals(r->app, res->master_name))) {
+            (r->action < KARAMAZOV_ACT_DROP_RST || !ci_equals(r->app, res->master_name))) {
             continue;
         }
         if (!is_wildcard_field(r->category) && !ci_equals(r->category, res->category)) {
@@ -379,6 +379,14 @@ static uint32_t distance(uint32_t a, uint32_t b) {
     return a - b < b - a ? a - b : b - a;
 }
 
+/* Whether a rule ended this direction a short while ago. A transfer passes every number at some time. */
+static int has_ended(flow_entry_t *flow, uint64_t now_ms) {
+    if ((uint16_t)((uint16_t)(now_ms >> 8) - flow->ended_when) >= KARAMAZOV_ENDED_MS / 256u) {
+        flow->ended = 0u;
+    }
+    return flow->ended != 0u;
+}
+
 void policy_note_end(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
     uint32_t at;
 
@@ -387,20 +395,21 @@ void policy_note_end(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8
     }
     at = policy_next_number(flow, pkt, frame);
     /* One of two is made up: the other lies where the connection is. */
-    if (flow->ended == 0u || distance(at, flow->name.start) <= distance(flow->ended_at, flow->name.start)) {
+    if (!has_ended(flow, flow->last_seen_ms) || distance(at, flow->name.start) <= distance(flow->ended_at, flow->name.start)) {
         flow->ended_at = at;
         flow->ended = 1u;
+        flow->ended_when = (uint16_t)(flow->last_seen_ms >> 8);
     }
 }
 
-int policy_stays_ended(const flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+int policy_stays_ended(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
     const uint8_t ack = 0x10u;
 
     if (flow == NULL || pkt->l4_proto != 6u) {
         return 0;
     }
-    return (flow->ended != 0u && is_near(tcp_number(pkt, frame, 4u), flow->ended_at)) ||
-           (flow->peer != NULL && flow->peer->ended != 0u && (pkt->tcp_flags & ack) != 0u &&
+    return (has_ended(flow, flow->last_seen_ms) && is_near(tcp_number(pkt, frame, 4u), flow->ended_at)) ||
+           (flow->peer != NULL && has_ended(flow->peer, flow->last_seen_ms) && (pkt->tcp_flags & ack) != 0u &&
             is_near(tcp_number(pkt, frame, 8u), flow->peer->ended_at));
 }
 

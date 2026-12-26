@@ -570,7 +570,7 @@ class HeuristicDetectors:
         self.nod_novelty_window_sec = max(0.0, float(nod_novelty_window_sec))
 
         self.flow_rules = FlowRules(
-            _is_internal_ip,
+            lambda ip: _is_internal_ip(ip) or self.zone_map.is_own(ip, router=False),
             zone_of=self.zone_map.zone_for_ip,
             state_path=flow_rules_state,
             max_devices=max_rule_devices,
@@ -755,7 +755,7 @@ class HeuristicDetectors:
         return None
 
     def is_inside(self, ip: str) -> bool:
-        return _is_internal_ip(ip) or bool(self.zone_map.zone_for_ip(ip))
+        return _is_internal_ip(ip) or bool(self.zone_map.zone_for_ip(ip)) or self.zone_map.is_own(ip)
 
     def _detect_threat_intel_domain(self, f: dict[str, Any]) -> Finding | None:
         """A DNS name, TLS SNI or HTTP host on a threat feed or on the admin's own domain list."""

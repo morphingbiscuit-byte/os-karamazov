@@ -41,6 +41,8 @@ MAX_NESTED_ZIP_CUMULATIVE_BYTES = 16 * 1024 * 1024
 MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_MEMBERS_BYTES = 512, 2 * 1024 * 1024, 16 * 1024 * 1024
 # An archive inside is only passed through: of its own bytes no more than MAX_MEMBER_BYTES are looked at.
 MAX_INNER_BYTES, MAX_INNER_TOTAL = 24 * 1024 * 1024, 64 * 1024 * 1024
+# Packed bytes that are read in all: many entries can share the same long data that unpacks to nothing.
+MAX_PACKED_BYTES, PACKED_PIECE = 128 * 1024 * 1024, 64 * 1024
 MAX_READ_DEPTH = 6  # deeper than any archive that people make; more than MAX_ARCHIVE_DEPTH is already suspicious
 MAX_ZIP_GUESSES = 4096
 MAX_STREAM_PARTS = 64
@@ -468,6 +470,7 @@ class Unpacked:
     odd: bool = False
     deep: bool = False  # more archives inside each other than MAX_ARCHIVE_DEPTH
     room: int = MAX_INNER_TOTAL  # for archives inside
+    packed: int = MAX_PACKED_BYTES  # packed bytes that may still be read
     unreadable: str = ""  # why nothing at all can be said about the file
     incomplete: list[str] = field(default_factory=list)  # what was not looked at
     locked: list[str] = field(default_factory=list)  # names of files that need a password
@@ -539,7 +542,7 @@ def member_hashes(data: bytes, unpacked: Unpacked) -> Iterator[str]:
     for member in unpacked.members:
         if len(member.data) < MAX_MEMBER_BYTES:
             yield hashlib.sha256(member.data).hexdigest()
-    left = MAX_HASHED_BYTES
+    left, room = MAX_HASHED_BYTES, Unpacked()
     try:
         if data.startswith(_ZIP_MAGICS):
             for info in sorted(_zip_files(data).infos, key=_look_first)[:MAX_MEMBERS]:
@@ -547,7 +550,7 @@ def member_hashes(data: bytes, unpacked: Unpacked) -> Iterator[str]:
                     continue
                 whole = hashlib.sha256()
                 try:
-                    for piece in _zip_pieces(data, info):
+                    for piece in _zip_pieces(data, info, room):
                         left -= len(piece)
                         whole.update(piece)
                         if left <= 0:
@@ -642,7 +645,7 @@ def _open_stream(data: bytes, limit: int, box: Unpacked) -> tuple[bytes, bool]:
     return out[:limit], len(out) > limit
 
 
-def _zip_pieces(data: bytes, info: zipfile.ZipInfo) -> Iterator[bytes]:
+def _zip_pieces(data: bytes, info: zipfile.ZipInfo, box: Unpacked) -> Iterator[bytes]:
     """The content of a file in a ZIP archive. The size that the archive states may be false, so it is not used."""
     start = info.header_offset + 30 + sum(struct.unpack_from("<HH", data, info.header_offset + 26))
     raw, kind = data[start:start + info.compress_size], info.compress_type
@@ -665,19 +668,32 @@ def _zip_pieces(data: bytes, info: zipfile.ZipInfo) -> Iterator[bytes]:
         part = lzma.LZMADecompressor(lzma.FORMAT_XZ, memlimit=XZ_MEMORY)
     else:
         raise NotImplementedError
+    at, rest, more = 0, b"", False  # rest: input that zlib gives back; more: output may be waiting
     while not part.eof:
-        piece = part.decompress(raw, 1 << 18)
-        raw = part.unconsumed_tail if kind == zipfile.ZIP_DEFLATED else b""
-        if not piece and not raw:
-            break
-        yield piece
+        if not rest and not more:
+            if at >= len(raw):
+                break
+            if box.packed <= 0:
+                box.bomb = True  # entries that share their data: no honest archive gets here
+                box.skipped("more packed data than is read")
+                break
+            rest = raw[at : at + PACKED_PIECE]
+            at += len(rest)
+            box.packed -= len(rest)
+        piece = part.decompress(rest, 1 << 18)
+        if kind == zipfile.ZIP_DEFLATED:
+            rest, more = part.unconsumed_tail, len(piece) == 1 << 18
+        else:
+            rest, more = b"", not part.eof and not part.needs_input
+        if piece:
+            yield piece
 
 
 def _read_zipped(data: bytes, info: zipfile.ZipInfo, box: Unpacked) -> bytes:
     """The start of a file in a ZIP archive, or all of it if it is an archive too."""
     out, limit = bytearray(), MAX_MEMBER_BYTES
     try:
-        for piece in _zip_pieces(data, info):
+        for piece in _zip_pieces(data, info, box):
             out += piece
             if len(out) > MAX_MEMBER_BYTES and limit == MAX_MEMBER_BYTES and _is_archive(out):
                 limit = max(limit, min(MAX_INNER_BYTES, box.room))
