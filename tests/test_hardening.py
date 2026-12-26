@@ -220,7 +220,7 @@ class TestFileScanningHonoursMonitorMode(unittest.TestCase):
         self.assertEqual(sent, [])
         server, sent = self._proxy(True)
         self.assertIn(b"403 Forbidden", self._answer(server, attack, download=False))
-        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent, [])  # a page can make its visitor's browser send such a request: refused, but nobody is cut off
 
 
 class TestFailedCommandKeepsTheEarlierBan(unittest.TestCase):

@@ -24,6 +24,7 @@ from file_heuristics import only_text
 from quarantine import QuarantineVault
 from scan_load import ScanProcesses, Shares, client_key, physical_memory
 from scanner import (
+    ClamdWatch,
     DEFAULT_AVD_CONFIG,
     PipelineScanner,
     ScanVerdict,
@@ -91,10 +92,13 @@ _CDR_LITE_REASONS = frozenset({
 
 _CDR_LITE_ACTIVE_TYPES = frozenset({"pe", "elf", "lnk", "hta", "onenote", "iso"})
 
+_PART_RE = re.compile(rb"HTTP/\d(?:\.\d)?\s+206\b", re.IGNORECASE)
 _LONG_CHAR_REF_RE = re.compile(r"&#([0-9]{8,})")
 _JNDI_LOWER_UPPER_RE = re.compile(r"\$\{(?:lower|upper):([^{}]{1,16})\}", re.IGNORECASE)
 _JNDI_DEFAULT_RE = re.compile(r"\$\{[^{}]{0,24}:-([^{}]{0,16})\}")
 
+# "Western Union select branch", "a dog; cat comes" and "fields=name|id" are ordinary text. So a word that is also English
+# or the name of a field needs what follows it in an attack, or a value and not a word in front.
 _REQMOD_EXPLOIT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "reqmod_jndi_injection",
@@ -112,9 +116,11 @@ _REQMOD_EXPLOIT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "reqmod_sqli",
         re.compile(
-            r"(?:\bunion(?:\s|/\*[^*]*\*/)+(?:all(?:\s|/\*[^*]*\*/)+)?select\b|"
+            r"(?:\bunion(?:\s|/\*[^*]*\*/)+(?:all(?:\s|/\*[^*]*\*/)+|distinct\s+)?select(?:\s|/\*[^*]*\*/)*"
+            r"(?:[\d'\"(*@~+-]|null\b|(?:[\w.`]{1,64}\s{0,8},\s{0,8}){1,64}[\w.`]{1,64}\s{1,8}from\b|[\w.`]{1,64}(?:\(|\s{1,8}from\b))|"
+            r"\bunion(?:/\*[^*]*\*/|(?:\s+all)?\s+select/\*)|"
             r"(?:'\s*|\b)or\s+(?:'1'\s*=\s*'1'|1\s*=\s*1)\b|"
-            r"\bwaitfor\s+delay\b|\bsleep\s*\(\s*\d+\s*\)|;--\s*$)",
+            r"\bwaitfor\s+delay\b|(?:\b(?:and|or|xor|if|then|else|select|by|where)\b[\s(]{0,8}|[-*/^&|,;=]|[\d'\")]\s{0,8}\+)\s{0,8}sleep\s*\(\s*\d+\s*\)|;--\s*$)",
             re.IGNORECASE | re.MULTILINE,
         ),
     ),
@@ -136,9 +142,11 @@ _REQMOD_EXPLOIT_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         "reqmod_cmd_injection",
         re.compile(
             r"(?:(?:;|\|\||&&)\s*(?:cat\s+/etc/(?:passwd|shadow)|wget\s+https?://|curl\s+https?://|/bin/sh\b|/bin/bash\b)|"
-            r";\s*(?:curl|wget|whoami|cat|nc)\b(?!\s*=)|"
-            r";\s*id(?:\s*(?:$|[&#|;\r\n])|\s+-[a-zA-Z])|"
-            r"\|\s*(?:id|whoami|sh|bash|/bin/sh|/bin/bash)\b(?!\s*=)|"
+            r";\s*(?:whoami\b(?!\s*=)|(?:curl|wget|cat|nc)(?:\$\{?ifs|\s*<|\s+(?:[-/~.$*\"'`\d]|https?:|ftp:|[\w-]{1,64}[./]\w)))|"
+            r";\s*id(?:\s*(?:$|[&#|\r\n]|http/\d)|;(?! (?!http/))|\s+-[a-zA-Z])|"  # "; id; " is a cookie
+            r"\|\s*(?:whoami|/bin/(?:ba)?sh)\b(?!\s*=)|"
+            r"(?<![a-z_])\|\s*(?:id|(?:ba)?sh)(?:\s*(?:$|[&#|;\r\n]|http/\d)|\s+-[a-z])|"
+            r"\b(?:curl|wget|echo|printf|base64)\b[^\r\n|]{1,512}\|\s*(?:ba)?sh\b(?!\s*=)|"
             r"`[^`]{0,64}\b(?:whoami|id|cat\s+/etc)\b[^`]{0,64}`|"
             r"\$\(\s*(?:curl|wget|id|whoami|cat|sh|bash|nc)\b)",
             re.IGNORECASE | re.MULTILINE,
@@ -185,6 +193,7 @@ _TOO_LARGE = "it is larger than the limit for scanning"
 _STOPPED = "it arrived too slowly or stopped halfway"
 _BUSY = "the scanner is busy with other downloads, please try again"
 _FAILED = "the scan failed"
+_PART = "it is only a part of a file"
 _TOO_LARGE_UNPACKED = "too large once unpacked"
 
 
@@ -749,6 +758,7 @@ class KaramazovICAPServer:
         self.scanner = scanner if scanner is not None else PipelineScanner()
         self.quarantine = quarantine
         self.enforcer_sender = enforcer_sender
+        self.clamd_watch = ClamdWatch()
         self.cdr_lite_block = bool(cdr_lite_block)
         # False in Monitor mode: scan, quarantine and log, but let everything through.
         self.block = bool(block)
@@ -892,8 +902,8 @@ class KaramazovICAPServer:
                 conn.sendall(b"ICAP/1.0 100 Continue\r\n\r\n")
                 rest.preview = rest.done = False
                 continue
-            memory.need(len(body) + len(piece))
-            body += piece
+            body += piece  # first, because a message that is let through all the same needs all of it
+            memory.need(len(body))
             if upload and len(body) >= MAX_REQMOD_INSPECT_BYTES:
                 return
 
@@ -975,7 +985,9 @@ class KaramazovICAPServer:
 
     def _refuse(self, msg: _ICAPMessage, kind: str, header: bytes, filename: str, signature: str, reason: str,
                 cut: bool = True, status: str = "403 Forbidden") -> bytes:
-        """Answer with the block page and cut the client's connections; in Monitor mode only log it."""
+        """Answer with the block page and cut the client's connections; in Monitor mode only log it.
+
+        A request does not cut anything: any web page can make its visitor's browser send one."""
         client_ip = _normalize_valid_ip(msg.headers.get("x-client-ip", "")) or ""
         if not self.block:
             LOGGER.warning("Monitor mode, would have blocked for %s: %r (%s)", client_ip or "unknown", filename[:200], signature)
@@ -1002,17 +1014,23 @@ class KaramazovICAPServer:
             return None
         filename, _ = _extract_filename_and_mime(msg.req_hdr, b"")
         return self._refuse(msg, "req-hdr", msg.req_hdr, filename or msg.uri, rule_hit,
-                            f"Blocked by Karamazov REQMOD ({rule_hit})")
+                            f"Blocked by Karamazov REQMOD ({rule_hit})", cut=False)
 
     def _judge_respmod(self, msg: _ICAPMessage) -> bytes | None:
         """The answer that refuses this download, or None."""
+        if _PART_RE.match(msg.res_hdr):  # nobody can judge a piece, and the client puts the pieces together
+            return self._refuse_unscanned(msg, _PART)
         filename, declared_mime = _extract_filename_and_mime(msg.req_hdr, msg.res_hdr)
         if len(msg.body) <= LIGHT_BODY_BYTES:
             bodies, unread = _decode_content(msg.res_hdr, msg.body, LIGHT_UNPACKED_BYTES)
             if unread != _TOO_LARGE_UNPACKED and all(only_text(b) for b in bodies):
                 return self._respmod_answer(msg, filename, *self._scan_bodies(bodies, unread, filename, declared_mime))
         info = {"res_hdr": msg.res_hdr.decode("latin-1"), "filename": filename, "mime": declared_mime}
-        found, body = self._in_process(msg, info, 2 if b"content-encoding" in msg.res_hdr.lower() else 1)
+        clamd = 2 if b"content-encoding" in msg.res_hdr.lower() else 1
+        found, body = self._in_process(msg, info, clamd)
+        if found is not None and found.get("clamd_lost"):  # it may have waited too long for the other checks
+            again, body = self._in_process(msg, {**info, "clamd_only": "1"}, clamd)
+            found = again if again and "signature" in again else {"unread": found["unread"], **(again or {})} if "unread" in found else again
         return self._respmod_answer(msg, filename, found, body)
 
     def _in_process(self, msg: _ICAPMessage, info: dict[str, str], clamd: int = 0) -> tuple[Any, bytes]:
@@ -1040,8 +1058,12 @@ class KaramazovICAPServer:
         """body: the harmful file."""
         if found is None:
             return None
+        if "clamd_error" in found:
+            self.clamd_watch.failed(str(found["clamd_error"]))
         if "unread" in found:
             return self._refuse_unscanned(msg, found["unread"])
+        if "signature" not in found:
+            return None
         if body and self.quarantine is not None:
             try:
                 self.quarantine.quarantine_bytes(
@@ -1070,20 +1092,29 @@ class KaramazovICAPServer:
         if client is not None:
             client.ready = clamd
         bodies, unread = _decode_content(info["res_hdr"].encode("latin-1"), body, self.max_body_bytes)
-        return self._scan_bodies(bodies, unread, info["filename"], info["mime"])
+        return self._scan_bodies(bodies, unread, info["filename"], info["mime"], "clamd_only" in info)
 
-    def _scan_bodies(self, bodies: list[bytes | bytearray], unread: str, filename: str,
-                     declared_mime: str) -> tuple[dict[str, Any] | None, bytes]:
+    def _scan_bodies(self, bodies: list[bytes | bytearray], unread: str, filename: str, declared_mime: str,
+                     clamd_only: bool = False) -> tuple[dict[str, Any] | None, bytes]:
         """Why the first bad one of these bodies is refused, and that body if it is to be kept."""
+        missed: dict[str, Any] = {}
         for body in map(bytes, bodies):
-            verdict = self.scanner.scan_bytes(body, filename=filename, declared_mime=declared_mime)
-            if verdict.malicious:
+            if clamd_only:
+                details: dict[str, Any] = {}
+                verdict = self.scanner.ask_clamd(body, "", details)
+            else:
+                verdict = self.scanner.scan_bytes(body, filename=filename, declared_mime=declared_mime)
+                details = verdict.details
+            if verdict is not None and verdict.malicious:
                 return {"signature": verdict.signature, "reason": f"Malware detected at stage {verdict.stage}",
                         "stage": verdict.stage, "score": verdict.score}, body
-            cdr_reason = _cdr_lite_reason(verdict) if self.cdr_lite_block else None
+            cdr_reason = _cdr_lite_reason(verdict) if self.cdr_lite_block and verdict is not None else None
             if cdr_reason is not None:
                 return {"signature": f"CDRLite.{cdr_reason}", "reason": f"Blocked by CDR-Lite policy ({cdr_reason})"}, b""
-        return ({"unread": unread} if unread else None), b""
+            unread = unread or details.get("unread", "")
+            if details.get("clamd_error"):
+                missed = {k: details.get(k) for k in ("clamd_error", "clamd_lost")}
+        return ({**missed, **({"unread": unread} if unread else {})} or None), b""
 
     def _answer(self, conn: socket.socket, msg: _ICAPMessage) -> bool:
         """Read and judge one message, and answer it. Returns whether the connection can be used again.

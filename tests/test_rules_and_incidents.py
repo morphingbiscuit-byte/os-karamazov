@@ -875,6 +875,15 @@ class TestEngine(unittest.TestCase):
         row = self.items()[0]
         self.assertEqual((row["src_ip"], row["dst_ip"], row["incident"]), (PC, BAD, rows[0]["incident"]))
 
+    def test_a_policy_alert_of_clamav_confirms_nothing(self) -> None:
+        t = self.learn()
+        for i in range(60):
+            self.engine.process_event(self.event(t + i * 300, dst=BAD))
+        for signature, banned in (("Heuristics.Encrypted.PDF", []), ("PUA.Win.Packer.Upx-1", []), ("Test.Signature", [BAD])):
+            self.engine.process_event({"event_type": "av", "timestamp": t + 60 * 300, "src_ip": BAD, "dest_ip": PC,
+                                       "av": {"stage": "clamav", "signature": signature, "score": 100, "sha256": "ab" * 32}})
+            self.assertEqual(self.bans(), banned, signature)
+
     def test_monitor_mode_never_calls_the_enforcer(self) -> None:
         self.engine = self.build("monitor")
         self.test_state = self.learn()

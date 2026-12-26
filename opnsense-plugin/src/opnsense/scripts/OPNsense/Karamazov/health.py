@@ -35,6 +35,7 @@ DEFAULT_PATHS = {
     "unbound_pid": "/var/run/unbound.pid",
     "build": "/usr/local/share/karamazov/build.json",
     "dpi_stats": "/var/run/karamazov/dpi-stats.json",
+    "clamav_failed": "/var/run/karamazov/clamav-failed.json",
     "dns_pending": "/var/db/karamazov/dns-reload.pending",
     "ndpi_glob": "/usr/local/lib/libndpi.so*",
     "db": "/var/db/karamazov/karamazov.db",
@@ -43,6 +44,7 @@ DEFAULT_PATHS = {
 
 BASE_PROTECTED = {"127.0.0.0/8", "::1/128", "169.254.0.0/16", "fe80::/10"}
 FEED_STALE_SEC = 48 * 3600
+CLAMAV_FAILED_SEC = 3600
 EVE_STALE_SEC = 15 * 60
 # Two missed saves of the per-device model, plus an hour.
 ADAPTIVE_STALE_SEC = 13 * 3600
@@ -507,6 +509,11 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
     budget = int(general.get("memoryCapMb", 4096))
     avd_on = enabled and modules.get("antivirus", True) is not False and "av" in built
     clamav_local = _ctl().local_clamav_wanted(cfg, avd_on)
+    failed = _age(Path(p["clamav_failed"]), now) if avd_on else None
+    if failed is not None and failed < CLAMAV_FAILED_SEC:
+        why = str(_load_service_json(Path(p["clamav_failed"])).get("error") or "no answer")[:200]
+        rep.add("clamav", "ClamAV", "warn", f"ClamAV did not scan every file within the last hour ({why}). These files had the other checks only.",
+                "This passes by itself while ClamAV loads new signatures. Otherwise see whether it runs and has enough memory.")
     need = budget + SURICATA_MB + (LOCAL_CLAMAV_MB if clamav_local else 0)
     used = karamazov_rss_mb() if enabled else None
     parts = "Karamazov's estimate, Suricata" + (" and local ClamAV" if clamav_local else "")

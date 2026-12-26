@@ -10,7 +10,7 @@
 | 1a. First packets of connections on OpenWrt (`karamazov-ipsd`) | Damaged packets, contradicting TCP data, requests made to be slow, forged senders | Engine in Rust without `unsafe`, fixed limits for memory and work, never root on OpenWrt, one right (none in `detect`), system call filter, packets pass when it fails; alerts from unproven senders do not count as evidence |
 | 2. Local ML Weights (`karamazov-ml`) | Corrupted/tampered `.karamazovml` files, adversarial drift | Embedded SHA-256 verified before load; no host may hold more than 2% of the learning sample; auto-rollback driven by admin false-alarm marks |
 | 3. Suricata Filestore (`karamazov-avd`) | Malicious executables, macro docs, ZIP bombs, symlinks | `256 MiB` `tmpfs` (`noexec,nosuid,nodev`), `O_NOFOLLOW`, 25 MiB cap, zero disk extraction, `0600` `.karamazovq` vault |
-| 4. Squid HTTP Streams (`karamazov-icapd`) | Slowloris, chunk smuggling, `0; ieof` desync, exploit payloads | Strict RFC 3507 parser, connection/request deadlines, exact `Encapsulated` offsets, per-zone opt-in |
+| 4. Squid HTTP Streams (`karamazov-icapd`) | Slowloris, chunk smuggling, `0; ieof` desync, exploit payloads | Strict RFC 3507 parser, connection/request deadlines, exact `Encapsulated` offsets, whole files only (no `Range`, `206` refused), per-zone opt-in |
 | 5. Threat Intelligence Feeds (`update_feeds.py`) | Compromised HTTP mirrors, SSRF redirects, HTML error pages, broken rules | HTTPS-only (`ca-root-nss.crt`), DNS pinning, redirect header stripping, staged `suricata -T` / `yarac` / `pfctl -nf` before atomic swap |
 | 6. Firewall Enforcement (`karamazov-enforcer`) | Spoofed source IPs, internal scan noise, command injection over IPC, a tampered state file | Sole `pfctl` caller, immutable protected CIDRs, default `allow_internal=False`, `shell=False` argv execution, `TTL` clamping, saved bans re-validated on restore; on OPNsense without root, with a helper that checks each command again |
 | 6a. DNS resolver (`dns_blocklist.py`) | Feed domains crafted to inject Unbound directives | Strict hostname regex (letters, digits, hyphen, dot only), `unbound-checkconf` before reload with rollback, size cap, allowlist overrides |
@@ -69,7 +69,9 @@
   - Plain text of up to 64 KiB that carries no file is still checked in the web proxy scanner itself, without parsers for documents or archives.
 - **Archive-Bomb & Quarantine Hardening (`file_heuristics.py`, `quarantine.py`):**
   - Inspects PE, ELF, PDF, OLE2, OOXML, RTF, ISO and archives in memory without unpacking them to disk. Every reader has fixed limits for sizes, counts and depth; `tests/test_file_contents.py` gives them damaged files and files built to take long.
-  - Flags compression ratios `> 100:1` or nested archive depth `> 3`.
+  - Blocks compression ratios `> 100:1` and more than 6 archives inside each other. More than 3 are suspicious.
+  - An archive with more or larger files than the limits in `ARCHITECTURE.md` (section 5) is not refused for that, or ordinary large archives would fail. So malware behind them is found only by ClamAV or a YARA rule. A ZIP archive that nothing can be read from is refused by the web proxy as "could not be scanned"; the file store cannot stop a download and gives such a file no score.
+  - A ClamAV that is down or answers with an error does not stop downloads: they pass with the other three checks, with a line in the log and a warning in Setup check.
   - Quarantines payloads under `/var/db/karamazov/quarantine/` (`0700 _karamazov`) as non-executable `0600` `.karamazovq` blobs capped at a 500 MiB ring buffer. No Web UI or API endpoint allows downloading raw quarantined bytes.
 
 ## 8. `.karamazovml` Cryptographic Integrity & Anti-Poisoning

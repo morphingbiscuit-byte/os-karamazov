@@ -122,6 +122,20 @@ class ProxyScannerLimits(unittest.TestCase):
         self.assertEqual((server._memory.used, server._busy.used, server._scans.used), (0, 0, 0))
         self.assertFalse(server._memory._by)
 
+    def test_monitor_mode_passes_a_body_on_whole_without_memory(self) -> None:
+        with mock.patch("icap_server.MEMORY_WAIT_SEC", 0.2):
+            server = self.server(body_memory=0, max_body_bytes=2 << 20, block=False)
+            head, parts = request(b"x" * (1900 << 10), client=HEAVY)
+            for _ in range(2):  # these hold the share of the client
+                s = socket.create_connection(("127.0.0.1", server.server_port), timeout=5)
+                self.addCleanup(s.close)
+                s.sendall(head + b"".join(parts[:-1]))
+            time.sleep(0.5)
+            body = random.Random(1).randbytes(1900 << 10)
+            answer = exchange(server.server_port, *request(body, client=HEAVY))
+        self.assertTrue(answer.startswith(b"ICAP/1.0 200"))
+        self.assertEqual(dechunk(answer.split(b"\r\n\r\n", 2)[2]), body)
+
     def test_large_scans_do_not_hold_up_a_small_page(self) -> None:
         server = self.server(scans_at_once=1)
         big = request(random.Random(1).randbytes(12 << 20), client=HEAVY)
