@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="400" viewBox="0 0 720 400" role="img" aria-labelledby="t d" font-family="'Times New Roman', Times, 'Liberation Serif', 'Nimbus Roman', serif" font-size="20" fill="#FFF" stroke="#000" stroke-width="1.2">
+<title id="t">Regular calls and irregular calls</title>
+<desc id="d">Two time lines of one hour with twelve connections each, and the minutes between them. A program on a timer calls about every 5 minutes; the gaps stray from that by 4 percent, so it is reported. For a person browsing the gaps are between 2 and 10 minutes and stray by 50 percent, so it is ignored.</desc>
+<rect width="720" height="400" stroke="none"/>
+<path d="M 20 106 H 700" fill="none"/>
+<path d="M 42.7 106 v -42" fill="none"/>
+<circle cx="42.7" cy="64" r="4" fill="#000"/>
+<path d="M 100.5 106 v -42" fill="none"/>
+<circle cx="100.5" cy="64" r="4" fill="#000"/>
+<path d="M 153.7 106 v -42" fill="none"/>
+<circle cx="153.7" cy="64" r="4" fill="#000"/>
+<path d="M 212.7 106 v -42" fill="none"/>
+<circle cx="212.7" cy="64" r="4" fill="#000"/>
+<path d="M 272.7 106 v -42" fill="none"/>
+<circle cx="272.7" cy="64" r="4" fill="#000"/>
+<path d="M 327.1 106 v -42" fill="none"/>
+<circle cx="327.1" cy="64" r="4" fill="#000"/>
+<path d="M 382.7 106 v -42" fill="none"/>
+<circle cx="382.7" cy="64" r="4" fill="#000"/>
+<path d="M 441.6 106 v -42" fill="none"/>
+<circle cx="441.6" cy="64" r="4" fill="#000"/>
+<path d="M 494.9 106 v -42" fill="none"/>
+<circle cx="494.9" cy="64" r="4" fill="#000"/>
+<path d="M 552.7 106 v -42" fill="none"/>
+<circle cx="552.7" cy="64" r="4" fill="#000"/>
+<path d="M 611.6 106 v -42" fill="none"/>
+<circle cx="611.6" cy="64" r="4" fill="#000"/>
+<path d="M 666.0 106 v -42" fill="none"/>
+<circle cx="666" cy="64" r="4" fill="#000"/>
+<path d="M 20 266 H 700" fill="none"/>
+<path d="M 54.0 266 v -42" fill="none"/>
+<circle cx="54" cy="224" r="4" fill="#FFF"/>
+<path d="M 76.7 266 v -42" fill="none"/>
+<circle cx="76.7" cy="224" r="4" fill="#FFF"/>
+<path d="M 99.3 266 v -42" fill="none"/>
+<circle cx="99.3" cy="224" r="4" fill="#FFF"/>
+<path d="M 167.3 266 v -42" fill="none"/>
+<circle cx="167.3" cy="224" r="4" fill="#FFF"/>
+<path d="M 212.7 266 v -42" fill="none"/>
+<circle cx="212.7" cy="224" r="4" fill="#FFF"/>
+<path d="M 235.3 266 v -42" fill="none"/>
+<circle cx="235.3" cy="224" r="4" fill="#FFF"/>
+<path d="M 348.7 266 v -42" fill="none"/>
+<circle cx="348.7" cy="224" r="4" fill="#FFF"/>
+<path d="M 371.3 266 v -42" fill="none"/>
+<circle cx="371.3" cy="224" r="4" fill="#FFF"/>
+<path d="M 450.7 266 v -42" fill="none"/>
+<circle cx="450.7" cy="224" r="4" fill="#FFF"/>
+<path d="M 518.7 266 v -42" fill="none"/>
+<circle cx="518.7" cy="224" r="4" fill="#FFF"/>
+<path d="M 541.3 266 v -42" fill="none"/>
+<circle cx="541.3" cy="224" r="4" fill="#FFF"/>
+<path d="M 643.3 266 v -42" fill="none"/>
+<circle cx="643.3" cy="224" r="4" fill="#FFF"/>
+<path d="M 20.0 334 v -8" fill="none"/>
+<path d="M 133.3 334 v -8" fill="none"/>
+<path d="M 246.7 334 v -8" fill="none"/>
+<path d="M 360.0 334 v -8" fill="none"/>
+<path d="M 473.3 334 v -8" fill="none"/>
+<path d="M 586.7 334 v -8" fill="none"/>
+<path d="M 700.0 334 v -8" fill="none"/>
+<path d="M 20 334 H 700" fill="none"/>
+<text stroke="none" fill="#000" x="20" y="34" text-anchor="start">Program on a timer: even gaps</text>
+<text stroke="none" fill="#000" x="700" y="34" text-anchor="end">stray 4%: reported</text>
+<text stroke="none" fill="#000" x="71.6" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="127.1" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="183.2" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="242.7" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="299.9" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="354.9" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="412.1" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="468.2" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="523.8" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="582.1" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="638.8" y="130" text-anchor="middle">5</text>
+<text stroke="none" fill="#000" x="20" y="194" text-anchor="start">Person browsing: uneven gaps</text>
+<text stroke="none" fill="#000" x="700" y="194" text-anchor="end">stray 50%: ignored</text>
+<text stroke="none" fill="#000" x="65.3" y="290" text-anchor="middle">2</text>
+<text stroke="none" fill="#000" x="88" y="290" text-anchor="middle">2</text>
+<text stroke="none" fill="#000" x="133.3" y="290" text-anchor="middle">6</text>
+<text stroke="none" fill="#000" x="190" y="290" text-anchor="middle">4</text>
+<text stroke="none" fill="#000" x="224" y="290" text-anchor="middle">2</text>
+<text stroke="none" fill="#000" x="292" y="290" text-anchor="middle">10</text>
+<text stroke="none" fill="#000" x="360" y="290" text-anchor="middle">2</text>
+<text stroke="none" fill="#000" x="411" y="290" text-anchor="middle">7</text>
+<text stroke="none" fill="#000" x="484.7" y="290" text-anchor="middle">6</text>
+<text stroke="none" fill="#000" x="530" y="290" text-anchor="middle">2</text>
+<text stroke="none" fill="#000" x="592.3" y="290" text-anchor="middle">9</text>
+<text stroke="none" fill="#000" x="20" y="358" text-anchor="start">0</text>
+<text stroke="none" fill="#000" x="133.3" y="358" text-anchor="middle">10</text>
+<text stroke="none" fill="#000" x="246.7" y="358" text-anchor="middle">20</text>
+<text stroke="none" fill="#000" x="360" y="358" text-anchor="middle">30</text>
+<text stroke="none" fill="#000" x="473.3" y="358" text-anchor="middle">40</text>
+<text stroke="none" fill="#000" x="586.7" y="358" text-anchor="middle">50</text>
+<text stroke="none" fill="#000" x="700" y="358" text-anchor="end">60</text>
+<text stroke="none" fill="#000" x="360" y="388" text-anchor="middle">Time (minutes). Numbers under the lines: minutes between two calls</text>
+</svg>
