@@ -1,7 +1,8 @@
 # Shared training data
 
 Karamazov asks every user once whether they want to share training data. Nothing is sent until the user says yes, and the
-answer can be changed at any time. Reports go over HTTPS to `training.sirkits.tech`, port 8443, a server of the maintainer
+answer can be changed at any time. The one exception is an invitation code: using it sends the code and the random router number at once, and
+no measurements. Reports go over HTTPS to `training.sirkits.tech`, port 8443, a server of the maintainer
 (`SERVER` in `daemon/karamazov-ml/training_share.py`), and to nobody else.
 
 ## What is in a report
@@ -28,9 +29,12 @@ The connection itself shows the server your internet address. The server uses it
 | | OPNsense | OpenWrt |
 |---|---|---|
 | Say yes or no | Settings, General | Services, Karamazov, Settings, Training data |
-| See the next report | Dashboard, Shared training data | the same tab, or `karamazov training preview` |
+| See the next report, with the router number | Dashboard, Shared training data | the same tab, or `karamazov training preview` |
 | Delete what was sent | Dashboard, Shared training data | the same tab, or `karamazov training delete` |
 | Use an invitation | Dashboard, Shared training data | the same tab, or `karamazov training join CODE` |
+
+On OpenWrt the page waits 15 seconds for the server and then says that it has not answered yet; the request goes on, and pressing the button
+again tells whether it worked.
 
 The server deletes everything of the router within two days, and everything after a year at the latest. The maintainer's copy follows
 with its next fetch. A model that was already trained is not changed by a deletion.

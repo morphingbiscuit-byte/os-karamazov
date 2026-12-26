@@ -1,0 +1,6 @@
+ip.txt:/usr/local/etc/karamazov/check/ip.txt
+domains.txt:/usr/local/etc/karamazov/check/domains.txt
+sha256.txt:/usr/local/etc/karamazov/check/sha256.txt
+local.rules:/usr/local/etc/karamazov/check/local.rules
+protected-nets.conf:/usr/local/etc/karamazov/check/protected-nets.conf
+settings.json:/usr/local/etc/karamazov/check/settings.json

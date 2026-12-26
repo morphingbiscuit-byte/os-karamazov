@@ -32,6 +32,9 @@ DEFAULT_CONFIG_PATH = Path("/usr/local/etc/karamazov/karamazov.json")
 STATE_NAME = "notified.json"
 FORMATS = ("text", "json")
 MAX_URL = 500
+# The settings pages have the same rule (Karamazov.xml, settings.js; tests compare them): no user name, printable ASCII,
+# none of the signs that mean something in the files around it.
+URL_RULE = r"https://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([/?#][!#-;=?-\[\]-~]*)?"
 MAX_LINES = 5
 MAX_REMEMBERED = 1000
 TIMEOUT_SEC = 10
@@ -77,6 +80,8 @@ def check_url(raw: Any) -> str:
         raise ValueError("The address must start with https://")
     if parts.username is not None or parts.password is not None:
         raise ValueError("Leave the user name and password out of the address.")
+    if not re.fullmatch(URL_RULE, url):
+        raise ValueError("The address has characters that do not belong in one.")
     return url
 
 

@@ -481,12 +481,14 @@ On OpenWrt, the Feeds and lists tab takes your own blocked addresses and domains
 
 ## Notifications
 
-Karamazov can send a short message when it finds something serious (score 70 or more, unless you change it). It is off until you enter an https address, on the Dashboard of OPNsense or the Notifications tab in LuCI. At most one message is sent every five minutes, and each finding is told once.
+Karamazov can send a short message when it finds something serious (score 70 or more, unless you change it). It is off until you enter an https address (at most 500 characters, without a user name), on the Dashboard of OPNsense or the Notifications tab in LuCI. At most one message is sent every five minutes, and each finding is told once.
 
 - Phone: install the [ntfy](https://ntfy.sh/) app, subscribe to a long topic name that nobody can guess, and enter `https://ntfy.sh/` followed by that name.
 - Slack or Mattermost: enter the address of an incoming webhook and choose JSON. Discord takes the same with `/slack` at the end of its webhook address.
 
 The message leaves your network. It names only the kind and score of each finding, unless you turn on Include addresses. Anybody who knows the name of a public ntfy topic can read it. Send a test message with the button beside the settings.
+
+On OpenWrt the address is kept in `/etc/config/karamazov_notify`, apart from the other settings, so that LuCI users who may only look cannot read it. An address from an older version is moved there at the first start.
 
 ## Upgrade and remove
 
@@ -497,7 +499,7 @@ sh /usr/local/share/karamazov/uninstall.sh          # remove, keep data in /var/
 sh /usr/local/share/karamazov/uninstall.sh --purge  # also remove data, quarantine and the service account
 ```
 
-OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` is kept. To remove (if you installed karamazov-ips or karamazov-dpid, name them before `karamazov`):
+OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` and `/etc/config/karamazov_notify` are kept. To remove (if you installed karamazov-ips or karamazov-dpid, name them before `karamazov`):
 
 ```sh
 opkg remove luci-app-karamazov karamazov   # 22.03 to 24.10

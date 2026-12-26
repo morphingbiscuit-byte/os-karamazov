@@ -48,6 +48,7 @@ endef
 
 define Package/karamazov/conffiles
 /etc/config/karamazov
+/etc/config/karamazov_notify
 /etc/karamazov/dpi-policy.conf
 endef
 
@@ -83,7 +84,7 @@ define Package/karamazov/install
 	$(INSTALL_BIN) ./files/etc/init.d/karamazov $(1)/etc/init.d/
 	$(INSTALL_DATA) ./files/etc/capabilities/*.json $(1)/etc/capabilities/
 	$(INSTALL_DATA) ./files/etc/seccomp/karamazov.json $(1)/etc/seccomp/
-	$(INSTALL_CONF) ./files/etc/config/karamazov $(1)/etc/config/
+	$(INSTALL_CONF) ./files/etc/config/karamazov ./files/etc/config/karamazov_notify $(1)/etc/config/
 	$(INSTALL_DATA) ./files/etc/karamazov/dpi-policy.conf $(1)/etc/karamazov/
 	$(INSTALL_DATA) ./files/lib/upgrade/keep.d/karamazov $(1)/lib/upgrade/keep.d/
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-karamazov $(1)/etc/uci-defaults/

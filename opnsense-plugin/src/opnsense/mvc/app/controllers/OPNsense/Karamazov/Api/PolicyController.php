@@ -269,9 +269,10 @@ class PolicyController extends ApiControllerBase
         if (!$this->request->isPost()) {
             return ['ok' => false, 'result' => 'failed', 'error' => gettext('POST request required')];
         }
+        $this->throwReadOnly();
         $backend = new Backend();
-        // Render the saved settings first, so the check covers what was just saved, not the last Apply.
-        $backend->configdpRun('template reload', ['OPNsense/Karamazov']);
+        // The check covers what was just saved, not the last Apply. Rendered apart, so that no service uses it yet.
+        $backend->configdpRun('template reload', ['OPNsense/KaramazovCheck']);
         $raw = $backend->configdpRun('karamazov custom check');
         return $this->decodeJsonOrError($raw, gettext('Failed to check the custom lists.'));
     }

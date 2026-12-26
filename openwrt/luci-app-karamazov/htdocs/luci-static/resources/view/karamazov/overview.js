@@ -273,7 +273,8 @@ function threatsTable(data, names, onMark, onConfirm, onBlock) {
 	}
 	rows.forEach(function(r) {
 		var dst = (r.dst_port && String(r.dst_ip).indexOf(':') >= 0 ? '[' + r.dst_ip + ']' : r.dst_ip) + (r.dst_port ? ':' + r.dst_port : '');
-		var outside = [ r.dst_ip, r.src_ip ].filter(onInternet)[0];
+		// query_db.py knows which addresses are the owner's. Only a row without its answer is judged here.
+		var outside = r.block_target != null ? r.block_target : [ r.dst_ip, r.src_ip ].filter(onInternet)[0];
 		if (names && names[r.dst_ip])
 			dst += ' (' + names[r.dst_ip] + ')';
 		if (r.sni)
@@ -317,6 +318,9 @@ function threatsTable(data, names, onMark, onConfirm, onBlock) {
 			])
 		]));
 	});
+	if (data.total > rows.length)
+		return E('div', {}, [ table, E('p', { 'id': 'k-more' }, E('small', {}, [
+			_('Shown are %d of %d findings: the 50 newest, and older ones with a score of 70 or more, 50 at most.').format(rows.length, data.total) ])) ]);
 	return table;
 }
 
