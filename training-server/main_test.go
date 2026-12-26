@@ -232,6 +232,55 @@ func TestNightlyDeletesAndKeeps(t *testing.T) {
 	}
 }
 
+func TestDeletionOutlivesAFailedNight(t *testing.T) {
+	b := start(t)
+	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 1, report(1, 0)))
+	b.want(204, "192.0.2.1", message(kindDelete, 1, 1, 2, nil))
+	b.now = b.now.Add(24 * time.Hour)
+	b.want(204, "192.0.2.1", message(kindReport, 2, 2, 1, report(1, 0)))
+	second := b.now.Format(dayLayout)
+	b.now = b.now.Add(24 * time.Hour)
+	// The second day cannot be moved, because folders have both of its names.
+	blocked := filepath.Join(b.dir, "archive", second)
+	for _, name := range []string{blocked, blocked + "." + b.now.UTC().Format("150405")} {
+		if err := os.MkdirAll(name, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if nightly(b.dir, b.now) == nil {
+		t.Fatal("the night should fail")
+	}
+	for _, name := range []string{blocked, blocked + "." + b.now.UTC().Format("150405")} {
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := nightly(b.dir, b.now); err != nil {
+		t.Fatal(err)
+	}
+	if b.stored() != 1 {
+		t.Error("stored", b.stored())
+	}
+}
+
+func TestUnreadableListAcceptsNoCode(t *testing.T) {
+	b := start(t)
+	code, err := invite(b.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ReplaceAll(code, "-", ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(b.dir, "state", "used"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if b.s.invitation(raw) != "" {
+		t.Error("a code counted as unused although the list could not be read")
+	}
+}
+
 func TestPowerCut(t *testing.T) {
 	b := start(t)
 	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 1, report(1, 0)))

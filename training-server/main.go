@@ -384,19 +384,29 @@ func hash(code []byte) string {
 	return hex.EncodeToString(h[:])
 }
 
-func lines(path string) map[string]bool {
+// lines reads a list. One that is not there yet is empty; one that cannot be read is an error, or codes would work twice.
+func lines(path string) (map[string]bool, error) {
 	out := map[string]bool{}
-	raw, _ := os.ReadFile(path)
+	raw, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	for scan := bufio.NewScanner(bytes.NewReader(raw)); scan.Scan(); {
 		out[scan.Text()] = true
 	}
-	return out
+	return out, nil
 }
 
 // invitation gives back the fingerprint of an unused code, or nothing.
 func (s *server) invitation(code []byte) string {
 	h := hash(code)
-	if lines(filepath.Join(s.dir, "invites"))[h] && !lines(filepath.Join(s.dir, "state", "used"))[h] {
+	open, err := lines(filepath.Join(s.dir, "invites"))
+	used, err2 := lines(filepath.Join(s.dir, "state", "used"))
+	if err = errors.Join(err, err2); err != nil {
+		log.Printf("invitation not checked: %v", err)
+		return ""
+	}
+	if open[h] && !used[h] {
 		return h
 	}
 	return ""
@@ -446,8 +456,11 @@ func nightly(dir string, now time.Time) error {
 	if err != nil {
 		return err
 	}
-	gone := lines(filepath.Join(archive, "deleted"))
-	var fresh []string
+	gone, err := lines(filepath.Join(archive, "deleted"))
+	if err != nil {
+		return err
+	}
+	var fresh, days []string
 	for _, e := range list {
 		day := e.Name()
 		if _, err := time.Parse(dayLayout, day); err != nil || !e.Type().IsRegular() {
@@ -462,8 +475,20 @@ func nightly(dir string, now time.Time) error {
 				gone[id], fresh = true, append(fresh, id)
 			}
 		}
-		if day >= today {
-			continue
+		if day < today {
+			days = append(days, day)
+		}
+	}
+	// The deletions are written down before a day is moved, so that a failure below cannot lose one.
+	if len(fresh) > 0 {
+		if err := appendTo(filepath.Join(archive, "deleted"), []byte(strings.Join(fresh, "\n")+"\n")); err != nil {
+			return err
+		}
+	}
+	for _, day := range days {
+		raw, err := os.ReadFile(filepath.Join(incoming, day))
+		if err != nil {
+			return err
 		}
 		target := filepath.Join(archive, day)
 		if _, err := os.Stat(target); err == nil {
@@ -473,11 +498,6 @@ func nightly(dir string, now time.Time) error {
 			return err
 		}
 		if err := os.Remove(filepath.Join(incoming, day)); err != nil {
-			return err
-		}
-	}
-	if len(fresh) > 0 {
-		if err := appendTo(filepath.Join(archive, "deleted"), []byte(strings.Join(fresh, "\n")+"\n")); err != nil {
 			return err
 		}
 	}

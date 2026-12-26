@@ -92,7 +92,7 @@ def main(folder: Path) -> dict[str, object]:
     for k in c:
         if b[k] < a[k] - MOST_LOST:
             problems.append(f"the open data hides attack kind {k}: {a[k]:.0%} becomes {b[k]:.0%}")
-    untested = sorted({int(k) for k in np.unique(train["kind"][train["attack"]])} - set(c))
+    untested = sorted({int(k) for k in np.unique(np.concatenate([p["kind"][p["attack"]] for p in (train, check)]))} - set(c))
     if untested:
         problems.append(f"attack kinds {untested} have fewer than {LEAST_ROWS} rows in the test groups, so nobody knows how well they are noticed")
     if strangers and len(strangers["x"]):
