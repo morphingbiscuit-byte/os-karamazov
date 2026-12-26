@@ -35,8 +35,8 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - `internalIsolationOptIn` (default off, so internal RFC 1918 hosts are never auto-banned).
 - **Protected & Infrastructure Settings (`inspectionForm`):**
   - `dpiInterface` (the interfaces `karamazov-dpid` captures on, 16 at most; no default; each further one takes about 8 MB of memory).
-  - `blockQuic`: Force-TCP Web toggle blocking outbound `UDP/443` on the interfaces of your active zones (internet-facing interfaces are skipped).
-  - `enableIcap`: send web traffic from zones with web proxy scanning on through Squid to `karamazov-icapd`. Squid's ICAP rules are limited to the static networks of those zones; with none, ICAP stays off.
+  - `blockQuic`: Force-TCP Web toggle blocking outbound `UDP/443` on the interfaces of your zones in Enforce, while the global mode is Enforce too (internet-facing interfaces are skipped).
+  - `enableIcap`: send web traffic from zones with web proxy scanning on through Squid to `karamazov-icapd`. Squid's ICAP rules are limited to the static networks of those zones; with none, ICAP stays off. The setup check warns when an interface of such a zone gets its IPv4 or IPv6 network from the provider, because its devices are then not scanned.
   - `clamdMode` (`local` Unix socket or `remote` TCP offload with `clamdHost` and `clamdPort`).
   - `dnsResolverIp`, `syslogServerIp`, and `protectedCidrs` (written to `/usr/local/etc/karamazov/protected-nets.conf`).
 
@@ -69,7 +69,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Lists:** four text boxes, one entry per line: blocked IP addresses or CIDRs (pf table `karamazov_custom_ban`, both directions, ahead of your own rules), blocked domains (DNS, TLS SNI and HTTP host, subdomains included), blocked SHA-256 file hashes (file scanning stage 1) and local Suricata rules (sid 1000000 to 1999999, loaded as the "Karamazov local" ruleset). **Import file** appends the new lines of a text file to the selected list; **Download** saves it.
 - **Save and check** saves, renders the lists into a folder of their own (`/usr/local/etc/karamazov/check`, which no service reads) and reports every skipped line with the reason (too broad, special-use range, protected network, bad syntax, duplicate sid). Nothing on the list ever overrides Protected networks.
 - **Your feeds:** up to 32 HTTPS feeds of type IP, domain, SHA-256, Suricata or YARA. They download with the built-in feeds and pass the same size and format checks.
-- **Move rules between firewalls:** export one JSON file with the lists, custom YARA rules, feeds and application rules; import it with **Merge** (adds only new entries) or **Replace**. An import is saved only if the whole file passes validation.
+- **Move rules between firewalls:** export one JSON file with the lists, custom YARA rules, feeds and application rules; import it with **Merge** (adds only new entries; a YARA rule whose name you already have stays as it is) or **Replace** (swaps the parts that the file contains and leaves the others). An import is saved only if the whole file passes validation.
 
 ## 9. Policy, Feed Sync & 4-Level Rollback (`Services -> Karamazov NGFW -> Policy & Rollback`)
 
@@ -78,7 +78,7 @@ The Karamazov Web UI is implemented using native OPNsense Phalcon MVC controller
 - **Level 3 configuration snapshots**. Choose **Create snapshot** to save the following files when present: `karamazov.json`, `dpi-policy.conf`, `custom.yar`, `protected-nets.conf`, `pf-karamazov.conf`. Other rendered files are excluded. Only one restore can run at a time. The list keeps up to 20 entries, newest first. Select a UTC timestamp and inspect the file names before choosing **Restore files**. Cancel leaves the files unchanged. A restore checks every SHA-256 digest before replacing files individually. Files absent from the snapshot stay in place. Existing protected networks are never replaced. If their file differs, the restore stops before writing any files. Reconcile these protections before retrying.
 - **After restoring**, run **Self-Test** and check the protected networks. Restore leaves running services and OPNsense `config.xml` unchanged. Applying settings regenerates files and can overwrite the restore. Reconcile the saved settings before applying them.
 - **Level 4** is a whole-firewall restore from your hypervisor snapshot or an OPNsense configuration backup. See the [operations runbook](OPERATIONS-RUNBOOK.md).
-- **Pre-Save Custom YARA Rule Validator:** Validates custom YARA source (`/api/karamazov/policy/validateYara`) against the 64 KiB cap, allowed imports (`pe`, `elf`, `hash`, `math`), balanced braces, no greedy `.*`/`.+` regexes, and required file-magic/`filesize`/offset or `>= 4`-byte literal guards.
+- **Pre-Save Custom YARA Rule Validator:** Validates custom YARA source (`/api/karamazov/policy/validateYara`) against the 64 KiB cap, allowed imports (`pe`, `elf`, `hash`, `math`), balanced braces, no greedy `.*`/`.+` regexes, and required file-magic/`filesize`/offset or `>= 4`-byte literal guards. Changed rules are compiled when you apply, together with the feeds as last downloaded; Apply names the rules that could not be compiled.
 - **Manual IP/CIDR Ban & Unban Form:** Client-side and server-side validated IPv4/IPv6 CIDR ban/unban controls with TTL and sanitized reason strings.
 
 ## 10. OpenWrt: `Services -> Karamazov` (LuCI)

@@ -269,6 +269,14 @@ def run_checks(paths: dict[str, str] | None = None, now: float | None = None,
     else:
         rep.add("zones", "Zones", "ok", f"{len(active)} zone(s), {len(enforcing)} enforcing.")
 
+    inspection = cfg.get("inspection", {}) if isinstance(cfg.get("inspection"), dict) else {}
+    unscanned = [str(name) for z in active if z.get("icap") for name in z.get("dynamic") or []]
+    if enabled and inspection.get("enableIcap") and unscanned:
+        rep.add("icap_zones", "Web proxy scanning", "warn",
+                "Devices are not scanned through the proxy where the interface gets its network from the provider: "
+                + ", ".join(unscanned[:8]) + ".",
+                "Give the interface a static network, or keep the proxy from listening on these addresses.")
+
     # 3. Protected networks.
     if _user_protected_entries(p["protected"]) == 0:
         rep.add("protected", "Protected networks", "warn",

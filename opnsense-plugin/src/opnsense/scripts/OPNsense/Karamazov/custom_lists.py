@@ -24,6 +24,7 @@ _HERE = Path(__file__).resolve()
 if str(_HERE.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent))
 
+from feed_guard import own_networks  # noqa: E402
 from update_feeds import (  # noqa: E402
     IMMUTABLE_PROTECTED_NETS,
     PRIVATE_INTERNAL_NETS,
@@ -234,7 +235,7 @@ def build_custom_lists(
     write: bool = True,
 ) -> dict[str, object]:
     """Parse every list, publish the clean versions and report what changed."""
-    protected = load_protected_nets(protected_nets_path)
+    protected = load_protected_nets(protected_nets_path) | own_networks()
     reports = {
         "ip": parse_ip_list(_read_src(src_dir / SRC_IP), protected, allow_internal=allow_internal),
         "domains": parse_domain_list(_read_src(src_dir / SRC_DOMAINS)),

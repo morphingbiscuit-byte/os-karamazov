@@ -20,9 +20,17 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 from typing import Any, Iterable
+
+# own_addresses.py lies beside the enforcer: in the sources, on OPNsense and on OpenWrt.
+_HERE = Path(__file__).resolve()
+for _dir in (_HERE.parents[min(6, len(_HERE.parents) - 1)] / "daemon/karamazov-enforcer", Path("/usr/local/libexec/karamazov"),
+             _HERE.parent.parent / "enforcer"):
+    sys.path.append(str(_dir))
+from own_addresses import own_networks  # noqa: E402
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -62,7 +70,7 @@ SHRINK_RATIO = 0.5
 
 
 def guard_networks() -> tuple[IPNetwork, ...]:
-    return GUARD_BOGONS + GUARD_RESOLVERS
+    return GUARD_BOGONS + GUARD_RESOLVERS + tuple(own_networks())
 
 
 def load_guard_domains(path: Path = GUARD_DOMAINS_FILE) -> frozenset[str]:

@@ -22,6 +22,7 @@ ENFORCER = REPO_ROOT / "daemon" / "karamazov-enforcer"
 sys.path.insert(0, str(ENFORCER))
 
 import karamazov_enforcer as ke  # noqa: E402
+import own_addresses  # noqa: E402
 import root_helper  # noqa: E402
 
 SITE = frozenset({ipaddress.ip_network("192.0.2.0/30")})
@@ -69,6 +70,14 @@ class TestPermittedCommands(unittest.TestCase):
             [*crowdsec[:8], "captcha", *crowdsec[9:]], [*crowdsec[:6], "\u0661\u0662\u0663s", *crowdsec[7:]],
         ):
             self.assertFalse(self.permitted(*argv), argv)
+
+    def test_the_own_address_can_be_unbanned_but_not_banned(self) -> None:
+        table = ["pfctl", "-a", "karamazov", "-t", "karamazov_ban", "-T"]
+        with mock.patch.object(own_addresses, "_last", (float("inf"), frozenset({ipaddress.ip_network("203.0.113.7")}))):
+            for target in ("203.0.113.7/32", "203.0.113.0/24"):
+                self.assertFalse(self.permitted(*table, "add", target))
+                self.assertTrue(self.permitted(*table, "delete", target))
+            self.assertTrue(self.permitted(*table, "add", "203.0.114.8/32"))
 
 
 class TestPipe(unittest.TestCase):
@@ -124,6 +133,20 @@ class TestPipe(unittest.TestCase):
                     code = 1
                 self.assertNotEqual(code, 0, bad)
             self.assertEqual(os.listdir(tmp), [])
+
+    def test_an_own_address_does_not_cost_the_other_bans(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lists: list[str] = []
+
+            def run(argv: list[str], *_args: object) -> tuple[int, str]:
+                lists.append(Path(argv[argv.index("-f") + 1]).read_text(encoding="utf-8"))
+                return 0, ""
+
+            with mock.patch.object(own_addresses, "_last", (float("inf"), frozenset({ipaddress.ip_network("203.0.113.7")}))), \
+                    mock.patch.object(root_helper, "run_streamed", run):
+                works = ke.root_works(ke.PfBackend(), SITE, Path(tmp) / "bans.json")
+                self.assertEqual(works[b"b"][1](b"203.0.113.7/32\n203.0.113.0/24\n198.51.100.8/32", lambda _part: None)[0], 0)
+            self.assertEqual([text.split() for text in lists], [["198.51.100.8/32"]])
 
     def test_the_ban_table_has_an_end(self) -> None:
         """pf counts the entries of all tables together, so the firewall's own tables would no longer load."""

@@ -358,9 +358,9 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         # The allowlist only exempts connections that protected hosts begin. A "pass quick" here would skip the
         # site's own default-deny isolation rules for every protected net.
         self.assertNotRegex(pf_tpl, r"(?m)^\s*pass\b")
-        self.assertIn("block drop quick from <karamazov_ban> to any", pf_tpl)
+        self.assertIn("block drop in quick from <karamazov_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_ban>", pf_tpl)
-        self.assertIn("block drop quick from <karamazov_feed_ban> to any", pf_tpl)
+        self.assertIn("block drop in quick from <karamazov_feed_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_feed_ban>", pf_tpl)
 
         dpid_rc = (SRC_ROOT / "etc" / "rc.d" / "karamazov_dpid").read_text(encoding="utf-8")
@@ -2112,6 +2112,7 @@ class TestTask11PackagingAndDocs(unittest.TestCase):
             "/usr/local/sbin/karamazov-dpid",
             "/usr/local/libexec/karamazov/karamazov_enforcer.py",
             "/usr/local/libexec/karamazov/root_helper.py",
+            "/usr/local/libexec/karamazov/own_addresses.py",
             "/usr/local/libexec/karamazov/karamazov-heuristics/",
             "/usr/local/libexec/karamazov/karamazov-avd/",
             "/usr/local/libexec/karamazov/karamazov-ml/",
@@ -2165,7 +2166,41 @@ class TestTask11PackagingAndDocs(unittest.TestCase):
         uninstall_txt = (REPO_ROOT / "deploy" / "uninstall.sh").read_text(encoding="utf-8")
         for token in ("installed-files.txt", "karamazovctl.py stop all", "pfctl -a karamazov -F all", "--purge", "conf.d/karamazov.yaml"):
             self.assertIn(token, uninstall_txt, f"uninstall.sh missing {token!r}")
-        self.assertIn("/usr/local/*|/var/db/karamazov/*", uninstall_txt, "uninstall.sh must only delete its own paths")
+
+    @staticmethod
+    def _run_loop(script: str, first: str, last: str, prelude: str, root: str) -> None:
+        """Part of a deploy script, with every folder of the system moved into root."""
+        text = (REPO_ROOT / "deploy" / script).read_text(encoding="utf-8")
+        part = first + text.split(first, 1)[1].split(last, 1)[0] + last
+        for path in ("${path}", "${old}"):
+            part = part.replace(f'-f "{path}"', f'-f "{root}{path}"').replace(f'-L "{path}"', f'-L "{root}{path}"')
+            part = part.replace(f'-- "{path}"', f'-- "{root}{path}"').replace(f'        "{path}" onestop', f'        "{root}{path}" onestop')
+        part = part.replace('"/etc/rc.conf.d', f'"{root}/etc/rc.conf.d')
+        subprocess.run(["sh", "-eu", "-c", prelude + part], check=True, capture_output=True, text=True)
+
+    def test_uninstall_keeps_the_learned_model_and_removes_only_its_own_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            names = ("/var/db/karamazov/models/active.karamazovml", "/etc/passwd", "/usr/local/sbin/karamazov-dpid")
+            for name in names:
+                (Path(tmp + name)).parent.mkdir(parents=True)
+                Path(tmp + name).write_text("x", encoding="utf-8")
+            (Path(tmp) / "list").write_text("\n".join(names) + "\n/usr/local/../../etc/passwd\n", encoding="utf-8")
+            self._run_loop("uninstall.sh", "while IFS= read -r path; do", 'done < "${LIST}"\n', f"LIST={tmp}/list\n", tmp)
+            self.assertEqual([Path(tmp + name).exists() for name in names], [True, True, False])
+
+    def test_an_update_removes_what_the_new_package_leaves_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            keep, rc, conf = "/usr/local/sbin/kept", "/usr/local/etc/rc.d/karamazov_dpid", "/etc/rc.conf.d/karamazov_dpid"
+            data = "/var/db/karamazov/models/active.karamazovml"
+            for name in (keep, rc, conf, data):
+                Path(tmp + name).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp + name).write_text(f"#!/bin/sh\necho $1 >{tmp}/told\n", encoding="utf-8")
+                Path(tmp + name).chmod(0o755)
+            (Path(tmp) / "list").write_text(f"{keep}\n{rc}\n{data}\n", encoding="utf-8")
+            (Path(tmp) / "installed-files.txt").write_text(f"{keep}\n", encoding="utf-8")
+            self._run_loop("install.sh", 'if [ -f "${LIST}" ]; then', "\nfi\n", f"LIST={tmp}/list WORKDIR={tmp}\n", tmp)
+            self.assertEqual([Path(tmp + name).exists() for name in (keep, rc, conf, data)], [True, False, False, True])
+            self.assertEqual((Path(tmp) / "told").read_text(encoding="utf-8"), "onestop\n")
 
     def test_bash_syntax_and_missing_env_refusal(self) -> None:
         bash_bin = _find_bash_binary()

@@ -1525,6 +1525,7 @@ class TestPackageFiles(unittest.TestCase):
             REPO_ROOT / "daemon" / "karamazov-heuristics" / "engine.py",
             REPO_ROOT / "daemon" / "karamazov-enforcer" / "karamazov_enforcer.py",
             REPO_ROOT / "daemon" / "karamazov-enforcer" / "root_helper.py",
+            REPO_ROOT / "daemon" / "karamazov-enforcer" / "own_addresses.py",
             SCRIPTS / "notifier.py", SCRIPTS / "drop_root.py",
         ]
         for f in files:

@@ -1435,6 +1435,9 @@ def _split_kept(target: str, entries: list[str]) -> tuple[
     return ips, doms, hashes, rules, yara, []
 
 
+CUSTOM_YARA_MARK = "custom-yara.sha256"  # the user's rules that the compiled ones were made from
+
+
 class FeedUpdater:
     """Stage, verify, atomically swap, and rollback Karamazov NGFW threat feeds."""
 
@@ -1627,6 +1630,80 @@ class FeedUpdater:
         limits = [feed_guard.stale_limit_sec(f) for f in feeds if str(f.get("id")) in failed]
         return bool(limits) and len(limits) == len(feeds) and age > max(limits)
 
+    def _own_yara(self, errors: list[str]) -> list[tuple[str, list[str]]]:
+        parts: list[tuple[str, list[str]]] = []
+        for part, path in (("built-in YARA rules", self.base_yara_path), ("your YARA rules", self.custom_yara_path)):
+            if path is None:
+                continue
+            if path.is_symlink():
+                raise FeedValidationError(f"Refusing symlink YARA path: {path}")
+            if not path.is_file():
+                continue
+            try:
+                source = path.read_text(encoding="utf-8")
+                if strip_yara_comments(source).strip():
+                    parts.append((part, [validate_yara_source_syntax(source)]))
+            except (FeedValidationError, ValueError) as exc:  # the feeds do not have to wait until it is mended
+                errors.append(f"{part}: {exc}")
+        return parts
+
+    def _custom_yara_sha(self) -> str:
+        """"" when the user has no rules."""
+        try:
+            source = self.custom_yara_path.read_text(encoding="utf-8") if self.custom_yara_path else ""
+            return hashlib.sha256(source.encode("utf-8")).hexdigest() if strip_yara_comments(source).strip() else ""
+        except (OSError, FeedValidationError, ValueError):
+            return ""
+
+    def _mark_custom_yara(self, sha: str) -> None:
+        _atomic_write_bytes(self.feeds_dir / CUSTOM_YARA_MARK, sha.encode("ascii"), mode=0o644)
+
+    def apply_custom_yara(self, config_path: Path) -> list[str]:
+        """Compile the user's YARA rules when they have changed, with the feeds as last downloaded. Returns what went wrong."""
+        try:
+            made_from = (self.feeds_dir / CUSTOM_YARA_MARK).read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            made_from = ""
+        sha = self._custom_yara_sha()
+        if sha == made_from:
+            return []
+        opt_in, disabled = load_karamazov_feed_config(config_path)
+        cache = feed_guard.FeedCache(self.feeds_dir / "cache")
+        errors: list[str] = []
+        with _only_one(self.staging_root) as alone:
+            if not alone:
+                return ["a feed update is running; apply again when it is done"]
+            stage_dir = Path(tempfile.mkdtemp(prefix="karamazov-stage-", dir=str(self.staging_root)))
+            try:
+                parts = self._own_yara(errors)
+                for feed in self.load_manifest() + load_custom_feeds(config_path):
+                    fid = str(feed.get("id", ""))
+                    if feed.get("target") != "yara_compiled" or fid in disabled or not (
+                            feed.get("enabled") or opt_in and feed.get("opt_in")):
+                        continue
+                    kept = cache.load(fid)  # however old: these are the rules in use
+                    if kept is not None and kept.get("kind") == "yara_compiled" and kept["entries"]:
+                        parts.append((fid, kept["entries"]))
+                if not parts:
+                    return errors
+                self._stage_rules(stage_dir, "yara", parts)
+                try:
+                    self._run_preflight_validators(stage_dir, has_pf=False, has_suri=False, has_yara=True)
+                except FeedValidationError:
+                    good, bad = self._without_bad_parts(stage_dir, "yara", parts, {})
+                    errors += [f"{part}: {why}"[:300] for part, (_, why) in bad.items()]
+                    if not good:
+                        return errors
+                for name in ("karamazov-feeds.yar", "karamazov-compiled.yarc"):
+                    _atomic_write_bytes(self.feeds_dir / name, (stage_dir / name).read_bytes(), mode=0o644)
+                if not errors:  # else the next Apply says so again
+                    self._mark_custom_yara(sha)
+            except (FeedUpdateError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc)[:300])
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+        return errors
+
     def rollback_feeds(self) -> list[str]:
         """Restore previously backed-up feeds from previous/ into active targets."""
         prev_dir = self.feeds_dir / "previous"
@@ -1652,6 +1729,8 @@ class FeedUpdater:
             if src.is_file():
                 _atomic_write_bytes(dst, src.read_bytes(), mode=0o644)
                 restored.append(fname)
+        if "karamazov-compiled.yarc" in restored:
+            self._mark_custom_yara("")  # they were made from older rules of the user's: the next Apply compiles again
         return restored
 
     @staticmethod
@@ -1949,22 +2028,8 @@ class FeedUpdater:
                 swap_pairs.append((stage_dir / "karamazov-feeds.rules", self.suricata_rules_dir / "karamazov-feeds.rules"))
 
             # Include built-in base YARA rules and Web UI custom.yar when present and non-comment
-            own_yara: list[tuple[str, list[str]]] = []
-            for part, path in (("built-in YARA rules", self.base_yara_path), ("your YARA rules", self.custom_yara_path)):
-                if path is None:
-                    continue
-                if path.is_symlink():
-                    raise FeedValidationError(f"Refusing symlink YARA path: {path}")
-                if not path.is_file():
-                    continue
-                try:
-                    source = path.read_text(encoding="utf-8")
-                    if strip_yara_comments(source).strip():
-                        own_yara.append((part, [validate_yara_source_syntax(source)]))
-                except (FeedValidationError, ValueError) as exc:  # the feeds do not have to wait until it is mended
-                    result.errors.append(f"{part}: {exc}")
-
-            yara_parts[:0] = own_yara  # first, so that a feed that clashes with them is the one left out
+            custom_mark = self._custom_yara_sha()
+            yara_parts[:0] = self._own_yara(result.errors)  # first, so that a feed that clashes with them is the one left out
             has_yara = bool(yara_parts)
             if has_yara:
                 self._stage_rules(stage_dir, "yara", yara_parts)
@@ -2065,6 +2130,8 @@ class FeedUpdater:
                 result.rolled_back = True
                 return result
 
+            if has_yara:
+                self._mark_custom_yara(custom_mark)
             if reload_suricata and has_suri:
                 proc = self.cmd_runner(self.reload_cmd)
                 if getattr(proc, "returncode", 1) != 0:

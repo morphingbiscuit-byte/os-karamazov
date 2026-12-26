@@ -14,14 +14,31 @@
 {%- if ifc.ipaddrv6 is defined and ':' in ifc.ipaddrv6 and ifc.subnetv6 is defined and ifc.subnetv6|string != '' %}, "{{ ifc.ipaddrv6 }}/{{ ifc.subnetv6 }}"{% endif -%}
 {%- endmacro %}
 
+{# Interfaces whose network is not in the settings: the web proxy cannot tell their devices from others. #}
+{% macro iface_dynamic(ifn) -%}
+{%- set ifc = interfaces[ifn] if (interfaces is defined and interfaces is mapping and ifn in interfaces) else {} -%}
+{%- if ifc.ipaddr|default('', true) not in ('', 'none') and '.' not in ifc.ipaddr %}, "{{ ifn }} (IPv4)"{% endif -%}
+{%- if ifc.ipaddrv6|default('', true) not in ('', 'none') and ':' not in ifc.ipaddrv6 %}, "{{ ifn }} (IPv6)"{% endif -%}
+{%- endmacro %}
+
+{# Networks behind the firewall, in a zone or not: devices there can have public addresses and are no strangers. #}
+{% macro own_networks_json() -%}
+{%- set networks %}{% for ifn, ifc in (interfaces|default({})).items() if ifn != 'wan' and not ifc.gateway|default('') and not ifc.gatewayv6|default('') %}{{ iface_networks(ifn) }}{% endfor %}{% endset -%}
+[{{ networks[2:] }}]
+{%- endmacro %}
+
 {% macro zones_json() -%}
 [
 {%- set ns = namespace(first=true) -%}
 {%- for zone in helpers.toList('OPNsense.Karamazov.zones.zone') if zone.enabled|default('1') == '1' and zone.name|default('') != '' %}
+{%- set devices %}{% for ifn in zone_interface_list(zone).split(',') if ifn %}, "{{ helpers.physical_interface(ifn) }}"{% endfor %}{% endset -%}
+{%- set networks %}{% for ifn in zone_interface_list(zone).split(',') if ifn %}{{ iface_networks(ifn) }}{% endfor %}{% endset -%}
+{%- set dynamic %}{% for ifn in zone_interface_list(zone).split(',') if ifn %}{{ iface_dynamic(ifn) }}{% endfor %}{% endset -%}
 {%- if not ns.first %},{% endif %}{% set ns.first = false %}
     {"name": "{{ zone.name|upper }}", "mode": "{{ zone.mode|default('monitor') }}", "icap": {{ 'true' if zone.icap|default('0') == '1' else 'false' }},
-     "devices": [""{% for ifn in zone_interface_list(zone).split(',') if ifn %}, "{{ helpers.physical_interface(ifn) }}"{% endfor %}],
-     "networks": [""{% for ifn in zone_interface_list(zone).split(',') if ifn %}{{ iface_networks(ifn) }}{% endfor %}]}
+     "devices": [{{ devices[2:] }}],
+     "networks": [{{ networks[2:] }}],
+     "dynamic": [{{ dynamic[2:] }}]}
 {%- endfor %}
   ]
 {%- endmacro %}

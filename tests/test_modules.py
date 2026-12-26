@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import ipaddress
 import json
 from pathlib import Path
 import sys
@@ -130,6 +131,64 @@ class TestReconfigureAndStartAll(unittest.TestCase):
         self.assertIn(("restart", "karamazov_enforcer"), self.calls)
         reasons = {r["service"]: r.get("reason", "") for r in out["results"]}
         self.assertIn("turned off", reasons["karamazov_heuristics"])
+
+    def test_the_addresses_in_use_are_protected_from_every_apply(self) -> None:
+        feeds = self.rc.parent / "feeds"
+        feeds.mkdir()
+        (feeds / "karamazov-blocklist.txt").write_text("198.51.100.0/24\n203.0.113.9\n2001:db8::/64\n", encoding="utf-8")
+        self.cfg.write_text(json.dumps(_cfg(heuristics=False, antivirus=False)), encoding="utf-8")
+        args = ["reconfigure", "--config", str(self.cfg), "--protected-nets", str(self.prot), "--rc-conf-dir", str(self.rc),
+                "--feed-domains", str(feeds / "doms.txt"), *self._custom_args()]
+        known = self.prot.read_bytes()
+        for own in ("198.51.100.7", "198.51.100.8"):  # the second one replaces the first
+            nets = frozenset({ipaddress.ip_network(own)})
+            with mock.patch.object(self.ctl, "own_networks", lambda _age=0, nets=nets: nets), \
+                    mock.patch.object(self.ctl, "upstream_networks", return_value=frozenset({ipaddress.ip_network("192.0.2.1")})):
+                rc, out = self._main(args)
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(self.prot.read_bytes(), known + self.ctl.LIVE_MARK + f"192.0.2.1/32\n{own}/32\n".encode())
+            self.assertIn(ipaddress.ip_network(own), self.ctl.load_protected_nets(self.prot))
+        self.assertEqual((feeds / "karamazov-blocklist.txt").read_text(encoding="utf-8"), "203.0.113.9\n2001:db8::/64\n")
+
+    def test_networks_of_the_provider_reach_the_engine_and_old_ones_leave(self) -> None:
+        path = self.rc.parent / "heuristics.json"
+        path.write_text(json.dumps({"mode": "monitor", "own_networks": ["203.0.113.0/28"]}), encoding="utf-8")
+        path.chmod(0o644)
+        for given in ("2a01:4f8:2::/64", "2a01:4f8:3::/64"):
+            with mock.patch.object(self.ctl, "home_networks", return_value=frozenset({ipaddress.ip_network(given)})):
+                self.ctl.know_live_networks(path)
+            self.assertEqual(json.loads(path.read_text())["own_networks"], ["203.0.113.0/28", given])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o644)  # the engine reads it without being root
+
+    def test_another_address_does_not_stand_in_the_way_of_a_restore(self) -> None:
+        self.cfg.write_text(json.dumps(_cfg()), encoding="utf-8")
+        snapshots = self.rc.parent / "snapshots"
+        plain = self.prot.read_bytes()
+        self.prot.write_bytes(plain + self.ctl.LIVE_MARK + b"198.51.100.7\n")
+        made = self.ctl.create_snapshot(self.cfg.parent, snapshots)
+        self.assertTrue(made["ok"], made)
+        for now, ok in ((plain + self.ctl.LIVE_MARK + b"198.51.100.8\n", True), (plain, True), (plain + b"192.0.2.0/24\n", False)):
+            self.prot.write_bytes(now)
+            self.assertEqual(self.ctl.rollback_snapshot(made["snapshot_id"], self.cfg.parent, snapshots)["ok"], ok, now)
+            self.assertEqual(self.prot.read_bytes(), now)
+
+    def test_apply_compiles_changed_yara_rules_before_the_scanner_starts(self) -> None:
+        self.cfg.write_text(json.dumps(_cfg()), encoding="utf-8")
+        with mock.patch.object(self.ctl.FeedUpdater, "apply_custom_yara", autospec=True) as apply:
+            def compile_rules(updater: object, _config: Path) -> list[str]:
+                self.assertEqual(updater.custom_yara_path, self.cfg.parent / "custom.yar")
+                self.calls.append(("compile", "yara"))
+                return ["your YARA rules: no"]
+            apply.side_effect = compile_rules
+            rc, out = self._main(["reconfigure", "--config", str(self.cfg), "--protected-nets", str(self.prot),
+                                  "--rc-conf-dir", str(self.rc), *self._custom_args()])
+            self.assertEqual(rc, 0, out)
+            self.assertIn("YARA rules: your YARA rules: no", out["warnings"])
+            self.assertLess(self.calls.index(("compile", "yara")), self.calls.index(("restart", "karamazov_avd")))
+            self.cfg.write_text(json.dumps(_cfg(antivirus=False)), encoding="utf-8")
+            self._main(["reconfigure", "--config", str(self.cfg), "--protected-nets", str(self.prot),
+                        "--rc-conf-dir", str(self.rc), *self._custom_args()])
+            apply.assert_called_once()
 
     def test_start_all_skips_switched_off_modules(self) -> None:
         self.cfg.write_text(json.dumps(_cfg(dpi=False)), encoding="utf-8")

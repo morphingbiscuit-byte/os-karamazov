@@ -28,6 +28,10 @@
 
 namespace OPNsense\Karamazov;
 
+if (!class_exists(YaraValidator::class)) {
+    require_once __DIR__ . '/YaraValidator.php';
+}
+
 /**
  * Portable bundle of the admin's own lists, feeds and DPI rules (schema karamazov-rules-v1).
  *
@@ -53,13 +57,14 @@ class RulesBundle
     public const DPI_FIELDS = ['enabled', 'sid', 'protocol', 'pattern', 'action', 'priority', 'vlanId', 'minRisk', 'description'];
 
     /**
-     * Decode and normalise a bundle. Unknown keys are dropped; wrong types are errors.
+     * Decode and normalise a bundle. Unknown keys are dropped; wrong types are errors. Sections that the file does not
+     * have are not in the result, so that a replace leaves them alone.
      *
      * @return array{ok: bool, errors: array<int, string>, bundle: array<string, mixed>}
      */
     public static function parse(string $raw): array
     {
-        $empty = ['lists' => [], 'feeds' => [], 'dpiRules' => []];
+        $empty = ['lists' => []];
         if (strlen($raw) > self::MAX_BYTES) {
             return ['ok' => false, 'errors' => ['The file is larger than 8 MiB.'], 'bundle' => $empty];
         }
@@ -90,7 +95,10 @@ class RulesBundle
         }
 
         foreach (['feeds' => [self::FEED_FIELDS, self::MAX_FEEDS], 'dpiRules' => [self::DPI_FIELDS, self::MAX_DPI_RULES]] as $section => [$fields, $max]) {
-            $rows = $data[$section] ?? [];
+            if (!array_key_exists($section, $data)) {
+                continue;
+            }
+            $rows = $data[$section];
             if (!is_array($rows) || ($rows !== [] && array_keys($rows) !== range(0, count($rows) - 1))) {
                 $errors[] = "$section must be a list.";
                 continue;
@@ -99,6 +107,7 @@ class RulesBundle
                 $errors[] = "$section has more than $max entries.";
                 continue;
             }
+            $bundle[$section] = [];
             foreach ($rows as $i => $row) {
                 if (!is_array($row)) {
                     $errors[] = "$section[$i] must be an object.";
@@ -149,6 +158,25 @@ class RulesBundle
         }
         $base = rtrim($current, "\n");
         return ($base === '' ? '' : $base . "\n") . implode("\n", $add) . "\n";
+    }
+
+    /**
+     * Append the incoming YARA rules whose name is not already there, each as a whole.
+     */
+    public static function mergeYara(string $current, string $incoming): string
+    {
+        $current = str_replace("\r", '', $current);
+        $have = YaraValidator::split($current);
+        $new = YaraValidator::split(str_replace("\r", '', $incoming));
+        if ($have['rest'] !== '' || $new['rest'] !== '') {
+            return rtrim($current, "\n") . "\n" . $incoming; // for the check to refuse, instead of leaving something out
+        }
+        $add = array_diff_key($new['rules'], $have['rules']);
+        if ($add === []) {
+            return $current;
+        }
+        $imports = array_map(fn($name) => "import \"$name\"", array_diff($new['imports'], $have['imports']));
+        return implode("\n", array_filter([...$imports, rtrim($current, "\n"), ...$add], 'strlen')) . "\n";
     }
 
     /**

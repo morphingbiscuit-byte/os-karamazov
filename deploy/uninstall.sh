@@ -38,7 +38,9 @@ pfctl -a karamazov -F all >/dev/null 2>&1 || true
 note "Removing installed files"
 while IFS= read -r path; do
   case "${path}" in
-    /usr/local/*|/var/db/karamazov/*) ;;
+    # The learned model and the feeds are data: only --purge removes them.
+    /var/db/karamazov/*) continue ;;
+    /usr/local/*) ;;
     *) echo "skipping unexpected path ${path}" >&2; continue ;;
   esac
   case "${path}" in *..*) continue ;; esac
