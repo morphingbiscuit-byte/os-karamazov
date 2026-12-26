@@ -745,7 +745,7 @@ class HeuristicDetectors:
                  "vlan_zone": self.zone_map.zone_for_ip(inside) or f["vlan_zone"]},
                 "av_verdict", "T1105", _parse_int(v.get("score")), f"Malicious file stopped: {name}",
                 {"behaviour": "malicious_file", "signature": name, "stage": str(v.get("stage") or "")[:16],
-                 "exact": v.get("stage") in ("sha256", "yara", "clamav"), "sha256": sha, "about": f"{sha}|{other}"})
+                 "exact": v.get("stage") in ("sha256", "yara", "clamav") and not name.startswith(("Heuristics.", "PUA.")), "sha256": sha, "about": f"{sha}|{other}"})
         if kind == "dpi" and f["ndpi_risk_score"] >= DPI_RISK_MIN:
             app = f["app_proto"] or "unknown"
             return self._mk_finding(

@@ -5,8 +5,13 @@ Offline only: harmless stand-ins, loopback sockets, no live malware.
 
 from __future__ import annotations
 
+import base64
+import bz2
+import gzip
 import hashlib
 import io
+import json
+import lzma
 import os
 from pathlib import Path
 import random
@@ -254,6 +259,183 @@ def _try(what) -> str:
     except OSError:
         return "refused"
     return "allowed"
+
+
+SCRIPT = b'var s=new ActiveXObject("WScript.Shell");s.Run("cmd.exe /c echo harmless");'
+EICAR = avscanner._EICAR_BYTES
+
+
+def zipped_as(kind: int, *entries: tuple[str, bytes], extra: bytes = b"") -> bytes:
+    box = io.BytesIO()
+    with zipfile.ZipFile(box, "w", kind) as z:
+        for name, data in entries:
+            info = zipfile.ZipInfo(name)
+            info.compress_type, info.extra, extra = kind, extra, b""
+            z.writestr(info, data)
+    return box.getvalue()
+
+
+class TestArchivesThatWereNotRead(unittest.TestCase):
+    """An archive that Python refuses, or that is larger than the limits, was called clean and nobody was told."""
+
+    def setUp(self) -> None:
+        self.scan = PipelineScanner()
+
+    def test_archives_that_other_programs_open(self) -> None:
+        inside = (("readme.txt", b"hi"), ("run.js", SCRIPT), ("eicar.txt", EICAR))
+        good = zipped_as(8, *inside)
+        odd = zipped_as(8, *inside, extra=b"\x99\x99\x04\0abcd")
+        at = odd.rfind(b"\x99\x99\x04\0abcd")
+        harmless = zipped_as(8, ("readme.txt", b"hi"), ("b.txt", b"more words"))
+        for name, change in (("as it is", lambda d: d), ("zeros behind the end", lambda d: d + bytes(70_000)),
+                             ("split mark", lambda d: b"PK00" + d), ("spanned mark", lambda d: b"PK\x07\x08" + d),
+                             ("no directory", lambda d: d[:d.find(b"PK\x01\x02")])):
+            with self.subTest(name=name):
+                self.assertTrue(self.scan.scan_bytes(change(good), "a.zip").malicious)
+                self.assertFalse(self.scan.scan_bytes(change(harmless), "a.zip").malicious)
+        self.assertTrue(self.scan.scan_bytes(odd[:at + 2] + b"\x40\0" + odd[at + 4:], "a.zip").malicious)
+
+    def test_an_archive_that_nobody_can_read_is_not_called_clean(self) -> None:
+        whole = zipped_as(8, ("a.bin", random.Random(1).randbytes(90_000)), ("b.txt", b"words"))
+        for data in (whole[:50_000], whole[:20], b"PK\x07\x08" + bytes(400), b"PK\x05\x06"):
+            with self.subTest(start=data[:8], size=len(data)):
+                verdict = self.scan.scan_bytes(data, "a.zip")
+                self.assertFalse(verdict.malicious)
+                self.assertIn("unread", verdict.details)
+        self.assertNotIn("unread", self.scan.scan_bytes(whole, "a.zip").details)
+        self.assertNotIn("unread", self.scan.scan_bytes(zipped_as(8), "a.zip").details)  # empty
+
+    def test_every_usual_packing_is_read(self) -> None:
+        noise = random.Random(2).randbytes(100)
+        for name, data in (("bzip2", zipped_as(12, ("a.txt", EICAR + b" " * 200))), ("LZMA", zipped_as(14, ("a.txt", EICAR + b" " * 200))),
+                           ("xz -9", lzma.compress(files.tarred([("a.txt", EICAR)]) + noise, preset=9))):
+            with self.subTest(name):
+                self.assertTrue(self.scan.scan_bytes(data, "a.bin").malicious)
+
+    def test_other_files_do_not_use_up_the_limits(self) -> None:
+        r = random.Random(3)
+        large = r.randbytes(3 << 20)
+        cases = {
+            "large file first": gzip.compress(files.tarred([("a.bin", large), ("run.js", SCRIPT), ("e.txt", EICAR)]), 1),
+            "many scripts": zipped_as(0, *((f"a{i}.js", b"var a=1;") for i in range(200)), ("z.js", SCRIPT), ("e.txt", EICAR)),
+            "large scripts": zipped_as(0, *((f"a{i}.js", r.randbytes(2 << 20)) for i in range(4)), ("z.js", SCRIPT), ("e.txt", EICAR)),
+        }
+        for name, data in cases.items():
+            with self.subTest(name):
+                self.assertTrue(self.scan.scan_bytes(data, "a.bin").malicious)
+
+    def test_what_is_left_out_is_told_but_not_refused(self) -> None:
+        data = zipped_as(8, *((f"{i}.txt", b"%d" % i) for i in range(file_heuristics.MAX_MEMBERS + 5)))
+        with self.assertLogs("karamazov-avd.scanner", "INFO") as log:
+            verdict = self.scan.scan_bytes(data, "a.zip")
+        self.assertEqual((verdict.malicious, verdict.score, verdict.details["incomplete"]), (False, 0, ["more files than are looked at"]))
+        self.assertIn("more files than are looked at", log.output[0])
+        self.assertNotIn("unread", verdict.details)
+        self.assertNotIn("incomplete", self.scan.scan_bytes(zipped_as(8, ("a.txt", b"a")), "a.zip").details)
+
+    def test_nesting_is_followed_by_content(self) -> None:
+        def nest(times: int, data: bytes) -> bytes:
+            for _ in range(times):
+                data = zipped_as(8, ("d.dat", data))
+            return data
+
+        self.assertTrue(self.scan.scan_bytes(nest(4, EICAR), "a.zip").malicious)
+        for times, reasons in ((3, False), (4, True)):
+            verdict = self.scan.scan_bytes(nest(times, b"words"), "a.zip")
+            self.assertFalse(verdict.malicious)
+            self.assertEqual("archives_nested_too_deep" in verdict.details["heuristic_reasons"], reasons)
+        self.assertTrue(self.scan.scan_bytes(nest(7, b"words"), "a.zip").malicious)
+
+    def test_a_bomb_behind_other_packing(self) -> None:
+        self.assertTrue(self.scan.scan_bytes(zipped_as(12, ("a", bytes(9 << 20))), "a.zip").malicious)
+        self.assertTrue(self.scan.scan_bytes(bz2.compress(files.tarred([("a", bytes(3 << 20))])), "a.tar.bz2").malicious)
+
+    def test_a_page_in_two_byte_text_is_read(self) -> None:
+        program = b"MZ" + bytes(58) + b"\x40\0\0\0PE\0\0" + random.Random(4).randbytes(2000)
+        page = ('<html><script>var b=atob("%s");a.href=URL.createObjectURL(new Blob([b]));a.download="x.exe";a.click()</script>'
+                % base64.b64encode(program).decode())
+        for data in (page.encode(), b"\xff\xfe" + page.encode("utf-16-le"), b"\xfe\xff" + page.encode("utf-16-be")):
+            self.assertTrue(self.scan.scan_bytes(data, "a.html", "text/html").malicious, data[:4])
+            self.assertFalse(file_heuristics.only_text(data) and data[:1] != b"<")
+        self.assertFalse(self.scan.scan_bytes(b"\xff\xfe" + "<html><p>words</p></html>".encode("utf-16-le"), "a.html", "text/html").malicious)
+
+    def test_a_word_in_a_comment_is_no_form(self) -> None:
+        script = b"/OpenAction 2 0 R/S/JavaScript/JS(app.alert)"
+        for extra, refused in ((b"", True), (b"\n%/AcroForm 4 0 R\n", True), (b"/Note(/AcroForm)", True), (b"/AcroForm 4 0 R", False), (b"/AcroForm<</Fields[]>>", False)):
+            with self.subTest(extra=extra):
+                self.assertEqual(_cdr_lite_reason(self.scan.scan_bytes(files._pdf(random.Random(1), script + extra), "a.pdf", "application/pdf")) is not None, refused)
+
+
+class _Clamd:
+    """Answers like clamd, one answer for each file; None hangs up."""
+
+    def __init__(self, test: unittest.TestCase, *answers: bytes | None) -> None:
+        self.answers = list(answers)
+        listener = socket.create_server(("127.0.0.1", 0))
+        test.addCleanup(listener.close)
+        threading.Thread(target=self._run, args=(listener,), daemon=True).start()
+        self.scanner = PipelineScanner(clamd_client=ClamAVClient(tcp_host="127.0.0.1", tcp_port=listener.getsockname()[1], timeout=5))
+
+    def _run(self, listener: socket.socket) -> None:
+        while self.answers:
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            with conn:
+                answer, got = self.answers.pop(0), b""
+                while answer is not None and not got.endswith(bytes(4)) and (piece := conn.recv(65536)):
+                    got += piece
+                if answer is not None:
+                    conn.sendall(answer)
+
+
+class TestClamavAnswers(unittest.TestCase):
+    def watch(self, clamd: _Clamd, times: int = 1) -> tuple[list, list[dict], Path]:
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        sent: list[dict] = []
+        spool = Path(folder.name) / "spool"
+        spool.mkdir()
+        watcher = FilestoreWatcher(scanner=clamd.scanner, filestore_dir=spool, processes=scan_apart(clamd.scanner), enforcer_sender=sent.append)
+        self.addCleanup(watcher.close)
+        watcher.clamd_watch.state = Path(folder.name) / "clamav-failed.json"
+        for i in range(times):
+            (spool / f"f{i}").write_bytes(b"\0plain words %d" % i)
+            (spool / f"f{i}.meta").write_text(json.dumps({"filename": "a.pdf", "src_ip": SERVER, "dst_ip": CLIENT}))
+        return watcher.scan_once(), sent, watcher.clamd_watch.state
+
+    def test_a_rule_of_clamav_is_a_suspicion(self) -> None:
+        for name in (b"Heuristics.Encrypted.PDF", b"PUA.Win.Packer.Upx-1"):
+            verdicts, sent, _ = self.watch(_Clamd(self, b"stream: %b FOUND\0" % name))
+            self.assertEqual((verdicts[0].malicious, verdicts[0].score, verdicts[0].details["clamd_suspicion"]), (False, 50, name.decode()))
+            self.assertEqual(sent, [])
+
+    def test_clamav_that_hangs_up_is_asked_once_more(self) -> None:
+        verdicts, sent, state = self.watch(_Clamd(self, None, b"stream: Test.Signature FOUND\0"))
+        self.assertEqual((verdicts[0].malicious, verdicts[0].stage, state.exists()), (True, "clamav", False))
+        self.assertTrue(sent)
+
+    def test_a_failure_is_told_once_and_the_file_passes(self) -> None:
+        with self.assertLogs("karamazov-avd", "WARNING") as log:
+            verdicts, sent, state = self.watch(_Clamd(self, *[b"INSTREAM size limit exceeded. ERROR\0"] * 3), times=3)
+        self.assertEqual(([v.malicious for v in verdicts], sent), ([False] * 3, []))
+        self.assertEqual(sum("ClamAV did not scan" in line for line in log.output), 1)
+        self.assertIn("size limit", json.loads(state.read_text())["error"])
+
+    def test_the_web_proxy_asks_again_too(self) -> None:
+        for answers, found in (((None, b"stream: Test.Signature FOUND\0"), "Test.Signature"), ((None, None), None)):
+            clamd = _Clamd(self, *answers)
+            server = icap_server.KaramazovICAPServer(port=0, scanner=clamd.scanner)
+            self.addCleanup(server.shutdown)
+            with tempfile.TemporaryDirectory() as tmp:
+                server.clamd_watch.state = Path(tmp) / "clamav-failed.json"
+                answer = server._judge_respmod(icap_server._ICAPMessage(
+                    method="RESPMOD", uri="/", version="ICAP/1.0", headers={"x-client-ip": CLIENT, "allow": "204"},
+                    req_hdr=b"GET /a.bin HTTP/1.1\r\nHost: a.example\r\n\r\n", res_hdr=b"HTTP/1.1 200 OK\r\n\r\n",
+                    body=bytearray(b"\0harmless" * 9), body_kind="res-body"))
+                self.assertEqual((answer is not None, server.clamd_watch.state.exists()), (found is not None, found is None))
+                self.assertIn((found or "").encode(), answer or b"")
 
 
 class _Dies:

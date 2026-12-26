@@ -130,8 +130,8 @@ class PipelineScanner:
         try:
             while self.clamd_client is not None and len(out) < count:
                 out.append(self.clamd_client.connect())
-        except OSError as exc:
-            LOGGER.warning("clamd cannot be reached: %s", exc)
+        except OSError:
+            pass  # the scan then says so
         return out
 
     def refresh_lists(self) -> None:
@@ -285,6 +285,11 @@ class PipelineScanner:
             "archive_depth": report.archive_depth,
             "max_section_entropy": report.max_section_entropy,
         }
+        if unpacked.unreadable:
+            details["unread"] = unpacked.unreadable
+        if unpacked.incomplete:
+            details["incomplete"] = list(unpacked.incomplete)
+            LOGGER.info("Not all of %s was looked at: %s", sha256_hex, "; ".join(unpacked.incomplete))
 
         if report.zip_bomb or score >= self.block_score:
             sig_reason = report.reasons[0] if report.reasons else "static_heuristic"
@@ -312,19 +317,11 @@ class PipelineScanner:
 
         # Stage 4: ClamAV clamd zINSTREAM scan.
         if self.clamd_client is not None:
-            clam_res = self.clamd_client.scan_bytes(buf)
-            if not clam_res.clean and clam_res.signature:
-                details["clamd_signature"] = clam_res.signature
-                return ScanVerdict(
-                    malicious=True,
-                    stage="clamav",
-                    signature=clam_res.signature,
-                    score=100,
-                    sha256=sha256_hex,
-                    details=details,
-                )
-            if clam_res.error:
-                details["clamd_error"] = clam_res.error
+            verdict = self.ask_clamd(buf, sha256_hex, details)
+            if verdict is not None:
+                return verdict
+            if "clamd_suspicion" in details:
+                score = max(score, 50)
 
         return ScanVerdict(
             malicious=False,
@@ -334,6 +331,46 @@ class PipelineScanner:
             sha256=sha256_hex,
             details=details,
         )
+
+
+    def ask_clamd(self, data: bytes, sha256_hex: str, details: dict[str, Any]) -> ScanVerdict | None:
+        """The verdict if ClamAV knows the file as malware. Everything else it says goes to details."""
+        found = self.clamd_client.scan_bytes(data)
+        if found.error:
+            details["clamd_error"], details["clamd_lost"] = found.error, found.lost
+        elif found.signature:
+            details["clamd_suspicion" if found.suspicion else "clamd_signature"] = found.signature
+            if not found.suspicion:
+                return ScanVerdict(malicious=True, stage="clamav", signature=found.signature, score=100, sha256=sha256_hex, details=details)
+        return None
+
+
+DEFAULT_CLAMD_STATE = Path("/var/run/karamazov/clamav-failed.json")
+
+
+class ClamdWatch:
+    """Says that files pass without ClamAV, at most once a minute: in the log, and in a file for the setup check."""
+
+    def __init__(self, state: str | os.PathLike[str] = DEFAULT_CLAMD_STATE, every: float = 60.0) -> None:
+        self.state, self.every = Path(state), every
+        self._next, self._missed = float("-inf"), 0
+        self._lock = threading.Lock()
+
+    def failed(self, error: str) -> None:
+        with self._lock:
+            self._missed += 1
+            if time.monotonic() < self._next:
+                return
+            self._next, missed, self._missed = time.monotonic() + self.every, self._missed, 0
+        LOGGER.warning("ClamAV did not scan %d file(s), the other checks did: %s", missed, error[:200])
+        temp = self.state.with_name(f".{self.state.name}.{os.getpid()}")
+        try:
+            temp.unlink(missing_ok=True)
+            with open(temp, "x", encoding="utf-8") as fh:
+                json.dump({"at": int(time.time()), "error": error[:200]}, fh)
+            os.replace(temp, self.state)
+        except OSError:
+            pass  # the log has it
 
 
 def _is_external_ip(raw_ip: str) -> bool:
@@ -505,6 +542,7 @@ class FilestoreWatcher:
         self.ban_ttl = int(ban_ttl)
         self.allow_internal_ban = bool(allow_internal_ban)
         self.file_errors = 0
+        self.clamd_watch = ClamdWatch()
 
     def _safe_read_regular(
         self,
@@ -669,6 +707,8 @@ class FilestoreWatcher:
             dst_ip = meta.get("dst_ip", "")
 
             verdict = self._scan(data, filename, declared_mime)
+            if verdict.details.get("clamd_error"):
+                self.clamd_watch.failed(str(verdict.details["clamd_error"]))
             if verdict.malicious:
                 if self.quarantine is not None:
                     try:
@@ -694,10 +734,14 @@ class FilestoreWatcher:
         if self.processes is None:
             return self.scanner.scan_bytes(data, filename=filename, declared_mime=declared_mime)
         clamd = self.scanner.clamd_connections()
+        info = {"filename": filename, "mime": declared_mime}
         try:
-            answer, _ = self.processes.run({"filename": filename, "mime": declared_mime}, data, SCAN_TIMEOUT_SEC, clamd)
+            answer, _ = self.processes.run(info, data, SCAN_TIMEOUT_SEC, clamd)
+            if answer["details"].get("clamd_lost"):  # it may have waited too long for the other checks
+                clamd += self.scanner.clamd_connections()
+                answer, _ = self.processes.run({**info, "clamd_only": True, "before": answer}, data, SCAN_TIMEOUT_SEC, clamd[1:])
             return ScanVerdict(**answer)
-        except (OSError, EOFError, ValueError, TypeError) as exc:
+        except (OSError, EOFError, ValueError, TypeError, KeyError, AttributeError) as exc:
             sha256 = hashlib.sha256(data).hexdigest()
             LOGGER.error("The scan of %s did not finish: %s", sha256, exc or type(exc).__name__)
             if not self.processes.alive():  # the watchdog starts this service again
@@ -827,6 +871,11 @@ def scan_apart(scanner: PipelineScanner) -> ScanProcesses:
     def work(info: dict[str, Any], body: bytearray, clamd: list[socket.socket]) -> tuple[Any, bytes]:
         if clamd and scanner.clamd_client is not None:
             scanner.clamd_client.ready = clamd
+        if info.get("clamd_only"):
+            before = info["before"]
+            details = {k: v for k, v in before["details"].items() if not k.startswith("clamd_")}
+            verdict = scanner.ask_clamd(bytes(body), before["sha256"], details)
+            return asdict(verdict) if verdict is not None else {**before, "details": details}, b""
         return asdict(scanner.scan_bytes(bytes(body), filename=info["filename"], declared_mime=info["mime"])), b""
 
     return ScanProcesses(work, scanner.prepare)

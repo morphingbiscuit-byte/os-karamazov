@@ -321,7 +321,7 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
             "AlertOLE2Macros yes",
             "ConcurrentDatabaseReload no",
             "StreamMaxLength 25M",
-            "HeuristicScanPrecedence yes",
+            "HeuristicScanPrecedence no",
             "AlertBrokenExecutables yes",
             "AlertBrokenMedia yes",
             "AlertEncrypted yes",

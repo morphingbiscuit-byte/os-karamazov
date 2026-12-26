@@ -385,7 +385,13 @@ _PDF_SCRIPT_RE = re.compile(rb"\b(?:function|var|eval|unescape|app\.|this\.|even
 # --- Disc images -----------------------------------------------------------------------------------------------------
 
 def read_disc(data: bytes, limit: int) -> Iterator[Entry]:
-    """Files of an ISO 9660 image, by their long names (Joliet) where it has them. limit is for one file."""
+    """The files of a disc image. limit is for one file."""
+    for name, start, size in disc_files(data):
+        yield Entry(name, data[start : start + min(size, limit)])
+
+
+def disc_files(data: bytes) -> Iterator[tuple[str, int, int]]:
+    """Name, place and size of the files of an ISO 9660 image, by their long names (Joliet) where it has them."""
     volume, wide = None, False
     for number in range(16, 32):
         block = data[number * 2048 : number * 2048 + 2048]
@@ -425,7 +431,7 @@ def read_disc(data: bytes, limit: int) -> Iterator[Entry]:
             if files > MAX_DISC_FILES:
                 return
             name = raw.decode("utf-16-be" if wide else "latin-1", "replace").split(";", 1)[0]
-            yield Entry(name, data[start * 2048 : start * 2048 + min(bytes_, limit)])
+            yield name, start * 2048, bytes_
 
 
 # --- RTF -------------------------------------------------------------------------------------------------------------
