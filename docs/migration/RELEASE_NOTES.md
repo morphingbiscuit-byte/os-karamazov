@@ -2,7 +2,7 @@
 
 `PROGRESS.md` in this folder holds the evidence and the list of what was not verified.
 
-## New in the next version
+## New in 2.7.1
 
 This version fixes the faults that a search of the whole code found. Please update, above all OPNsense in Enforce with an internet address from
 the provider (DHCP or PPPoE): there, somebody on the internet could make Karamazov block the firewall's own address.

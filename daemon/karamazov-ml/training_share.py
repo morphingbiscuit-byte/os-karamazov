@@ -35,7 +35,7 @@ from live_model import _atomic_write_text, open_plain
 LOGGER = logging.getLogger("karamazov-ml")
 
 SERVER = "https://training.sirkits.tech:8443/v1"  # The receiver. Empty: this version sends nothing.
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 
 STATE_FILE = "training-rows.json"
 REPORT_FILE = "training-report.json"
