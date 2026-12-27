@@ -34,7 +34,7 @@ FORMATS = ("text", "json")
 MAX_URL = 500
 # The settings pages have the same rule (Karamazov.xml, settings.js; tests compare them): no user name, printable ASCII,
 # none of the signs that mean something in the files around it.
-URL_RULE = r"https://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([/?#][!#-;=?-\[\]-~]*)?"
+URL_RULE = r"https://([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([/?#][^\x00-\x20\x22<>\\\x7f-\U0010ffff]*)?"
 MAX_LINES = 5
 MAX_REMEMBERED = 1000
 TIMEOUT_SEC = 10

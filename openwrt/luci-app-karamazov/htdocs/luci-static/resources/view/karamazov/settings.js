@@ -253,7 +253,7 @@ return view.extend({
 			// In a file of its own: whoever knows the address can read the messages, so read-only users do not get it.
 			o.uciconfig = 'karamazov_notify';
 			o.validate = function(section_id, value) {
-				return !value || /^(?=.{1,500}$)https:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([\/?#][!#-;=?-\[\]-~]*)?$/.test(value) ? true :
+				return !value || /^(?=.{1,500}$)https:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([\/?#][^\x00-\x20"<>\\\x7f-\uffff]*)?$/.test(value) ? true :
 					_('Use an https:// address of at most 500 characters, without a user name, spaces or accented letters');
 			};
 		}

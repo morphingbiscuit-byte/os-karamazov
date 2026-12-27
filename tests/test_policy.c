@@ -9,6 +9,7 @@
 #include "rst_inject.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,12 @@ static int g_checks = 0;
     } while (0)
 
 static uint32_t g_free_cb_calls = 0u;
+
+/* A file that nobody else can change. */
+static FILE *new_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    return fd < 0 ? NULL : fdopen(fd, "w");
+}
 
 static void test_free_cb(void *ptr) {
     if (ptr != NULL) {
@@ -1162,7 +1169,7 @@ static void test_names_over_several_segments(void) {
 
 static void test_policy_load_and_match(void) {
     const char *tmp_path = "karamazov_test_dpi_policy.tmp";
-    FILE *fp = fopen(tmp_path, "w");
+    FILE *fp = new_file(tmp_path);
     CHECK(fp != NULL);
     if (fp == NULL) {
         return;
@@ -1237,7 +1244,7 @@ static void test_policy_load_and_match(void) {
             "ban|0|*|*|*|*|notanumber\n"
         };
         for (size_t i = 0u; i < sizeof(bad_lines) / sizeof(bad_lines[0]); i++) {
-            fp = fopen(tmp_path, "w");
+            fp = new_file(tmp_path);
             CHECK(fp != NULL);
             if (fp != NULL) {
                 fprintf(fp, "# comment\nalert|0|TLS|*|*|*|0\n%sban|0|HTTP|*|*|*|0", bad_lines[i]);
@@ -1250,7 +1257,7 @@ static void test_policy_load_and_match(void) {
         }
 
         /* So is a line of 512 characters or more, but not a comment of that length, and a byte that ends a string */
-        fp = fopen(tmp_path, "w");
+        fp = new_file(tmp_path);
         CHECK(fp != NULL);
         if (fp != NULL) {
             fprintf(fp, "#%600s\nban|0|HTTP|*|*|*|0%c|\nban|0|*|*|", "", 0);
@@ -1263,7 +1270,7 @@ static void test_policy_load_and_match(void) {
             CHECK(ps.count == 1u && ps.left_out == 2u && ps.first_left_out == 2u && ps.rules[0].rule_id == 4);
             remove(tmp_path);
         }
-        fp = fopen(tmp_path, "w");
+        fp = new_file(tmp_path);
         CHECK(fp != NULL);
         if (fp != NULL) { /* more rules than there is room for */
             for (unsigned k = 0u; k < KARAMAZOV_MAX_POLICY_RULES + 2u; k++) {
