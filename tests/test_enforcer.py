@@ -169,9 +169,9 @@ class TestKaramazovEnforcer(unittest.TestCase):
         def ask(line: bytes) -> bytes:
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(4)
-                conn.connect(str(sock))
-                conn.sendall(line)
                 try:
+                    conn.connect(str(sock))
+                    conn.sendall(line)
                     return conn.recv(4096)
                 except OSError:
                     return b""
@@ -181,7 +181,7 @@ class TestKaramazovEnforcer(unittest.TestCase):
             server.start()
             idle = []
             try:
-                while not sock.exists():
+                while not ask(b'{"action":"ping"}\n'):  # the file is there before anybody listens
                     time.sleep(0.01)
                 for _ in range(karamazov_enforcer.MAX_IPC_WORKERS):
                     idle.append(socket.socket(socket.AF_UNIX))

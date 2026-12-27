@@ -1593,6 +1593,8 @@ class TestFeedGuards(unittest.TestCase):
         for _ in range(2):  # told at every Apply until it is mended
             self.assertIn("your YARA rules", " ".join(updater.apply_custom_yara(config)))
         self.assertEqual(compiled(), ["built_in", "from_feed"])
+        with mock.patch.object(update_feeds, "_only_one", side_effect=OSError(28, "No space left on device")):
+            self.assertIn("No space left", updater.apply_custom_yara(config)[0])  # the rest of Apply goes on
         custom.unlink()
         self.assertEqual(updater.apply_custom_yara(config), [])
         self.assertEqual(compiled(), ["built_in", "from_feed"])

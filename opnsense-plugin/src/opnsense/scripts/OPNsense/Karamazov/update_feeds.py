@@ -1662,6 +1662,12 @@ class FeedUpdater:
     def apply_custom_yara(self, config_path: Path) -> list[str]:
         """Compile the user's YARA rules when they have changed, with the feeds as last downloaded. Returns what went wrong."""
         try:
+            return self._apply_custom_yara(config_path)
+        except OSError as exc:  # a full disk, for example: the rest of Apply must still happen
+            return [f"your YARA rules could not be applied: {exc}"[:300]]
+
+    def _apply_custom_yara(self, config_path: Path) -> list[str]:
+        try:
             made_from = (self.feeds_dir / CUSTOM_YARA_MARK).read_text(encoding="ascii").strip()
         except (OSError, ValueError):
             made_from = ""

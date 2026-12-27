@@ -754,6 +754,8 @@ class TestControlAndQueryScripts(unittest.TestCase):
                             str(prot),
                             "--rc-conf-dir",
                             str(rc_conf_dir),
+                            "--feed-domains",
+                            str(rc_conf_dir.parent / "feeds" / "domains.txt"),
                             "--custom-src",
                             str(rc_conf_dir.parent / "custom"),
                             "--custom-out",
