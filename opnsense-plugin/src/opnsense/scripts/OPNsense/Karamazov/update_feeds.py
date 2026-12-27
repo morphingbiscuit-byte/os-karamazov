@@ -93,7 +93,8 @@ _SURI_ACTION_RE = re.compile(
 )
 _SURI_HEADER_RE = re.compile(r"^[a-z]{4,10}\s+[a-z0-9_-]{2,20}\s+\S.*\(.*\)\Z")  # a rule, if perhaps of a newer Suricata
 # What narrows a rule down: without it, a rule from any to any is about all traffic.
-_SURI_NARROW_RE = re.compile(r"\b(?:content|pcre|flowbits|xbits|ja3[a-z.]*|ja4[a-z.]*|app-layer-[a-z]+|byte_test|[a-z0-9_]+\.[a-z0-9_.]+)\s*[:;]")
+_SURI_NARROW_RE = re.compile(r"\b(?:(?:content|pcre|ja3[a-z.]*|ja4[a-z.]*|app-layer-[a-z]+|byte_test|[a-z0-9_]+\.[a-z0-9_.]+)\s*[:;]"
+                             r"|(?:flowbits|xbits)\s*:\s*isset\s*,)")
 _SURI_BYPASS_RE = re.compile(r"\bbypass\s*;", re.IGNORECASE)
 _SURI_SID_RE = re.compile(r"\bsid\s*:\s*(\d+)\s*;")
 _SURI_FORBIDDEN_KW_RE = re.compile(r"\b(?:lua|luajit|dataset|datarep)\s*:", re.IGNORECASE)

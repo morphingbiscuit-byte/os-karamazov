@@ -302,7 +302,7 @@ def block_target(src: Any, dst: Any, behaviour: str = "", etc: Path | None = Non
     own, inside_too = own_networks(etc or ETC_DIR)
     known = [ip for ip in map(_address, (dst, src)) if ip is not None]
     outside = [ip for ip in known if (not _within(ip, _NOT_OUTSIDE) if ip.version == 4 else ip in _IPV6_OUTSIDE) and not _within(ip, own)]
-    if len(outside) == 2:  # one of the two is a device that no zone covers
+    if outside:  # the firewall itself, or a device that no zone covers
         outside = [ip for ip in outside if not _within(ip, interface_networks())]
     if len(outside) == 2:
         # Offering nothing is better than offering the owner's own device.

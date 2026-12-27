@@ -295,6 +295,11 @@ class TestGuessingFromOutside(unittest.TestCase):
         net.see(flow(net.t, BAD, NAS, 8443, 300, 300, 4))  # one look at a port does not excuse a night of guessing
         self.assertIn("outside_logins", {b for b, _ in net.guess(60, **ftp)})
         net = Net()
+        net.guess(3, **ftp)
+        net.t += 3 * 86400
+        net.see(flow(net.t, BAD, NAS, 40000, 3000, 200, 5))  # no file of a visit three days ago
+        self.assertEqual(len(net.rules.logins.files), 0)
+        net = Net()
         for _ in range(100):
             self.assertEqual(net.guess(2, **ftp), [])
             net.see(flow(net.t, BAD, NAS, 40000, 3000, 200, 5))

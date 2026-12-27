@@ -847,7 +847,8 @@ class TestUciAndRenderers(unittest.TestCase):
             query_db.interface_networks.cache_clear()
             self.addCleanup(query_db.interface_networks.cache_clear)
             with patch.object(query_db.subprocess, "run", return_value=FakeResult(stdout=text)):
-                self.assertEqual([target(bad4, own4, "", none), target(own6, bad6, "", none)], [bad4, bad6])
+                self.assertEqual([target(bad4, own4, "", none), target(own6, bad6, "", none), target("192.168.1.5", own4, "", none)],
+                                 [bad4, bad6, ""])
         row = {"id": 1, "ts": 1.0, "detector": "lateral_recon", "score": 80, "src_ip": bad4, "dst_ip": own4, "summary": "x", "action": "alert"}
         for told, offered in ((bad4, ["Block " + bad4]), ("", []), (None, ["Block " + own4])):
             shown = {**row, **({} if told is None else {"block_target": told})}

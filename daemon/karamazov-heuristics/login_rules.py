@@ -139,7 +139,7 @@ class LoginRules:
         if kind is None:
             # FTP moves its files over connections of their own, to the same device. Whoever got in needs one for each list and
             # file, so they excuse only the next few visits; otherwise one look at any port would hide a month of guessing.
-            if f["dst_port"] >= 1024 and (self._excused(src, dst) or 0 < self._short(src, device=f["dst_ip"]) < DOUBT):
+            if f["dst_port"] >= 1024 and (self._excused(src, dst) or 0 < self._short(src, ts, f["dst_ip"]) < DOUBT):
                 self.files.put((src, dst), (ts, 0))
             return None
         if up + down < LOOK[kind]:

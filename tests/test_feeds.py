@@ -1721,14 +1721,16 @@ class TestHostileFeeds(unittest.TestCase):
         self.assertEqual(self._run({"suri": rules(1), "ip": b"198.51.100.1\n"}, kind).failed_feeds, ["suri"])
         self.assertEqual(len((self.tmp / "rules" / "karamazov-feeds.rules").read_text().splitlines()), 500)
         good = ['alert smtp any any -> any any (msg:"a"; sid:1;)', 'drop http any any -> any any (msg:"b"; content:"evil"; sid:2;)',
-                'drop ip 198.51.100.1 any -> any any (msg:"c"; sid:3;)']
+                'drop ip 198.51.100.1 any -> any any (msg:"c"; sid:3;)',
+                'drop tcp any any -> any any (msg:"g"; flowbits:isset,ET.x; sid:7;)']
         bad = ['alert ip any any -> any any (msg:"d"; bypass; noalert; sid:4;)', 'drop ip any any -> any any (msg:"content:x;"; sid:5;)',
+               'drop tcp any any -> any any (msg:"h"; flowbits:set,x; sid:8;)', 'drop tcp any any -> any any (msg:"i"; flowbits:isnotset,x; sid:9;)',
                'alert newproto any any -> any any (msg:"e"; sid:6;)']
         with self.assertLogs(update_feeds.LOGGER, "WARNING"):
             read = update_feeds.validate_suricata_rule_syntax("\n".join(good + bad), skip_unknown=True)
             self.assertEqual(update_feeds.drop_pass_rules(read, "x"), good)
         with self.assertRaises(update_feeds.FeedValidationError):
-            update_feeds.validate_suricata_rule_syntax(bad[2])
+            update_feeds.validate_suricata_rule_syntax(bad[-1])
 
     def test_one_domain_feed_does_not_push_out_the_others(self) -> None:
         import dns_blocklist

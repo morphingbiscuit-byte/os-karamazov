@@ -418,6 +418,7 @@ int dpi_engine_begins_again(dpi_engine_t *eng, flow_entry_t *flow, const parsed_
         }
         return 0;
     }
+    if (pkt->payload_len == 0u) { return 1; }
     behind = flow->name.start - sequence(pkt, frame);
     /* A request may also begin after a TLS message that the server never got. One in a hundred encrypted packets begins
      * with three such bytes by chance. */
