@@ -81,6 +81,7 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
     dpi_result_t res;
     flow_entry_t *flow;
     policy_action_t act;
+    static const policy_own_t own = { .count = 1u, .addr = { { 4u, { 192u, 0u, 2u, 1u } } } };
     int is_new = 0;
     int rule = -1;
     int report;
@@ -98,13 +99,13 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
     REQUIRE((uint32_t)pkt.payload_offset + pkt.payload_len <= len);
     REQUIRE((uint32_t)pkt.l3_offset + pkt.l3_len <= len);
     REQUIRE(pkt.l4_offset <= pkt.payload_offset);
-    REQUIRE(pkt.l4_proto != 6u || (uint32_t)pkt.l4_offset + 20u <= len);
+    REQUIRE(pkt.l4_proto != 6u || (uint32_t)pkt.l4_offset + ((pkt.form & KARAMAZOV_FORM_HEADER_CUT) != 0u ? 8u : 20u) <= len);
 
     flow = flow_table_get_or_insert(ft, &pkt.key, now, &is_new);
     REQUIRE(flow != NULL);
     flow->packets++;
-    policy_watch_peer(ft, flow, &pkt, frame);
-    if ((policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame)) &&
+    policy_watch_peer(ft, flow, &pkt, frame, &own);
+    if ((policy_stays_ended(flow, &pkt, frame) || policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame)) &&
         dpi_engine_inspect(eng, flow, &pkt, frame, now, &res) == 0) {
         REQUIRE(printable(res.app_name, sizeof(res.app_name)));
         REQUIRE(printable(res.category, sizeof(res.category)));
@@ -117,7 +118,11 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
         if (policy_should_reset(&pkt, act)) {
             uint8_t end[KARAMAZOV_RST_MAX_LEN], quic[QUIC_CLOSE_BYTES];
             size_t end_len = 0u;
-            dpi_engine_note_reset(eng, flow, &pkt, frame);
+            policy_note_end(flow, &pkt, frame);
+            REQUIRE(pkt.l4_proto != 6u || flow->ended != 0u);
+            if ((pkt.form & KARAMAZOV_FORM_HEADER_CUT) == 0u) {
+                dpi_engine_note_reset(eng, flow, &pkt, frame);
+            }
             if (pkt.l4_proto == 6u) {
                 REQUIRE(rst_build_tcp(pkt.ip_version, pkt.src_ip, pkt.dst_ip, pkt.src_port, pkt.dst_port, 1u, 2u, end,
                                       sizeof(end), &end_len) == 0);
@@ -130,7 +135,7 @@ static void one_frame(flow_table_t *ft, dpi_engine_t *eng, const policy_set_t *p
                 REQUIRE(end_len == (pkt.ip_version == 4u ? 28u : 48u) + QUIC_CLOSE_BYTES);
             }
         }
-        if (act == KARAMAZOV_ACT_BAN && report && policy_ban_address(ft, flow, &pkt, frame) != NULL) {
+        if (act == KARAMAZOV_ACT_BAN && report && policy_ban_address(ft, flow, &pkt, frame, &own) != NULL) {
             char json[256];
             REQUIRE(enforcer_format_ban_json("192.0.2.1", 900u,
                                              res.sni[0] != '\0' ? res.sni : res.app_name,

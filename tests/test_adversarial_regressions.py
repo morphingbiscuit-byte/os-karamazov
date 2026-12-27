@@ -387,7 +387,8 @@ namespace {
     $mdl->general = $mkNode(['memoryCapMb' => '4096'], 'general.');
     $mdl->heuristics = $mkNode(['alertThreshold' => '40', 'banShortThreshold' => '70', 'banLongThreshold' => '90'], 'heuristics.');
     $mdl->antivirus = $mkNode(['customYaraRules' => $metaBypass], 'antivirus.');
-    $mdl->zones = $mkNode(['protectedCidrs' => '', 'zone' => $zoneList], 'zones.');
+    $mdl->zones = $mkNode(['protectedCidrs' => '', 'zone' => $zoneList, 'dnsResolverIp' => '1:2:3',
+        'syslogServerIp' => '2001:db8::1'], 'zones.');
     $feedList = new class([
         'f1' => $mkNode(['enabled' => '1', 'name' => 'mylist'], 'custom.feed.f1.'),
         'f2' => $mkNode(['enabled' => '1', 'name' => 'MyList'], 'custom.feed.f2.'),
@@ -408,12 +409,15 @@ namespace {
         'inspection.enableIcap',          // no zone opted in to proxy scanning
         'custom.feed.f2.name',            // duplicate custom feed name (case-insensitive)
         'custom.ipBlocklist',             // pasted list over 4 MiB
+        'zones.dnsResolverIp',            // passes the pattern of the form, but is no address
     ] as $want) {
         if (!in_array($want, $fields, true)) {
             fwrite(STDERR, "Karamazov::performValidation missed $want; got: " . implode(',', $fields) . "\n");
             exit(6);
         }
     }
+
+    if (in_array('zones.syslogServerIp', $fields, true)) { fwrite(STDERR, "A valid address was refused\n"); exit(11); }
 
     echo "YARA_LEXER_AUDIT_OK\n";
 }

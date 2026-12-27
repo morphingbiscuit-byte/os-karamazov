@@ -115,6 +115,53 @@ class TestKaramazovEnforcer(unittest.TestCase):
         zones.unlink()
         self.assertTrue(enforcer.handle_command(dict(inside))["ok"])  # by hand, as root
 
+    def test_a_service_cannot_push_out_a_ban_of_root(self) -> None:
+        state = Path(self.tmp_dir.name) / "bans.json"
+
+        def start() -> KaramazovEnforcer:
+            return KaramazovEnforcer(self.protected_conf, cmd_runner=lambda _a: FakeCmdResult(returncode=0), max_active_bans=3, state_path=state)
+
+        def ban(n: int, root: bool, ttl: int = 9000) -> str:
+            return enforcer.handle_command({"action": "ban", "ip": f"203.0.113.{n}", "ttl": ttl}, root=root)["status"]
+
+        def banned() -> set[int]:
+            return {int(b["target"].split(".")[3][:-3]) for b in enforcer.list_bans()}
+        enforcer = start()
+        ban(1, True, 600)
+        self.assertEqual([ban(n, False) for n in (1, 2, 3, 4)], ["banned"] * 4)  # the first one stays root's
+        enforcer.flush_state(force=True)
+        enforcer = start()
+        enforcer.restore()
+        self.assertEqual(ban(5, False), "banned")
+        self.assertIn(1, banned())
+        self.assertEqual([ban(n, True, 9000 + n) for n in (6, 7, 8)], ["banned"] * 3)  # root may push out any
+        self.assertEqual((ban(9, False), banned()), ("ban_table_full", {6, 7, 8}))
+        # Up to 2.7.0 the file did not say who made a ban.
+        old = json.loads(state.read_text(encoding="utf-8"))
+        old["bans"] = [{k: v for k, v in b.items() if k != "by_root"} | {"reason": r} for b, r in zip(old["bans"], ("manual_ui", "scan"))]
+        state.write_text(json.dumps(old), encoding="utf-8")
+        enforcer = start()
+        enforcer.restore()
+        self.assertEqual({b["reason"]: b["by_root"] for b in enforcer.list_bans()}, {"manual_ui": True, "scan": False})
+
+    def test_monitor_closes_no_connection_of_a_listed_address(self) -> None:
+        folder, runs = Path(self.tmp_dir.name), []
+
+        def run(argv: list[str]) -> FakeCmdResult:
+            runs.append(argv)
+            return FakeCmdResult(returncode=0, stdout="src=192.168.1.5 dst=45.10.10.1 all tcp 192.168.1.5:50 -> 45.10.10.1:443\n")
+        (folder / "list").write_text("45.10.10.1\n", encoding="utf-8")
+        for backend in (karamazov_enforcer.PfBackend(), karamazov_enforcer.NftBackend()):
+            enforcer = KaramazovEnforcer(self.protected_conf, cmd_runner=run, backend=backend, zones_path=folder / "heuristics.json")
+            with mock.patch.object(karamazov_enforcer, "FEED_BLOCKLIST_PATH", str(folder / "list")):
+                for text, cut in (("", 0), ('{"mode": "monitor"}', 0), ('{"mode": "enforce"}', 1)):  # read anew each time
+                    (folder / "heuristics.json").write_text(text, encoding="utf-8")
+                    self.assertEqual(enforcer.reload_feed_table()["connections_cut"], cut, (backend.name, text))
+            (folder / "heuristics.json").write_text('{"mode": "monitor"}', encoding="utf-8")
+            runs.clear()
+            enforcer.ban("45.10.10.1")
+            self.assertTrue([a for a in runs if "-k" in a or "-D" in a])  # a ban by hand still does
+
     def test_services_cannot_take_every_place_from_root(self) -> None:
         sock, stop = Path(self.tmp_dir.name) / "s", threading.Event()
         root = False
@@ -122,9 +169,9 @@ class TestKaramazovEnforcer(unittest.TestCase):
         def ask(line: bytes) -> bytes:
             with socket.socket(socket.AF_UNIX) as conn:
                 conn.settimeout(4)
-                conn.connect(str(sock))
-                conn.sendall(line)
                 try:
+                    conn.connect(str(sock))
+                    conn.sendall(line)
                     return conn.recv(4096)
                 except OSError:
                     return b""
@@ -134,7 +181,7 @@ class TestKaramazovEnforcer(unittest.TestCase):
             server.start()
             idle = []
             try:
-                while not sock.exists():
+                while not ask(b'{"action":"ping"}\n'):  # the file is there before anybody listens
                     time.sleep(0.01)
                 for _ in range(karamazov_enforcer.MAX_IPC_WORKERS):
                     idle.append(socket.socket(socket.AF_UNIX))
@@ -178,6 +225,8 @@ class TestKaramazovEnforcer(unittest.TestCase):
         self.assertTrue(ban("203.0.113.0/24", 100))  # over both
         self.assertTrue(ban("203.0.113.200", 60))  # inside
         self.assertEqual((kernel, len(enforcer.list_bans())), ({"203.0.113.0/24"}, 4))
+        self.assertTrue(ban("203.0.113.0/24", 100))  # once more, with the others still inside
+        self.assertEqual(kernel, {"203.0.113.0/24"})
         now += 61
         self.assertEqual(enforcer.expire_bans(), ["203.0.113.200/32"])
         self.assertEqual(kernel, {"203.0.113.0/24"})
@@ -188,7 +237,8 @@ class TestKaramazovEnforcer(unittest.TestCase):
         enforcer.expire_bans()
         self.assertEqual(kernel, {"203.0.113.9/32"})
         self.assertTrue(ban("203.0.113.0/24", 100))
-        self.assertTrue(enforcer.handle_command({"action": "unban", "ip": "203.0.113.9"})["ok"])
+        self.assertEqual(enforcer.handle_command({"action": "unban", "ip": "203.0.113.9"}),
+                         {"ok": True, "status": "unbanned", "target": "203.0.113.9/32", "still_blocked_by": "203.0.113.0/24"})
         self.assertEqual(kernel, {"203.0.113.0/24"})
         for i in range(4):  # the table is full: the wider ban goes, the new address inside stays blocked
             self.assertTrue(ban(f"203.0.113.{i + 1}", 500))

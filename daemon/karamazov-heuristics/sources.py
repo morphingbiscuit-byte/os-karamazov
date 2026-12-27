@@ -194,9 +194,10 @@ def parse_conntrack_line(line: str, now: Callable[[], float] = time.time) -> Opt
 
 
 _DNSMASQ_RE = re.compile(r"dnsmasq(?:\[\d+\])?:\s+(?:\d+\s+)?(?:[0-9a-fA-F.:]+/\d+\s+)?(.*)$")
-_QUERY_RE = re.compile(r"^query\[([A-Za-z0-9]+)\]\s+(\S+)\s+from\s+(\S+)$")
-_REPLY_RE = re.compile(r"^(?:reply|cached|config)\s+(\S+)\s+is\s+(\S+)")
-_DOMAIN_OK = re.compile(r"^[A-Za-z0-9_.-]{1,253}$")
+# A client may ask for any name, also "x from 192.0.2.1 y", and dnsmasq writes it as it is. What dnsmasq adds comes last.
+_QUERY_RE = re.compile(r"^query\[([A-Za-z0-9]+)\] (.+) from (\S+)$")
+_REPLY_RE = re.compile(r"^(?:reply|cached|config) (.+) is (\S+)(?: \(EDE: .*\))?$")
+MAX_NAME_CHARS = 255
 
 
 class DnsmasqLogParser:
@@ -224,7 +225,7 @@ class DnsmasqLogParser:
         q = _QUERY_RE.match(msg)
         if q:
             rrtype, name, client = q.group(1).upper(), q.group(2).rstrip(".").lower(), _clean_ip(q.group(3))
-            if not client or not _DOMAIN_OK.match(name):
+            if not client or not name.isprintable() or len(name) > MAX_NAME_CHARS:
                 return None
             self._remember(name, client, rrtype)
             return {

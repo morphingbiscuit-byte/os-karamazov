@@ -31,9 +31,10 @@ namespace {
     function configdp_run($c, $a = []) { return ''; }
     define('KARAMAZOV_DB_DIR', $argv[3]);
     $priority = $argv[2];
+    [$mode, $zoneMode] = [$argv[4], $argv[5]];
     $xml = "<opnsense><interfaces><lan><if>igb1</if></lan><opt1><if>igb2</if></opt1></interfaces>"
-         . "<OPNsense><Karamazov><general><enabled>1</enabled><rulePriority>$priority</rulePriority></general>"
-         . "<zones><zone uuid='a'><enabled>1</enabled><name>HOME</name><interfaces>lan</interfaces><mode>enforce</mode></zone></zones>"
+         . "<OPNsense><Karamazov><general><enabled>1</enabled><rulePriority>$priority</rulePriority><mode>$mode</mode></general>"
+         . "<zones><zone uuid='a'><enabled>1</enabled><name>HOME</name><interfaces>lan</interfaces><mode>$zoneMode</mode></zone></zones>"
          . "<inspection><blockQuic>1</blockQuic></inspection></Karamazov></OPNsense></opnsense>";
     \OPNsense\Core\Config::$xml = simplexml_load_string($xml);
     require $argv[1];
@@ -54,11 +55,12 @@ namespace {
 
 @unittest.skipIf(shutil.which("php") is None, "php not installed")
 class TestRootControl(unittest.TestCase):
-    def run_hook(self, priority: str) -> dict:
+    def run_hook(self, priority: str, mode: str = "enforce", zone_mode: str = "enforce") -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             harness = Path(tmp) / "h.php"
             harness.write_text(HARNESS, encoding="utf-8")
-            proc = subprocess.run(["php", str(harness), str(INC), priority, str(Path(tmp) / "db")], capture_output=True, text=True, check=False)
+            proc = subprocess.run(["php", str(harness), str(INC), priority, str(Path(tmp) / "db"), mode, zone_mode],
+                                  capture_output=True, text=True, check=False)
             self.assertTrue((Path(tmp) / "db" / "custom" / "blocklist.txt").is_file(), proc.stderr)
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         return json.loads(proc.stdout)
@@ -78,6 +80,10 @@ class TestRootControl(unittest.TestCase):
         rules = self.run_hook("first")["rules"]
         self.assertEqual([r[1]["interface"] for r in rules], ["lan"])
 
+    def test_monitor_does_not_block_quic(self) -> None:
+        for mode, zone_mode in (("monitor", "enforce"), ("", "enforce"), ("enforce", "monitor"), ("enforce", "disabled")):
+            self.assertEqual(self.run_hook("first", mode, zone_mode)["rules"], [], (mode, zone_mode))
+
 
 class TestAnchorRulesKeepLockoutSafety(unittest.TestCase):
     def test_block_rules(self) -> None:
@@ -87,6 +93,8 @@ class TestAnchorRulesKeepLockoutSafety(unittest.TestCase):
             # Protected addresses never get into the tables, and their own connections are left alone.
             self.assertRegex(line, r"from (<\w+> to any|! <karamazov_allowlist> to <\w+>) label")
             self.assertIn("quick", line, line)
+            # Outbound NAT comes before the filter: "out" would stop everything if the own address got into a list.
+            self.assertEqual("> to any" in line, line.startswith("block drop in quick"), line)
         # No pass rule: a quick pass in a head anchor would override the site's own rules.
         self.assertFalse([l for l in PF_TPL.read_text(encoding="utf-8").splitlines() if l.startswith("pass")])
 

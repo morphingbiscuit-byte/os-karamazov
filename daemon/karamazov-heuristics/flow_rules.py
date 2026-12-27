@@ -24,7 +24,7 @@ import time
 from typing import Any, Callable, Iterable, Sequence
 
 from attack_memory import FACTOR, AttackMemory, median, shape, with_devices
-from login_rules import LoginRules
+from login_rules import LoginRules, has_content
 
 LOGGER = logging.getLogger("karamazov-heuristics.flow_rules")
 
@@ -277,7 +277,8 @@ class FlowRules:
         self.names: Capped = Capped(16384)       # domain -> first seen
         self.names_from = 0.0                    # when this table began
         self.outside: Capped = Capped(512)       # outside address -> ports it tried here
-        self.logins = LoginRules(Capped)
+        self.proven: Capped = Capped(1024)       # outside address -> last time a service here sent it content over TCP
+        self.logins = LoginRules(Capped, lambda text: self._id(text))
         self.starts: Capped = Capped(256)        # (device, destination) -> (start of a minute, unanswered connections since)
         self.beacons: Capped = Capped(512)       # device -> (when it got a new regular contact, whether many did)
         self.ignored_devices = 0
@@ -319,6 +320,11 @@ class FlowRules:
     def pinged_before(self, f: dict[str, Any]) -> bool:
         dev = self.devices.get(self._id(f["src_ip"]))
         return dev is not None and len(dev.flows.get((self._id(f["dst_ip"]), f["dst_port"])) or ()) > 1
+
+    def is_real(self, src: str) -> bool:
+        """Whether this is a local device that something has answered."""
+        dev = self.devices.get(self._id(src)) if src and self.is_inside(src) else None
+        return dev is not None and dev.answers
 
     def new_name(self, name: str, window: float) -> bool:
         """Whether a domain was seen here for the first time within the window. On the first day nothing is news."""
@@ -545,6 +551,8 @@ class FlowRules:
                                 f"{evidence['service']} connections here within ten minutes and altogether to {evidence['devices']} local "
                                 f"{'address' if evidence['devices'] == 1 else 'addresses'} within the hour, as when passwords are guessed{made_up}",
                                 evidence, about="logins")]
+        if f["proto"] == "TCP" and has_content(f):
+            self.proven.put(f["src_ip"], f["ts"])
         tried = self.outside.get(f["src_ip"])
         if tried is None:
             tried = {}
@@ -552,8 +560,11 @@ class FlowRules:
         n = _distinct(tried, f["dst_port"], f["ts"], 60.0, max(64, self.unanswered_ports)) if f["dst_port"] else 0
         if n < self.unanswered_ports:
             return []
+        # First packets alone prove no sender, and an innocent address must not be blocked for forged ones.
+        real = abs(f["ts"] - self.proven.get(f["src_ip"], -DAY)) < DAY
         return [self._found("lateral_recon", "T1046", 80, "outside_scan", f,
-                            f"An outside address tried {n} ports here within a minute", {"unique_dst_ports": n}, about="")]
+                            f"An outside address tried {n} ports here within a minute",
+                            {"unique_dst_ports": n, **({} if real else {"unconfirmed": True})}, about="")]
 
     def _dns(self, dev: _Device, f: dict[str, Any]) -> list[dict[str, Any]]:
         parts = [p for p in f["dns_query"].strip().lower().rstrip(".").split(".") if p]
@@ -987,7 +998,7 @@ class FlowRules:
             "reported": [[k, round(last), *who] for k, (last, who) in self.reported.items()],
             "first_day": [[k, round(v), *users] for k, (v, users) in self.first_day.items()],
             "names_from": round(self.names_from), "names": [[k, round(v)] for k, v in self.names.items()],
-            "attacks": self.memory.state(),
+            "attacks": self.memory.state(), "logins": self.logins.state(),
             "near": [[k, *(x for (a, p), v in d.near.items() for x in (a, p, round(v)))] for k, d in self.devices.items() if d.near],
             "transfers": [[*k, round(v)] for k, v in self.transfers.items()],
         }, ([k, round(d.born), [[a, p, round(v)] for (a, p), v in d.known.items()]] for k, d in self.devices.items())))
@@ -1031,6 +1042,7 @@ class FlowRules:
         for k, v, first, *others in st.get("first_day", ())[:FIRST_DAY_MAX]:  # not in the state of 1.5.2
             self.first_day[str(k)] = [when(v), [str(u) for u in (first, *others)[:SHARED_BY]]]
         self.memory.load(st.get("attacks", {"records": [], "forgotten": []}), self.t)
+        self.logins.load(st.get("logins", {}), time.time())  # not in the state of 2.7.0
         for k, day, v in st.get("transfers", ()):
             if not math.isfinite(v) or v < 0:
                 raise ValueError("bad size")

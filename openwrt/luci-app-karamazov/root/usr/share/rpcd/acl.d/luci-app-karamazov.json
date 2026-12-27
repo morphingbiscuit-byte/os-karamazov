@@ -11,7 +11,10 @@
 			"ubus": {
 				"luci.karamazov": [ "ban", "unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds", "test_notify", "training_delete", "training_join" ]
 			},
-			"uci": [ "karamazov" ]
+			"uci": {
+				"karamazov": [ "write" ],
+				"karamazov_notify": [ "read", "write" ]
+			}
 		}
 	}
 }

@@ -83,7 +83,7 @@ class TestBuild(unittest.TestCase):
 
     def test_a_domain_of_yours_does_not_depend_on_a_feed_entry(self) -> None:
         res = dnsbl.build_zones(["a.evil.example", "b.a.evil.example"], ["evil.example", "aaa.example"], set(), max_domains=2)
-        self.assertEqual((res.blocked, res.custom_count, res.collapsed), (["a.evil.example", "aaa.example"], 1, 1))
+        self.assertEqual((res.blocked, res.custom_count, res.collapsed), (["a.evil.example", "evil.example"], 1, 1))
 
     def test_cap_keeps_your_domains_and_drops_feed_domains(self) -> None:
         feed = [f"f{i}.example.com" for i in range(50)]

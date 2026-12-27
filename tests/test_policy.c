@@ -9,6 +9,7 @@
 #include "rst_inject.h"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,6 +33,12 @@ static int g_checks = 0;
     } while (0)
 
 static uint32_t g_free_cb_calls = 0u;
+
+/* A file that nobody else can change. */
+static FILE *new_file(const char *path) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    return fd < 0 ? NULL : fdopen(fd, "w");
+}
 
 static void test_free_cb(void *ptr) {
     if (ptr != NULL) {
@@ -439,11 +446,29 @@ static void test_packet_parse_ipv6_ext_depth(void) {
     CHECK(out.dst_port == 53u);
     CHECK(out.payload_len == 4u);
 
-    /* 9 extension headers -> rejected (ext_depth > 8) */
+    CHECK(out.form == 0u);
+
+    /* More are read too, but are odd */
     size_t len9 = build_ipv6_ext_chain(frame, 9u, 40000u, 53u);
-    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)len9, &out) == -1);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)len9, &out) == 0);
+    CHECK(out.form == KARAMAZOV_FORM_ODD && out.dst_port == 53u && out.payload_len == 4u);
+
+    /* UDP with a length of zero: up to the end of the packet. Not in IPv4. */
+    size_t len0 = build_ipv6_ext_chain(frame, 0u, 40000u, 443u);
+    write_be16(frame + 58u, 0u);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)len0, &out) == 0);
+    CHECK(out.form == KARAMAZOV_FORM_ODD && out.payload_len == 4u);
+    {
+        dpi_engine_t *eng = dpi_engine_create();
+        flow_entry_t flow = { .packets = 1000u };
+        dpi_result_t res;
+        CHECK(eng != NULL && dpi_engine_begins_again(eng, &flow, &out, frame) == 1);
+        CHECK(dpi_engine_inspect(eng, &flow, &out, frame, 1u, &res) == 0 && strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0);
+        dpi_engine_destroy(eng);
+    }
 
     /* Truncated IPv6 extension header */
+    (void)build_ipv6_ext_chain(frame, 9u, 40000u, 53u);
     CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)(14u + 40u + 4u), &out) == -1);
 }
 
@@ -830,6 +855,201 @@ static const char *name_seen(dpi_engine_t *eng, flow_table_t *ft, uint16_t port,
     return res->sni;
 }
 
+/* Where a message is only partly seen, and the numbers and the verdict of a connection that a rule ends. */
+static void test_ended_connections(void) {
+    static const char hello[] =
+        "\x16\x03\x01\x00\x43\x01\x00\x00\x3f\x03\x03" "0123456789abcdef0123456789abcdef" "\x00\x00\x02\x13\x01\x01\x00"
+        "\x00\x14\x00\x00\x00\x10\x00\x0e\x00\x00\x0b" "bad.example";
+    const size_t whole = sizeof(hello) - 1u;
+    flow_table_t *ft = flow_table_create(64u);
+    dpi_engine_t *eng = dpi_engine_create();
+    uint8_t frame[256] = { 0 };
+    parsed_packet_t pkt;
+    dpi_result_t res;
+    flow_entry_t *flow, *back;
+    flow_key_t key;
+
+    CHECK(ft != NULL && eng != NULL);
+    if (ft == NULL || eng == NULL) { return; }
+
+    /* Any version below 0x1000 in the record: servers in Go take it. */
+    for (unsigned version = 0u; version < 0x20u; version++) {
+        char odd[sizeof(hello)];
+        memcpy(odd, hello, sizeof(hello));
+        odd[1] = (char)version;
+        CHECK((strcmp(name_seen(eng, ft, (uint16_t)(100u + version), 100u, 0x18u, odd, whole, &res), "bad.example") == 0) == (version < 16u));
+    }
+
+    /* The last part first: the server has it already, and waits for what follows. */
+    (void)name_seen(eng, ft, 1u, 99u, 2u, "", 0u, &res);
+    (void)name_seen(eng, ft, 1u, 130u, 0x18u, hello + 30, whole - 30u, &res);
+    CHECK(strcmp(name_seen(eng, ft, 1u, 100u, 0x18u, hello, 30u, &res), "bad.example") == 0);
+    write_be16(frame + 12u, 0x0800u);
+    frame[14] = 0x45u; frame[23] = 6u; frame[26] = 192u; frame[30] = 203u;
+    write_be16(frame + 16u, 70u);
+    write_be16(frame + 34u, 1u);
+    write_be16(frame + 36u, 443u);
+    frame[41] = 100u; frame[46] = 0x50u; frame[47] = 0x18u;
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 84u, &pkt) == 0);
+    flow = flow_table_find(ft, &pkt.key);
+    CHECK(flow != NULL);
+    if (flow == NULL) { return; }
+    CHECK(policy_next_number(flow, &pkt, frame) == 100u + whole);
+    pkt.form = KARAMAZOV_FORM_CUT; /* the rest of this packet comes later */
+    CHECK(policy_next_number(flow, &pkt, frame) == 100u);
+    pkt.form = 0u;
+    memset(&flow->name, 0, sizeof(flow->name));
+    CHECK(policy_next_number(flow, &pkt, frame) == 130u);
+    pkt.tcp_flags = 0x02u; /* data in the SYN */
+    CHECK(policy_next_number(flow, &pkt, frame) == 131u);
+    pkt.tcp_flags = 0x11u;
+    CHECK(policy_next_number(flow, &pkt, frame) == 131u);
+    pkt.tcp_flags = 0x18u;
+
+    /* It stays ended near that place, also for the answers of the server, and nowhere else. */
+    CHECK(!policy_stays_ended(flow, &pkt, frame));
+    policy_note_end(flow, &pkt, frame);
+    CHECK(flow->ended != 0u && flow->ended_at == 130u && policy_stays_ended(flow, &pkt, frame));
+    key = pkt.key;
+    memcpy(key.src_ip, pkt.key.dst_ip, 16u);
+    memcpy(key.dst_ip, pkt.key.src_ip, 16u);
+    key.src_port = pkt.key.dst_port;
+    key.dst_port = pkt.key.src_port;
+    back = flow_table_get_or_insert(ft, &key, 1000u, NULL);
+    CHECK(back != NULL && back->peer == flow);
+    write_be16(frame + 38u, 0x7777u); /* far away */
+    CHECK(!policy_stays_ended(flow, &pkt, frame));
+    frame[45] = 105u; /* what the server acknowledges */
+    CHECK(policy_stays_ended(back, &pkt, frame));
+    pkt.tcp_flags = 0x02u;
+    CHECK(!policy_stays_ended(back, &pkt, frame));
+    pkt.tcp_flags = 0x18u;
+    write_be16(frame + 42u, 2u); /* 128 KiB further */
+    CHECK(!policy_stays_ended(back, &pkt, frame));
+    policy_note_end(flow, &pkt, frame); /* one made up elsewhere does not hide the real place */
+    CHECK(flow->ended_at == 130u);
+
+    /* Only for a short while: a long transfer passes every number at some time. */
+    frame[38] = 0u; frame[39] = 0u;
+    CHECK(policy_stays_ended(flow, &pkt, frame));
+    flow->last_seen_ms += KARAMAZOV_ENDED_MS + 1u;
+    CHECK(!policy_stays_ended(flow, &pkt, frame));
+    write_be16(frame + 38u, 0x7777u);
+    policy_note_end(flow, &pkt, frame); /* and then the old place does not count either */
+    CHECK(flow->ended_at != 130u && policy_stays_ended(flow, &pkt, frame));
+
+    /* A first fragment that ends inside the TCP header, or right after it: no system makes one. */
+    for (unsigned size = 0u; size <= 24u; size += 4u) {
+        memset(frame + 34u, 0, 60u);
+        write_be16(frame + 16u, (uint16_t)(20u + size));
+        frame[20] = 0x20u; /* more fragments */
+        write_be16(frame + 34u, 7u);
+        write_be16(frame + 36u, 443u);
+        frame[46] = 0x50u; frame[47] = 0x18u;
+        if (size < 8u) {
+            CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 34u + size, &pkt) == -1);
+            continue;
+        }
+        CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 34u + size, &pkt) == 0);
+        CHECK(pkt.form == (size < 20u ? KARAMAZOV_FORM_CUT | KARAMAZOV_FORM_HEADER_CUT : KARAMAZOV_FORM_CUT));
+        CHECK(pkt.tcp_flags == (size < 20u ? 0u : 0x18u) && pkt.payload_len == (size > 20u ? size - 20u : 0u));
+        flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, NULL);
+        flow->packets = 1000u;
+        CHECK(dpi_engine_begins_again(eng, flow, &pkt, frame) == 1);
+        CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1000u, &res) == 0);
+        /* With data that begins no message it is a normal one that was too large. */
+        CHECK((strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0) == (size <= 20u));
+        CHECK(policy_ban_address(ft, flow, &pkt, frame, NULL) == NULL);
+        frame[20] = 0u; /* not a fragment: broken */
+        CHECK((parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 34u + size, &pkt) == 0) == (size >= 20u));
+    }
+    /* A fragment with the first part of a ClientHello. */
+    frame[20] = 0x20u;
+    write_be16(frame + 16u, 70u);
+    write_be16(frame + 34u, 8u);
+    memcpy(frame + 54u, hello, 30u);
+    CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, 84u, &pkt) == 0 && pkt.payload_len == 30u);
+    flow = flow_table_get_or_insert(ft, &pkt.key, 1000u, NULL);
+    CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1000u, &res) == 0 && strcmp(res.sni, KARAMAZOV_UNREADABLE_NAME) == 0);
+
+    /* An unfinished message is kept for two hours instead of two minutes. */
+    CHECK(flow_table_count(ft) > 2u && flow->name.state >= NAME_STATE_READING);
+    (void)flow_table_sweep_idle(ft, 1000u + 3600000u, 120000u);
+    CHECK(flow_table_find(ft, &pkt.key) == flow);
+    (void)flow_table_sweep_idle(ft, 1000u + 7300000u, 120000u);
+    CHECK(flow_table_count(ft) == 0u);
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+}
+
+/* Questions over TCP, whose length may come in a packet of its own. */
+static void test_dns_over_tcp(void) {
+    static const char ask[] = "\x00\x1d\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" "\x03" "bad" "\x07" "example" "\x00\x00\x01\x00\x01";
+    flow_table_t *ft = flow_table_create(8u);
+    dpi_engine_t *eng = dpi_engine_create();
+    uint8_t frame[128] = { 0 };
+
+    CHECK(ft != NULL && eng != NULL);
+    if (ft == NULL || eng == NULL) { return; }
+    for (size_t from = 0u; from <= 4u; from += 2u) {
+        for (size_t to = sizeof(ask) - 1u; to >= sizeof(ask) - 6u; to--) {
+            size_t len = to - from;
+            parsed_packet_t pkt;
+            dpi_result_t res;
+            flow_entry_t *flow;
+            write_be16(frame + 12u, 0x0800u);
+            frame[14] = 0x45u; frame[23] = 6u; frame[26] = 192u; frame[30] = 203u;
+            write_be16(frame + 16u, (uint16_t)(40u + len));
+            frame[35] = (uint8_t)(from + 1u); frame[37] = 53u; frame[46] = 0x50u; frame[47] = 0x18u;
+            memcpy(frame + 54u, ask + from, len);
+            CHECK(parse_frame(KARAMAZOV_LINK_ETHERNET, frame, (uint32_t)(54u + len), &pkt) == 0);
+            flow = flow_table_get_or_insert(ft, &pkt.key, 1u, NULL);
+            CHECK(dpi_engine_inspect(eng, flow, &pkt, frame, 1u, &res) == 0);
+            CHECK((strcmp(res.sni, "bad.example") == 0) == (from < 4u && to > sizeof(ask) - 6u));
+            CHECK(from == 4u || to == sizeof(ask) - 6u || (strcmp(res.app_name, "DNS") == 0 && flow_is_dns(flow)));
+        }
+    }
+    flow_table_destroy(ft);
+    dpi_engine_destroy(eng);
+}
+
+/* A rule for a protocol means the applications in it too, unless it allows. */
+static void test_rules_for_protocols(void) {
+    dpi_result_t res;
+    policy_rule_t rule;
+    policy_set_t *ps = malloc(sizeof(*ps));
+    int id;
+
+    CHECK(ps != NULL);
+    if (ps == NULL) { return; }
+    memset(&res, 0, sizeof(res));
+    memset(&rule, 0, sizeof(rule));
+    policy_init(ps);
+    snprintf(res.app_name, sizeof(res.app_name), "Facebook");
+    snprintf(res.master_name, sizeof(res.master_name), "TLS");
+    snprintf(rule.app, sizeof(rule.app), "tls");
+    rule.action = KARAMAZOV_ACT_ALLOW;
+    CHECK(policy_add_rule(ps, &rule) == 0);
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALLOW && id == -1);
+    rule.action = KARAMAZOV_ACT_ALERT;
+    CHECK(policy_add_rule(ps, &rule) == 0);
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALLOW && id == -1); /* "alert TLS" hides no later rule */
+    snprintf(rule.app, sizeof(rule.app), "Facebook");
+    CHECK(policy_add_rule(ps, &rule) == 0);
+    rule.action = KARAMAZOV_ACT_DROP_RST;
+    snprintf(rule.app, sizeof(rule.app), "TLS");
+    CHECK(policy_add_rule(ps, &rule) == 0);
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALERT && id == 3); /* the first one that fits, as always */
+    snprintf(res.app_name, sizeof(res.app_name), "Netflix");
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_DROP_RST && id == 4);
+    snprintf(res.app_name, sizeof(res.app_name), "TLS");
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALLOW && id == 1);
+    snprintf(res.app_name, sizeof(res.app_name), "Netflix");
+    snprintf(res.master_name, sizeof(res.master_name), "QUIC");
+    CHECK(policy_match(ps, &res, &id) == KARAMAZOV_ACT_ALLOW && id == -1);
+    free(ps);
+}
+
 static void test_names_over_several_segments(void) {
     /* Two TLS records with one ClientHello for blocked.example. */
     static const char hello[] =
@@ -949,7 +1169,7 @@ static void test_names_over_several_segments(void) {
 
 static void test_policy_load_and_match(void) {
     const char *tmp_path = "karamazov_test_dpi_policy.tmp";
-    FILE *fp = fopen(tmp_path, "w");
+    FILE *fp = new_file(tmp_path);
     CHECK(fp != NULL);
     if (fp == NULL) {
         return;
@@ -1012,7 +1232,7 @@ static void test_policy_load_and_match(void) {
     CHECK(policy_match(&ps, &res, &rule_id) == KARAMAZOV_ACT_DROP_RST);
     CHECK(rule_id == 6);
 
-    /* Malformed policy files rejected */
+    /* A line that is no rule is left out, and the ones around it stay */
     {
         static const char *const bad_lines[] = {
             "invalid_action|0|*|*|*|*|0\n",
@@ -1024,29 +1244,44 @@ static void test_policy_load_and_match(void) {
             "ban|0|*|*|*|*|notanumber\n"
         };
         for (size_t i = 0u; i < sizeof(bad_lines) / sizeof(bad_lines[0]); i++) {
-            fp = fopen(tmp_path, "w");
+            fp = new_file(tmp_path);
             CHECK(fp != NULL);
             if (fp != NULL) {
-                fputs(bad_lines[i], fp);
+                fprintf(fp, "# comment\nalert|0|TLS|*|*|*|0\n%sban|0|HTTP|*|*|*|0", bad_lines[i]);
                 fclose(fp);
-                CHECK(policy_load(&ps, tmp_path) == -1);
+                CHECK(policy_load(&ps, tmp_path) == 0);
+                CHECK(ps.count == 2u && ps.left_out == 1u && ps.first_left_out == 3u);
+                CHECK(ps.rules[0].rule_id == 2 && ps.rules[1].rule_id == 4 && ps.rules[1].action == KARAMAZOV_ACT_BAN);
                 remove(tmp_path);
             }
         }
 
-        /* Overlong line (>= 512 chars) rejected */
-        fp = fopen(tmp_path, "w");
+        /* So is a line of 512 characters or more, but not a comment of that length, and a byte that ends a string */
+        fp = new_file(tmp_path);
         CHECK(fp != NULL);
         if (fp != NULL) {
-            fprintf(fp, "ban|0|*|*|");
+            fprintf(fp, "#%600s\nban|0|HTTP|*|*|*|0%c|\nban|0|*|*|", "", 0);
             for (int k = 0; k < 520; k++) {
                 fputc('a', fp);
             }
-            fprintf(fp, "|*|0\n");
+            fprintf(fp, "|*|0\ndrop|0|SSH|*|*|*|0\n");
             fclose(fp);
-            CHECK(policy_load(&ps, tmp_path) == -1);
+            CHECK(policy_load(&ps, tmp_path) == 0);
+            CHECK(ps.count == 1u && ps.left_out == 2u && ps.first_left_out == 2u && ps.rules[0].rule_id == 4);
             remove(tmp_path);
         }
+        fp = new_file(tmp_path);
+        CHECK(fp != NULL);
+        if (fp != NULL) { /* more rules than there is room for */
+            for (unsigned k = 0u; k < KARAMAZOV_MAX_POLICY_RULES + 2u; k++) {
+                fprintf(fp, "alert|0|TLS|*|*|*|0\n");
+            }
+            fclose(fp);
+            CHECK(policy_load(&ps, tmp_path) == 0 && ps.count == KARAMAZOV_MAX_POLICY_RULES && ps.left_out == 2u);
+            CHECK(ps.first_left_out == KARAMAZOV_MAX_POLICY_RULES + 1u);
+            remove(tmp_path);
+        }
+        CHECK(policy_load(&ps, "no-such-file.tmp") == -1 && ps.count == 0u);
     }
 
     /* Pathological O(N*M) wildcard glob check (must complete cleanly without match) */
@@ -1220,6 +1455,8 @@ static void set_addresses(parsed_packet_t *pkt, int family, const char *src, uin
     pkt->key.proto = 6u;
 }
 
+static const policy_own_t *g_own;
+
 static const uint8_t *tcp_packet(flow_table_t *ft, parsed_packet_t *pkt, uint8_t flags, uint32_t seq, uint32_t ack) {
     static uint8_t frame[64];
     flow_entry_t *flow;
@@ -1232,8 +1469,8 @@ static const uint8_t *tcp_packet(flow_table_t *ft, parsed_packet_t *pkt, uint8_t
         frame[42u + i] = (uint8_t)(ack >> (24u - 8u * i));
     }
     flow = flow_table_get_or_insert(ft, &pkt->key, 1u, NULL);
-    policy_watch_peer(ft, flow, pkt, frame);
-    return policy_ban_address(ft, flow, pkt, frame);
+    policy_watch_peer(ft, flow, pkt, frame, g_own);
+    return policy_ban_address(ft, flow, pkt, frame, g_own);
 }
 
 /* Whom a ban rule means in a whole connection from a to b: 1 for a, 2 for b, 0 for nobody. */
@@ -1273,6 +1510,24 @@ static void test_ban_address(void) {
     CHECK(bans(AF_INET, "192.168.1.5", 50000u, "10.0.0.2", 22u) == 0);
     CHECK(bans(AF_INET, "100.64.0.1", 50000u, "172.16.3.4", 22u) == 0);
     CHECK(bans(AF_INET6, "fd00::5", 50000u, "fe80::1", 443u) == 0);
+
+    /* The address of this machine, whatever it is: the other side, if that is outside. */
+    {
+        static policy_own_t own;
+        const uint8_t wan[4] = { 198u, 51u, 100u, 7u };
+        g_own = &own;
+        policy_own_add(&own, 4u, wan);
+        CHECK(bans(AF_INET, "203.0.113.5", 40000u, "198.51.100.7", 443u) == 1);
+        CHECK(bans(AF_INET, "198.51.100.7", 40000u, "203.0.113.5", 443u) == 2);
+        CHECK(bans(AF_INET, "198.51.100.7", 40000u, "203.0.113.5", 51413u) == 2);
+        CHECK(bans(AF_INET, "192.168.1.5", 40000u, "198.51.100.7", 443u) == 0);
+        CHECK(bans(AF_INET, "192.168.1.5", 40000u, "203.0.113.5", 443u) == 2);
+        for (size_t i = own.count; i < KARAMAZOV_OWN_MAX; i++) { policy_own_add(&own, 4u, wan); }
+        CHECK(!own.incomplete);
+        policy_own_add(&own, 4u, wan); /* not all are known: nobody */
+        CHECK(own.incomplete && bans(AF_INET, "192.168.1.5", 40000u, "203.0.113.5", 443u) == 0);
+        g_own = NULL;
+    }
 
     /* Packets with a made-up source: whoever sent them never saw our side's number. */
     set_addresses(&in, AF_INET, "203.0.113.9", 50000u, "192.168.1.5", 80u);
@@ -1445,8 +1700,8 @@ static void test_random_frames_through_the_chain(void) {
             (void)dpi_engine_inspect(eng, flow, &pkt, frame, (uint64_t)round, &res);
             {
                 flow_entry_t any = { .peer_state = (uint8_t)(round % 5) };
-                policy_watch_peer(ft, &any, &pkt, frame);
-                (void)policy_ban_address(ft, &any, &pkt, frame);
+                policy_watch_peer(ft, &any, &pkt, frame, NULL);
+                (void)policy_ban_address(ft, &any, &pkt, frame, NULL);
             }
         }
         free(frame);
@@ -1631,6 +1886,9 @@ int main(void) {
     test_shannon_entropy_lut();
     test_dpi_engine_inspect();
     test_names_over_several_segments();
+    test_ended_connections();
+    test_dns_over_tcp();
+    test_rules_for_protocols();
     test_policy_load_and_match();
     test_rst_build_and_enforcer_json();
     test_ipc_link_repairs_itself();

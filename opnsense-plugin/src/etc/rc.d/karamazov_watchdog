@@ -34,10 +34,7 @@ karamazov_watchdog_prestart()
     if pw usershow _karamazov >/dev/null 2>&1; then
         chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
     fi
-    # daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens
-    # an existing one, and in the sticky folder nobody else can replace it.
-    rm -f "${pidfile}"
-    (set -C; : > "${pidfile}") || return 1
+    karamazov_pidfile "${pidfile}" || return 1
     # The watchdog always runs and starts last. It also hands over what services that are switched off
     # wrote as root, so that nothing is left to hand over later.
     for _service in karamazov_heuristics karamazov_avd karamazov_icapd; do

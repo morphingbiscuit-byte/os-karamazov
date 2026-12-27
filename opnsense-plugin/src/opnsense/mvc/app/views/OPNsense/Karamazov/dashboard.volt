@@ -198,7 +198,7 @@
                 </div>
             </div>
             <div class="form-inline">
-                <label for="karamazov-training-code">{{ lang._('Invitation code, if you received one') }}</label>
+                <label for="karamazov-training-code">{{ lang._('Invitation code, if you received one. Using it sends the code and the random number of this firewall to the server at once, also while sharing is off.') }}</label>
                 <input type="text" class="form-control input-sm" id="karamazov-training-code" maxlength="40" autocomplete="off">
                 <button type="button" class="btn btn-default btn-sm" id="btn-training-join">{{ lang._('Use code') }}</button>
             </div>

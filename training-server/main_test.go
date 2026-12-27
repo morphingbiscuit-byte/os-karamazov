@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -34,6 +37,7 @@ func (b *bench) restart() {
 	if err != nil {
 		b.t.Fatal(err)
 	}
+	s.free = func() uint64 { return 1 << 40 }
 	b.s = s
 }
 
@@ -184,7 +188,8 @@ func TestInvitations(t *testing.T) {
 	b.want(403, "192.0.2.1", message(kindJoin, 2, 2, 1, code)) // once only
 	b.restart()
 	b.want(403, "192.0.2.1", message(kindJoin, 2, 2, 1, code))
-	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 3, report(1, 0)))
+	b.want(204, "192.0.2.1", message(kindJoin, 1, 1, 3, code)) // the same router again: it did not get the first answer
+	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 4, report(1, 0)))
 	raw, _ := os.ReadFile(filepath.Join(b.dir, "incoming", "2027-01-10"))
 	if all := records(raw); len(all) != 2 || all[1].raw[recordHead-5] != 1 {
 		t.Error("the report is not from a known router")
@@ -201,7 +206,7 @@ func TestNightlyDeletesAndKeeps(t *testing.T) {
 	}
 	first := b.now
 	b.now = b.now.Add(24 * time.Hour)
-	if err := nightly(b.dir, b.now); err != nil {
+	if err := nightly(b.dir, b.now, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(b.dir, "archive", first.Format(dayLayout))); err != nil {
@@ -214,7 +219,7 @@ func TestNightlyDeletesAndKeeps(t *testing.T) {
 	if err := os.Symlink("/etc/passwd", filepath.Join(b.dir, "incoming", "2027-01-01")); err != nil {
 		t.Fatal(err)
 	}
-	if err := nightly(b.dir, b.now); err != nil {
+	if err := nightly(b.dir, b.now, false); err != nil {
 		t.Fatal(err)
 	}
 	if b.stored() != 2 {
@@ -224,7 +229,7 @@ func TestNightlyDeletesAndKeeps(t *testing.T) {
 		t.Error("followed a link")
 	}
 	b.now = b.now.AddDate(1, 0, 2)
-	if err := nightly(b.dir, b.now); err != nil {
+	if err := nightly(b.dir, b.now, false); err != nil {
 		t.Fatal(err)
 	}
 	if b.stored() != 0 {
@@ -247,7 +252,7 @@ func TestDeletionOutlivesAFailedNight(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if nightly(b.dir, b.now) == nil {
+	if nightly(b.dir, b.now, false) == nil {
 		t.Fatal("the night should fail")
 	}
 	for _, name := range []string{blocked, blocked + "." + b.now.UTC().Format("150405")} {
@@ -255,7 +260,7 @@ func TestDeletionOutlivesAFailedNight(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := nightly(b.dir, b.now); err != nil {
+	if err := nightly(b.dir, b.now, false); err != nil {
 		t.Fatal(err)
 	}
 	if b.stored() != 1 {
@@ -276,7 +281,7 @@ func TestUnreadableListAcceptsNoCode(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(b.dir, "state", "used"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if b.s.invitation(raw) != "" {
+	if h, _ := b.s.invitation(raw); h != "" {
 		t.Error("a code counted as unused although the list could not be read")
 	}
 }
@@ -314,12 +319,237 @@ func TestManyAtOnce(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		if code := <-done; code == 204 {
 			good++
-		} else if code != 503 {
+		} else {
 			t.Error(code)
 		}
 	}
 	if b.stored() != good || good == 0 {
 		t.Error(good, b.stored())
+	}
+}
+
+// endless is a body that never comes.
+type endless struct{ stop chan struct{} }
+
+func (e endless) Read([]byte) (int, error) { <-e.stop; return 0, io.EOF }
+
+func TestUnfinishedMessagesStopNobodyElse(t *testing.T) {
+	b := start(t)
+	stop, codes := make(chan struct{}), make(chan int, 300)
+	for range 300 {
+		go func() {
+			r := httptest.NewRequest(http.MethodPost, "/v1/message", endless{stop})
+			r.Header.Set("X-Forwarded-For", "198.51.100.1")
+			w := httptest.NewRecorder()
+			b.s.ServeHTTP(w, r)
+			codes <- w.Code
+		}()
+	}
+	for range 300 - openPerRange { // these are refused without a look at the body
+		if code := <-codes; code != 503 {
+			t.Fatal(code)
+		}
+	}
+	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 1, report(1, 0)))
+	close(stop)
+	for range openPerRange {
+		<-codes
+	}
+	b.want(400, "198.51.100.1", nil) // its places are free again
+	if b.s.openAll != 0 || len(b.s.open) != 0 {
+		t.Error("places are lost", b.s.openAll, b.s.open)
+	}
+}
+
+func TestOnlyTheWebServerInFrontIsBelieved(t *testing.T) {
+	b := start(t)
+	w := httptest.NewRecorder()
+	b.s.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/v1/message", bytes.NewReader(message(kindReport, 1, 1, 1, report(1, 0)))))
+	if w.Code != 400 || b.stored() != 0 {
+		t.Error(w.Code, b.stored())
+	}
+}
+
+func TestOneOwnerOfManyRanges(t *testing.T) {
+	b := start(t)
+	for i := range newPerWide {
+		b.want(204, fmt.Sprintf("2001:db8:%x::1", i), message(kindReport, byte(i), 1, 1, report(1, 0)))
+	}
+	b.want(429, "2001:db8:ffff::1", message(kindReport, 200, 1, 1, report(1, 0)))
+	b.want(204, "2001:db9::1", message(kindReport, 200, 1, 1, report(1, 0)))
+}
+
+func TestDeletionWorksWithAnOldCounterAndLeavesOnlyTheNumber(t *testing.T) {
+	b := start(t)
+	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 60, report(1, 0)))
+	b.want(403, "192.0.2.1", message(kindDelete, 1, 9, 61, nil)) // not without the secret
+	b.want(204, "192.0.2.1", message(kindDelete, 1, 1, 20, nil)) // from an older backup
+	b.want(204, "192.0.2.1", message(kindDelete, 1, 1, 20, nil))
+	b.want(403, "192.0.2.1", message(kindReport, 1, 1, 61, report(1, 0)))
+	b.restart()
+	secret := sha256.Sum256(bytes.Repeat([]byte{1}, 32))
+	if raw, _ := os.ReadFile(filepath.Join(b.dir, "state", "registry")); len(raw) != registrySize || bytes.Contains(raw, secret[:]) {
+		t.Error("more than the number is kept")
+	}
+}
+
+func TestNothingIsLeftAfterAYear(t *testing.T) {
+	b := start(t)
+	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 1, report(1, 0)))
+	b.want(204, "192.0.2.1", message(kindReport, 2, 1, 1, report(1, 0)))
+	b.want(204, "192.0.2.1", message(kindDelete, 2, 1, 2, nil))
+	night := func(days int) {
+		b.now = b.now.AddDate(0, 0, days)
+		if err := nightly(b.dir, b.now, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	night(1)
+	night(keepDays)
+	list, _ := os.ReadFile(filepath.Join(b.dir, "archive", "deleted"))
+	if !strings.HasPrefix(string(list), strings.Repeat("02", 16)+" 2027-01-11") {
+		t.Fatalf("the maintainer's copy may still need it: %q", list)
+	}
+	night(keepDeleted - keepDays + 1)
+	b.want(204, "192.0.2.1", message(kindReport, 3, 1, 1, report(1, 0))) // the first message of a day tidies the registry
+	for _, name := range []string{"state/registry", "archive/deleted"} {
+		raw, err := os.ReadFile(filepath.Join(b.dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, who := range []byte{1, 2} {
+			if id := bytes.Repeat([]byte{who}, 16); bytes.Contains(raw, id) || strings.Contains(string(raw), hex.EncodeToString(id)) {
+				t.Errorf("%s still has router %d", name, who)
+			}
+		}
+	}
+	b.restart()
+	b.want(403, "192.0.2.1", message(kindReport, 3, 1, 1, report(1, 0))) // and has what came today
+}
+
+func TestTheRegistryOf270IsRead(t *testing.T) {
+	b := start(t)
+	old := router{secret: [32]byte{7}, counter: 9, first: 20800, lastHour: 20830 * 24, deleted: true}
+	id := routerID{5}
+	if err := os.WriteFile(filepath.Join(b.dir, "state", "registry"), old.encode(id), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	b.restart()
+	if got := b.s.routers[id]; got != (router{first: 20830, deleted: true}) {
+		t.Error(got)
+	}
+	if err := os.MkdirAll(filepath.Join(b.dir, "archive"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	list := filepath.Join(b.dir, "archive", "deleted")
+	if err := os.WriteFile(list, []byte("aa\nbb\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := nightly(b.dir, b.now, false); err != nil {
+		t.Fatal(err)
+	}
+	if raw, _ := os.ReadFile(list); string(raw) != "aa 2027-01-10\nbb 2027-01-10\n" {
+		t.Errorf("%q", raw)
+	}
+}
+
+func TestManyDeletionsWaitForAYes(t *testing.T) {
+	b := start(t)
+	for i := byte(1); i <= 60; i++ {
+		b.want(204, fmt.Sprintf("10.%d.0.1", i), message(kindReport, i, 1, 1, report(1, 0)))
+	}
+	b.now = b.now.Add(24 * time.Hour)
+	night := func(confirmed bool, bad bool, left int) {
+		t.Helper()
+		if err := nightly(b.dir, b.now, confirmed); (err != nil) != bad || bad && !strings.Contains(err.Error(), "DELETIONS HELD") {
+			t.Fatal(err)
+		}
+		if b.stored() != left {
+			t.Fatal("stored", b.stored())
+		}
+	}
+	night(false, false, 60)
+	b.want(204, "10.1.0.1", message(kindDelete, 1, 1, 2, nil)) // an honest one
+	night(false, false, 59)
+	// Whoever took over the receiver can write what it likes into this folder.
+	var forged []byte
+	for i := byte(2); i <= 60; i++ {
+		forged = append(forged, record(kindDelete, 0, routerID(bytes.Repeat([]byte{i}, 16)), false, 9, nil)...)
+	}
+	if err := os.WriteFile(filepath.Join(b.dir, "incoming", b.now.Format(dayLayout)), forged, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	night(false, true, 59)
+	b.now = b.now.Add(24 * time.Hour)
+	night(false, true, 59) // the day is moved, the question stays
+	if left, _ := filepath.Glob(filepath.Join(b.dir, "incoming", "2*")); len(left) != 0 {
+		t.Error("the other work of the night was not done", left)
+	}
+	night(true, false, 0)
+	night(false, false, 0)
+}
+
+func TestAFewDeletionsEachNightAreNoticedToo(t *testing.T) {
+	b := start(t)
+	for i := byte(1); i <= 20; i++ {
+		b.want(204, fmt.Sprintf("10.%d.0.1", i), message(kindReport, i, 1, 1, report(1, 0)))
+	}
+	held := false
+	for i := byte(0); i < 4; i++ {
+		b.now = b.now.Add(24 * time.Hour)
+		for j := byte(1); j <= 3; j++ {
+			b.want(204, "192.0.2.1", message(kindDelete, i*3+j, 1, 2, nil))
+		}
+		held = nightly(b.dir, b.now, false) != nil
+	}
+	if !held || b.stored() < 10 {
+		t.Error(held, b.stored())
+	}
+	b.now = b.now.AddDate(0, 0, 8) // the held ones are still counted together
+	if nightly(b.dir, b.now, false) == nil {
+		t.Error("nine deletions were applied without a yes")
+	}
+	b.now = b.now.AddDate(0, 0, 7) // but nobody waits for ever
+	if err := nightly(b.dir, b.now, false); err != nil || b.stored() != 8 {
+		t.Error(err, b.stored())
+	}
+}
+
+func TestOneOwnerOfManyRangesCannotTakeAllPlaces(t *testing.T) {
+	s := start(t).s
+	n := 0
+	for i := 0; i < 100; i++ {
+		if s.enter(netip.MustParsePrefix(fmt.Sprintf("2001:db8:%x::/48", i))) {
+			n++
+		}
+	}
+	other := netip.MustParsePrefix("2001:db9:1::/48")
+	if n != openPerWide || !s.enter(other) {
+		t.Error(n)
+	}
+	for i := 0; i < openPerWide; i++ {
+		s.leave(netip.MustParsePrefix(fmt.Sprintf("2001:db8:%x::/48", i)))
+	}
+	if s.leave(other); len(s.open) != 0 || s.openAll != 0 {
+		t.Error(s.open, s.openAll)
+	}
+}
+
+func TestAFullDiskTakesDeletionsOnly(t *testing.T) {
+	b := start(t)
+	b.want(204, "192.0.2.1", message(kindReport, 1, 1, 1, report(1, 0)))
+	b.s.free = func() uint64 { return minFree - 1 }
+	b.want(503, "192.0.2.1", message(kindReport, 2, 1, 1, report(1, 0)))
+	b.want(204, "192.0.2.1", message(kindDelete, 1, 1, 2, nil))
+	b.s.free = func() uint64 { return minFree }
+	b.want(204, "192.0.2.1", message(kindReport, 2, 1, 1, report(1, 0)))
+	if err := os.Truncate(filepath.Join(b.dir, "incoming", "2027-01-10"), maxDayBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	b.want(503, "192.0.2.1", message(kindReport, 3, 1, 1, report(1, 0)))
+	b.want(204, "192.0.2.1", message(kindDelete, 2, 1, 2, nil))
+	if yearly := int64(maxDayBytes) * keepDays; yearly > 25<<30 {
+		t.Error("a year may take", yearly>>30, "GB")
 	}
 }
 
@@ -350,6 +580,7 @@ func TestHarness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	s.free = func() uint64 { return 1 << 40 }
 	mux := http.NewServeMux()
 	mux.Handle("/v1/", s)
 	mux.HandleFunc("/hours", func(_ http.ResponseWriter, r *http.Request) {
@@ -357,7 +588,7 @@ func TestHarness(t *testing.T) {
 		now = now.Add(time.Duration(n) * time.Hour)
 	})
 	mux.HandleFunc("/nightly", func(w http.ResponseWriter, _ *http.Request) {
-		if err := nightly(dir, now); err != nil {
+		if err := nightly(dir, now, false); err != nil {
 			w.WriteHeader(500)
 		}
 	})

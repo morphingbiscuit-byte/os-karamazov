@@ -216,7 +216,7 @@ At a cut-off of 9, as in Fig. 6, one strange kind of behaviour is therefore neve
 - A server that three infected devices use counts as known to the rules after a day, unless they reported it.
 - An attacker who changes a device's behaviour slowly enough can stay under the alarm level. The weekly limits make this slower, not impossible.
 - A call home with very irregular timing, or one that goes through a large content network or encrypted DNS, looks much like ordinary browsing.
-- Devices with public IPv6 addresses are watched only if a zone lists their network, and IPv6 privacy addresses make one device look like several.
+- Devices with public IPv6 addresses are watched only if a zone lists their network. On OPNsense, nothing they do or suffer leads to an automatic block without such a zone. Also, IPv6 privacy addresses make one device look like several.
 
 </details>
 
@@ -315,7 +315,7 @@ It gets more useful when it learns from your own traffic. Turn on "Learn what no
 <details>
 <summary><b>How it learns, and when a new model is used</b></summary>
 
-1. It keeps a rolling sample of finished connections that no check flagged. Devices are stored as salted hashes, never as addresses, and no single device may make up more than 2% of the sample, so one busy machine cannot define "normal".
+1. It keeps a rolling sample of finished connections that no check flagged. Devices are stored as salted hashes, never as addresses, and no single address may make up more than 2% of the sample, so one busy machine cannot define "normal".
 2. When it has at least 2,000 connections collected over at least a day, it trains a new model, at most once a day.
 3. It sets the new model's alarm cut-off from part of your own traffic, so that only the most unusual sliver of normal traffic would cross it.
 4. It tests the new model on traffic it did not train on, plus anomalies it plants into that traffic. The new model is used only if it raises false alarms on under 5% of the held-back traffic and catches at least 80% of the planted anomalies. Otherwise the current model stays and the reason is shown.
@@ -481,12 +481,14 @@ On OpenWrt, the Feeds and lists tab takes your own blocked addresses and domains
 
 ## Notifications
 
-Karamazov can send a short message when it finds something serious (score 70 or more, unless you change it). It is off until you enter an https address, on the Dashboard of OPNsense or the Notifications tab in LuCI. At most one message is sent every five minutes, and each finding is told once.
+Karamazov can send a short message when it finds something serious (score 70 or more, unless you change it). It is off until you enter an https address (at most 500 characters, without a user name), on the Dashboard of OPNsense or the Notifications tab in LuCI. At most one message is sent every five minutes, and each finding is told once.
 
 - Phone: install the [ntfy](https://ntfy.sh/) app, subscribe to a long topic name that nobody can guess, and enter `https://ntfy.sh/` followed by that name.
 - Slack or Mattermost: enter the address of an incoming webhook and choose JSON. Discord takes the same with `/slack` at the end of its webhook address.
 
 The message leaves your network. It names only the kind and score of each finding, unless you turn on Include addresses. Anybody who knows the name of a public ntfy topic can read it. Send a test message with the button beside the settings.
+
+On OpenWrt the address is kept in `/etc/config/karamazov_notify`, apart from the other settings, so that LuCI users who may only look cannot read it. An address from an older version is moved there at the first start.
 
 ## Upgrade and remove
 
@@ -497,7 +499,7 @@ sh /usr/local/share/karamazov/uninstall.sh          # remove, keep data in /var/
 sh /usr/local/share/karamazov/uninstall.sh --purge  # also remove data, quarantine and the service account
 ```
 
-OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` is kept. To remove (if you installed karamazov-ips or karamazov-dpid, name them before `karamazov`):
+OpenWrt: install the newer files the same way to upgrade; `/etc/config/karamazov` and `/etc/config/karamazov_notify` are kept. To remove (if you installed karamazov-ips or karamazov-dpid, name them before `karamazov`):
 
 ```sh
 opkg remove luci-app-karamazov karamazov   # 22.03 to 24.10
@@ -517,7 +519,7 @@ OPNsense, on a FreeBSD 15 or OPNsense 26.7 machine with a C compiler:
 pkg install -y gmake python3 ndpi libpcap
 gmake test
 bash deploy/build_pkg.sh --with-ndpi
-sh deploy/install.sh --file dist/os-karamazov-2.7.0.tar.gz   # on the firewall
+sh deploy/install.sh --file dist/os-karamazov-2.7.1.tar.gz   # on the firewall
 ```
 
 | Option | Effect |

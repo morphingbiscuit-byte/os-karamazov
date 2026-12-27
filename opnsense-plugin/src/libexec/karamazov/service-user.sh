@@ -72,6 +72,22 @@ karamazov_database()
     done
 }
 
+# daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens an existing
+# one, and in the sticky folder nobody else can replace it. While a service is stopped the name is free, and rm -f
+# removes no folder: one that another service made there would keep this one from ever starting.
+karamazov_pidfile()
+{
+    _try=0
+    while [ "${_try}" -lt 20 ]; do
+        rm -f "$1" 2>/dev/null
+        (set -C; : > "$1") 2>/dev/null && return 0
+        rmdir "$1" 2>/dev/null || mv "$1" "${1%/*}/.${1##*/}.$(date +%s).$$.${_try}" 2>/dev/null
+        _try=$((_try + 1))
+    done
+    echo "$1 could not be made" >&2
+    return 1
+}
+
 # karamazov_service_user <service>: set the folders, hand over old files once.
 karamazov_service_user()
 {

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -24,6 +25,9 @@ SCRIPTS_DIR = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "scripts" / "
 if str(HEURISTICS_DIR) not in sys.path:
     sys.path.insert(0, str(HEURISTICS_DIR))
 
+sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-enforcer"))
+
+from karamazov_enforcer import load_own_nets  # noqa: E402
 from zones import UNZONED, ZoneMap  # noqa: E402
 
 
@@ -83,10 +87,10 @@ ZONES = [
 
 @unittest.skipIf(jinja2 is None, "jinja2 not installed")
 class TestZoneTemplates(unittest.TestCase):
-    def render(self, name: str, cfg: dict) -> str:
+    def render(self, name: str, cfg: dict, folder: str = "Karamazov") -> str:
         env = jinja2.Environment(loader=jinja2.FileSystemLoader(str(TEMPLATE_ROOT)), trim_blocks=True,
                                  extensions=["jinja2.ext.do", "jinja2.ext.loopcontrols"])
-        tpl = env.get_template(f"OPNsense/Karamazov/{name}")
+        tpl = env.get_template(f"OPNsense/{folder}/{name}")
         ctx = dict(cfg)
         ctx["helpers"] = FakeHelpers(cfg)
         return tpl.render(ctx)
@@ -101,8 +105,16 @@ class TestZoneTemplates(unittest.TestCase):
             text = self.render("karamazov-pf.conf", cfg)
             for table in ("feed_ban", "custom_ban"):
                 self.assertIn(f"table <karamazov_{table}> persist file", text)
-                self.assertEqual(f"block drop quick from <karamazov_{table}>" in text, mode == "enforce", mode)
-            self.assertIn("block drop quick from <karamazov_ban>", text)  # banned by hand
+                self.assertEqual(f"block drop in quick from <karamazov_{table}>" in text, mode == "enforce", mode)
+            self.assertIn("block drop in quick from <karamazov_ban>", text)  # banned by hand
+
+    def test_virtual_addresses_are_protected(self) -> None:
+        cfg = _config(ZONES)
+        cfg["virtualip"] = {"vip": [{"mode": "carp", "subnet": "203.0.113.9", "subnet_bits": "29"}, {"subnet": "2001:db8::9"},
+                                    {"subnet": "name.example"}, {}]}
+        lines = self.render("protected-nets.conf", cfg).splitlines()
+        self.assertTrue({"203.0.113.9", "2001:db8::9"} <= set(lines))
+        self.assertNotIn("name.example", lines)
 
     def test_packet_rules_come_in_order_and_fingerprints_in_their_column(self) -> None:
         cfg = _config(ZONES)
@@ -132,10 +144,29 @@ class TestZoneTemplates(unittest.TestCase):
         home = data["zones"][0]
         self.assertIn("fd00:1::1/64", home["networks"])
 
+        for zone in data["zones"]:  # a blank one made the enforcer give up on all of them
+            self.assertNotIn("", zone["networks"] + zone["devices"])
+        self.assertEqual((home["dynamic"], iot["dynamic"]), ([], ["opt2 (IPv4)"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "heuristics.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            self.assertEqual({str(n) for n in load_own_nets(path)}, {"192.168.1.0/24", "fd00:1::/64", "10.20.0.0/24"})
+
         zm = ZoneMap.from_config(data)
         self.assertEqual(zm.resolve({"in_iface": "igb2", "src_ip": "100.64.1.1"}), "IOT")
         self.assertEqual(zm.resolve({"src_ip": "192.168.1.50"}), "HOME")
         self.assertEqual(zm.resolve({"in_iface": "igb0", "src_ip": "203.0.113.1"}), UNZONED)
+
+    def test_networks_without_a_zone_are_own_too_and_those_of_the_provider_are_not(self) -> None:
+        cfg = _config([])
+        cfg["interfaces"]["opt1"].update(ipaddr="203.0.113.1", subnet="28")
+        cfg["interfaces"]["opt3"] = {"if": "igb3", "ipaddr": "198.51.100.2", "subnet": "24", "gateway": "WAN2"}
+        cfg["interfaces"]["wan"].update(ipaddr="192.0.2.2", subnet="24")
+        data = json.loads(self.render("karamazov-heuristics.json", cfg))
+        self.assertEqual(data["own_networks"], ["192.168.1.1/24", "fd00:1::1/64", "203.0.113.1/28"])
+        self.assertCountEqual(data["outside_devices"], [cfg["interfaces"]["wan"]["if"], "igb3"])
+        zones = ZoneMap.from_config(data)
+        self.assertEqual([zones.is_own(ip) for ip in ("203.0.113.5", "198.51.100.9", "192.0.2.9")], [True, False, False])
 
     def test_karamazov_json_parses_with_modules_and_no_zones(self) -> None:
         data = json.loads(self.render("karamazov.json", _config([], dpiEnabled="0")))
@@ -188,6 +219,23 @@ class TestZoneTemplates(unittest.TestCase):
         self.assertIn("203.0.113.7\n# note", ip_txt)
         self.assertNotIn("\r", ip_txt)
         self.assertEqual(self.render("karamazov-custom-local.rules", cfg).strip(), "")
+
+    def test_the_check_of_the_lists_is_rendered_apart(self) -> None:
+        cfg = _config([])
+        cfg["OPNsense"]["Karamazov"]["custom"] = {"ipBlocklist": "203.0.113.7\n10.0.0.9\n"}
+        folder = TEMPLATE_ROOT / "OPNsense" / "KaramazovCheck"
+        targets = dict(line.split(":") for line in (folder / "+TARGETS").read_text(encoding="utf-8").split())
+        self.assertEqual(set(targets), {p.name for p in folder.iterdir()} - {"+TARGETS"})
+        # Nothing that a service reads is written.
+        self.assertEqual({t.rsplit("/", 1)[0] for t in targets.values()}, {"/usr/local/etc/karamazov/check"})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sys, "path", [str(SCRIPTS_DIR), *sys.path]):
+            import custom_lists  # noqa: PLC0415
+            for name in targets:
+                (Path(tmp) / name).write_text(self.render(name, cfg, "KaramazovCheck"), encoding="utf-8")
+            res = custom_lists.build_custom_lists(
+                src_dir=Path(tmp), protected_nets_path=Path(tmp) / "protected-nets.conf", write=False,
+                allow_internal=custom_lists.allow_internal_from_config(Path(tmp) / "settings.json"))
+        self.assertEqual((res["lists"]["ip"]["count"], res["lists"]["ip"]["skipped"]), (1, 1))
 
 
 @unittest.skipIf(jinja2 is None, "jinja2 not installed")

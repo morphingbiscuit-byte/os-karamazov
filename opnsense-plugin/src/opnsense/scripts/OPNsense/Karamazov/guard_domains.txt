@@ -2,6 +2,7 @@
 # listing google.com is dropped because it would block docs.google.com), but not its other
 # subdomains, so evil.blogspot.com can still be blocked. Add your own on the Rules page
 # allowlist; this file is replaced on upgrade.
+# The www. name of each entry is protected too.
 # Search, mail, documents and storage
 google.com
 www.google.com
@@ -35,6 +36,7 @@ pypi.org
 files.pythonhosted.org
 registry.npmjs.org
 pkg.opnsense.org
+mirror.opnsense.org
 opnsense.org
 downloads.openwrt.org
 openwrt.org
@@ -72,3 +74,25 @@ time.windows.com
 dns.google
 cloudflare-dns.com
 dns.quad9.net
+# Sites of many owners under one name
+github.io
+gitlab.io
+blogspot.com
+wordpress.com
+pages.dev
+workers.dev
+web.app
+firebaseapp.com
+netlify.app
+vercel.app
+herokuapp.com
+azurewebsites.net
+windows.net
+googleapis.com
+googleusercontent.com
+# Interfaces that programs use
+api.github.com
+codeload.github.com
+ntfy.sh
+hooks.slack.com
+discord.com

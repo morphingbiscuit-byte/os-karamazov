@@ -20,9 +20,17 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import tempfile
 import time
 from typing import Any, Iterable
+
+# own_addresses.py lies beside the enforcer: in the sources, on OPNsense and on OpenWrt.
+_HERE = Path(__file__).resolve()
+for _dir in (_HERE.parents[min(6, len(_HERE.parents) - 1)] / "daemon/karamazov-enforcer", Path("/usr/local/libexec/karamazov"),
+             _HERE.parent.parent / "enforcer"):
+    sys.path.append(str(_dir))
+from own_addresses import own_networks  # noqa: E402
 
 IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
 
@@ -49,13 +57,20 @@ GUARD_RESOLVERS: tuple[IPNetwork, ...] = tuple(ipaddress.ip_network(n) for n in 
 
 GUARD_DOMAINS_FILE = Path(__file__).resolve().with_name("guard_domains.txt")
 
+# Names under which anybody can register or get a site: co.uk, com.au, github.io. Blocking one blocks all of them.
+_PUBLIC_SUFFIX_RE = re.compile(r"(?:ac|co|com|edu|go|gob|gouv|gov|mil|ne|net|or|org)\.[a-z]{2}\Z")
+# The most public space that one feed may cover, as a guard against a list that would cut the network off the
+# internet: 1/64 of IPv4. The widest list in the catalogue needs about a quarter of that. IPv6 is counted in /32.
+MAX_IPV4_COVERED = 2 ** 26
+MAX_IPV6_COVERED = 4096
+
 DEFAULT_STALE_SEC = 72 * 3600
 SHRINK_MIN_PREVIOUS = 100
 SHRINK_RATIO = 0.5
 
 
 def guard_networks() -> tuple[IPNetwork, ...]:
-    return GUARD_BOGONS + GUARD_RESOLVERS
+    return GUARD_BOGONS + GUARD_RESOLVERS + tuple(own_networks())
 
 
 def load_guard_domains(path: Path = GUARD_DOMAINS_FILE) -> frozenset[str]:
@@ -63,8 +78,8 @@ def load_guard_domains(path: Path = GUARD_DOMAINS_FILE) -> frozenset[str]:
         lines = path.read_text(encoding="utf-8").splitlines()
     except OSError:
         return frozenset()
-    return frozenset(ln.split("#", 1)[0].strip().lower().rstrip(".") for ln in lines
-                     if ln.split("#", 1)[0].strip())
+    names = {ln.split("#", 1)[0].strip().lower().rstrip(".") for ln in lines if ln.split("#", 1)[0].strip()}
+    return frozenset(names | {f"www.{name}" for name in names})
 
 
 def filter_domains(domains: Iterable[str], guard: frozenset[str]) -> tuple[list[str], list[str]]:
@@ -74,11 +89,23 @@ def filter_domains(domains: Iterable[str], guard: frozenset[str]) -> tuple[list[
     dropped: list[str] = []
     for d in domains:
         name = d if d.islower() and d[-1] != "." else d.lower().rstrip(".")
-        if name in protected:
+        if name in protected or _PUBLIC_SUFFIX_RE.fullmatch(name):
             dropped.append(name)
         else:
             kept.append(name)
     return kept, dropped
+
+
+def coverage_problem(networks: Iterable[str]) -> str:
+    """Why a list of networks is too wide to be a block list, or "" if it is fine."""
+    wide = {4: 0, 6: 0}
+    nets = [ipaddress.ip_network(n) for n in networks if "/" in n]
+    for version in (4, 6):
+        for net in ipaddress.collapse_addresses([n for n in nets if n.version == version and n.prefixlen < 33 + 31 * (version == 6)]):
+            wide[version] += net.num_addresses
+    if wide[4] > MAX_IPV4_COVERED or wide[6] > MAX_IPV6_COVERED * 2 ** 96:
+        return "it covers far more of the internet than a block list does; it would cut you off"
+    return ""
 
 
 def shrink_problem(new_count: int, previous_count: int, *, allow_empty: bool = False) -> str:

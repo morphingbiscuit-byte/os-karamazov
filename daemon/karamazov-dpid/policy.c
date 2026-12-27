@@ -160,10 +160,68 @@ int policy_add_rule(policy_set_t *ps, const policy_rule_t *rule) {
     return 0;
 }
 
+/* One line of the file. Returns 1 for a rule, 0 for a comment or an empty line, -1 for anything else. */
+static int parse_line(char *line, int line_no, policy_rule_t *rule) {
+    char *p = trim_whitespace(line);
+    char *fields[7];
+    size_t field_idx = 0u;
+
+    if (*p == '\0' || *p == '#') {
+        return 0;
+    }
+    fields[field_idx++] = p;
+    for (char *c = p; *c != '\0'; c++) {
+        if (*c == '|') {
+            if (field_idx >= 7u) {
+                return -1;
+            }
+            *c = '\0';
+            fields[field_idx++] = c + 1;
+        }
+    }
+    if (field_idx != 7u) {
+        return -1;
+    }
+    for (size_t i = 0u; i < 7u; i++) {
+        fields[i] = trim_whitespace(fields[i]);
+    }
+
+    memset(rule, 0, sizeof(*rule));
+    rule->rule_id = line_no;
+    if (parse_action(fields[0], &rule->action) != 0 ||
+        parse_u16_or_wildcard(fields[1], 4095u, &rule->vlan_id) != 0 ||
+        copy_field_checked(rule->app, sizeof(rule->app), fields[2]) != 0 ||
+        copy_field_checked(rule->category, sizeof(rule->category), fields[3]) != 0 ||
+        copy_field_checked(rule->sni_pattern, sizeof(rule->sni_pattern), fields[4]) != 0 ||
+        copy_field_checked(rule->ja4, sizeof(rule->ja4), fields[5]) != 0 ||
+        parse_u16_or_wildcard(fields[6], 65535u, &rule->min_risk) != 0) {
+        return -1;
+    }
+    return 1;
+}
+
+/* Reads a line, whatever its length and contents. Returns 0 at the end of the file. *whole: it fits and holds no NUL. */
+static int read_line(FILE *fp, char *line, size_t cap, int *whole) {
+    size_t n = 0u;
+    int c = fgetc(fp), any = c != EOF;
+
+    *whole = 1;
+    for (; c != EOF && c != '\n'; c = fgetc(fp)) {
+        if (c == '\0' || n + 1u >= cap) {
+            *whole = 0;
+        } else {
+            line[n++] = (char)c;
+        }
+    }
+    line[n] = '\0';
+    return any;
+}
+
 int policy_load(policy_set_t *ps, const char *path) {
+    const size_t told = 10u; /* lines in the log */
     FILE *fp;
     char line[512];
-    int line_no = 0;
+    int whole;
 
     if (ps == NULL || path == NULL || path[0] == '\0') {
         return -1;
@@ -176,65 +234,24 @@ int policy_load(policy_set_t *ps, const char *path) {
         return -1;
     }
 
-    while (fgets(line, (int)sizeof(line), fp) != NULL) {
-        char *p;
-        char *fields[7];
-        size_t field_idx = 0u;
-        size_t len;
+    for (int line_no = 1; read_line(fp, line, sizeof(line), &whole); line_no++) {
         policy_rule_t rule;
+        int is_comment = line[strspn(line, " \t")] == '#';
+        int kind = whole ? parse_line(line, line_no, &rule) : is_comment ? 0 : -1;
 
-        line_no++;
-        len = strlen(line);
-        if (len == sizeof(line) - 1u && line[len - 1u] != '\n' && !feof(fp)) {
-            fclose(fp);
-            policy_init(ps);
-            return -1;
-        }
-
-        p = trim_whitespace(line);
-        if (*p == '\0' || *p == '#') {
+        if (kind == 0 || (kind == 1 && policy_add_rule(ps, &rule) == 0)) {
             continue;
         }
-
-        fields[field_idx++] = p;
-        for (char *c = p; *c != '\0'; c++) {
-            if (*c == '|') {
-                if (field_idx >= 7u) {
-                    fclose(fp);
-                    policy_init(ps);
-                    return -1;
-                }
-                *c = '\0';
-                fields[field_idx++] = c + 1;
-            }
+        if (ps->left_out++ == 0u) {
+            ps->first_left_out = (size_t)line_no;
         }
-
-        if (field_idx != 7u) {
-            fclose(fp);
-            policy_init(ps);
-            return -1;
+        if (ps->left_out <= told) {
+            fprintf(stderr, "karamazov-dpid: line %d of '%s' is left out: %s\n", line_no, path,
+                    kind == 1 ? "there are too many rules" : "it is not a rule");
         }
-
-        for (size_t i = 0u; i < 7u; i++) {
-            fields[i] = trim_whitespace(fields[i]);
-        }
-
-        memset(&rule, 0, sizeof(rule));
-        rule.rule_id = line_no;
-
-        if (parse_action(fields[0], &rule.action) != 0 ||
-            parse_u16_or_wildcard(fields[1], 4095u, &rule.vlan_id) != 0 ||
-            copy_field_checked(rule.app, sizeof(rule.app), fields[2]) != 0 ||
-            copy_field_checked(rule.category, sizeof(rule.category), fields[3]) != 0 ||
-            copy_field_checked(rule.sni_pattern, sizeof(rule.sni_pattern),
-                               fields[4]) != 0 ||
-            copy_field_checked(rule.ja4, sizeof(rule.ja4), fields[5]) != 0 ||
-            parse_u16_or_wildcard(fields[6], 65535u, &rule.min_risk) != 0 ||
-            policy_add_rule(ps, &rule) != 0) {
-            fclose(fp);
-            policy_init(ps);
-            return -1;
-        }
+    }
+    if (ps->left_out > told) {
+        fprintf(stderr, "karamazov-dpid: %zu more lines of '%s' are left out\n", ps->left_out - told, path);
     }
 
     if (ferror(fp)) {
@@ -263,7 +280,8 @@ policy_action_t policy_match(const policy_set_t *ps,
         if (r->vlan_id != 0u && res->vlan_id != r->vlan_id) {
             continue;
         }
-        if (!is_wildcard_field(r->app) && !ci_equals(r->app, res->app_name)) {
+        if (!is_wildcard_field(r->app) && !ci_equals(r->app, res->app_name) &&
+            (r->action < KARAMAZOV_ACT_DROP_RST || !ci_equals(r->app, res->master_name))) {
             continue;
         }
         if (!is_wildcard_field(r->category) && !ci_equals(r->category, res->category)) {
@@ -332,6 +350,69 @@ int policy_needs_inspection(const flow_entry_t *flow) {
            (action == (uint8_t)KARAMAZOV_ACT_ALERT && !is_encrypted(flow) && !(peer != NULL && is_encrypted(peer)));
 }
 
+static uint32_t tcp_number(const parsed_packet_t *pkt, const uint8_t *frame, uint32_t at) {
+    const uint8_t *p = frame + pkt->l4_offset + at;
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+uint32_t policy_next_number(const flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint32_t fin = pkt->tcp_flags & 1u, syn = (pkt->tcp_flags >> 1) & 1u;
+    const name_flow_t *read = &flow->name;
+    uint32_t next = tcp_number(pkt, frame, 4u);
+    uint32_t ahead;
+
+    if ((pkt->form & KARAMAZOV_FORM_CUT) != 0u) { /* nothing of it reaches the program before the other fragments are there */
+        return next;
+    }
+    next += syn + pkt->payload_len + fin; /* SYN and FIN take a number each (RFC 9293), also with data (RFC 7413) */
+    /* This may be the part that was missing: the receiver has what follows it already. */
+    ahead = read->start + read->len - next;
+    return NAME_STATE_READ(read->state) && ahead <= NAME_BYTES ? next + ahead : next;
+}
+
+/* Within 64 KiB, so that a guess is right once in 65,536 times. Before it: what was missing when a message was complete. */
+static int is_near(uint32_t at, uint32_t end) {
+    return at - end + 2u * NAME_BYTES < (1u << 16);
+}
+
+static uint32_t distance(uint32_t a, uint32_t b) {
+    return a - b < b - a ? a - b : b - a;
+}
+
+/* Whether a rule ended this direction a short while ago. A transfer passes every number at some time. */
+static int has_ended(flow_entry_t *flow, uint64_t now_ms) {
+    if ((uint16_t)((uint16_t)(now_ms >> 8) - flow->ended_when) >= KARAMAZOV_ENDED_MS / 256u) {
+        flow->ended = 0u;
+    }
+    return flow->ended != 0u;
+}
+
+void policy_note_end(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    uint32_t at;
+
+    if (flow == NULL || pkt->l4_proto != 6u) {
+        return;
+    }
+    at = policy_next_number(flow, pkt, frame);
+    /* One of two is made up: the other lies where the connection is. */
+    if (!has_ended(flow, flow->last_seen_ms) || distance(at, flow->name.start) <= distance(flow->ended_at, flow->name.start)) {
+        flow->ended_at = at;
+        flow->ended = 1u;
+        flow->ended_when = (uint16_t)(flow->last_seen_ms >> 8);
+    }
+}
+
+int policy_stays_ended(flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+    const uint8_t ack = 0x10u;
+
+    if (flow == NULL || pkt->l4_proto != 6u) {
+        return 0;
+    }
+    return (has_ended(flow, flow->last_seen_ms) && is_near(tcp_number(pkt, frame, 4u), flow->ended_at)) ||
+           (flow->peer != NULL && has_ended(flow->peer, flow->last_seen_ms) && (pkt->tcp_flags & ack) != 0u &&
+            is_near(tcp_number(pkt, frame, 8u), flow->peer->ended_at));
+}
+
 int policy_should_reset(const parsed_packet_t *pkt, policy_action_t act) {
     const uint8_t rst_flag = 0x04u;
 
@@ -351,12 +432,35 @@ static int is_local_address(uint8_t ip_version, const uint8_t ip[16]) {
     return (ip[0] & 0xE0u) != 0x20u; /* everything outside 2000::/3 */
 }
 
-static const uint8_t *outside_address(const parsed_packet_t *pkt) {
-    int src_local = is_local_address(pkt->ip_version, pkt->src_ip);
-    int dst_local = is_local_address(pkt->ip_version, pkt->dst_ip);
+void policy_own_add(policy_own_t *own, uint8_t ip_version, const uint8_t *ip) {
+    if (own->count >= KARAMAZOV_OWN_MAX) {
+        own->incomplete = 1;
+        return;
+    }
+    memset(&own->addr[own->count], 0, sizeof(own->addr[0]));
+    own->addr[own->count].version = ip_version;
+    memcpy(own->addr[own->count].ip, ip, ip_version == 4u ? 4u : 16u);
+    own->count++;
+}
+
+static int is_own_address(const policy_own_t *own, uint8_t ip_version, const uint8_t ip[16]) {
+    for (size_t i = 0u; own != NULL && i < own->count; i++) {
+        if (own->addr[i].version == ip_version && memcmp(own->addr[i].ip, ip, 16u) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const uint8_t *outside_address(const parsed_packet_t *pkt, const policy_own_t *own) {
+    int src_local = is_local_address(pkt->ip_version, pkt->src_ip) || is_own_address(own, pkt->ip_version, pkt->src_ip);
+    int dst_local = is_local_address(pkt->ip_version, pkt->dst_ip) || is_own_address(own, pkt->ip_version, pkt->dst_ip);
     int src_service;
     int dst_service;
 
+    if (own != NULL && own->incomplete) {
+        return NULL;
+    }
     if (src_local != dst_local) {
         return src_local ? pkt->dst_ip : pkt->src_ip;
     }
@@ -366,11 +470,6 @@ static const uint8_t *outside_address(const parsed_packet_t *pkt) {
         return NULL;
     }
     return src_service ? pkt->src_ip : pkt->dst_ip;
-}
-
-static uint32_t tcp_number(const parsed_packet_t *pkt, const uint8_t *frame, uint32_t at) {
-    const uint8_t *p = frame + pkt->l4_offset + at;
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
 static flow_entry_t *other_direction(const flow_table_t *ft, const parsed_packet_t *pkt) {
@@ -383,7 +482,8 @@ static flow_entry_t *other_direction(const flow_table_t *ft, const parsed_packet
     return flow_table_find(ft, &key);
 }
 
-void policy_watch_peer(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+void policy_watch_peer(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame,
+                       const policy_own_t *own) {
     const uint8_t syn = 0x02u, rst = 0x04u, ack = 0x10u;
     const uint32_t tries = 16u;
     const uint8_t *outside;
@@ -392,8 +492,11 @@ void policy_watch_peer(const flow_table_t *ft, flow_entry_t *flow, const parsed_
     if (flow == NULL || pkt->l4_proto != 6u || ((pkt->tcp_flags & syn) == 0u && flow->peer_state != PEER_ANSWERS)) {
         return;
     }
-    outside = outside_address(pkt);
+    outside = outside_address(pkt, own);
     if (outside == pkt->dst_ip) {
+        if ((pkt->tcp_flags & syn) == 0u) { /* it was not outside before */
+            return;
+        }
         uint32_t expected = tcp_number(pkt, frame, 4u) + 1u;
         if (flow->peer_state == PEER_UNKNOWN || expected != flow->peer_ack) { /* not one that is sent again */
             flow->peer_ack = expected;
@@ -417,14 +520,16 @@ void policy_watch_peer(const flow_table_t *ft, flow_entry_t *flow, const parsed_
     }
 }
 
-const uint8_t *policy_ban_address(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame) {
+const uint8_t *policy_ban_address(const flow_table_t *ft, flow_entry_t *flow, const parsed_packet_t *pkt, const uint8_t *frame,
+                                  const policy_own_t *own) {
     const uint8_t *outside;
     flow_entry_t *ours = flow;
 
-    if (flow == NULL || pkt == NULL || pkt->l4_proto != 6u) {
+    if (flow == NULL || pkt == NULL || pkt->l4_proto != 6u ||
+        (pkt->form & KARAMAZOV_FORM_HEADER_CUT) != 0u) {
         return NULL;
     }
-    outside = outside_address(pkt);
+    outside = outside_address(pkt, own);
     if (outside == pkt->src_ip) {
         ours = other_direction(ft, pkt);
     }

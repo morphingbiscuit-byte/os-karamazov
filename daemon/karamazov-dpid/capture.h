@@ -7,6 +7,8 @@
  * back can be read only after a new start: capture_wants_restart() says when that is worth it.
  */
 
+#include "policy.h"
+
 #include <stddef.h>
 #include <stdint.h>
 
@@ -59,6 +61,9 @@ int capture_add(capture_set_t *set, const char *name);
 
 /* Opens what can be opened and says on stderr what cannot. Returns the number of open interfaces. */
 size_t capture_open(capture_set_t *set, uint64_t ram_bytes, uint64_t now_ms);
+
+/* The addresses that this machine has now, on all interfaces. Returns -1 and leaves *own as it is if they cannot be read. */
+int capture_own_addresses(const capture_set_t *set, policy_own_t *own);
 
 /* 1: a packet of set->iface[*which]. 0: none came within a second. -1: no interface is left, or capture_stop(). */
 int capture_next(capture_set_t *set, struct pcap_pkthdr **hdr, const u_char **frame, size_t *which);

@@ -1,0 +1,4 @@
+# Apart from the other settings, because whoever knows the address can read the messages. Keep it readable for root only.
+config notify 'main'
+	# An https address for a short message when something serious is found. Empty: off.
+	option notify_url ''

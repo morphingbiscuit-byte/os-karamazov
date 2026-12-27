@@ -20,6 +20,15 @@ class ClamResult:
     clean: bool
     signature: str = ""
     error: str | None = None
+    lost: bool = False  # clamd hung up without a word, as it does when it was waiting too long or loads its database
+
+    @property
+    def suspicion(self) -> bool:
+        """A rule of clamd.conf (a password, a macro, a damaged picture) or an unwanted program: no known piece of malware."""
+        return self.signature.startswith(SUSPICIONS)
+
+
+SUSPICIONS = ("Heuristics.", "PUA.")
 
 
 def parse_clamd_response(raw_response: bytes | str) -> ClamResult:
@@ -30,7 +39,7 @@ def parse_clamd_response(raw_response: bytes | str) -> ClamResult:
         text = raw_response
     text = text.rstrip("\x00\r\n ").strip()
     if not text:
-        return ClamResult(clean=False, signature="", error="empty_response")
+        return ClamResult(clean=False, signature="", error="empty_response", lost=True)
 
     if text == "stream: OK" or text.endswith(": OK"):
         return ClamResult(clean=True, signature="", error=None)
@@ -149,4 +158,4 @@ class ClamAVClient:
                         break
                 return parse_clamd_response(bytes(reply))
         except OSError as exc:
-            return ClamResult(clean=False, signature="", error=f"clamd_io_error: {exc}")
+            return ClamResult(clean=False, signature="", error=f"clamd_io_error: {exc}", lost=isinstance(exc, ConnectionError))

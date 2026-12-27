@@ -67,32 +67,47 @@ pub struct Message {
     blank: [bool; 2],
 }
 
-fn blank(b: u8) -> bool {
-    b == b' ' || b == b'\t'
+/// What some servers take for a space in the first line: all that isspace() or a split() into words knows.
+fn gap(b: u8) -> bool {
+    matches!(b, b'\t' | 0x0b | 0x0c | 0x1c..=0x20 | 0x85 | 0xa0)
 }
+
+/// The longest method. Servers that take any word limit it at their buffer at most.
+const MAX_METHOD: usize = 1024;
+/// How much of a first line is waited for to see its version.
+const MAX_LINE: usize = 2048;
 
 /// Whether data that begins like this is a request. The method can be any word: small servers accept them all.
 pub fn is_request(data: &[u8]) -> Option<bool> {
     let data = skip_blank(data);
-    let end = data
-        .iter()
-        .take(16)
-        .position(|b| !b.is_ascii_alphabetic() && *b != b'_' && *b != b'-');
-    match end {
-        // Some servers accept more than one space.
-        Some(n) => Some(
-            n >= 3
-                && blank(data[n])
-                && match data[n..].iter().position(|b| !blank(*b)) {
-                    None => true,
-                    Some(at) => {
-                        matches!(data[n + at], b'/' | b'*' | b'h' | b'H' | b'.' | b'?')
-                            || has_scheme(&data[n + at..])
-                    }
-                },
-        ),
-        None if data.len() < 16 => None,
-        None => Some(false),
+    let end = data.iter().take(MAX_METHOD).position(|b| !b.is_ascii_graphic());
+    let n = match end {
+        Some(n) if n > 0 && gap(data[n]) => n,
+        None if data.len() < MAX_METHOD => return None,
+        _ => return Some(false),
+    };
+    // Some servers accept more than one space.
+    let target = match data[n..].iter().position(|b| !gap(*b)) {
+        Some(at) => &data[n + at..],
+        None => return Some(true),
+    };
+    if matches!(target[0], b'/' | b'*' | b'h' | b'H' | b'.' | b'?') || has_scheme(target) {
+        return Some(true);
+    }
+    // Some add a slash that is missing. Then the version tells.
+    let line = target.split(|b| *b == b'\n').next().unwrap_or(target);
+    if line
+        .windows(6)
+        .any(|w| gap(w[0]) && w[1..].eq_ignore_ascii_case(b"http/"))
+    {
+        Some(true)
+    } else if line.len() < target.len() {
+        Some(false)
+    } else if target.len() < MAX_LINE {
+        None
+    } else {
+        // No end in sight. What is readable so far can only be a long address.
+        Some(line.iter().all(|b| b.is_ascii_graphic() || gap(*b)))
     }
 }
 
@@ -116,8 +131,12 @@ pub fn is_response(data: &[u8]) -> Option<bool> {
     }
 }
 
+/// What servers pass over before a request: empty lines, and some of them blanks too.
 fn skip_blank(data: &[u8]) -> &[u8] {
-    let n = data.iter().take_while(|b| matches!(b, b'\r' | b'\n')).count();
+    let n = data
+        .iter()
+        .take_while(|b| gap(**b) || matches!(b, b'\r' | b'\n'))
+        .count();
     &data[n..]
 }
 
@@ -459,7 +478,7 @@ impl Message {
         let end = line_end(0);
         self.first_line = trim(&head, (0, end));
         let line = self.first_line;
-        let first_space = head[..line.1].iter().position(|&b| blank(b)).unwrap_or(line.1);
+        let first_space = head[..line.1].iter().position(|&b| gap(b)).unwrap_or(line.1);
         if self.response {
             let from = (first_space + 1).min(line.1);
             self.status = (from, (from + 3).min(line.1));
@@ -469,12 +488,14 @@ impl Message {
             // The last word is the version. Spaces before it belong to the target, as some servers see it.
             let to = head[from..line.1]
                 .iter()
-                .rposition(|&b| blank(b))
+                .rposition(|&b| gap(b))
                 .map_or(line.1, |n| from + n);
             let version = head[(to + 1).min(line.1)..line.1]
                 .to_ascii_lowercase()
                 .starts_with(b"http/");
-            self.target = trim(&head, (from, if version { to } else { line.1 }));
+            let to = if version { to } else { line.1 };
+            let more = head[from..to].iter().take_while(|b| gap(**b)).count();
+            self.target = trim(&head, (from + more, to));
             self.uri = normal(&head[self.target.0..self.target.1]);
         }
         let mut at = (end + 1).min(head.len());

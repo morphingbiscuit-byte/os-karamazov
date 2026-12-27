@@ -15,6 +15,7 @@ typedef struct dpi_result {
     uint64_t risk_bitmap;
     float payload_entropy; /* set by the portable engine only; no rule reads it, and it takes longer than nDPI */
     char app_name[48];
+    char master_name[48]; /* the protocol that carries the application, such as TLS, or the same. Empty: not known */
     char category[32];
     char sni[256];
     char ja4[64];
@@ -48,7 +49,8 @@ void dpi_engine_destroy(dpi_engine_t *eng);
 void dpi_engine_free_flow(void *ndpi_flow);
 
 /* res->sni when a connection begins with a TLS ClientHello, also in QUIC, or an HTTP request whose server name cannot be told: bytes that
- * came twice with different content, a gap that is not filled, wrong lengths, or a beginning of more than 4 KiB.
+ * came twice with different content, a gap that is not filled, wrong lengths, or a beginning of more than 4 KiB. Also when a
+ * packet has a form that no system sends (KARAMAZOV_FORM_ODD), or its first fragment stops before or in such a beginning.
  * No real server has it (RFC 2606). */
 #define KARAMAZOV_UNREADABLE_NAME "unreadable.invalid"
 

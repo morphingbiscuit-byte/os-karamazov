@@ -24,6 +24,8 @@ function showReport() {
 			!res.report ? _('Nothing has been collected. The first rows come after a day of learning.') :
 			res.ready ? _('This report is sent next.') :
 			_('This is what the oldest day would send now. It waits about %s more days for your marks.').format(res.days_left);
+		if (res.report)
+			text += ' ' + _('With it goes a secret that proves later messages come from the same router number.');
 		if (res.ok && !res.server)
 			text += ' ' + _('This version has no server for training data, so nothing leaves the router.');
 		ui.showModal(_('What is sent'), [
@@ -38,7 +40,9 @@ function deleteData() {
 	if (!confirm(_('Delete all training data here and on the server? An invitation is given up too.')))
 		return Promise.resolve();
 	return callDelete().then(function(res) {
-		told(_('Delete my data'), res, _('Your training data was deleted. The server finishes within two days.'));
+		told(_('Delete my data'), res, res.status === 'working'
+			? _('Deleted on this router. The server has not answered yet. Press the button again in a few minutes to see whether it did.')
+			: _('Your training data was deleted. The server finishes within two days, or two weeks when unusually many ask at once.'));
 	});
 }
 
@@ -61,7 +65,9 @@ function notBelow(option, other, fallback, text) {
 return view.extend({
 	load: function() {
 		// Without the names, an ID can still be typed.
-		return Promise.all([ callFeeds().catch(function() { return {}; }), uci.load('karamazov') ]);
+		return Promise.all([ callFeeds().catch(function() { return {}; }), uci.load('karamazov'),
+			// A user who may only look is refused this file. The other settings are shown all the same.
+			uci.load('karamazov_notify').then(function() { return true; }, function() { return false; }) ]);
 	},
 
 	render: function(data) {
@@ -70,6 +76,9 @@ return view.extend({
 
 		m = new form.Map('karamazov', _('Karamazov settings'),
 			_('Start in Monitor mode and watch the Overview page for a few days. Switch to Enforce when the findings look right for your network.'));
+
+		if (data[2])
+			m.chain('karamazov_notify');
 
 		s = m.section(form.NamedSection, 'main', 'karamazov');
 		s.tab('general', _('General'));
@@ -177,7 +186,7 @@ return view.extend({
 		o.default = '0';
 
 		o = s.taboption('blocking', form.DynamicList, 'protected_net', _('Never block'),
-			_('The router itself, its DNS servers and its gateways are protected automatically.'));
+			_('These addresses are never blocked and may talk to any address. A device of yours in this list still cannot be called from a blocked address. The router itself, its DNS servers and its gateways are protected automatically.'));
 		o.datatype = 'ipaddr';
 
 		o = s.taboption('dns', form.ListValue, 'dns_blocking', _('DNS blocking'),
@@ -217,7 +226,7 @@ return view.extend({
 		o.datatype = 'hostname';
 
 		o = s.taboption('training', form.Flag, 'ml_share_training', _('Do you want to share training data?'),
-			_('Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. The receiver is run by morphingbiscuit-byte (https://github.com/morphingbiscuit-byte), who also answers questions. Needs "Watch every device for unusual behaviour".'));
+			_('Off by default. The device model sums up each device in 25 numbers, for example how many connections it made and how regularly. When this is on, 128 of these rows and the counts of each rule go to the project once a day, to train a better model for everyone. With them go a random router number, replaced about every half year, the version and platform, and rough sizes: memory, devices and days learned. A day is sent three days after it ended, so that your false alarm marks can go with it. Never sent: addresses, domain or device names, contents, files or clock times. The rows are not called anonymous, because a rare pattern of use could in theory be recognised. The receiver is run by morphingbiscuit-byte (https://github.com/morphingbiscuit-byte), who also answers questions. Needs "Watch every device for unusual behaviour".'));
 		o.default = '0';
 
 		o = s.taboption('training', form.DummyValue, '_training', _('Your data'));
@@ -229,7 +238,7 @@ return view.extend({
 		};
 
 		o = s.taboption('training', form.DummyValue, '_invitation', _('Invitation code'),
-			_('Only if you received one from the project.'));
+			_('Only if you received one from the project. Using it sends the code and the random number of this router to the server at once, also while sharing is off.'));
 		o.renderWidget = function() {
 			return E('div', {}, [
 				E('input', { 'id': 'k-training-code', 'class': 'cbi-input-text', 'type': 'text', 'maxlength': 40, 'autocomplete': 'off' }), ' ',
@@ -237,12 +246,17 @@ return view.extend({
 			]);
 		};
 
-		o = s.taboption('notify', form.Value, 'notify_url', _('Send messages to'),
-			_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name.'));
-		o.placeholder = 'https://ntfy.sh/...';
-		o.validate = function(section_id, value) {
-			return !value || /^https:\/\/[^\s@\/]+\S*$/.test(value) ? true : _('Use an https:// address without a user name');
-		};
+		if (data[2]) {
+			o = s.taboption('notify', form.Value, 'notify_url', _('Send messages to'),
+				_('An https address that gets a short message when something serious is found, at most every five minutes. Empty: off. The message leaves your network. For notices on a phone, install the ntfy app, choose a long topic name that nobody can guess, and enter https://ntfy.sh/ followed by that name. Users who may only look at these pages do not see it.'));
+			o.placeholder = 'https://ntfy.sh/...';
+			// In a file of its own: whoever knows the address can read the messages, so read-only users do not get it.
+			o.uciconfig = 'karamazov_notify';
+			o.validate = function(section_id, value) {
+				return !value || /^(?=.{1,500}$)https:\/\/([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]{1,5})?([\/?#][^\x00-\x20"<>\\\x7f-\uffff]*)?$/.test(value) ? true :
+					_('Use an https:// address of at most 500 characters, without a user name, spaces or accented letters');
+			};
+		}
 
 		o = s.taboption('notify', form.ListValue, 'notify_format', _('Kind of message'));
 		o.value('text', _('Plain text (ntfy)'));

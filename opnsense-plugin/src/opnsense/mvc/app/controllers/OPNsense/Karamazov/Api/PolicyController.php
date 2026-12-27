@@ -269,9 +269,10 @@ class PolicyController extends ApiControllerBase
         if (!$this->request->isPost()) {
             return ['ok' => false, 'result' => 'failed', 'error' => gettext('POST request required')];
         }
+        $this->throwReadOnly();
         $backend = new Backend();
-        // Render the saved settings first, so the check covers what was just saved, not the last Apply.
-        $backend->configdpRun('template reload', ['OPNsense/Karamazov']);
+        // The check covers what was just saved, not the last Apply. Rendered apart, so that no service uses it yet.
+        $backend->configdpRun('template reload', ['OPNsense/KaramazovCheck']);
         $raw = $backend->configdpRun('karamazov custom check');
         return $this->decodeJsonOrError($raw, gettext('Failed to check the custom lists.'));
     }
@@ -309,7 +310,7 @@ class PolicyController extends ApiControllerBase
     }
 
     /**
-     * Import a rules file. mode=merge adds what is new; mode=replace swaps every list, feed and DPI rule.
+     * Import a rules file. mode=merge adds what is new; mode=replace swaps the lists, feeds and DPI rules the file has.
      * Nothing is saved unless the whole result passes the model validation. Apply afterwards.
      *
      * @return array<string, mixed>
@@ -337,7 +338,11 @@ class PolicyController extends ApiControllerBase
 
         foreach ($bundle['lists'] as $key => $text) {
             $node = $key === 'yara' ? $mdl->antivirus->customYaraRules : $mdl->custom->{RulesBundle::LISTS[$key]};
-            $value = $mode === 'replace' ? $text : RulesBundle::mergeText((string)$node, $text);
+            if ($mode === 'replace') {
+                $value = $text;
+            } else {  // rules share lines such as "condition:", so they are not merged line by line
+                $value = $key === 'yara' ? RulesBundle::mergeYara((string)$node, $text) : RulesBundle::mergeText((string)$node, $text);
+            }
             if ($key === 'yara' && trim($value) !== '') {
                 $yaraCheck = YaraValidator::validate($value);
                 if (empty($yaraCheck['ok'])) {

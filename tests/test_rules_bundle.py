@@ -15,6 +15,8 @@ BUNDLE_PHP = REPO_ROOT / "opnsense-plugin" / "src" / "opnsense" / "mvc" / "app" 
 HARNESS = r'''<?php
 require $argv[1];
 use OPNsense\Karamazov\RulesBundle;
+use OPNsense\Karamazov\YaraValidator;
+if (!function_exists('gettext')) { function gettext($s) { return $s; } }
 $cases = json_decode(file_get_contents($argv[2]), true);
 $out = [];
 foreach ($cases['parse'] as $raw) {
@@ -23,6 +25,17 @@ foreach ($cases['parse'] as $raw) {
 $out['merge'] = RulesBundle::mergeText("203.0.113.1\n# keep\n", "203.0.113.1\r\n198.51.100.0/24\n\n198.51.100.0/24\n");
 $out['mergeEmpty'] = RulesBundle::mergeText("", "a.example\n");
 $out['rows'] = RulesBundle::newRows([['name' => 'Mine'], ['name' => 'new'], ['name' => ''], ['name' => 'NEW']], ['mine'], 'name');
+$rule = fn($name, $text) => "rule $name\n{\n    strings:\n        \$a = \"$text\" // }\n        \$b = { 4D 5A }\n    condition:\n        \$a or \$b\n}\n";
+$two = "import \"pe\"\n" . $rule('one', 'rule x { }') . $rule('two : tag', 'second');
+$out['yaraEmpty'] = RulesBundle::mergeYara('', $two);
+$out['yaraSome'] = RulesBundle::mergeYara($rule('one', 'mine'), $two);
+$out['yaraSame'] = RulesBundle::mergeYara($two, $two) === $two;
+$out['yaraBad'] = RulesBundle::mergeYara($rule('one', 'mine'), "rule two\n\$a = \"xxxx\"\n");
+foreach (['yaraEmpty', 'yaraSome', 'yaraBad'] as $key) {
+    $out['checked'][$key] = YaraValidator::validate($out[$key]);
+}
+$out['wreck'] = YaraValidator::validate($rule('one', 'mine') . "rule two\n\$a = \"xxxx\"\n");
+$out['modifiers'] = YaraValidator::validate("/* x */ private global rule a : b c { condition: filesize < 9 } // end")['ok'];
 echo json_encode($out);
 '''
 
@@ -54,13 +67,15 @@ class TestRulesBundle(unittest.TestCase):
             json.dumps({"schema": "karamazov-rules-v1", "feeds": {"a": 1}}),
             json.dumps({"schema": "karamazov-rules-v1", "feeds": [{"name": {"x": 1}}]}),
             json.dumps({"schema": "karamazov-rules-v1", "feeds": [{"name": str(i)} for i in range(33)]}),
+            json.dumps({"schema": "karamazov-rules-v1", "lists": {"ip": "x"}}),
         ])
         first = out["parse"][0]
         self.assertTrue(first["ok"], first)
         self.assertEqual(first["bundle"]["lists"], {"ip": "203.0.113.1\n", "yara": ""})
         self.assertEqual(first["bundle"]["feeds"], [{"enabled": "1", "name": "mine", "url": "https://x.example/a", "type": "ip"}])
         self.assertEqual(first["bundle"]["dpiRules"][0]["sid"], "9100200")
-        for bad in out["parse"][1:]:
+        self.assertEqual(out["parse"][-1]["bundle"], {"lists": {"ip": "x"}})  # a replace leaves the other sections alone
+        for bad in out["parse"][1:-1]:
             self.assertFalse(bad["ok"], bad)
             self.assertTrue(bad["errors"])
 
@@ -69,6 +84,19 @@ class TestRulesBundle(unittest.TestCase):
         self.assertEqual(out["merge"], "203.0.113.1\n# keep\n198.51.100.0/24\n")
         self.assertEqual(out["mergeEmpty"], "a.example\n")
         self.assertEqual(out["rows"], {"add": [{"name": "new"}], "skipped": 3})
+
+    def test_yara_rules_are_merged_as_a_whole(self) -> None:
+        out = self.run_php([])
+        self.assertEqual(out["checked"]["yaraEmpty"]["rules"], ["one", "two"], out["checked"])
+        self.assertEqual(out["checked"]["yaraSome"]["rules"], ["one", "two"])
+        self.assertEqual((out["yaraEmpty"].count("condition:"), out["yaraSome"].count("condition:")), (2, 2))
+        self.assertIn('"mine"', out["yaraSome"])
+        self.assertNotIn("rule x { }", out["yaraSome"])
+        self.assertTrue(out["yaraSome"].startswith('import "pe"\n'))
+        self.assertTrue(out["yaraSame"])
+        self.assertTrue(out["modifiers"])
+        for broken in (out["checked"]["yaraBad"], out["wreck"]):  # a rule without a body is no rule
+            self.assertFalse(broken["ok"])
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=karamazov
-PKG_VERSION:=2.7.0
+PKG_VERSION:=2.7.1
 PKG_RELEASE:=1
 
 PKG_LICENSE:=BSD-2-Clause
@@ -48,6 +48,7 @@ endef
 
 define Package/karamazov/conffiles
 /etc/config/karamazov
+/etc/config/karamazov_notify
 /etc/karamazov/dpi-policy.conf
 endef
 
@@ -67,7 +68,7 @@ endef
 define Package/karamazov/install
 	$(INSTALL_DIR) $(1)$(LIBEXEC)/enforcer $(1)$(LIBEXEC)/heuristics \
 		$(1)$(LIBEXEC)/karamazov-ml $(1)$(LIBEXEC)/scripts
-	$(INSTALL_DATA) $(KARAMAZOV_SRC)/daemon/karamazov-enforcer/karamazov_enforcer.py $(1)$(LIBEXEC)/enforcer/
+	$(INSTALL_DATA) $(addprefix $(KARAMAZOV_SRC)/daemon/karamazov-enforcer/,karamazov_enforcer.py own_addresses.py) $(1)$(LIBEXEC)/enforcer/
 	$(INSTALL_DATA) $(addprefix $(KARAMAZOV_SRC)/daemon/karamazov-heuristics/,$(HEURISTICS_MODULES)) \
 		$(1)$(LIBEXEC)/heuristics/
 	$(INSTALL_DATA) $(addprefix $(KARAMAZOV_SRC)/daemon/karamazov-ml/,$(ML_MODULES)) $(1)$(LIBEXEC)/karamazov-ml/
@@ -83,7 +84,7 @@ define Package/karamazov/install
 	$(INSTALL_BIN) ./files/etc/init.d/karamazov $(1)/etc/init.d/
 	$(INSTALL_DATA) ./files/etc/capabilities/*.json $(1)/etc/capabilities/
 	$(INSTALL_DATA) ./files/etc/seccomp/karamazov.json $(1)/etc/seccomp/
-	$(INSTALL_CONF) ./files/etc/config/karamazov $(1)/etc/config/
+	$(INSTALL_CONF) ./files/etc/config/karamazov ./files/etc/config/karamazov_notify $(1)/etc/config/
 	$(INSTALL_DATA) ./files/etc/karamazov/dpi-policy.conf $(1)/etc/karamazov/
 	$(INSTALL_DATA) ./files/lib/upgrade/keep.d/karamazov $(1)/lib/upgrade/keep.d/
 	$(INSTALL_BIN) ./files/etc/uci-defaults/90-karamazov $(1)/etc/uci-defaults/

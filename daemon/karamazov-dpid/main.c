@@ -135,12 +135,13 @@ static void format_ip_addr(uint8_t ip_version,
 static void write_stats_json(int run_dir_fd,
                              const flow_table_t *ft,
                              const dpid_stats_t *st,
+                             const policy_set_t *policy,
                              const char *interfaces) {
-    char buf[640u + CAPTURE_JSON_MAX];
+    char buf[800u + CAPTURE_JSON_MAX];
     int n;
     int fd;
 
-    if (run_dir_fd < 0 || ft == NULL || st == NULL) {
+    if (run_dir_fd < 0 || ft == NULL || st == NULL || policy == NULL) {
         return;
     }
 
@@ -150,6 +151,7 @@ static void write_stats_json(int run_dir_fd,
                  "\"packets_dropped\":%llu,\"alerts_total\":%llu,"
                  "\"rst_sent_total\":%llu,\"bans_sent_total\":%llu,"
                  "\"kernel_dropped\":%llu,\"iface_dropped\":%llu,"
+                 "\"rules\":%zu,\"rules_left_out\":%zu,\"first_left_out\":%zu,"
                  "\"flow_capacity\":%u,\"capture\":%s,\"interfaces\":%s}\n",
                  flow_table_count(ft),
                  (unsigned long long)flow_table_evictions(ft),
@@ -161,6 +163,7 @@ static void write_stats_json(int run_dir_fd,
                  (unsigned long long)st->bans_sent_total,
                  (unsigned long long)st->kernel_dropped,
                  (unsigned long long)st->iface_dropped,
+                 policy->count, policy->left_out, policy->first_left_out,
                  (unsigned)KARAMAZOV_FLOW_TABLE_CAPACITY,
                  KARAMAZOV_HAS_CAPTURE ? "true" : "false", interfaces);
     if (n <= 0 || (size_t)n >= sizeof(buf)) {
@@ -315,10 +318,13 @@ static int end_connection(const reset_out_t *out, const dpi_engine_t *eng, const
         int rc = -1;
 
         if (pkt->l4_proto == 6u) {
-            uint32_t seq = read_be32(frame + pkt->l4_offset + 4u);
-            uint32_t ack = read_be32(frame + pkt->l4_offset + 8u);
-            uint32_t next = seq + (uint32_t)pkt->payload_len;
-            rc = rst_build_tcp(pkt->ip_version, from, to, from_port, to_port, to_source ? ack : next, to_source ? next + 1u : ack,
+            uint32_t next = policy_next_number(flow, pkt, frame), ack = 0u;
+            if ((pkt->form & KARAMAZOV_FORM_HEADER_CUT) != 0u) {
+                if (to_source) { continue; } /* its number is not in this fragment */
+            } else {
+                ack = read_be32(frame + pkt->l4_offset + 8u);
+            }
+            rc = rst_build_tcp(pkt->ip_version, from, to, from_port, to_port, to_source ? ack : next, to_source ? next : ack,
                                buf, sizeof(buf), &len);
         } else if (pkt->l4_proto == 17u && res->quic_begins != 0u) {
             uint8_t quic[QUIC_CLOSE_BYTES];
@@ -335,6 +341,24 @@ static int end_connection(const reset_out_t *out, const dpi_engine_t *eng, const
     return told == 2;
 }
 #endif /* HAVE_PCAP */
+
+#ifdef HAVE_PCAP
+/* Reads our own addresses again if they are older than max_age. A failure leaves the last ones, or no ban at all. */
+static void refresh_own(const capture_set_t *capture, policy_own_t *own, uint64_t now_ms, uint64_t max_age) {
+    static uint64_t read_ms;
+    static int told;
+
+    if (own->count != 0u && now_ms < read_ms + max_age) {
+        return;
+    }
+    read_ms = now_ms;
+    if (capture_own_addresses(capture, own) != 0 && !told) {
+        fprintf(stderr, "karamazov-dpid: cannot read the addresses of this machine%s\n",
+                own->count == 0u ? "; nothing will be banned" : "");
+        told = 1;
+    }
+}
+#endif
 
 static int drop_privileges_to_user(const char *username) {
     struct passwd *pw;
@@ -486,7 +510,10 @@ int main(int argc, char **argv) {
 
 #ifdef HAVE_PCAP
     static capture_set_t capture; /* static: the signal handler reads it */
+    static policy_own_t own;
     size_t flow_memory_limit = 0u;
+
+    own.incomplete = 1; /* until they are read */
 
     capture_init(&capture);
 #endif
@@ -600,6 +627,9 @@ int main(int argc, char **argv) {
 
     last_stats_ms = now_monotonic_ms();
     last_sweep_ms = last_stats_ms;
+#ifdef HAVE_PCAP
+    refresh_own(&capture, &own, last_stats_ms, 0u);
+#endif
 
 #ifdef HAVE_PCAP
     while (g_running) {
@@ -615,6 +645,7 @@ int main(int argc, char **argv) {
 
             if (parse_frame(capture.iface[which].link, frame, hdr->caplen, &pkt) == 0) {
                 int is_new = 0;
+                int over = 0; /* a rule has ended this connection already */
                 flow_entry_t *flow;
 
                 /* The same connection on two interfaces is two: before and after a router its numbers differ. */
@@ -624,9 +655,10 @@ int main(int argc, char **argv) {
                 flow = flow_table_get_or_insert(ft, &pkt.key, now_ms, &is_new);
                 if (flow != NULL) {
                     flow->packets++;
-                    policy_watch_peer(ft, flow, &pkt, frame);
+                    policy_watch_peer(ft, flow, &pkt, frame, &own);
+                    over = policy_stays_ended(flow, &pkt, frame);
                 }
-                if (flow != NULL && (policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame))) {
+                if (flow != NULL && (over || policy_needs_inspection(flow) || dpi_engine_begins_again(eng, flow, &pkt, frame))) {
                     dpi_result_t res;
                     int rule_id = -1;
                     policy_action_t act;
@@ -641,10 +673,17 @@ int main(int argc, char **argv) {
                             stats.alerts_total++;
                             emit_telemetry_json(&telemetry, now_ms, capture.iface[which].name, &pkt, frame, &res, act, rule_id);
                         }
-                        if (policy_should_reset(&pkt, act) && end_connection(&raw, eng, flow, &pkt, frame, &res, &stats)) {
+                        if (policy_should_reset(&pkt, act)) {
+                            policy_note_end(flow, &pkt, frame);
+                        }
+                        if (policy_should_reset(&pkt, over ? KARAMAZOV_ACT_DROP_RST : act) && end_connection(&raw, eng, flow, &pkt, frame, &res, &stats)) {
                             dpi_engine_note_reset(eng, flow, &pkt, frame);
                         }
-                        const uint8_t *banned = act == KARAMAZOV_ACT_BAN && report ? policy_ban_address(ft, flow, &pkt, frame) : NULL;
+                        const uint8_t *banned = NULL;
+                        if (act == KARAMAZOV_ACT_BAN && report) {
+                            refresh_own(&capture, &own, now_ms, 1000u); /* the provider may have given us another one */
+                            banned = policy_ban_address(ft, flow, &pkt, frame, &own);
+                        }
                         if (banned != NULL) {
                             char ip_buf[INET6_ADDRSTRLEN];
                             char json_buf[256];
@@ -677,9 +716,10 @@ int main(int argc, char **argv) {
         }
         if (now_ms >= last_stats_ms + KARAMAZOV_STATS_INTERVAL_MS) {
             capture_check(&capture);
+            refresh_own(&capture, &own, now_ms, 0u);
             capture_dropped(&capture, &stats.kernel_dropped, &stats.iface_dropped);
             capture_json(&capture, interfaces_json, sizeof(interfaces_json));
-            write_stats_json(run_dir_fd, ft, &stats, interfaces_json);
+            write_stats_json(run_dir_fd, ft, &stats, &policy, interfaces_json);
             last_stats_ms = now_ms;
             if (capture_wants_restart(&capture, now_ms)) {
                 fprintf(stderr, "karamazov-dpid: a missing interface is back; starting again to read it\n");
@@ -696,14 +736,14 @@ int main(int argc, char **argv) {
             last_sweep_ms = now_ms;
         }
         if (now_ms >= last_stats_ms + KARAMAZOV_STATS_INTERVAL_MS) {
-            write_stats_json(run_dir_fd, ft, &stats, interfaces_json);
+            write_stats_json(run_dir_fd, ft, &stats, &policy, interfaces_json);
             last_stats_ms = now_ms;
         }
         nanosleep(&req, NULL);
     }
 #endif
 
-    write_stats_json(run_dir_fd, ft, &stats, interfaces_json);
+    write_stats_json(run_dir_fd, ft, &stats, &policy, interfaces_json);
     exit_code = 0;
 
 cleanup:

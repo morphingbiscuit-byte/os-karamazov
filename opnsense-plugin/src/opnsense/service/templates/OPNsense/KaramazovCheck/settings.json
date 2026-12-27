@@ -1,0 +1,2 @@
+{# The one setting that custom_lists.py --check needs. #}
+{"network": {"internalIsolationOptIn": {{ (OPNsense.Karamazov.zones.internalIsolationOptIn|default('0') == '1')|lower }}}}

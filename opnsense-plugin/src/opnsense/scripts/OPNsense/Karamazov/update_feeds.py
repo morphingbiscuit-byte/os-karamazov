@@ -17,6 +17,8 @@ import heapq
 import http.client
 import io
 import ipaddress
+import itertools
+import filecmp
 import json
 import logging
 import os
@@ -85,8 +87,15 @@ _DOMAIN_RE = re.compile(
     r"^(?=.{1,253}\Z)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+(?:[a-zA-Z]{2,63}|[xX][nN]--[a-zA-Z0-9-]{1,58}[a-zA-Z0-9])\Z"
 )
 _SURI_ACTION_RE = re.compile(
-    r"^(alert|drop|reject|pass)\s+(tcp|udp|icmp|ip|http|tls|dns|quic|smb|tcp-pkt)\s+"
+    r"^(alert|drop|reject|pass)\s+(tcp|udp|icmp|icmpv4|icmpv6|ip|ip4|ipv4|ip6|ipv6|sctp|http|http1|http2|tls|ssl|dns|mdns|doh2"
+    r"|quic|smb|dcerpc|ssh|smtp|ftp|ftp-data|imap|pop3|ldap|krb5|snmp|sip|rfb|rdp|vnc|telnet|tftp|nfs|ntp|dhcp|ike|mqtt"
+    r"|websocket|pgsql|modbus|dnp3|enip|bittorrent-dht|tcp-pkt|tcp-stream|pkthdr)\s+"
 )
+_SURI_HEADER_RE = re.compile(r"^[a-z]{4,10}\s+[a-z0-9_-]{2,20}\s+\S.*\(.*\)\Z")  # a rule, if perhaps of a newer Suricata
+# What narrows a rule down: without it, a rule from any to any is about all traffic.
+_SURI_NARROW_RE = re.compile(r"\b(?:(?:content|pcre|ja3[a-z.]*|ja4[a-z.]*|app-layer-[a-z]+|byte_test|[a-z0-9_]+\.[a-z0-9_.]+)\s*[:;]"
+                             r"|(?:flowbits|xbits)\s*:\s*isset\s*,)")
+_SURI_BYPASS_RE = re.compile(r"\bbypass\s*;", re.IGNORECASE)
 _SURI_SID_RE = re.compile(r"\bsid\s*:\s*(\d+)\s*;")
 _SURI_FORBIDDEN_KW_RE = re.compile(r"\b(?:lua|luajit|dataset|datarep)\s*:", re.IGNORECASE)
 _YARA_IMPORT_RE = re.compile(r'^\s*import\s+"([A-Za-z0-9_.-]+)"\s*$')
@@ -177,6 +186,7 @@ class FeedUpdateResult:
     guarded_domains: int = 0
     rolled_back: bool = False
     reloaded_suricata: bool = False
+    rebuilt: bool = False  # the lists in use were written, be it from kept copies
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -446,6 +456,8 @@ class _SSRFGuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: Any,
         newurl: str,
     ) -> urllib.request.Request | None:
+        if fp is not None:
+            fp.close()  # nobody needs its body, and the library would read all of it, however long it is
         self._redirect_count += 1
         if self._redirect_count > self._max_redirects:
             raise FeedSecurityError(f"Exceeded max redirect depth ({self._max_redirects})")
@@ -613,6 +625,8 @@ def _extract_cidr_candidate(line: str, fmt: str) -> str:
         return ""
     if fmt == "dshield_tsv" and "\t" in cleaned:
         parts = [p.strip() for p in cleaned.split("\t")]
+        if parts[0].lower() == "start":  # the heading of the table
+            return ""
         if len(parts) >= 3 and parts[2].isdigit():
             return f"{parts[0]}/{parts[2]}"
     return cleaned
@@ -689,10 +703,14 @@ def _strip_quoted_segments(rule: str) -> str:
     return "".join(out)
 
 
-def validate_suricata_rule_syntax(raw_rules: str) -> list[str]:
-    """Perform static structural and keyword-safety validation on Suricata rule lines."""
+def validate_suricata_rule_syntax(raw_rules: str, *, skip_unknown: bool = False) -> list[str]:
+    """Perform static structural and keyword-safety validation on Suricata rule lines.
+
+    `skip_unknown` leaves out rules of an unknown action or protocol: one of them must not cost a feed all others.
+    """
     _check_not_html_or_empty(raw_rules, "Suricata rules")
     valid_lines: list[str] = []
+    unknown = 0
 
     for line_no, raw_line in enumerate(raw_rules.splitlines(), start=1):
         line = raw_line.strip()
@@ -701,6 +719,9 @@ def validate_suricata_rule_syntax(raw_rules: str) -> list[str]:
         if line.startswith("<"):
             raise FeedValidationError(f"HTML tag in Suricata rules at line {line_no}")
         if not _SURI_ACTION_RE.match(line):
+            if skip_unknown and _SURI_HEADER_RE.match(line):
+                unknown += 1
+                continue
             raise FeedValidationError(f"Invalid Suricata rule header at line {line_no}")
         if "(" not in line or not line.endswith(")"):
             raise FeedValidationError(f"Malformed Suricata options block at line {line_no}")
@@ -738,16 +759,29 @@ def validate_suricata_rule_syntax(raw_rules: str) -> list[str]:
             raise FeedValidationError(f"Missing sid in Suricata rule line {line_no}")
         valid_lines.append(line)
 
+    if unknown:
+        LOGGER.warning("Left out %d Suricata rules with an unknown action or protocol", unknown)
     if not valid_lines:
         raise FeedValidationError("Suricata rule feed contained zero active rules")
     return valid_lines
 
 
 def drop_pass_rules(rules: list[str], feed_id: str) -> list[str]:
-    """A pass rule switches other rules off for its traffic. Only the owner's own rules may do that, not a feed."""
-    kept = [rule for rule in rules if not rule.startswith("pass")]
+    """What only the owner's own rules may do, not those of a feed: switch other rules off for some traffic
+    (pass, bypass), or cut every connection (drop and reject from any to any without a condition)."""
+    def harmful(rule: str) -> bool:
+        if rule.startswith("pass"):
+            return True
+        head, _, options = _strip_quoted_segments(rule).partition("(")
+        if _SURI_BYPASS_RE.search(options):
+            return True
+        words = head.split()
+        return (words[0] in ("drop", "reject") and [w for w in words[2:] if w not in ("->", "<>")] == ["any"] * 4
+                and not _SURI_NARROW_RE.search(options))
+
+    kept = [rule for rule in rules if not harmful(rule)]
     if len(kept) < len(rules):
-        LOGGER.warning("Feed %s: left out %d pass rules", feed_id, len(rules) - len(kept))
+        LOGGER.warning("Feed %s: left out %d rules that would switch others off or cut everything", feed_id, len(rules) - len(kept))
     if not kept:
         raise FeedValidationError("Suricata rule feed contained only pass rules")
     return kept
@@ -916,7 +950,7 @@ def hoist_yara_imports(yara_blocks: Iterable[str]) -> str:
     body_blocks: list[str] = []
     for block in yara_blocks:
         kept_lines: list[str] = []
-        for line in block.splitlines():
+        for line in block.split("\n"):  # splitlines() would end a comment where yarac does not
             m = _YARA_IMPORT_RE.match(line)
             if m:
                 imp_stmt = f'import "{m.group(1)}"'
@@ -946,7 +980,7 @@ def parse_sha256_hashes(raw_text: str, fmt: str = "sha256_txt") -> list[str]:
             continue
         if fmt == "csv":
             # MalwareBazaar CSV: quoted columns, first_seen first; take the first SHA-256 cell.
-            cells = [c.strip() for c in next(csv.reader([line]), [])]
+            cells = [c.strip() for c in next(csv.reader([line], skipinitialspace=True), [])]
             token = next((c for c in cells if _SHA256_HEX_RE.match(c)), "")
         else:
             token = line.split()[0].split(",")[0].strip()
@@ -1034,6 +1068,8 @@ def _classify_ioc_value(
     if not v:
         return
     if t in {"ipv4", "ipv6", "cidr", "ip"}:
+        if not _CIDR_TOKEN_RE.match(v):  # such as fe80::1%eth0
+            return
         try:
             ipaddress.ip_network(v, strict=False)
         except ValueError:  # one odd entry, such as an address with a port, does not spoil the rest
@@ -1312,6 +1348,10 @@ def notify_enforcer_feed_reload(sock_path: str = ENFORCER_SOCKET_PATH, timeout_s
     return parsed if isinstance(parsed, dict) else {"ok": False, "error": "invalid enforcer reply"}
 
 
+def _yara_rules(sources: Iterable[str]) -> int:
+    return sum(len(re.findall(r"^\s*(?:(?:private|global)\s+)*rule\s", source, re.MULTILINE)) for source in sources)
+
+
 class MergedList:
     """One list made of the entries of many feeds, kept in files: a router has little memory."""
 
@@ -1333,6 +1373,17 @@ class MergedList:
             fh.writelines(f"{entry}\n" for entry in unique)
         self._parts.append(part)
         return part
+
+    def write_in_turn(self, path: Path) -> int:
+        """Write one entry of each feed after the other, so that a limit further on cuts all feeds alike.
+        An entry of two feeds stands there twice. Returns how many different ones there are."""
+        count = self.write(path)
+        if len(self._parts) > 1:
+            with contextlib.ExitStack() as stack, open(path, "w", encoding="utf-8") as out:
+                parts = [stack.enter_context(open(part, encoding="utf-8")) for part in self._parts]
+                for lines in itertools.zip_longest(*parts, fillvalue=""):
+                    out.writelines(lines)
+        return count
 
     def write(self, path: Path) -> int:
         """Write all entries once, in order; returns how many."""
@@ -1383,6 +1434,10 @@ def _split_kept(target: str, entries: list[str]) -> tuple[
     order = ("pf_blocklist", "domain_list", "av_hashes", "suricata_rules", "yara_compiled")
     ips, doms, hashes, rules, yara = (list(entries) if target == t else [] for t in order)
     return ips, doms, hashes, rules, yara, []
+
+
+CUSTOM_YARA_MARK = "custom-yara.sha256"  # the user's rules that the compiled ones were made from
+ROLLED_BACK = "rolled back "
 
 
 class FeedUpdater:
@@ -1539,13 +1594,19 @@ class FeedUpdater:
                 stderr = getattr(proc, "stderr", "")
                 raise FeedValidationError(f"yarac compilation failed: {stderr}")
 
-    def _backup_active_to_previous(self, active_targets: list[Path]) -> list[tuple[Path, Path]]:
+    def _backup_active_to_previous(self, active_targets: list[Path], staged: dict[Path, Path]) -> list[tuple[Path, Path]]:
         prev_dir = self.feeds_dir / "previous"
         prev_dir.mkdir(parents=True, exist_ok=True)
         backed_up: list[tuple[Path, Path]] = []
+
+        def same(one: Path, other: Path | None) -> bool:
+            return other is not None and other.is_file() and filecmp.cmp(one, other, shallow=False)
+
         for dst in active_targets:
             if dst.is_file():
                 backup_path = prev_dir / dst.name
+                if backup_path.is_file() and same(dst, staged.get(dst)):
+                    continue  # nothing changes, so what was there before stays the way back
                 _atomic_write_bytes(backup_path, dst.read_bytes(), mode=0o644)
                 backed_up.append((backup_path, dst))
         return backed_up
@@ -1554,6 +1615,104 @@ class FeedUpdater:
         for backup_src, orig_dst in backups:
             if backup_src.is_file():
                 _atomic_write_bytes(orig_dst, backup_src.read_bytes(), mode=0o644)
+
+    def _last_update(self) -> str:
+        try:
+            old = json.loads((self.feeds_dir / "feeds_metadata.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return ""
+        return str(old.get("updated_at_utc", "")) if isinstance(old, dict) else ""
+
+    def _too_old(self, feeds: list[dict[str, Any]], failed: list[str]) -> bool:
+        """Whether the last update is longer ago than any kept copy may be used."""
+        try:
+            age = time.time() - datetime.fromisoformat(self._last_update()).timestamp()
+        except ValueError:
+            return False
+        limits = [feed_guard.stale_limit_sec(f) for f in feeds if str(f.get("id")) in failed]
+        return bool(limits) and len(limits) == len(feeds) and age > max(limits)
+
+    def _own_yara(self, errors: list[str]) -> list[tuple[str, list[str]]]:
+        parts: list[tuple[str, list[str]]] = []
+        for part, path in (("built-in YARA rules", self.base_yara_path), ("your YARA rules", self.custom_yara_path)):
+            if path is None:
+                continue
+            if path.is_symlink():
+                raise FeedValidationError(f"Refusing symlink YARA path: {path}")
+            if not path.is_file():
+                continue
+            try:
+                source = path.read_text(encoding="utf-8")
+                if strip_yara_comments(source).strip():
+                    parts.append((part, [validate_yara_source_syntax(source)]))
+            except (FeedValidationError, ValueError) as exc:  # the feeds do not have to wait until it is mended
+                errors.append(f"{part}: {exc}")
+        return parts
+
+    def _custom_yara_sha(self) -> str:
+        """"" when the user has no rules."""
+        try:
+            source = self.custom_yara_path.read_text(encoding="utf-8") if self.custom_yara_path else ""
+            return hashlib.sha256(source.encode("utf-8")).hexdigest() if strip_yara_comments(source).strip() else ""
+        except (OSError, FeedValidationError, ValueError):
+            return ""
+
+    def _mark_custom_yara(self, sha: str) -> None:
+        _atomic_write_bytes(self.feeds_dir / CUSTOM_YARA_MARK, sha.encode("ascii"), mode=0o644)
+
+    def apply_custom_yara(self, config_path: Path) -> list[str]:
+        """Compile the user's YARA rules when they have changed, with the feeds as last downloaded. Returns what went wrong."""
+        try:
+            return self._apply_custom_yara(config_path)
+        except OSError as exc:  # a full disk, for example: the rest of Apply must still happen
+            return [f"your YARA rules could not be applied: {exc}"[:300]]
+
+    def _apply_custom_yara(self, config_path: Path) -> list[str]:
+        try:
+            made_from = (self.feeds_dir / CUSTOM_YARA_MARK).read_text(encoding="ascii").strip()
+        except (OSError, ValueError):
+            made_from = ""
+        sha = self._custom_yara_sha()
+        if sha == made_from.removeprefix(ROLLED_BACK):
+            return []
+        if made_from.startswith(ROLLED_BACK):
+            return ["the feeds were rolled back, so your changed rules take effect with the next feed update"]
+        opt_in, disabled = load_karamazov_feed_config(config_path)
+        cache = feed_guard.FeedCache(self.feeds_dir / "cache")
+        errors: list[str] = []
+        with _only_one(self.staging_root) as alone:
+            if not alone:
+                return ["a feed update is running; apply again when it is done"]
+            stage_dir = Path(tempfile.mkdtemp(prefix="karamazov-stage-", dir=str(self.staging_root)))
+            try:
+                parts = self._own_yara(errors)
+                for feed in self.load_manifest() + load_custom_feeds(config_path):
+                    fid = str(feed.get("id", ""))
+                    if feed.get("target") != "yara_compiled" or fid in disabled or not (
+                            feed.get("enabled") or opt_in and feed.get("opt_in")):
+                        continue
+                    kept = cache.load(fid)  # however old: these are the rules in use
+                    if kept is not None and kept.get("kind") == "yara_compiled" and kept["entries"]:
+                        parts.append((fid, kept["entries"]))
+                if not parts:
+                    return errors
+                self._stage_rules(stage_dir, "yara", parts)
+                try:
+                    self._run_preflight_validators(stage_dir, has_pf=False, has_suri=False, has_yara=True)
+                except FeedValidationError:
+                    good, bad = self._without_bad_parts(stage_dir, "yara", parts, {})
+                    errors += [f"{part}: {why}"[:300] for part, (_, why) in bad.items()]
+                    if not good:
+                        return errors
+                for name in ("karamazov-feeds.yar", "karamazov-compiled.yarc"):
+                    _atomic_write_bytes(self.feeds_dir / name, (stage_dir / name).read_bytes(), mode=0o644)
+                if not errors:  # else the next Apply says so again
+                    self._mark_custom_yara(sha)
+            except (FeedUpdateError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                errors.append(str(exc)[:300])
+            finally:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+        return errors
 
     def rollback_feeds(self) -> list[str]:
         """Restore previously backed-up feeds from previous/ into active targets."""
@@ -1580,6 +1739,9 @@ class FeedUpdater:
             if src.is_file():
                 _atomic_write_bytes(dst, src.read_bytes(), mode=0o644)
                 restored.append(fname)
+        if "karamazov-compiled.yarc" in restored:
+            # The kept copies of the feeds are of the update that is being undone, so nothing is compiled before the next one.
+            self._mark_custom_yara(ROLLED_BACK + self._custom_yara_sha())
         return restored
 
     @staticmethod
@@ -1644,7 +1806,8 @@ class FeedUpdater:
         try:
             manifest_feeds = self.load_manifest() + list(custom_feeds or [])
             protected_nets = load_protected_nets(self.protected_nets_path) | frozenset(feed_guard.guard_networks())
-            guard_domains = feed_guard.load_guard_domains()
+            guard_domains = feed_guard.load_guard_domains() | {
+                host for host in (_url_host(str(feed.get("url", ""))) for feed in manifest_feeds) if host}
             cache = feed_guard.FeedCache(self.feeds_dir / "cache")
             pending_cache: dict[str, tuple[Path | list[str] | None, str]] = {}
             disabled_set = {f.strip() for f in (disabled_feeds or set()) if f.strip()}
@@ -1663,6 +1826,16 @@ class FeedUpdater:
                 elif not feed.get("enabled", False) and not (include_opt_in and feed.get("opt_in", False)):
                     continue
                 selected.append(feed)
+
+            def check_size(feed: dict[str, Any], count: int) -> None:
+                """The other lists count their entries in the kept copy; these keep whole files."""
+                kept = cache.fresh(feed) or {}
+                kind, entries = str(kept.get("kind", "")), kept.get("entries") or []
+                before = (_yara_rules(entries) if kind == "yara_compiled" else len(entries) if kind == "suricata_rules"
+                          else sum(b.count(b"\n") for _, b in _split_kept(kind, entries)[5]) if kind == "clamav_db" else 0)
+                problem = feed_guard.shrink_problem(count, before)
+                if problem:
+                    raise FeedValidationError(problem)
 
             ip_entries = MergedList(stage_dir, "ip")
             rule_parts: list[tuple[str, list[str]]] = []
@@ -1720,6 +1893,8 @@ class FeedUpdater:
                             len(entries), cache.count(fid, feed_guard.stale_limit_sec(feed)),
                             allow_empty=bool(feed.get("allow_empty")),
                         )
+                        if not problem and target == "pf_blocklist":
+                            problem = feed_guard.coverage_problem(entries)
                         if problem:
                             raise FeedValidationError(problem)
                         part = CACHED_TARGETS[target](ip_entries, domains, sha256_hashes).extend(entries)
@@ -1731,7 +1906,8 @@ class FeedUpdater:
                             text = self._apart(lambda: _extract_from_tar_gz(payload, (".rules",)).encode("utf-8")).decode("utf-8", "replace")
                         else:
                             text = payload.decode("utf-8", errors="replace")
-                        entries = drop_pass_rules(validate_suricata_rule_syntax(text), fid)
+                        entries = drop_pass_rules(validate_suricata_rule_syntax(text, skip_unknown=True), fid)
+                        check_size(feed, len(entries))
                         rule_parts.append((fid, entries))
                         pending_cache[fid] = (entries, target)
                     elif target == "yara_compiled":
@@ -1740,6 +1916,7 @@ class FeedUpdater:
                         else:
                             text = payload.decode("utf-8", errors="replace")
                         entries = [validate_yara_source_syntax(text)]
+                        check_size(feed, _yara_rules(entries))
                         yara_parts.append((fid, entries))
                         pending_cache[fid] = (entries, target)
                     elif target == "ioc_feed":
@@ -1756,6 +1933,7 @@ class FeedUpdater:
                         result.guarded_domains += len(dropped)
                         problem = feed_guard.shrink_problem(len(cidrs) + len(doms) + len(hlist),
                                                             cache.count(fid, feed_guard.stale_limit_sec(feed)))
+                        problem = problem or feed_guard.coverage_problem(cidrs)
                         if problem:
                             raise FeedValidationError(problem)
                         ip_entries.extend(cidrs)
@@ -1765,6 +1943,7 @@ class FeedUpdater:
                                               + [f"sha256 {e}" for e in hlist], target)
                     elif target == "clamav_db":
                         parts = validate_clamav_payload(payload)
+                        check_size(feed, sum(b.count(b"\n") for _, b in parts))
                         for clam_name, clam_bytes in parts:
                             # Several feeds may produce the same database type: append, do not overwrite.
                             clamav_artifacts[clam_name] = clamav_artifacts.get(clam_name, b"") + clam_bytes
@@ -1811,8 +1990,13 @@ class FeedUpdater:
                         feed_records[fid] = {"status": "failed", "target": target, "error": msg[:200]}
                     continue
 
-            if result.failed_feeds and not any(r.get("status") == "updated" for r in feed_records.values()):
-                raise FeedUpdateError("No feed could be fetched; keeping the active feeds")
+            # The block lists are built again even then: a feed that was switched off, or a copy that is too old,
+            # must not stay in use, or a list that itself blocks the downloads would stay for ever.
+            none_fetched = bool(result.failed_feeds) and not any(r.get("status") == "updated" for r in feed_records.values())
+            if none_fetched:
+                result.errors.append("No feed could be fetched; using the last good copies")
+                if not ip_entries and not domains and not self._too_old(selected, result.failed_feeds):
+                    raise FeedUpdateError("There is none; the active lists stay as they are")
 
             # A list whose feeds are all switched off becomes empty. One whose feed failed stays as it is.
             wanted = {str(r.get("target", "")) for r in feed_records.values()
@@ -1820,8 +2004,9 @@ class FeedUpdater:
 
             def emptied(target: str, active: Path) -> bool:
                 in_scope = targets is None or target in targets
-                return (feed_ids is None and in_scope and not wanted & {target, "ioc_feed"}
-                        and active.is_file() and active.stat().st_size > 1)
+                return (feed_ids is None and in_scope and active.is_file() and active.stat().st_size > 1
+                        and (not wanted & {target, "ioc_feed"}
+                             or target in ("pf_blocklist", "domain_list") and self._too_old(selected, result.failed_feeds)))
 
             # Materialize staged artifacts
             swap_pairs: list[tuple[Path, Path]] = []
@@ -1854,22 +2039,8 @@ class FeedUpdater:
                 swap_pairs.append((stage_dir / "karamazov-feeds.rules", self.suricata_rules_dir / "karamazov-feeds.rules"))
 
             # Include built-in base YARA rules and Web UI custom.yar when present and non-comment
-            own_yara: list[tuple[str, list[str]]] = []
-            for part, path in (("built-in YARA rules", self.base_yara_path), ("your YARA rules", self.custom_yara_path)):
-                if path is None:
-                    continue
-                if path.is_symlink():
-                    raise FeedValidationError(f"Refusing symlink YARA path: {path}")
-                if not path.is_file():
-                    continue
-                try:
-                    source = path.read_text(encoding="utf-8")
-                    if strip_yara_comments(source).strip():
-                        own_yara.append((part, [validate_yara_source_syntax(source)]))
-                except (FeedValidationError, ValueError) as exc:  # the feeds do not have to wait until it is mended
-                    result.errors.append(f"{part}: {exc}")
-
-            yara_parts[:0] = own_yara  # first, so that a feed that clashes with them is the one left out
+            custom_mark = self._custom_yara_sha()
+            yara_parts[:0] = self._own_yara(result.errors)  # first, so that a feed that clashes with them is the one left out
             has_yara = bool(yara_parts)
             if has_yara:
                 self._stage_rules(stage_dir, "yara", yara_parts)
@@ -1882,7 +2053,7 @@ class FeedUpdater:
 
             if domains or emptied("domain_list", self.feeds_dir / "karamazov-domains.txt"):
                 staged_domains = stage_dir / "karamazov-domains.txt"
-                counts["domain"] = domains.write(staged_domains)
+                counts["domain"] = domains.write_in_turn(staged_domains)
                 swap_pairs.append((staged_domains, self.feeds_dir / "karamazov-domains.txt"))
 
             for clam_name, clam_bytes in clamav_artifacts.items():
@@ -1941,7 +2112,7 @@ class FeedUpdater:
 
             active_updated = sum(1 for r in feed_records.values() if r.get("status") == "updated")
             metadata = {
-                "updated_at_utc": datetime.now(timezone.utc).isoformat(),
+                "updated_at_utc": self._last_update() if none_fetched else datetime.now(timezone.utc).isoformat(),
                 "active_feed_count": active_updated,
                 "stripped_protected_cidrs": result.stripped_protected_cidrs,
                 "guarded_domains": result.guarded_domains,
@@ -1956,7 +2127,8 @@ class FeedUpdater:
             swap_pairs.append((staged_meta, self.feeds_dir / "feeds_metadata.json"))
 
             # Snapshot existing active files to previous/ before atomic swap
-            backups = self._backup_active_to_previous([dst for _, dst in swap_pairs] + leftovers)
+            backups = self._backup_active_to_previous([dst for _, dst in swap_pairs] + leftovers,
+                                                      {dst: src for src, dst in swap_pairs})
 
             try:
                 for src, dst in swap_pairs:
@@ -1969,6 +2141,8 @@ class FeedUpdater:
                 result.rolled_back = True
                 return result
 
+            if has_yara:
+                self._mark_custom_yara(custom_mark)
             if reload_suricata and has_suri:
                 proc = self.cmd_runner(self.reload_cmd)
                 if getattr(proc, "returncode", 1) != 0:
@@ -2004,7 +2178,9 @@ class FeedUpdater:
             if has_pf:
                 # persist-file tables load only with the ruleset: ask the enforcer to refresh it.
                 metadata["feed_table_reload"] = self.enforcer_notifier()
-            result.ok = not result.rolled_back or any(r.get("status") == "updated" for r in feed_records.values())
+            result.rebuilt = True
+            result.ok = not none_fetched and (not result.rolled_back
+                                              or any(r.get("status") == "updated" for r in feed_records.values()))
             result.updated_feeds = sum(r.get("status") == "updated" for r in feed_records.values())
             result.metadata = metadata
             return result
@@ -2240,12 +2416,13 @@ def _update(args: argparse.Namespace) -> int:
         custom_feeds=load_custom_feeds(Path(args.config)) if args.config else [],
         targets=targets,
     )
-    dns_res = _dns() if args.config and res.ok else None
+    dns_res = _dns() if args.config and (res.ok or res.rebuilt) else None
     print(
         json.dumps(
             {
                 "dns": dns_res,
                 "ok": res.ok,
+                "rebuilt": res.rebuilt,
                 "updated_feeds": res.updated_feeds,
                 "failed_feeds": res.failed_feeds,
                 "stripped_protected_cidrs": res.stripped_protected_cidrs,

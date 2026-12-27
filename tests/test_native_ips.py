@@ -232,9 +232,9 @@ class TestSettings(unittest.TestCase):
 class TestFindings(unittest.TestCase):
     """An alert about a sender that never proved its address must not count as evidence against that address."""
 
-    def finding(self, turned: bool = False, **alert: object) -> Finding:
+    def finding(self, turned: bool = False, proto: str = "UDP", **alert: object) -> Finding:
         event = {"event_type": "alert", "timestamp": "2026-12-23T12:00:00.000000+0000", "src_ip": "203.0.113.7", "src_port": 4000,
-                 "dest_ip": "192.168.1.20", "dest_port": 53413, "proto": "UDP",
+                 "dest_ip": "192.168.1.20", "dest_port": 53413, "proto": proto,
                  "alert": {"action": "blocked", "signature_id": 4466001, "signature": "KARAMAZOV test", "severity": 1, **alert}}
         if turned:
             event.update(src_ip=event["dest_ip"], dest_ip=event["src_ip"])
@@ -266,8 +266,9 @@ class TestFindings(unittest.TestCase):
         self.assertNotIn("unconfirmed", self.finding(proven=True).evidence)
         self.assertIn("stopped", self.finding().summary)
         self.assertNotIn("stopped", self.finding(action="allowed").summary)
-        # Suricata does not say; nothing changes for it.
-        self.assertNotIn("unconfirmed", self.finding().evidence)
+        # Suricata does not say. Its alerts on TCP come from connections; a lone UDP packet can carry any sender.
+        self.assertNotIn("unconfirmed", self.finding(proto="TCP").evidence)
+        self.assertIs(self.finding().evidence.get("unconfirmed"), True)
 
 
 if __name__ == "__main__":

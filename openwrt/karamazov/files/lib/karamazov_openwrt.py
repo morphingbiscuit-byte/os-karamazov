@@ -44,7 +44,7 @@ ENFORCER_SOCK = "/var/run/karamazov/enforcer.sock"
 LEASES = Path("/tmp/dhcp.leases")
 CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt"
 SERVICE_USER = "karamazov"
-VERSION = "2.7.0"
+VERSION = "2.7.1"
 
 Runner = Callable[[list[str]], str]
 
@@ -62,6 +62,10 @@ MAX_IPS_DISABLED = 200
 IPS_STATS = Path("/var/run/karamazov/ips-stats.json")
 # Feed targets a router can use: IP lists (nftables) and domain lists (dnsmasq, heuristics).
 OPENWRT_FEED_TARGETS = "pf_blocklist,domain_list"
+# The address for notifications has a settings file of its own, which read-only users of LuCI cannot read.
+NOTIFY_CONFIG = "karamazov_notify"
+OVERVIEW_ROWS = 50
+SERIOUS_SCORE = 70  # as in the count of high severity
 
 DEFAULTS: dict[str, str] = {
     "enabled": "0",
@@ -315,6 +319,12 @@ def home_networks(ifaces: list[dict[str, Any]]) -> list[str]:
     return sorted(n for n in nets if n and ("/" not in n or ipaddress.ip_network(n).prefixlen >= 8))
 
 
+def own_networks(home: list[str]) -> list[str]:
+    """The networks behind the router with public addresses. Private ones are never taken for strangers anyway."""
+    public = [n for n in map(ipaddress.ip_network, home) if not _is_private(n)]
+    return [str(n) for v in (4, 6) for n in ipaddress.collapse_addresses(n for n in public if n.version == v)]
+
+
 def interface_dns(ifaces: list[dict[str, Any]]) -> list[str]:
     servers: set[str] = set()
     for iface in ifaces:
@@ -427,10 +437,13 @@ def _nft_body(protected: list[str], early: bool, enforce: bool) -> str:
         f"\t\tip6 daddr @{n}6 counter reject with icmpx type admin-prohibited\n" for n in lists)
     skip_src = "\t\tip saddr @protect4 return\n\t\tip6 saddr @protect6 return\n"
     skip_dst = "\t\tip daddr @protect4 return\n\t\tip6 daddr @protect6 return\n"
+    # A protected device may talk to any address, so what comes back passes. Nobody on a list may call it.
+    calls = "".join(f"\t\tct direction original {line.strip()}\n" for line in drop_from.splitlines())
     rules = {
         "prerouting": "\t\tiifname \"lo\" return\n" + skip_src + drop_from if early else "",
         "input": "" if early else "\t\tiifname \"lo\" return\n" + skip_src + drop_from,
-        "forward": skip_src + skip_dst + ("" if early else drop_from) + reject_to,
+        "to_protected": "" if early else calls,
+        "forward": skip_src + (skip_dst if early else skip_dst.replace("return", "goto to_protected") + drop_from) + reject_to,
         "output": "\t\toifname \"lo\" return\n" + skip_dst + reject_to,
     }
     elements = ""
@@ -439,12 +452,12 @@ def _nft_body(protected: list[str], early: bool, enforce: bool) -> str:
         if nets:
             elements += f"add element inet karamazov protect{fam} {{ " + ", ".join(nets) + " }\n"
     return (
-        "table inet karamazov {\n" + "".join(sets) + chains + "}\n"
+        "table inet karamazov {\n" + "".join(sets) + chains + "\tchain to_protected { }\n}\n"
         "flush set inet karamazov protect4\nflush set inet karamazov protect6\n"
-        + "".join(f"flush chain inet karamazov {n}\n" for n, _, _ in NFT_CHAINS)
+        + "".join(f"flush chain inet karamazov {n}\n" for n in rules)
         + elements
         + "table inet karamazov {\n"
-        + "".join(f"\tchain {n} {{\n{rules[n]}\t}}\n" for n, _, _ in NFT_CHAINS if rules[n]) + "}\n"
+        + "".join(f"\tchain {n} {{\n{text}\t}}\n" for n, text in rules.items() if text) + "}\n"
     )
 
 
@@ -454,7 +467,8 @@ def render_nft(protected: list[str], early: bool = False, enforce: bool = True) 
     Priority -100 runs before firewall4's filter chains (priority 0), so a drop here wins, and
     `fw4 reload` only rebuilds "inet fw4", never this table. Protected addresses (the router,
     its DNS servers and gateways, your own list) are let through before any block rule, so a bad
-    feed entry cannot cut the router off. Inbound traffic from a listed address is dropped, with
+    feed entry cannot cut the router off. Only a new connection from a listed address to a protected
+    device behind the router is dropped. Inbound traffic from a listed address is dropped, with
     `early` before the router looks up a route or tracks the connection (priority -300); traffic
     towards one is rejected, so a client fails fast instead of timing out.
     """
@@ -555,6 +569,7 @@ def cmd_ips_offload(reading: Optional[bool] = None, run: Runner = _run) -> dict[
 def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str], list[str]]:
     """Your own block lists from UCI: (networks, domains). Protected networks are dropped."""
     prot = [ipaddress.ip_network(n) for n in protected]
+    feeds = _import("update_feeds")
     nets: list[str] = []
     for raw in _as_list(opts.get("block_ip")):
         try:
@@ -563,7 +578,10 @@ def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str],
             continue
         # Public addresses only: private, CGNAT (the ISP's own gateways), documentation,
         # link-local and multicast ranges are never yours to block from a router list.
-        if not net.is_global or net.is_multicast:
+        if not net.is_global or net.is_multicast or net.prefixlen < (8 if net.version == 4 else 32):
+            continue
+        # A wide range is "global" even with a private network in it.
+        if any(net.overlaps(p) for p in feeds.PRIVATE_INTERNAL_NETS | feeds.IMMUTABLE_PROTECTED_NETS if p.version == net.version):
             continue
         if any(net.overlaps(p) for p in prot if p.version == net.version):
             continue
@@ -576,13 +594,28 @@ def custom_lists(opts: dict[str, Any], protected: list[str]) -> tuple[list[str],
     return sorted(set(nets)), sorted(set(domains))
 
 
+# What the engine takes as the name of a zone (zones.py), in any case. UNZONED is its word for all other traffic.
+_ZONE_NAME_RE = re.compile(r"(?!UNZONED\Z)[A-Z][A-Z0-9_]{0,15}")
+
+
+def zone_names(zones: list[dict[str, Any]]) -> list[str]:
+    """The name of each zone for the engine. It leaves out a zone whose name it cannot take or knows already, and the
+    devices in it would get the mode at the top. Such a zone gets a number for a name and keeps its own mode."""
+    asked, names = [str(z["name"]).upper() for z in zones], []
+    for i, name in enumerate(asked, 1):
+        if not _ZONE_NAME_RE.fullmatch(name) or name in names:
+            name = f"ZONE_{i}"
+            while name in asked or name in names:
+                name += "_"
+        names.append(name)
+    return names
+
+
 def zone_list(uci: dict[str, Any], interfaces: dict[str, dict[str, list[str]]]) -> list[dict[str, Any]]:
     """The zones, each with the networks and adapters of the interfaces that it names."""
     zones = []
     for z in uci["typed"].get("zone", []):
-        name = str(z.get("name", "")).strip()
-        if not name:
-            continue
+        name = str(z.get("name", "")).strip() or "(no name)"
         chosen = [w for v in _as_list(z.get("interface")) for w in v.split()]
         found = [interfaces[i] for i in chosen if i in interfaces]
         zones.append({"name": name, "mode": str(z.get("mode", "monitor")), "interfaces": chosen,
@@ -596,6 +629,7 @@ def render_heuristics(uci: dict[str, Any], facts: dict[str, Any]) -> dict[str, A
     alert = _int(opts, "alert_threshold", 1, 100)
     ban_short = max(alert, _int(opts, "ban_short_threshold", 1, 100))
     ban_long = max(ban_short, _int(opts, "ban_long_threshold", 1, 100))
+    zones = zone_list(uci, facts.get("interfaces", {}))
     cfg: dict[str, Any] = {
         "mode": opts["mode"] if _bool(opts, "enabled") else "monitor",
         "thresholds": {"alert": alert, "ban_short": ban_short, "ban_long": ban_long},
@@ -614,7 +648,9 @@ def render_heuristics(uci: dict[str, Any], facts: dict[str, Any]) -> dict[str, A
         "eve_sock": "/var/run/karamazov/eve.sock",
         "eve_json": "/var/run/karamazov/no-suricata.json",
         "dpi_sock": "/var/run/karamazov/dpi.sock",
-        "zones": zone_list(uci, facts.get("interfaces", {})),
+        "zones": [{**z, "name": name} for z, name in zip(zones, zone_names(zones))],
+        # A device with a public address is still not a stranger, whether a zone has its network or not.
+        "own_networks": own_networks(facts.get("home", [])),
         # Traffic outside any zone follows the global mode unless default_zone_mode says
         # otherwise; the global mode stays the ceiling (monitor never blocks).
         "default_zone_mode": str(opts.get("default_zone_mode") or opts["mode"])
@@ -826,28 +862,38 @@ def running_services(run: Runner = _run) -> set[str]:
     return {name for name, i in inst.items() if i.get("running")} if isinstance(inst, dict) else set()
 
 
+def dpid_stats(path: Path = DPI_STATS) -> dict[str, Any]:
+    """What karamazov-dpid wrote last, or nothing."""
+    try:
+        with _import("live_model").open_plain(path) as fh:
+            stats = json.loads(fh.read(65536))
+        return stats if isinstance(stats, dict) else {}
+    except (OSError, ValueError, RecursionError, ImportError):
+        return {}
+
+
+def _count(value: Any) -> int:
+    return value if type(value) is int and value > 0 else 0
+
+
 def capture_status(opts: dict[str, Any], running: bool, path: Path = DPI_STATS) -> list[dict[str, Any]]:
     """Each chosen adapter and whether karamazov-dpid reads it now: watching, missing, unreadable or stopped."""
-    told: dict[str, dict[str, Any]] = {}
-    if running:
-        try:
-            with _import("live_model").open_plain(path) as fh:
-                rows = json.loads(fh.read(65536)).get("interfaces")
-            told = {r["name"]: r for r in rows if isinstance(r, dict) and isinstance(r.get("name"), str)}
-        except (OSError, ValueError, TypeError, AttributeError, RecursionError, ImportError):
-            pass
-
-    def count(value: Any) -> int:
-        return value if type(value) is int and value > 0 else 0
-
+    rows = dpid_stats(path).get("interfaces") if running else None
+    told = {r["name"]: r for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict) and isinstance(r.get("name"), str)}
     out = []
     for name in dpi_interfaces(opts):
         row = told.get(name, {})
         state = row.get("state")
         out.append({"name": name, "state": state if state in ("watching", "missing", "unreadable") else
                     "starting" if running else "stopped",
-                    "packets": count(row.get("packets")), "dropped": count(row.get("dropped"))})
+                    "packets": _count(row.get("packets")), "dropped": _count(row.get("dropped"))})
     return out
+
+
+def dpi_rules_left_out(path: Path = DPI_STATS) -> dict[str, int]:
+    """How many lines of dpi-policy.conf karamazov-dpid could not use, and the number of the first one."""
+    stats = dpid_stats(path)
+    return {"count": _count(stats.get("rules_left_out")), "first": _count(stats.get("first_left_out"))}
 
 
 def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any],
@@ -871,11 +917,17 @@ def setup_notes(uci: dict[str, Any], protected: list[str], status: dict[str, Any
     dns = _bool(opts, "dns_events")
     note(not (_bool(opts, "flow_events") or dns or dpi or opts["ips"] != "off"), "nothing_watched")
     note(dpi and not DPI_PROGRAM.exists(), "dpi_missing")
+    rules = status.get("dpi_rules_left_out") or {}
+    unused = [rules["count"], rules["first"]] if rules.get("count") else []
+    note(dpi and unused, "dpi_rules_left_out", unused)
     note(opts["ips"] != "off" and not IPS_PROGRAM.exists(), "ips_missing")
     note(str(asked.get("ips")) == "prevent" and monitor, "ips_monitor")
     note(dns and not names_logged, "dns_log_off")
     note(opts["dns_blocking"] != "off" and monitor, "dns_monitor")
     note(monitor and any(z.get("mode") == "enforce" for z in uci["typed"].get("zone", [])), "zone_monitor")
+    zones = zone_list(uci, {})
+    renamed = [f"{z['name']} -> {name}" for z, name in zip(zones, zone_names(zones)) if z["name"].upper() != name]
+    note(renamed, "zone_names", renamed)
     alert, short, long = (_int(opts, k, 1, 100) for k in ("alert_threshold", "ban_short_threshold", "ban_long_threshold"))
     note(short < alert or long < short, "scores_order")
     left_out = [v for v in _as_list(opts.get("block_ip")) if not custom_lists({"block_ip": [v]}, protected)[0]]
@@ -923,6 +975,7 @@ def cmd_status(run: Runner = _run) -> dict[str, Any]:
         "ips": ips_status(opts, run),
     }
     out["dpi_interfaces"] = capture_status(opts, out["services"]["dpid"]) if _bool(opts, "dpi") else []
+    out["dpi_rules_left_out"] = dpi_rules_left_out() if out["services"]["dpid"] else {}
     facts = gather_facts(run)
     out["zones"] = [{k: z[k] for k in ("name", "mode", "interfaces", "networks")}
                     for z in zone_list(uci, facts["interfaces"])]
@@ -961,10 +1014,21 @@ def cmd_threats(limit: int, search: str = "") -> dict[str, Any]:
     return qdb.query_events(DB_PATH, limit=limit, offset=0, search=search)
 
 
+def recent_findings() -> dict[str, Any]:
+    """The newest findings, and older serious ones, so that many small ones do not push those out."""
+    out = cmd_threats(OVERVIEW_ROWS)
+    rows = out.get("items") or []
+    if (out.get("total") or 0) > len(rows):
+        there = {f["id"] for f in rows}
+        older = _import("query_db").query_events(DB_PATH, limit=OVERVIEW_ROWS, min_score=SERIOUS_SCORE)["items"]
+        out["items"] = rows + [f for f in older if f["id"] not in there]
+    return out
+
+
 def cmd_overview(with_silenced: bool = False) -> dict[str, Any]:
     """What the web page shows, from one program start: on a router the start takes longer than the work."""
     parts: dict[str, Callable[[], dict[str, Any]]] = {
-        "bans": lambda: enforcer_call({"action": "list"}), "status": cmd_status, "threats": lambda: cmd_threats(50)}
+        "bans": lambda: enforcer_call({"action": "list"}), "status": cmd_status, "threats": recent_findings}
     if with_silenced:
         parts["silenced"] = cmd_silenced
     out: dict[str, Any] = {"ok": True}
@@ -987,7 +1051,9 @@ def cmd_ban(target: str, seconds: int) -> dict[str, Any]:
 def cmd_notify(test: bool = False, run: Runner = _run) -> dict[str, Any]:
     """Read the settings as root, then do everything else, the network too, as the service user."""
     opts = main_options(parse_uci_show(run(["uci", "-q", "show", "karamazov"])))
-    settings = {"url": opts["notify_url"], "format": opts["notify_format"], "minScore": opts["notify_score"],
+    # The init script moves an address of older versions out of the main settings; until then it still counts.
+    address = parse_uci_show(run(["uci", "-q", "show", NOTIFY_CONFIG]), NOTIFY_CONFIG)["named"].get("main", {}).get("notify_url")
+    settings = {"url": address or opts["notify_url"], "format": opts["notify_format"], "minScore": opts["notify_score"],
                 "details": _bool(opts, "notify_details")}
     notifier = _import("notifier")
     try:
@@ -1038,8 +1104,8 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
             "--config", str(RUN_ETC / "karamazov.json"),
             "--firewall", "nft", "--targets", OPENWRT_FEED_TARGETS,
             "--ca-bundle", CA_BUNDLE, "--leave-table",
-            # Stopped means not blocking. The next start puts the names into dnsmasq.
-            "--dns-backend", "dnsmasq" if running_services(run) else "none"]
+            # The service may be stopped before the download ends: see refresh_dns.
+            "--dns-backend", "none"]
     proc = run_cmd(argv, capture_output=True, text=True, timeout=1800, check=False)
     try:
         res = json.loads((proc.stdout or "").strip().splitlines()[-1])
@@ -1048,11 +1114,29 @@ def cmd_update_feeds(run_cmd: Callable[..., Any] = subprocess.run,
     if res.get("ok"):
         # Until this is the same as feeds-wanted, the service starts another download.
         _write(out_dir / "feeds-used", wanted, 0o644)
+    if res.get("ok") or res.get("rebuilt"):
         # Only now that the updater has given its memory back: both together, with nft, ran a router
         # with 256 MB out of memory.
         loaded = reload({"action": "reload_feed_table"}, timeout=150.0)
         if not loaded.get("ok"):
             res["firewall_error"] = str(loaded.get("error") or loaded.get("status") or "")[:200]
+        res["dns"] = refresh_dns(out_dir, run)
+    return res
+
+
+def refresh_dns(out_dir: Path = RUN_ETC, run: Runner = _run) -> dict[str, Any]:
+    """Put the new names into dnsmasq, unless the service is stopped by now: stopped means not blocking. The next start does it."""
+    stopped = out_dir / "stopped"  # made by the service before it takes the list away
+    if stopped.exists() or not running_services(run):
+        return {"ok": True, "status": "stopped"}
+    dns = _import("dnsmasq_blocklist")
+    try:
+        cfg = json.loads(_read(out_dir / "karamazov.json") or "{}")
+        res = dns.apply(cfg)
+        if stopped.exists():  # it took the list away just before this one was written
+            res = dns.apply({})
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": str(exc)[:200]}
     return res
 
 

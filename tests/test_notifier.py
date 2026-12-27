@@ -134,6 +134,23 @@ class TestNotifier(unittest.TestCase):
                 notifier.check_url(bad)
         self.assertEqual(notifier.check_url(" https://ntfy.sh/topic "), "https://ntfy.sh/topic")
 
+    def test_the_settings_pages_accept_what_can_be_used_and_nothing_else(self) -> None:
+        xml = (REPO_ROOT / "opnsense-plugin/src/opnsense/mvc/app/models/OPNsense/Karamazov/Karamazov.xml").read_text(encoding="utf-8")
+        mask = re.search(r"<url type=\"TextField\">.*?<Mask>/(.+?)/D</Mask>", xml[xml.index("<notify>"):], re.S)[1]
+        page = (REPO_ROOT / "openwrt/luci-app-karamazov/htdocs/luci-static/resources/view/karamazov/settings.js").read_text(encoding="utf-8")
+        luci = re.search(r"/(\^\S+\$)/\.test", page[page.index("'notify_url'"):])[1]
+        for url in ("https://ntfy.sh/topic", "https://hooks.example:8443/a/b?c=d&e=%20#f", "https://[2001:db8::1]/x", "https://a.example?x",
+                    "https://ntfy.sh/" + "a" * 484, "https://ntfy.sh/a@b",
+                    "https://me:pw@ntfy.sh/x", "https://me@ntfy.sh/x", "https://ntfy.sh/k\u00fcche", "https://ntfy.sh/" + "a" * 485,
+                    "https://ntfy.sh/a b", 'https://ntfy.sh/"', "https://ntfy.sh/a\\b", "https://", "http://ntfy.sh/x", "https:///x"):
+            try:
+                usable = bool(notifier.check_url(url))
+            except ValueError:
+                usable = False
+            for rule in (mask, luci):
+                self.assertEqual(bool(re.search(rule, url)), usable, (url, rule))
+        self.assertTrue(re.search(mask, ""))  # off
+
     def test_post_and_no_redirect(self) -> None:
         seen: list[tuple] = []
 

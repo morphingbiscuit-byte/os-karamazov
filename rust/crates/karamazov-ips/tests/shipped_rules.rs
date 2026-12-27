@@ -212,6 +212,34 @@ fn an_odd_form_of_a_request_does_not_hide_the_attack() {
         );
     }
     let text = String::from_utf8(line).unwrap();
+    for (from, to) in [
+        ("GET /", " GET /"),
+        ("GET /", "\t\r\n \x0b\x1cGET /"),
+        ("GET /", "GET\x0b/"),
+        ("GET /", "GET\x0c \t/"),
+        ("GET /", "G3T.x /"),
+        ("GET /", "X /"),
+        ("GET /", "GET "),
+        (" HTTP/", "\x0bHTTP/"),
+    ] {
+        check(
+            &format!("{from} as {to:?}"),
+            text.replacen(from, to, 1).as_bytes(),
+        );
+    }
+    for size in [40, 1000] {
+        check(
+            "long method",
+            text.replacen("GET", &"G".repeat(size), 1).as_bytes(),
+        );
+    }
+    for size in [2, 1500, 3000, 6000] {
+        let target = format!("GET {}/../", "a".repeat(size));
+        check(
+            &format!("no slash, address of {size}"),
+            text.replacen("GET /", &target, 1).as_bytes(),
+        );
+    }
     for scheme in ["x", "ws", "a+b.c-d"] {
         check(
             "another scheme",

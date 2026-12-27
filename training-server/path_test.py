@@ -138,6 +138,36 @@ def invented(rng: np.random.Generator, count: int, attack: str = "") -> list[tup
     return out
 
 
+def sent(number: int, day: int, known: int, counter: int, x: list[int], rules: Iterable[tuple[int, ...]] = ()) -> bytes:
+    """A record of the archive with 30 rows that differ in their second half only."""
+    rules = list(rules)
+    rows = b"".join(ts.ROW.pack(0, 0, 0, 1, bytes(x), bytes([number, day % 256, i, *[9] * 22])) for i in range(30))
+    body = ts.HEAD.pack(ts.FORMAT, bytes(3), 1, 1, 1, 1, 5, 30, len(rules)) + rows + b"".join(ts.COUNT.pack(*r) for r in rules)
+    return prepare.RECORD.pack(prepare.RECORD.size - 4 + len(body), ts.REPORT, day, bytes([number]) * 16, known, counter) + body
+
+
+class TestSorting(unittest.TestCase):
+    def sort(self, records: Iterable[bytes]) -> dict[str, Any]:
+        with tempfile.TemporaryDirectory() as name:
+            (Path(name) / "2027-01-01").write_bytes(b"".join(records))
+            return prepare.main(Path(name), Path(name) / "out")
+
+    def test_a_number_at_its_limit_hides_no_contradiction(self) -> None:
+        impossible = [0] * 25
+        impossible[5] = 160  # a million failed connections and no connection
+        fine = [255, 255, 0, 0, 0, 0, 0, 255, 0, 0, *[0] * 5, 255, *[0] * 9]  # so many that all of it was cut off
+        cases = {1: impossible, 2: [*impossible[:24], 255], 3: fine}
+        told = self.sort(sent(n, day, 0, day, x) for n, x in cases.items() for day in (100, 140))
+        self.assertEqual({int(k[:2], 16) for k in told["held_back"]}, {1, 2})
+
+    def test_one_router_does_not_decide_which_rule_is_bad(self) -> None:
+        zero = [0] * 25
+        loud = [sent(9, day, 0, day, zero, [(1, 1, 65535, 65535, 65535, 0, 0)] * 64) for day in range(100, 140)]
+        calm = [sent(n, day, 1, day, zero, [(2, 2, 3, 3, 1, 0, 0)]) for n in (1, 2) for day in (100, 139)]
+        rules = self.sort(loud + calm)["rules_in_networks"]
+        self.assertEqual([(r["behaviour"], r["false"], r["false_at_known"]) for r in rules], [(ts.BEHAVIOURS[2], 2, 2), ("beacon", 1, 0)])
+
+
 class TestPath(unittest.TestCase):
     def test_from_the_router_to_the_models(self) -> None:
         with tempfile.TemporaryDirectory() as name:
@@ -161,7 +191,7 @@ class TestPath(unittest.TestCase):
             self.assertEqual(tidy.main(archive), 0, "the server left something of the deleted router")
             told = prepare.main(archive, folder / "out")
             self.assertEqual(told["routers"], {"known": 12, "open": 21, "held_back": 1})
-            self.assertEqual({(r["rule"], r["behaviour"]) for r in told["rules"]} - {("c2_beacon", k) for k in (*KINDS, "")}, set())
+            self.assertEqual({(r["rule"], r["behaviour"]) for r in told["rules_in_networks"]} - {("c2_beacon", k) for k in (*KINDS, "")}, set())
             result = train.main(folder / "out")
             print(json.dumps(result, indent=1))
             self.assertEqual(result["problems"], [])

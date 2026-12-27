@@ -402,6 +402,32 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertEqual(zone["networks"], ["192.168.2.0/24", "192.168.9.0/24", "2001:db8:9::/64"])
         self.assertEqual(zone["devices"], ["br-guest"])
 
+    def test_own_public_networks_without_a_zone(self) -> None:
+        dump = [{"interface": "lan", "ipv4-address": [{"address": "192.168.1.1", "mask": 24}], "ipv6-prefix-assignment": [
+                    {"address": "2001:db8:5::", "mask": 64, "local-address": {"address": "2001:db8:5::1", "mask": 64}},
+                    {"address": "fd00:5::", "mask": 64}]},
+                {"interface": "wan", "ipv4-address": [{"address": "203.0.113.7", "mask": 24}],
+                 "route": [{"target": "0.0.0.0", "mask": 0, "nexthop": "203.0.113.1"}]}]
+        uci = kow.parse_uci_show("karamazov.main=karamazov\nkaramazov.main.enabled='1'\nkaramazov.main.mode='enforce'\n")
+        cfg = kow.render_heuristics(uci, {**self.facts, "home": kow.home_networks(dump)})
+        self.assertEqual((cfg["zones"], cfg["own_networks"]), ([], ["203.0.113.7/32", "2001:db8:5::/64"]))
+
+    def test_a_zone_with_a_name_that_the_engine_cannot_take(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-heuristics"))
+        self.addCleanup(sys.path.remove, str(REPO_ROOT / "daemon" / "karamazov-heuristics"))
+        from zones import ZoneMap  # noqa: PLC0415
+        text = "karamazov.main=karamazov\nkaramazov.main.enabled='1'\nkaramazov.main.mode='enforce'\n"
+        names = ("guest-wifi", "IoT", "iot", "", "zone_1", "unzoned", "seventeen_letters")
+        for i, name in enumerate(names):
+            text += (f"karamazov.@zone[{i}]=zone\nkaramazov.@zone[{i}].name='{name}'\nkaramazov.@zone[{i}].mode='monitor'\n"
+                     f"karamazov.@zone[{i}].network='10.0.{i}.0/24'\n")
+        zones = ZoneMap.from_config(kow.render_heuristics(kow.parse_uci_show(text), self.facts))
+        got = [zones.zone_for_ip(f"10.0.{i}.5") for i in range(len(names))]
+        self.assertEqual(got, ["ZONE_1_", "IOT", "ZONE_3", "ZONE_4", "ZONE_1", "ZONE_6", "ZONE_7"])
+        self.assertEqual({zones.modes[z] for z in got}, {"monitor"})  # and not the mode at the top
+        self.assertEqual(self.notes(text)["zone_names"], ["guest-wifi -> ZONE_1_", "iot -> ZONE_3", "(no name) -> ZONE_4",
+                                                          "unzoned -> ZONE_6", "seventeen_letters -> ZONE_7"])
+
     def test_what_packet_inspection_reads_now(self) -> None:
         opts = {"dpi_interface": ["br-lan", "wg0", "eth9"]}
         sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-ml"))  # where the package has live_model.py beside it
@@ -422,6 +448,24 @@ class TestUciAndRenderers(unittest.TestCase):
             for bad in ("[" * 9000, "[]", '{"interfaces": 5}', '{"packets_total": 1}'):
                 path.write_text(bad, encoding="utf-8")
                 self.assertEqual(states(), ["starting"] * 3)
+
+    def test_dpi_rules_that_are_left_out(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "daemon" / "karamazov-ml"))
+        self.addCleanup(sys.path.remove, str(REPO_ROOT / "daemon" / "karamazov-ml"))
+        uci = kow.parse_uci_show("karamazov.main=karamazov\nkaramazov.main.enabled='1'\nkaramazov.main.dpi='1'\n")
+
+        def note() -> list[str]:
+            status = {"services": {"enforcer": True, "heuristics": True}, "dpi_rules_left_out": kow.dpi_rules_left_out(path)}
+            return [i for n in kow.setup_notes(uci, [], status, True) if n["id"] == "dpi_rules_left_out" for i in n["items"]]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "dpi-stats.json"
+            self.assertEqual(note(), [])
+            path.write_text('{"rules":3,"rules_left_out":2,"first_left_out":7}', encoding="utf-8")
+            self.assertEqual(note(), ["2", "7"])
+            for fine in ('{"rules_left_out":0,"first_left_out":0}', "[]", '{"rules_left_out":"<b>"}', "{"):
+                path.write_text(fine, encoding="utf-8")
+                self.assertEqual(note(), [])
 
     def test_disabled_means_monitor(self) -> None:
         uci = kow.parse_uci_show(UCI_SHOW.replace("enabled='1'", "enabled='0'"))
@@ -493,6 +537,20 @@ class TestUciAndRenderers(unittest.TestCase):
         late = kow.render_nft(["192.0.2.1/32"])
         self.assertNotIn("chain prerouting {\n", late)
         self.assertIn("ip saddr @feedip4 counter drop", late.split("chain forward {\n", 1)[1])
+
+    def test_a_listed_address_cannot_call_a_protected_device(self) -> None:
+        text = kow.render_nft(["192.168.1.10/32"])
+        forward = text.split("chain forward {\n", 1)[1].split("\n\t}", 1)[0]
+        steps = ["ip saddr @protect4 return", "ip daddr @protect4 goto to_protected", "ip saddr @ban4 counter drop", "ip daddr @ban4 counter reject"]
+        self.assertEqual(sorted(steps, key=forward.index), steps)
+        self.assertNotIn("daddr @protect4 return", forward)
+        guard = text.split("chain to_protected {\n", 1)[1].split("\n\t}", 1)[0].splitlines()
+        # What the device asked for comes back in the direction of the reply, and passes.
+        self.assertTrue(all(ln.strip().startswith("ct direction original ip") and ln.endswith(" counter drop") for ln in guard), guard)
+        self.assertEqual(len(guard), 8)
+        self.assertEqual(kow.render_nft([], enforce=False).split("chain to_protected {\n", 1)[1].split("}", 1)[0].count("drop"), 2)
+        self.assertNotIn("goto", kow.render_nft([], early=True))  # there nothing from a listed address comes this far
+        self.assertIn("flush chain inet karamazov to_protected\n", kow.render_protect_update([]))
 
     def test_protect_update_keeps_bans_and_lists(self) -> None:
         for early in (False, True):
@@ -694,6 +752,10 @@ class TestUciAndRenderers(unittest.TestCase):
             self.assertTrue(kow.cmd_notify(test=True, run=lambda argv: uci)["ok"])
             self.assertEqual(order, ["karamazov", "https://example.com/x", "karamazov", "test"])
             self.assertEqual(kow.cmd_notify(run=lambda argv: uci.replace("'1'", "'0'"))["status"], "off")
+            order.clear()
+            own = "karamazov_notify.main=notify\nkaramazov_notify.main.notify_url='https://example.com/new'\n"
+            kow.cmd_notify(run=lambda argv: own if argv[-1] == "karamazov_notify" else uci)
+            self.assertEqual(order[1], "https://example.com/new")
         with patch.object(kow, "_import", return_value=Fakes), patch.object(Fakes, "drop_root", return_value=False), \
                 patch.object(kow.os, "geteuid", return_value=0):
             self.assertFalse(kow.cmd_notify(run=lambda argv: uci)["ok"])
@@ -757,6 +819,71 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertIn("could not be read", got["k-threats-wrap"])
         self.assertNotIn("Nothing", got["k-threats-wrap"] + got["k-silenced-wrap"])
 
+    def test_block_button_is_for_the_attacker(self) -> None:
+        import query_db  # noqa: PLC0415
+        own4, own6, bad4, bad6 = "203.0.113.77", "2001:db8:42:7::20", "198.51.100.9", "2001:db8:9::9"
+        with tempfile.TemporaryDirectory() as tmp:
+            none, etc = Path(tmp) / "none", Path(tmp)
+            (etc / "protected-nets.conf").write_text(f"# x\n{own4}/32\n1.1.1.1\n", encoding="utf-8")
+            (etc / "ips.home").write_text("192.168.1.0/24,2001:db8:42::/48\n", encoding="utf-8")
+            zones = Path(tmp) / "zones"
+            zones.mkdir()
+            (zones / "heuristics.json").write_text(json.dumps(
+                {"zones": [{"networks": ["2001:db8:42::/48", "0.0.0.0/0"]}], "allow_internal_ban": True}), encoding="utf-8")
+            target = query_db.block_target
+            with patch.object(query_db, "interface_networks", return_value=frozenset()):
+                for src, dst, behaviour, folder, want in (
+                        (bad4, own4, "outside_scan", etc, bad4), (bad6, own6, "outside_scan", etc, bad6),
+                        (bad6, own6, "", etc, bad6), (own6, bad6, "beacon", etc, bad6), (bad6, own6, "", zones, bad6),
+                        # Nothing is known about whose address it is: the rule says who attacks, or nobody is named.
+                        (bad6, own6, "outside_scan", none, bad6), (bad6, own6, "", none, ""),
+                        ("192.168.1.5", bad4, "", none, bad4), (bad4, "192.168.1.5", "", none, bad4),
+                        ("::ffff:" + bad4, "192.168.1.5", "", none, bad4),
+                        ("192.168.1.5", "1.1.1.1", "", etc, ""), ("192.168.1.5", "192.168.1.6", "", etc, ""),
+                        ("192.168.1.5", "192.168.1.6", "", zones, "192.168.1.5"), ("fe80::1", "fd00::1", "", etc, ""), ("<b>", None, "", etc, "")):
+                    self.assertEqual(target(src, dst, behaviour, folder), want, (src, dst, behaviour, folder.name))
+            # A firewall with a changing address knows it from its adapters.
+            text = f"re0: flags=1\n\tinet {own4} netmask 0xffffff00 broadcast 203.0.113.255\n\tinet6 2001:db8:42:7::1 prefixlen 64\n"
+            query_db.interface_networks.cache_clear()
+            self.addCleanup(query_db.interface_networks.cache_clear)
+            with patch.object(query_db.subprocess, "run", return_value=FakeResult(stdout=text)):
+                self.assertEqual([target(bad4, own4, "", none), target(own6, bad6, "", none), target("192.168.1.5", own4, "", none)],
+                                 [bad4, bad6, ""])
+        row = {"id": 1, "ts": 1.0, "detector": "lateral_recon", "score": 80, "src_ip": bad4, "dst_ip": own4, "summary": "x", "action": "alert"}
+        for told, offered in ((bad4, ["Block " + bad4]), ("", []), (None, ["Block " + own4])):
+            shown = {**row, **({} if told is None else {"block_target": told})}
+            self.assertEqual(self.page({"ok": True, "status": {"enabled": True}, "threats": {"ok": True, "items": [shown]}})["offered"], offered)
+
+    def test_small_findings_do_not_push_out_a_serious_one(self) -> None:
+        from engine import Finding, TelemetryDB  # noqa: PLC0415
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "k.db"
+            store = TelemetryDB(db)
+            for i in range(120):
+                store.insert_finding(Finding(detector="c2_beacon", mitre_id="T1071", score=95 if i in (3, 4) else 45, src_ip="192.168.1.5",
+                                             dst_ip="198.51.100.9", dst_port=443, proto="TCP", vlan_zone="", sni="", ja4="", summary="x",
+                                             ts=1000.0 + i), "alert")
+            store.close()
+            with patch.object(kow, "DB_PATH", db), patch.object(kow, "_as_service"):
+                got = kow.recent_findings()
+        self.assertEqual(([r["id"] for r in got["items"]][49:], got["total"]), ([71, 5, 4], 120))
+        shown = self.page({"ok": True, "status": {"enabled": True}, "threats": got})["k-threats-wrap"]
+        self.assertIn("Shown are 52 of 120 findings", shown)
+
+    def test_a_deletion_that_takes_long_gets_an_answer(self) -> None:
+        text = (LUCI / "root" / "usr" / "libexec" / "rpcd" / "luci.karamazov").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            jshn, kz = Path(tmp) / "jshn.sh", Path(tmp) / "karamazov"
+            jshn.write_text("json_init() { :; }\njson_add_boolean() { :; }\njson_add_string() { echo \"$1=$2\"; }\njson_dump() { :; }\n")
+            text = text.replace("/usr/share/libubox/jshn.sh", str(jshn)).replace("KZ=/usr/sbin/karamazov", f"KZ={kz}")
+            for work, want in (("echo '{\"ok\": true}'", '{"ok": true}'), ("exit 1", "error=karamazov command failed"),
+                               ("sleep 6; echo '{}'", "status=working")):
+                kz.write_text(f"#!/bin/sh\n{work}\n")
+                kz.chmod(0o755)
+                done = subprocess.run(["sh", "-c", text.replace('-lt 15 ]', '-lt 2 ]'), "x", "call", "training_delete"], input="{}\n",
+                                      capture_output=True, text=True, timeout=5, env={**os.environ, "TMPDIR": tmp}, check=False)
+                self.assertEqual(done.stdout.strip(), want)
+
     def test_update_feeds_argv_targets_router_lists_only(self) -> None:
         seen: list[list[str]] = []
 
@@ -775,15 +902,16 @@ class TestUciAndRenderers(unittest.TestCase):
         def running(_argv: list[str]) -> str:
             return '{"karamazov": {"instances": {"enforcer": {"running": true}}}}'
         (out / "feeds-wanted").write_text("chosen\n", encoding="utf-8")
-        self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd, reload=reload, out_dir=out, run=running), {"ok": True})
+        with patch.object(dnsmasq_blocklist, "apply", return_value={"ok": True}):
+            self.assertEqual(kow.cmd_update_feeds(run_cmd=run_cmd, reload=reload, out_dir=out, run=running),
+                             {"ok": True, "dns": {"ok": True}})
         self.assertEqual((out / "feeds-used").read_text(encoding="utf-8"), "chosen\n")
         # The enforcer loads the list only once the updater, and its memory, is gone.
         self.assertEqual(seen[1:], [["reload_feed_table"]])
         self.assertIn("--leave-table", seen[0])
         failed = kow.cmd_update_feeds(run_cmd=run_cmd, reload=lambda *_a, **_k: {"ok": False, "error": "x"},
                                       out_dir=out)
-        self.assertEqual(failed, {"ok": True, "firewall_error": "x"})
-        self.assertEqual(seen[-1][seen[-1].index("--dns-backend") + 1], "none")  # a stopped service blocks nothing
+        self.assertEqual(failed, {"ok": True, "firewall_error": "x", "dns": {"ok": True, "status": "stopped"}})
         argv = seen[0]
         seen.clear()
         (out / "feeds-used").unlink()
@@ -791,8 +919,43 @@ class TestUciAndRenderers(unittest.TestCase):
         self.assertEqual(seen, [])
         self.assertFalse((out / "feeds-used").exists())  # so the service tries again
         self.assertEqual(argv[argv.index("--firewall") + 1], "nft")
-        self.assertEqual(argv[argv.index("--dns-backend") + 1], "dnsmasq")
+        self.assertEqual(argv[argv.index("--dns-backend") + 1], "none")  # only the end of the download shows whether it still runs
         self.assertEqual(argv[argv.index("--targets") + 1], "pf_blocklist,domain_list")
+
+    def test_a_stop_during_a_feed_update_keeps_the_names_out_of_dnsmasq(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out, asked = Path(tmp), []
+            (out / "karamazov.json").write_text('{"general": {"enabled": true}}', encoding="utf-8")
+            on = True
+
+            def ubus(_argv: list[str]) -> str:
+                return json.dumps({"karamazov": {"instances": {"enforcer": {"running": on}}}})
+
+            def go(when: str) -> list[dict]:
+                (out / "stopped").unlink(missing_ok=True)
+                asked.clear()
+
+                def download(*_a: object, **_k: object) -> FakeResult:
+                    if when == "download":
+                        (out / "stopped").touch()
+                    return FakeResult(stdout='{"ok": true}\n')
+
+                def apply(cfg: dict) -> dict:
+                    asked.append(cfg)
+                    if when == "write" and cfg:
+                        (out / "stopped").touch()
+                    return {"ok": True}
+                with patch.object(dnsmasq_blocklist, "apply", apply):
+                    kow.cmd_update_feeds(run_cmd=download, reload=lambda *_a, **_k: {"ok": True}, out_dir=out, run=ubus)
+                return list(asked)
+            cfg = {"general": {"enabled": True}}
+            self.assertEqual((go("never"), go("download"), go("write")), ([cfg], [], [cfg, {}]))  # {} takes the list away
+            on = False
+            self.assertEqual(go("never"), [])
+        init = (PKG / "files/etc/init.d/karamazov").read_text(encoding="utf-8")
+        # Marked before the list is taken away, both by a stop and when the service is switched off.
+        for name in ("stop_service", "start_service"):
+            self.assertIn("mark_stopped\n", init.split(f"\n{name}() {{\n", 1)[1].split("\n}\n", 1)[0].split("remove_dns", 1)[0])
 
 
 class TestDnsmasqBlocklist(unittest.TestCase):
@@ -1063,9 +1226,22 @@ class TestSources(unittest.TestCase):
         clock[0] += 60
         self.assertIsNone(p.parse("dnsmasq[1]: reply late.example is NXDOMAIN"))
 
+    def test_dnsmasq_names_with_unusual_characters_are_read(self) -> None:
+        """Tunnels ask for such names. The lines are those of dnsmasq 2.91, which writes a name as the client sent it."""
+        p = sources.DnsmasqLogParser()
+        for name in ("a+b/c=.tunnel.example", "a:b.tunnel.example", "a b.tunnel.example", 'q"<;.tunnel.example', "<name unprintable>",
+                     "a from 192.0.2.9", "a from 192.0.2.9 is nxdomain"):
+            with self.subTest(name):
+                ev = p.parse(f"dnsmasq[12445]: query[TXT] {name} from 192.168.1.2")
+                self.assertEqual((ev["src_ip"], ev["dns"]["rrname"]), ("192.168.1.2", name))
+                self.assertIsNone(p.parse(f"dnsmasq[12445]: config {name} is 192.0.2.9"))
+                answer = p.parse(f"dnsmasq[12445]: reply {name} is NXDOMAIN (EDE: DNSSEC bogus)")
+                self.assertEqual((answer["src_ip"], answer["dns"]["rrname"]), ("192.168.1.2", name))
+
     def test_dnsmasq_rejects_odd_names_and_clients(self) -> None:
         p = sources.DnsmasqLogParser()
-        self.assertIsNone(p.parse("dnsmasq[1]: query[A] bad;name from 192.168.1.2"))
+        self.assertIsNone(p.parse("dnsmasq[1]: query[A] bad\x07name from 192.168.1.2"))
+        self.assertIsNone(p.parse(f"dnsmasq[1]: query[A] {'a' * 300} from 192.168.1.2"))
         self.assertIsNone(p.parse("dnsmasq[1]: query[A] ok.example from not-an-ip"))
         self.assertIsNone(p.parse("kernel: something else"))
 
@@ -1113,6 +1289,55 @@ def _make_var(text: str, name: str) -> str:
 
 
 class TestPackageFiles(unittest.TestCase):
+    def _init(self, first: str, last: str) -> str:
+        """Functions of the init script, from the first one named to the end of the last."""
+        text = (PKG / "files" / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+        start = text.index(f"\n{first}() {{") + 1
+        return text[start:text.index("\n}\n", text.index(f"\n{last}() {{")) + 3]
+
+    def test_saved_bans_survive_a_copy_that_fails(self) -> None:
+        body = self._init("load_bans", "save_state")
+        with tempfile.TemporaryDirectory() as tmp:
+            flash, ram = Path(tmp) / "bans.json", Path(tmp) / "ram.json"
+
+            def run(call: str) -> str:
+                proc = subprocess.run(["sh", "-c", f'STATE={tmp}; RUNTIME_BANS={ram}; BANS_NOT_READ={tmp}/not-read\n'
+                                       f'log() {{ echo "$@"; }}; running() {{ return 1; }}\n{body}\n{call}'], capture_output=True, text=True, check=True)
+                return proc.stdout
+            flash.write_text('{"bans":[1]}', encoding="utf-8")
+            half = 'cp() { echo "{\\"ba" > "$2"; return 1; }; '
+            self.assertIn("no room in memory", run(half + "load_bans"))
+            self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["bans.json", "not-read"])  # no half file for the enforcer
+            ram.write_text('{"bans":[]}', encoding="utf-8")  # so it began without bans
+            run("save_state")
+            self.assertEqual(flash.read_text(encoding="utf-8"), '{"bans":[1]}')
+            run("running() { return 0; }; load_bans")  # never under a running enforcer
+            self.assertEqual(ram.read_text(encoding="utf-8"), '{"bans":[]}')
+            run("load_bans")
+            self.assertEqual(ram.read_text(encoding="utf-8"), '{"bans":[1]}')
+            for text, saved in (('{"bans":[2', '{"bans":[1]}'), ("", '{"bans":[1]}'), ('{"bans":[2]}', '{"bans":[2]}')):
+                ram.write_text(text, encoding="utf-8")
+                run("save_state")
+                self.assertEqual(flash.read_text(encoding="utf-8"), saved)
+
+    def test_a_new_ipv6_network_reaches_the_services(self) -> None:
+        body = self._init("network_state", "network_state") + self._init("check", "check")
+        with tempfile.TemporaryDirectory() as tmp:
+            dump = Path(tmp) / "dump"
+
+            def run(call: str, prefix: str, uptime: int) -> str:
+                dump.write_text(json.dumps({"interface": [{"interface": "lan", "uptime": uptime, "dns-server": ["192.0.2.53"], "ipv6-prefix-assignment": [
+                    {"address": prefix, "mask": 64, "valid": uptime}]}]}, indent="\t"), encoding="utf-8")
+                return subprocess.run(["sh", "-c", f"RUN_ETC={tmp}\nubus() {{ cat {dump}; }}; running() {{ :; }}; nft() {{ :; }}; ips_loaded() {{ return 1; }}\n"
+                                       f"log() {{ :; }}; reload() {{ echo reload; }}\n{body}\n{call}"], capture_output=True, text=True, check=True).stdout
+            state = run("network_state", "2001:db8:5::", 5)
+            self.assertIn("2001:db8:5::", state)
+            self.assertIn("192.0.2.53", state)
+            self.assertEqual(run("check", "2001:db8:5::", 6), "")  # nothing to compare with yet
+            run(f"network_state > {tmp}/network", "2001:db8:5::", 7)
+            self.assertEqual(run("check", "2001:db8:5::", 99), "")  # only the times changed
+            self.assertEqual(run("check", "2001:db8:6::", 99), "reload\n")
+
     def test_other_scheduled_jobs_survive(self) -> None:
         text = (PKG / "files" / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
         body = text[text.index("update_cron() {"):text.index("# dnsmasq block list: written by")]
@@ -1134,6 +1359,35 @@ class TestPackageFiles(unittest.TestCase):
             self.assertEqual(len(run('cat() { command cat "$@" | head -n 1; }; update_cron 3 "" || true')), 7)
             self.assertEqual(run('update_cron ""'), mine)
 
+    def test_the_notification_address_moves_to_its_own_file(self) -> None:
+        text = (PKG / "files" / "etc" / "init.d" / "karamazov").read_text(encoding="utf-8")
+        body = text[text.index("move_notify_address() {"):text.index("prepare_dirs() {")]
+        self.assertIn("move_notify_address\n\tconfig_load karamazov", text)
+        self.assertIn('procd_add_reload_trigger "karamazov" "karamazov_notify"', text)
+        # A stand-in for uci: one file for each value, and commit writes the settings file.
+        uci = """uci() {
+            [ "$1" = -q ] && shift
+            case "$1" in
+                get) cat "$T/$2" 2>/dev/null ;;
+                changes) cat "$T/pending" 2>/dev/null ;;
+                set) case "$2" in *notify_url=*) printf %s "${2#*=}" > "$T/${2%%=*}" ;; esac ;;
+                delete) rm "$T/$2" ;;
+                commit) [ "$2" != "$FAIL" ] || return 1
+                        [ "$2" = karamazov ] || cat "$T/karamazov_notify.main.notify_url" > "$T/karamazov_notify" ;;
+            esac; }"""
+        url = "https://ntfy.example/x?a=b"
+        for fail, pending, moved in (("", "", True), ("karamazov_notify", "", False), ("", "karamazov.main.mode='enforce'", False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                old, new = Path(tmp) / "karamazov.main.notify_url", Path(tmp) / "karamazov_notify.main.notify_url"
+                old.write_text(url)
+                (Path(tmp) / "pending").write_text(pending)
+                script = f"T={tmp}; FAIL={fail}\n{uci}\n{body.replace('/etc/config/', tmp + '/')}\nmove_notify_address; move_notify_address"
+                subprocess.run(["sh", "-c", script], check=True)
+                self.assertEqual(old.exists(), not moved, (fail, pending))
+                if moved:
+                    self.assertEqual(new.read_text(), url)
+                self.assertEqual((Path(tmp) / "karamazov_notify").stat().st_mode & 0o77, 0)
+
     def test_makefiles_follow_sdk_conventions(self) -> None:
         versions = set()
         for mk in (PKG / "Makefile", DPID_PKG / "Makefile", LUCI / "Makefile"):
@@ -1150,7 +1404,8 @@ class TestPackageFiles(unittest.TestCase):
         self.assertIn("PKGARCH:=all", core)
         for dep in ("python3-light", "python3-sqlite3", "python3-openssl", "firewall4", "conntrack"):
             self.assertIn(f"+{dep}", core)
-        self.assertIn("/etc/config/karamazov", core.split("conffiles", 1)[1])
+        self.assertIn("/etc/config/karamazov\n/etc/config/karamazov_notify\n", core.split("conffiles", 1)[1])
+        self.assertIn("./files/etc/config/karamazov_notify $(1)/etc/config/", core)
         self.assertIn("LUCI_PKGARCH:=all", (LUCI / "Makefile").read_text(encoding="utf-8"))
         self.assertIn("+libndpi", (DPID_PKG / "Makefile").read_text(encoding="utf-8"))
 
@@ -1233,6 +1488,13 @@ class TestPackageFiles(unittest.TestCase):
         self.assertEqual(write, {"ban", "unban", "false_alarm", "confirm_attack", "unsilence", "update_feeds", "test_notify", "training_delete",
                                  "training_join"})
         self.assertIn("*[!0-9]*) fail \"invalid id\"", text)
+        # Whoever may only look cannot read the address for notifications.
+        self.assertEqual(acl["read"]["uci"], ["karamazov"])
+        self.assertEqual(acl["write"]["uci"], {"karamazov": ["write"], "karamazov_notify": ["read", "write"]})
+        page = (LUCI / "htdocs/luci-static/resources/view/karamazov/settings.js").read_text(encoding="utf-8")
+        option = page.split("'notify_url'", 1)[1].split("s.taboption", 1)[0]
+        self.assertIn("o.uciconfig = 'karamazov_notify';", option)
+        self.assertIn("m.chain('karamazov_notify');", page)
         self.assertNotIn("file", acl["read"])
         self.assertNotIn("file", acl["write"])
         for method in read | write:
@@ -1282,6 +1544,7 @@ class TestPackageFiles(unittest.TestCase):
             REPO_ROOT / "daemon" / "karamazov-heuristics" / "engine.py",
             REPO_ROOT / "daemon" / "karamazov-enforcer" / "karamazov_enforcer.py",
             REPO_ROOT / "daemon" / "karamazov-enforcer" / "root_helper.py",
+            REPO_ROOT / "daemon" / "karamazov-enforcer" / "own_addresses.py",
             SCRIPTS / "notifier.py", SCRIPTS / "drop_root.py",
         ]
         for f in files:

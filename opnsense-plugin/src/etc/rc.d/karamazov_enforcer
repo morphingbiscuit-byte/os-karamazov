@@ -33,10 +33,7 @@ karamazov_enforcer_prestart()
     if pw usershow _karamazov >/dev/null 2>&1; then
         chown -h root:_karamazov /var/run/karamazov /var/db/karamazov
     fi
-    # daemon(8) follows links when it opens the pidfile, so root makes the file first: set -C never opens
-    # an existing one, and in the sticky folder nobody else can replace it.
-    rm -f "${pidfile}"
-    (set -C; : > "${pidfile}") || return 1
+    karamazov_pidfile "${pidfile}" || return 1
     install -d -m 0750 /usr/local/etc/karamazov
 }
 

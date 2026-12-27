@@ -241,6 +241,18 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         files_text = [el.text for el in suri_meta.findall(".//file") if el.text]
         self.assertIn("karamazov-custom.rules", files_text)
 
+    def test_checking_the_lists_changes_nothing_in_use(self) -> None:
+        php = (SRC_ROOT / "opnsense/mvc/app/controllers/OPNsense/Karamazov/Api/PolicyController.php").read_text(encoding="utf-8")
+        body = php.split("function checkCustomListsAction", 1)[1].split("\n    }", 1)[0]
+        self.assertLess(body.index("throwReadOnly()"), body.index("template reload"))
+        self.assertIn("['OPNsense/KaramazovCheck']", body)
+        actions = (SRC_ROOT / "opnsense/service/conf/actions.d/actions_karamazov.conf").read_text(encoding="utf-8")
+        check = actions.split("[custom.check]", 1)[1].split("\n\n", 1)[0]
+        self.assertEqual(re.findall(r"--\w[\w-]*(?: \S+)?", check), [
+            "--check --src-dir", "--protected-nets /usr/local/etc/karamazov/check/protected-nets.conf",
+            "--config /usr/local/etc/karamazov/check/settings.json"])
+        self.assertIn("--src-dir /usr/local/etc/karamazov/check ", check)
+
     def test_actions_karamazov_conf_and_templates_invariants(self) -> None:
         actions_text = (
             SRC_ROOT / "opnsense" / "service" / "conf" / "actions.d" / "actions_karamazov.conf"
@@ -309,7 +321,7 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
             "AlertOLE2Macros yes",
             "ConcurrentDatabaseReload no",
             "StreamMaxLength 25M",
-            "HeuristicScanPrecedence yes",
+            "HeuristicScanPrecedence no",
             "AlertBrokenExecutables yes",
             "AlertBrokenMedia yes",
             "AlertEncrypted yes",
@@ -346,9 +358,9 @@ class TestTask8FileLayoutAndSyntax(unittest.TestCase):
         # The allowlist only exempts connections that protected hosts begin. A "pass quick" here would skip the
         # site's own default-deny isolation rules for every protected net.
         self.assertNotRegex(pf_tpl, r"(?m)^\s*pass\b")
-        self.assertIn("block drop quick from <karamazov_ban> to any", pf_tpl)
+        self.assertIn("block drop in quick from <karamazov_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_ban>", pf_tpl)
-        self.assertIn("block drop quick from <karamazov_feed_ban> to any", pf_tpl)
+        self.assertIn("block drop in quick from <karamazov_feed_ban> to any", pf_tpl)
         self.assertIn("block drop quick from ! <karamazov_allowlist> to <karamazov_feed_ban>", pf_tpl)
 
         dpid_rc = (SRC_ROOT / "etc" / "rc.d" / "karamazov_dpid").read_text(encoding="utf-8")
@@ -742,6 +754,8 @@ class TestControlAndQueryScripts(unittest.TestCase):
                             str(prot),
                             "--rc-conf-dir",
                             str(rc_conf_dir),
+                            "--feed-domains",
+                            str(rc_conf_dir.parent / "feeds" / "domains.txt"),
                             "--custom-src",
                             str(rc_conf_dir.parent / "custom"),
                             "--custom-out",
@@ -1820,6 +1834,10 @@ assert.strictEqual(ui.blockableAddress({ src_ip: "2001:db8::7", dst_ip: "fd00::1
 assert.strictEqual(ui.blockableAddress({ src_ip: "10.0.0.5", dst_ip: "172.16.0.9" }), "172.16.0.9");
 assert.strictEqual(ui.blockableAddress({ src_ip: "172.32.0.5", dst_ip: "-" }), "172.32.0.5");
 assert.strictEqual(ui.blockableAddress({ src_ip: "<b>", dst_ip: null }), "");
+// The answer of query_db.py counts, also when it is that nothing should be blocked.
+assert.strictEqual(ui.blockableAddress({ src_ip: "198.51.100.9", dst_ip: "203.0.113.7", block_target: "198.51.100.9" }), "198.51.100.9");
+assert.strictEqual(ui.blockableAddress({ src_ip: "198.51.100.9", dst_ip: "203.0.113.7", block_target: "" }), "");
+assert.strictEqual(ui.blockableAddress({ dst_ip: "203.0.113.7", block_target: "<b>" }), "");
 console.log("JS_HELPERS_OK");
 """
         widget_test = r"""
@@ -2096,6 +2114,7 @@ class TestTask11PackagingAndDocs(unittest.TestCase):
             "/usr/local/sbin/karamazov-dpid",
             "/usr/local/libexec/karamazov/karamazov_enforcer.py",
             "/usr/local/libexec/karamazov/root_helper.py",
+            "/usr/local/libexec/karamazov/own_addresses.py",
             "/usr/local/libexec/karamazov/karamazov-heuristics/",
             "/usr/local/libexec/karamazov/karamazov-avd/",
             "/usr/local/libexec/karamazov/karamazov-ml/",
@@ -2149,7 +2168,41 @@ class TestTask11PackagingAndDocs(unittest.TestCase):
         uninstall_txt = (REPO_ROOT / "deploy" / "uninstall.sh").read_text(encoding="utf-8")
         for token in ("installed-files.txt", "karamazovctl.py stop all", "pfctl -a karamazov -F all", "--purge", "conf.d/karamazov.yaml"):
             self.assertIn(token, uninstall_txt, f"uninstall.sh missing {token!r}")
-        self.assertIn("/usr/local/*|/var/db/karamazov/*", uninstall_txt, "uninstall.sh must only delete its own paths")
+
+    @staticmethod
+    def _run_loop(script: str, first: str, last: str, prelude: str, root: str) -> None:
+        """Part of a deploy script, with every folder of the system moved into root."""
+        text = (REPO_ROOT / "deploy" / script).read_text(encoding="utf-8")
+        part = first + text.split(first, 1)[1].split(last, 1)[0] + last
+        for path in ("${path}", "${old}"):
+            part = part.replace(f'-f "{path}"', f'-f "{root}{path}"').replace(f'-L "{path}"', f'-L "{root}{path}"')
+            part = part.replace(f'-- "{path}"', f'-- "{root}{path}"').replace(f'        "{path}" onestop', f'        "{root}{path}" onestop')
+        part = part.replace('"/etc/rc.conf.d', f'"{root}/etc/rc.conf.d')
+        subprocess.run(["sh", "-eu", "-c", prelude + part], check=True, capture_output=True, text=True)
+
+    def test_uninstall_keeps_the_learned_model_and_removes_only_its_own_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            names = ("/var/db/karamazov/models/active.karamazovml", "/etc/passwd", "/usr/local/sbin/karamazov-dpid")
+            for name in names:
+                (Path(tmp + name)).parent.mkdir(parents=True)
+                Path(tmp + name).write_text("x", encoding="utf-8")
+            (Path(tmp) / "list").write_text("\n".join(names) + "\n/usr/local/../../etc/passwd\n", encoding="utf-8")
+            self._run_loop("uninstall.sh", "while IFS= read -r path; do", 'done < "${LIST}"\n', f"LIST={tmp}/list\n", tmp)
+            self.assertEqual([Path(tmp + name).exists() for name in names], [True, True, False])
+
+    def test_an_update_removes_what_the_new_package_leaves_out(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            keep, rc, conf = "/usr/local/sbin/kept", "/usr/local/etc/rc.d/karamazov_dpid", "/etc/rc.conf.d/karamazov_dpid"
+            data = "/var/db/karamazov/models/active.karamazovml"
+            for name in (keep, rc, conf, data):
+                Path(tmp + name).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp + name).write_text(f"#!/bin/sh\necho $1 >{tmp}/told\n", encoding="utf-8")
+                Path(tmp + name).chmod(0o755)
+            (Path(tmp) / "list").write_text(f"{keep}\n{rc}\n{data}\n", encoding="utf-8")
+            (Path(tmp) / "installed-files.txt").write_text(f"{keep}\n", encoding="utf-8")
+            self._run_loop("install.sh", 'if [ -f "${LIST}" ]; then', "\nfi\n", f"LIST={tmp}/list WORKDIR={tmp}\n", tmp)
+            self.assertEqual([Path(tmp + name).exists() for name in (keep, rc, conf, data)], [True, False, False, True])
+            self.assertEqual((Path(tmp) / "told").read_text(encoding="utf-8"), "onestop\n")
 
     def test_bash_syntax_and_missing_env_refusal(self) -> None:
         bash_bin = _find_bash_binary()

@@ -20,6 +20,8 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "daemon" / "karamazov-ml"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tidy  # noqa: E402
 import training_share as ts  # noqa: E402
 
 RECORD = struct.Struct(">IBI16sBI")  # length of the rest, kind, day, router, known, counter; see record() in main.go
@@ -43,7 +45,7 @@ class Router:
 
 def read(archive: Path) -> tuple[dict[str, Router], int, dict[str, str]]:
     routers: dict[str, Router] = defaultdict(Router)
-    gone = set((archive / "deleted").read_text().split()) if (archive / "deleted").exists() else set()
+    gone = tidy.deleted(archive)
     last, sums = 0, {}
     for path in sorted(archive.glob("2*")):
         raw, at = path.read_bytes(), 0
@@ -75,17 +77,17 @@ def read(archive: Path) -> tuple[dict[str, Router], int, dict[str, str]]:
 def agrees(raw: np.ndarray) -> np.ndarray:
     """Whether the numbers of a row can stand side by side: no more failed connections than connections, and so on."""
     x = raw / ts.STEP
-    top = raw == 255  # cut off there, so nothing follows from it
-    n, ext, local, new, _, fail, share, out, got, busy = x[:, :10].T
+    top = (raw == 255).T  # cut off there, so nothing follows from this number, but from the others it does
+    n, ext, local, new, _, fail, share, out, got, busy = range(10)
     count = lambda v: 2.0 ** v - 1  # noqa: E731
     near = 1 / ts.STEP
     ok = np.ones(len(x), bool)
-    for small, large in ((ext, n), (local, n), (fail, n), (busy, n), (new, n), (x[:, 11], fail), (x[:, 23], busy)):
-        ok &= small <= large + near
-    ok &= np.abs(share - 4 * count(fail) / (count(n) + 4)) < 0.4
-    ok &= np.abs(x[:, 15] - np.maximum(0, out - got)) <= 2 * near
-    ok &= count(ext) + count(local) <= 1.15 * count(n) + 1
-    return ok | top.any(axis=1)
+    for small, large in ((ext, n), (local, n), (fail, n), (busy, n), (new, n), (11, fail), (23, busy)):
+        ok &= (x[:, small] <= x[:, large] + near) | top[large]
+    ok &= (np.abs(x[:, share] - 4 * count(x[:, fail]) / (count(x[:, n]) + 4)) < 0.4) | top[share] | top[fail] | top[n]
+    ok &= (np.abs(x[:, 15] - np.maximum(0, x[:, out] - x[:, got])) <= 2 * near) | top[15] | top[out] | top[got]
+    ok &= (count(x[:, ext]) + count(x[:, local]) <= 1.15 * count(x[:, n]) + 1) | top[n]
+    return ok
 
 
 def hold_back(routers: dict[str, Router], last: int) -> None:
@@ -136,22 +138,29 @@ def main(archive: Path, out: Path) -> dict[str, object]:
     routers, last, sums = read(archive)
     hold_back(routers, last)
     out.mkdir(parents=True, exist_ok=True)
+    listed = archive / tidy.SETS  # written first: tidy.py removes these files with the rows they were made of
+    sets = {*(listed.read_text().splitlines() if listed.exists() else ()), str(out.resolve())}
+    listed.write_text("".join(f"{s}\n" for s in sorted(sets)))
     for name, known in (("known", True), ("open", False)):
         path = out / f"{name}.npz"
         path.unlink(missing_ok=True)
         if data := table(routers, known):
             np.savez_compressed(path, **data)
-    rules: Counter = Counter()
+    # In how many networks, not how often: one router that sends large numbers must not decide this.
+    rules, from_known = Counter(), Counter()
     for r in routers.values():
         if not r.why:
-            rules.update(r.rules)
-    kinds = sorted({k[:2] for k in rules}, key=lambda k: -rules[(*k, "false")])
+            seen = [k for k, v in r.rules.items() if v]
+            rules.update(seen)
+            from_known.update(seen if r.known else ())
+    kinds = sorted({k[:2] for k in rules}, key=lambda k: (-from_known[(*k, "false")], -rules[(*k, "false")], k))
     told = {
         "routers": {"known": sum(r.known and not r.why for r in routers.values()),
                     "open": sum(not r.known and not r.why for r in routers.values()), "held_back": sum(bool(r.why) for r in routers.values())},
         "held_back": {k: r.why for k, r in routers.items() if r.why},
-        "rules": [{"rule": ts.RULES[a] if a < len(ts.RULES) else "?", "behaviour": ts.BEHAVIOURS[b] if b < len(ts.BEHAVIOURS) else "?",
-                   **{w: rules[(a, b, w)] for w in ("fired", "told", "false", "confirmed", "blocked")}} for a, b in kinds],
+        "rules_in_networks": [{"rule": ts.RULES[a] if a < len(ts.RULES) else "?", "behaviour": ts.BEHAVIOURS[b] if b < len(ts.BEHAVIOURS) else "?",
+                   **{w: rules[(a, b, w)] for w in ("fired", "told", "false", "confirmed", "blocked")},
+                   "false_at_known": from_known[(a, b, "false")]} for a, b in kinds],
         "learned_from": sums,  # so that a data set can be made again without a router that turned out to be fake
     }
     (out / "summary.json").write_text(json.dumps(told, indent=1) + "\n")

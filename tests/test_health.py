@@ -51,6 +51,7 @@ class TestHealth(unittest.TestCase):
             "unbound_pid": str(r / "unbound.pid"),
             "build": str(r / "build.json"),
             "dpi_stats": str(r / "dpi-stats.json"),
+            "clamav_failed": str(r / "clamav-failed.json"),
             "dns_pending": str(r / "dns-reload.pending"),
             "ndpi_glob": str(r / "libndpi.so*"),
             "db": str(r / "karamazov.db"),
@@ -91,6 +92,18 @@ class TestHealth(unittest.TestCase):
         res = health.run_checks(self.paths, now=time.time(), physical_mb=lambda: ram,
                                 enforcer_ping=lambda _sock: self.ping_reply, karamazov_rss_mb=lambda: self.rss)
         return {c["id"]: c for c in res["checks"]} | {"_": res}
+
+    def test_files_that_clamav_did_not_scan_are_told(self) -> None:
+        self._healthy()
+        self.assertNotIn("clamav", self._run())
+        note = self.root / "clamav-failed.json"
+        note.write_text('{"at": 1, "error": "size limit"}', encoding="utf-8")
+        self.assertEqual(self._run()["clamav"]["status"], "warn")
+        self.assertIn("size limit", self._run()["clamav"]["detail"])
+        note.write_text("[", encoding="utf-8")
+        self.assertEqual(self._run()["clamav"]["status"], "warn")
+        os.utime(note, (time.time() - 7200,) * 2)
+        self.assertNotIn("clamav", self._run())
 
     def test_a_database_that_cannot_be_opened_is_told(self) -> None:
         self._healthy()
@@ -193,6 +206,12 @@ class TestHealth(unittest.TestCase):
         self.assertEqual(out["enabled"]["status"], "info")
         self.assertEqual(out["dns"]["status"], "info")
         self.assertIn("Enforce", out["dns"]["detail"])
+
+    def test_devices_that_the_proxy_leaves_out_are_told(self) -> None:
+        zones = [{"name": "LAN", "mode": "enforce", "icap": True, "dynamic": ["lan (IPv6)"]}]
+        for on in (True, False):
+            (self.root / "karamazov.json").write_text(json.dumps({**_cfg(zones=zones), "inspection": {"enableIcap": on}}), encoding="utf-8")
+            self.assertEqual("lan (IPv6)" in self._run().get("icap_zones", {}).get("detail", ""), on)
 
     def test_lite_build_does_not_nag_about_ndpi(self) -> None:
         self._healthy()

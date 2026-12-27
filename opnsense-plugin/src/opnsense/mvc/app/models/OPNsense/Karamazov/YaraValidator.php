@@ -307,6 +307,41 @@ class YaraValidator
     }
 
     /**
+     * Take the source apart: the text of each rule by its name, the imports, and what is neither (without comments).
+     *
+     * @return array{rules: array<string, string>, imports: array<int, string>, rest: string}
+     */
+    public static function split(string $source): array
+    {
+        $lexed = self::lexSource($source);
+        $code = $lexed['codeNoLiterals']; // as long as the source, so positions are the same
+        $rules = [];
+        $rest = '';
+        $pos = 0;
+        $header = '/\b(?:(?:global|private)\s+)*rule\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^{}]*)?\{/';
+        while (preg_match($header, $code, $m, PREG_OFFSET_CAPTURE, $pos) === 1) {
+            $start = $m[0][1];
+            $end = $start + strlen($m[0][0]);
+            for ($depth = 1; $depth > 0 && $end < strlen($code); $end++) {
+                $depth += ($code[$end] === '{') - ($code[$end] === '}');
+            }
+            $between = substr($code, $pos, $start - $pos);
+            $text = substr($source, $start, $end - $start);
+            $name = $m[1][0];
+            if ($depth > 0 || isset($rules[$name])) {
+                $between .= $text;
+            } else {
+                $rules[$name] = $text;
+            }
+            $rest .= $between;
+            $pos = $end;
+        }
+        $rest .= substr($code, $pos);
+        $rest = trim(preg_replace('/(?<![A-Za-z0-9_])import\s*"[^"]*"/', '', $rest));
+        return ['rules' => $rules, 'imports' => array_values(array_unique($lexed['imports'])), 'rest' => $rest];
+    }
+
+    /**
      * Validate custom YARA rules for size, structure, safety, and anchoring guards.
      *
      * @return array<string, mixed>
@@ -380,6 +415,11 @@ class YaraValidator
                 $errors[] = gettext('Nested quantifier ReDoS regexes are forbidden in YARA rules.');
                 break;
             }
+        }
+
+        $rest = self::split($source)['rest'];
+        if ($rest !== '' && $errors === []) {
+            $errors[] = sprintf(gettext('This is not part of a YARA rule: %s'), substr(preg_replace('/\s+/', ' ', $rest), 0, 60));
         }
 
         // Extract and validate individual rule blocks using lexed positions.

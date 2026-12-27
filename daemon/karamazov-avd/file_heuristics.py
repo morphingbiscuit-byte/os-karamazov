@@ -38,14 +38,22 @@ MAX_NESTED_ZIP_PROBE_BYTES = 2 * 1024 * 1024
 MAX_NESTED_ZIP_PROBES = 64
 MAX_NESTED_ZIP_CUMULATIVE_BYTES = 16 * 1024 * 1024
 # How much of an archive is unpacked in memory to look at the files in it.
-MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_MEMBERS_BYTES = 128, 2 * 1024 * 1024, 8 * 1024 * 1024
+MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_MEMBERS_BYTES = 512, 2 * 1024 * 1024, 16 * 1024 * 1024
+# An archive inside is only passed through: of its own bytes no more than MAX_MEMBER_BYTES are looked at.
+MAX_INNER_BYTES, MAX_INNER_TOTAL = 24 * 1024 * 1024, 64 * 1024 * 1024
+# Packed bytes that are read in all: many entries can share the same long data that unpacks to nothing.
+MAX_PACKED_BYTES, PACKED_PIECE = 128 * 1024 * 1024, 64 * 1024
+MAX_READ_DEPTH = 6  # deeper than any archive that people make; more than MAX_ARCHIVE_DEPTH is already suspicious
+MAX_ZIP_GUESSES = 4096
 MAX_STREAM_PARTS = 64
 MAX_TAR_HEADERS = 4096
-XZ_MEMORY = 32 * 1024 * 1024
+XZ_MEMORY = 80 * 1024 * 1024  # "xz -9" needs 65 MB
 MAX_HASHED_BYTES = 100 * 1024 * 1024
 ENTROPY_SAMPLES, ENTROPY_SAMPLE_BYTES, MAX_ENTROPY_CHUNKS = 64, 512, 256
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_ZIP_MAGICS = (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08", b"PK00PK\x03\x04")  # the last two begin a split archive
+_BYTE_ORDER_MARKS = (b"\xff\xfe", b"\xfe\xff")
 _LNK_MAGIC = b"\x4c\x00\x00\x00\x01\x14\x02\x00"
 _ONENOTE_MAGIC = b"\xe4\x52\x5c\x7b\x8c\xd8\xa7\x4d\xae\xb1\x53\x78\xd0\x29\x96\xd3"
 
@@ -283,6 +291,11 @@ def _chunk_max_entropy(data: bytes, chunk_size: int = 4096) -> float:
     return max_ent
 
 
+def _from_utf16(data: bytes) -> bytes:
+    """Two-byte text with a byte order mark, as Windows and every browser read it."""
+    return data.decode("utf-16", "ignore").encode("utf-8", "ignore")
+
+
 def _detect_magic_type(data: bytes, filename: str = "") -> str:
     if not data:
         return "empty"
@@ -300,8 +313,11 @@ def _detect_magic_type(data: bytes, filename: str = "") -> str:
         return "ole2"
     if data.startswith(_ONENOTE_MAGIC):
         return "onenote"
-    if data.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+    if data.startswith(_ZIP_MAGICS):
         return "zip"
+    if data.startswith(_BYTE_ORDER_MARKS):
+        kind = _detect_magic_type(_from_utf16(data[:2048]), filename)
+        return kind if kind in _TEXT_TYPES else "binary"
     if data.startswith(b"\x1f\x8b"):
         return "gzip"
     if data.startswith(b"BZh") and data[4:10] in (b"1AY&SY", b"\x17rE8P\x90"):
@@ -386,8 +402,8 @@ def _plain_text(data: bytes, detected_type: str) -> bytes:
     """What the script patterns should read: the same content without the usual disguises. Only the start of a very
     large file is changed; the rest is read as it is, so that a hostile file cannot take memory many times its size."""
     head = data[:MAX_MEMBER_BYTES]
-    if head[:2] in (b"\xff\xfe", b"\xfe\xff"):  # two-byte text, the Windows default for scripts
-        head = head.decode("utf-16", "ignore").encode("utf-8", "ignore")
+    if head.startswith(_BYTE_ORDER_MARKS):  # two-byte text, the Windows default for scripts
+        head = _from_utf16(head)
     if detected_type in ("php", "script", "text", "binary"):
         head = head.replace(b"`", b"")  # PowerShell ignores a back tick before most letters
         if b"<?" in head[:4096] and b"/*" in head:
@@ -405,11 +421,17 @@ def _pdf_actions(data: bytes) -> int:
     return found
 
 
+# The key with a value behind it: the bare word can stand in a comment.
+_PDF_FORM_RE = re.compile(rb"/AcroForm\s{0,8}(?:\d{1,10}\s{1,8}\d{1,5}\s{1,8}R\b|<<)")
+_PDF_COMMENT_RE = re.compile(rb"%[^\r\n]*")
+
+
 def _pdf_runs(data: bytes) -> bool:
     """Whether a document starts a program or runs a script. Forms check their fields with scripts, and nearly every
     document says at which page it opens: neither counts."""
     names = _PDF_HEX_RE.sub(lambda h: bytes((int(h.group(1), 16),)), data)
-    return _PDF_LAUNCH_RE.search(names) is not None or b"/AcroForm" not in names and _PDF_SCRIPT_RE.search(names) is not None
+    return _PDF_LAUNCH_RE.search(names) is not None or (
+        _PDF_SCRIPT_RE.search(names) is not None and _PDF_FORM_RE.search(_PDF_COMMENT_RE.sub(b"", names)) is None)
 
 
 @dataclass
@@ -429,7 +451,11 @@ class Member(NamedTuple):
 
 
 def _look_first(info: zipfile.ZipInfo) -> tuple[int, int]:
-    name = info.filename.lower()
+    return _rank(info.filename)
+
+
+def _rank(name: str) -> tuple[int, int]:
+    name = name.lower()
     rank = next((i for i, endings in enumerate(_LOOK_FIRST) if name.endswith(endings)), len(_LOOK_FIRST))
     return rank, name.count("/")
 
@@ -442,8 +468,73 @@ class Unpacked:
     left: int = MAX_MEMBERS_BYTES
     bomb: bool = False
     odd: bool = False
+    deep: bool = False  # more archives inside each other than MAX_ARCHIVE_DEPTH
+    room: int = MAX_INNER_TOTAL  # for archives inside
+    packed: int = MAX_PACKED_BYTES  # packed bytes that may still be read
+    unreadable: str = ""  # why nothing at all can be said about the file
+    incomplete: list[str] = field(default_factory=list)  # what was not looked at
     locked: list[str] = field(default_factory=list)  # names of files that need a password
     reading: Reading = field(default_factory=lambda: Reading())  # of the file itself
+
+    def skipped(self, why: str) -> None:
+        if why not in self.incomplete:
+            self.incomplete.append(why)
+
+
+class _ZipFiles(NamedTuple):
+    infos: list[zipfile.ZipInfo]
+    found: bool    # a directory, or at least one file
+    strange: bool  # asks for a ZIP version no program has
+
+
+def _zip_files(data: bytes) -> _ZipFiles:
+    """The files in a ZIP archive. zipfile refuses a whole archive for one odd entry, for bytes behind its end or a split mark
+    in front, which other programs forgive; then the entries are looked up one by one."""
+    strange = False
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            infos = z.infolist()
+        # Two archives in a row: zipfile reads the last one, some programs the first.
+        if not data.startswith(b"PK\x03\x04") or not infos or min(i.header_offset for i in infos) == 0:
+            return _ZipFiles(infos, True, False)
+    except NotImplementedError:
+        strange = True
+    except (zipfile.BadZipFile, OSError, struct.error, ValueError, EOFError, RuntimeError, IndexError):
+        pass
+    by_place: dict[int, zipfile.ZipInfo] = {}
+    first = max(0, data.find(b"PK\x03\x04"))
+    listed = []
+    for at in itertools.islice(_find_all(data, b"PK\x01\x02"), MAX_ZIP_GUESSES):
+        if at + 46 <= len(data):
+            _, _, flags, kind, _, _, _, packed, size, name = struct.unpack_from("<4HHHIIIH", data, at + 4)[:10]
+            listed.append((struct.unpack_from("<I", data, at + 42)[0], flags, kind, packed, size, data[at + 46 : at + 46 + name]))
+    shift = first - min((x[0] for x in listed), default=0)  # what stands in front of the archive
+    for place, *entry in listed:
+        for start in (place, place + shift):
+            if data.startswith(b"PK\x03\x04", start):
+                by_place.setdefault(start, _zip_info(start, *entry))
+                break
+    for at in itertools.islice(_find_all(data, b"PK\x03\x04"), MAX_ZIP_GUESSES):
+        if at not in by_place and at + 30 <= len(data):
+            flags, kind, _, _, _, packed, size, name = struct.unpack_from("<4HIIIH", data, at + 6)
+            by_place[at] = _zip_info(at, flags, kind, packed, size, data[at + 30 : at + 30 + name])
+    return _ZipFiles(list(by_place.values()), bool(listed), strange)
+
+
+def _find_all(data: bytes, what: bytes) -> Iterator[int]:
+    at = data.find(what)
+    while at != -1:
+        yield at
+        at = data.find(what, at + 1)
+
+
+def _zip_info(place: int, flags: int, kind: int, packed: int, size: int, name: bytes) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(name.decode("utf-8" if flags & 0x800 else "cp437", "replace") or "?")
+    info.header_offset, info.flag_bits, info.compress_type = place, flags, kind
+    # Sizes that only stand behind the data (bit 3) or in a longer field: everything up to the end is tried.
+    info.compress_size = 1 << 31 if packed == 0xFFFFFFFF or packed == 0 and flags & 8 else packed
+    info.file_size = 0 if size == 0xFFFFFFFF else size
+    return info
 
 
 def member_hashes(data: bytes, unpacked: Unpacked) -> Iterator[str]:
@@ -451,23 +542,22 @@ def member_hashes(data: bytes, unpacked: Unpacked) -> Iterator[str]:
     for member in unpacked.members:
         if len(member.data) < MAX_MEMBER_BYTES:
             yield hashlib.sha256(member.data).hexdigest()
-    left = MAX_HASHED_BYTES
+    left, room = MAX_HASHED_BYTES, Unpacked()
     try:
-        if data.startswith(b"PK\x03\x04"):
-            with zipfile.ZipFile(io.BytesIO(data)) as z:
-                for info in sorted(z.infolist(), key=_look_first)[:MAX_MEMBERS]:
-                    if info.flag_bits & 1 or info.file_size < MAX_MEMBER_BYTES or info.compress_type not in (0, 8):
-                        continue
-                    whole = hashlib.sha256()
-                    try:
-                        with z.open(info) as part:
-                            while left > 0 and (piece := part.read(1 << 18)):
-                                left -= len(piece)
-                                whole.update(piece)
-                    except _DAMAGED:
-                        continue
-                    if left > 0:
-                        yield whole.hexdigest()
+        if data.startswith(_ZIP_MAGICS):
+            for info in sorted(_zip_files(data).infos, key=_look_first)[:MAX_MEMBERS]:
+                if info.flag_bits & 1 or info.file_size < MAX_MEMBER_BYTES:
+                    continue
+                whole = hashlib.sha256()
+                try:
+                    for piece in _zip_pieces(data, info, room):
+                        left -= len(piece)
+                        whole.update(piece)
+                        if left <= 0:
+                            return
+                except _DAMAGED:
+                    continue
+                yield whole.hexdigest()
         elif data.startswith(b"\x1f\x8b"):
             whole = hashlib.sha256()
             stream = zlib.decompressobj(31)
@@ -496,7 +586,8 @@ _DAMAGED = (zipfile.BadZipFile, tarfile.TarError, zlib.error, lzma.LZMAError, OS
 def only_text(data: bytes | bytearray) -> bool:
     """Whether a file is text that carries no file and is no document: nothing in it has to be taken apart."""
     head = bytes(data[:1024])
-    return (_detect_magic_type(head) in ("text", "script", "php") and data[257:262] != b"ustar" and not head.startswith((b"BZh", b"MZ"))
+    return (_detect_magic_type(head) in ("text", "script", "php") and data[257:262] != b"ustar"
+            and not head.startswith((b"BZh", b"MZ", *_BYTE_ORDER_MARKS))
             and contents.FILE_START_RE.search(data) is None)
 
 
@@ -516,6 +607,9 @@ def _read_document(data: bytes) -> tuple[Reading, list[Member]]:
             files += [Member(e.name, e.data) for e in inside]
     elif b"%PDF-" in data[:1024]:
         reading.text = contents.read_pdf(data)
+    elif data.startswith(_BYTE_ORDER_MARKS):
+        reading.text = _from_utf16(data)
+        files = [Member("", raw) for raw in contents.written_out_files(reading.text)]
     elif _looks_textual(data[:1024]):
         files = [Member("", raw) for raw in contents.written_out_files(data)]
     return reading, files
@@ -541,61 +635,123 @@ def _open_stream(data: bytes, limit: int, box: Unpacked) -> tuple[bytes, bool]:
         try:
             out += part.decompress(data, limit + 1 - len(out))
         except (OSError, zlib.error, lzma.LZMAError, EOFError):
-            if not out:
-                raise
+            box.skipped("a packed part is damaged or needs too much memory")
             break
         if not part.eof:
+            if len(out) <= limit:
+                box.skipped("a packed part is cut off")
             break
         data = part.unused_data
     return out[:limit], len(out) > limit
 
 
-def _read_zipped(data: bytes, info: zipfile.ZipInfo, limit: int, box: Unpacked) -> bytes | None:
-    # Not z.read(): it trusts the size that the file states, which may be false.
+def _zip_pieces(data: bytes, info: zipfile.ZipInfo, box: Unpacked) -> Iterator[bytes]:
+    """The content of a file in a ZIP archive. The size that the archive states may be false, so it is not used."""
     start = info.header_offset + 30 + sum(struct.unpack_from("<HH", data, info.header_offset + 26))
-    raw = data[start:start + info.compress_size]
-    if info.compress_type == zipfile.ZIP_STORED:
-        return raw
-    if info.compress_type != zipfile.ZIP_DEFLATED:
-        return None
-    out = zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, limit + 1)
-    if len(out) > max(info.file_size, 1024) and len(out) > MAX_ARCHIVE_RATIO * max(1, len(raw)):
+    raw, kind = data[start:start + info.compress_size], info.compress_type
+    if kind == zipfile.ZIP_STORED:
+        for at in range(0, len(raw), 1 << 18):
+            yield raw[at : at + (1 << 18)]
+        return
+    if kind == zipfile.ZIP_DEFLATED:
+        part = zlib.decompressobj(-zlib.MAX_WBITS)
+    elif kind == zipfile.ZIP_BZIP2:
+        part = bz2.BZ2Decompressor()
+    elif kind == zipfile.ZIP_LZMA:
+        length, setup, memory = struct.unpack_from("<HBI", raw, 2)
+        if length != 5 or setup >= 225 or memory > XZ_MEMORY:
+            raise NotImplementedError
+        part = lzma.LZMADecompressor(lzma.FORMAT_RAW, filters=[{
+            "id": lzma.FILTER_LZMA1, "dict_size": max(memory, 4096), "lc": setup % 9, "lp": setup // 9 % 5, "pb": setup // 45}])
+        raw = raw[9:]
+    elif kind == 95:
+        part = lzma.LZMADecompressor(lzma.FORMAT_XZ, memlimit=XZ_MEMORY)
+    else:
+        raise NotImplementedError
+    at, rest, more = 0, b"", False  # rest: input that zlib gives back; more: output may be waiting
+    while not part.eof:
+        if not rest and not more:
+            if at >= len(raw):
+                break
+            if box.packed <= 0:
+                box.bomb = True  # entries that share their data: no honest archive gets here
+                box.skipped("more packed data than is read")
+                break
+            rest = raw[at : at + PACKED_PIECE]
+            at += len(rest)
+            box.packed -= len(rest)
+        piece = part.decompress(rest, 1 << 18)
+        if kind == zipfile.ZIP_DEFLATED:
+            rest, more = part.unconsumed_tail, len(piece) == 1 << 18
+        else:
+            rest, more = b"", not part.eof and not part.needs_input
+        if piece:
+            yield piece
+
+
+def _read_zipped(data: bytes, info: zipfile.ZipInfo, box: Unpacked) -> bytes:
+    """The start of a file in a ZIP archive, or all of it if it is an archive too."""
+    out, limit = bytearray(), MAX_MEMBER_BYTES
+    try:
+        for piece in _zip_pieces(data, info, box):
+            out += piece
+            if len(out) > MAX_MEMBER_BYTES and limit == MAX_MEMBER_BYTES and _is_archive(out):
+                limit = max(limit, min(MAX_INNER_BYTES, box.room))
+            if len(out) > limit:
+                break
+    except NotImplementedError:
+        box.skipped("packed in a way that is not read")
+    except (zlib.error, lzma.LZMAError, OSError, EOFError, ValueError, struct.error):
+        box.skipped("a file in the archive is damaged")  # what came before the damage counts, and so do the other files
+    if len(out) > max(info.file_size, 1024) and len(out) > MAX_ARCHIVE_RATIO * max(1, min(info.compress_size, len(data))):
         box.bomb = True
-    return out
+    return bytes(out[: limit + 1])
+
+
+def _is_archive(data: bytes | bytearray) -> bool:
+    return (data.startswith((*_ZIP_MAGICS, b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")) or data[257:262] == b"ustar"
+            or data[0x8001:0x8006] == b"CD001")
 
 
 def _members_of(data: bytes, box: Unpacked) -> Iterator[Member]:
-    """The files in an archive or disc image."""
-    if data.startswith(b"PK\x03\x04"):
-        with zipfile.ZipFile(io.BytesIO(data)) as z:
-            infos = [i for i in z.infolist() if not i.is_dir()]
-            if any(i.flag_bits & 1 for i in infos):
-                box.locked += [i.filename for i in infos if i.flag_bits & 1][:MAX_MEMBERS]
-                infos = [i for i in infos if not i.flag_bits & 1]
-            infos.sort(key=_look_first)  # so that a pile of other files does not use up the limit
-            for info in infos[:MAX_MEMBERS]:
-                limit = min(MAX_MEMBER_BYTES, box.left)
-                try:
-                    out = _read_zipped(data, info, limit, box)
-                except (zlib.error, struct.error):
-                    continue  # one damaged file does not hide the others
-                if out is not None:
-                    yield Member(info.filename, out[:limit])
+    """The files in an archive or disc image, what can do harm first and small before large, so that other files do not
+    use up the limits."""
+    if data.startswith(_ZIP_MAGICS):
+        infos, found, _ = _zip_files(data)
+        if not found:
+            box.skipped("the archive is damaged or cut off")
+        infos = [i for i in infos if not i.is_dir()]
+        locked = [i for i in infos if i.flag_bits & 1]
+        box.locked += [i.filename for i in locked][:MAX_MEMBERS]
+        for info in sorted((i for i in infos if not i.flag_bits & 1), key=lambda i: (*_look_first(i), i.file_size)):
+            yield Member(info.filename, _read_zipped(data, info, box))
     elif data.startswith((b"\x1f\x8b", b"BZh", b"\xfd7zXZ\0")):
-        limit = min(MAX_MEMBER_BYTES, box.left)
-        out, more = _open_stream(data, limit, box)
-        if more:  # a small file that packs well is no danger to anyone
+        out, more = _open_stream(data, MAX_MEMBER_BYTES, box)
+        if more and _is_archive(out):
+            out, more = _open_stream(data, max(MAX_MEMBER_BYTES, min(MAX_INNER_BYTES, box.room)), box)
+        if len(out) >= MAX_MEMBER_BYTES:  # a small file that packs well is no danger to anyone
             box.bomb |= len(out) > max(MIN_BOMB_BYTES, MAX_ARCHIVE_RATIO * len(data))
+        if more:
+            box.skipped("the rest of a large packed file")
         yield Member("", out)
     elif data[257:262] == b"ustar":
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:
-            # A Python without the fix for CVE-2025-8194 accepts a member of negative size and then reads it for ever.
-            for _, info in zip(range(MAX_TAR_HEADERS), t):
-                if info.isreg():
-                    yield Member(info.name, data[info.offset_data:info.offset_data + min(info.size, MAX_MEMBER_BYTES)])
+        found: list[tarfile.TarInfo] = []
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as t:
+                # A Python without the fix for CVE-2025-8194 accepts a member of negative size and then reads it for ever.
+                for count, info in enumerate(t):
+                    if count >= MAX_TAR_HEADERS:
+                        box.skipped("more files than are looked at")
+                        break
+                    if info.isreg():
+                        found.append(info)
+        except _DAMAGED:
+            box.skipped("the archive is damaged or cut off")
+        for info in sorted(found, key=lambda i: (*_rank(i.name), i.size)):
+            yield Member(info.name, data[info.offset_data:info.offset_data + min(info.size, MAX_INNER_BYTES)])
     elif data[0x8001:0x8006] == b"CD001":
-        for entry in contents.read_disc(data, MAX_MEMBER_BYTES):
-            yield Member(*entry)
+        for name, start, size in sorted(contents.disc_files(data), key=lambda f: (*_rank(f[0]), f[2])):
+            yield Member(name, data[start : start + min(size, MAX_INNER_BYTES)])
 
 
 def unpack(data: bytes) -> Unpacked:
@@ -605,24 +761,43 @@ def unpack(data: bytes) -> Unpacked:
 
     def take(outer: bytes, depth: int) -> Reading:
         try:
-            reading, files = _read_document(outer)
+            reading, files = _read_document(outer[:MAX_MEMBER_BYTES] if depth and _is_archive(outer) else outer)
         except (ValueError, struct.error, IndexError, MemoryError):
             reading, files = Reading(), []
-        if depth <= MAX_ARCHIVE_DEPTH:
-            todo.append((outer, depth, files))
+        archive = _is_archive(outer)
+        # Packing a tar file is one step for whoever does it, and so it is here.
+        levels = depth + (archive and outer[257:262] != b"ustar" or bool(files))
+        box.deep |= archive and levels > MAX_ARCHIVE_DEPTH
+        if levels > MAX_READ_DEPTH:
+            box.bomb = True
+        elif archive or files:
+            todo.append((outer, levels, files))
         return reading
 
-    box.reading = take(data, 1)
+    if data.startswith(_ZIP_MAGICS):
+        found = _zip_files(data)
+        if not found.found:
+            box.unreadable = "the archive is damaged or cut off"
+        box.odd |= found.strange
+    box.reading = take(data, 0)
     while todo:
         outer, depth, files = todo.pop(0)
         try:
             for member in itertools.chain(files, _members_of(outer, box)):
                 if len(box.members) >= MAX_MEMBERS or box.left <= 0:
+                    box.skipped("more files than are looked at")
                     return box
-                box.left -= len(member.data)
-                box.members.append(member._replace(reading=take(member.data, depth + 1)))
+                archive = _is_archive(member.data)
+                inner = member.data[: max(MAX_MEMBER_BYTES, min(MAX_INNER_BYTES, box.room)) if archive else MAX_MEMBER_BYTES]
+                if len(inner) < len(member.data):
+                    box.skipped("the rest of a large file")
+                if len(inner) > MAX_MEMBER_BYTES:
+                    box.room -= len(inner)
+                shown = inner[: min(MAX_MEMBER_BYTES, box.left)]
+                box.left -= len(shown)
+                box.members.append(Member(member.name, shown, take(inner if archive else shown, depth)))
         except _DAMAGED:
-            pass
+            box.skipped("a part is damaged")
     return box
 
 
@@ -894,45 +1069,36 @@ def _inspect_zip_bytes(data: bytes, depth: int, state: dict[str, object]) -> Non
     if depth >= 6:
         return
 
-    try:
-        zf = zipfile.ZipFile(io.BytesIO(data), "r")
-    except NotImplementedError:
-        # The directory asks for a ZIP version no program has. Real archives do not do that, but one
-        # built to stop a scanner does, so this is a reason for suspicion and not a clean result.
-        state["unreadable"] = True
-        return
-    except (zipfile.BadZipFile, OSError, struct.error, ValueError, EOFError, RuntimeError):
-        return
+    # An archive that asks for a ZIP version no program has was built to stop a scanner.
+    infos, _, strange = _zip_files(data)
+    state["unreadable"] = bool(state["unreadable"]) or strange
+    total_uncomp = 0
+    total_comp = 0
+    for info in infos:
+        fname = info.filename
+        fname_lower = fname.lower()
+        if "vbaproject.bin" in fname_lower or "macros/" in fname_lower or "_vba_project" in fname_lower:
+            state["has_macro"] = True
+        if fname_lower.endswith(_DANGEROUS_ARCHIVE_EXTS):
+            state["dangerous_member"] = True
 
-    with zf:
-        infos = zf.infolist()
-        total_uncomp = 0
-        total_comp = 0
-        for info in infos:
-            fname = info.filename
-            fname_lower = fname.lower()
-            if "vbaproject.bin" in fname_lower or "macros/" in fname_lower or "_vba_project" in fname_lower:
-                state["has_macro"] = True
-            if fname_lower.endswith(_DANGEROUS_ARCHIVE_EXTS):
-                state["dangerous_member"] = True
-
-            if info.file_size < 0 or info.compress_size < 0:
-                state["zip_bomb"] = True
-                continue
-            if info.file_size > MAX_SINGLE_ARCHIVE_ENTRY_BYTES:
-                state["zip_bomb"] = True
-            total_uncomp += info.file_size
-            total_comp += max(info.compress_size, 1)
-
-            if fname_lower.endswith((".zip", ".jar", ".docx", ".xlsx", ".xlsm")) or info.compress_type == zipfile.ZIP_STORED:
-                _probe_zip_stream_for_nested(data, info, depth, state)
-
-        container_len = max(len(data), 1)
-        ratio_container = total_uncomp / float(container_len)
-        ratio_entries = total_uncomp / float(max(total_comp, 1))
-        ratio = max(ratio_container, ratio_entries)
-        if ratio > MAX_ARCHIVE_RATIO and total_uncomp > MIN_BOMB_BYTES:
+        if info.file_size < 0 or info.compress_size < 0:
             state["zip_bomb"] = True
+            continue
+        if info.file_size > MAX_SINGLE_ARCHIVE_ENTRY_BYTES:
+            state["zip_bomb"] = True
+        total_uncomp += info.file_size
+        total_comp += max(info.compress_size, 1)
+
+        if fname_lower.endswith((".zip", ".jar", ".docx", ".xlsx", ".xlsm")) or info.compress_type == zipfile.ZIP_STORED:
+            _probe_zip_stream_for_nested(data, info, depth, state)
+
+    container_len = max(len(data), 1)
+    ratio_container = total_uncomp / float(container_len)
+    ratio_entries = total_uncomp / float(max(total_comp, 1))
+    ratio = max(ratio_container, ratio_entries)
+    if ratio > MAX_ARCHIVE_RATIO and total_uncomp > MIN_BOMB_BYTES:
+        state["zip_bomb"] = True
 
 
 def _inspect_gzip_bytes(data: bytes) -> bool:
@@ -1273,12 +1439,15 @@ def analyze_bytes(
             reasons.append("gzip_bomb_detected")
             score = max(score, 95)
 
+    if unpacked.deep and not zip_bomb:
+        reasons.append("archives_nested_too_deep")
+        score = max(score, 40)
     if unpacked.members or unpacked.bomb or unpacked.odd or unpacked.locked:
         if unpacked.bomb and not zip_bomb:
             zip_bomb = True
             reasons.append("archive_bomb_detected")
             score = max(score, 95)
-        if unpacked.odd:
+        if unpacked.odd and "archive_built_to_be_unreadable" not in reasons:
             reasons.append("archive_built_to_be_unreadable")
             score += 40
         inner_score, inner_reasons = (0, []) if zip_bomb else _judge_members(unpacked, detected_type, seen.lower)

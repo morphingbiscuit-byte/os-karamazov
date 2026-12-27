@@ -35,6 +35,8 @@ typedef struct name_flow {
     uint8_t state;
 } name_flow_t;
 
+#define NAME_STATE_READING 7u /* name_flow_t.state from here on: the message is not complete */
+
 /*
  * Cache-line aligned flow entry stored inside the pre-allocated fixed pool.
  * Total struct size is padded to a multiple of 64 bytes.
@@ -58,6 +60,9 @@ typedef struct flow_entry {
     uint8_t action;
     uint8_t reported_action; /* what was reported then; 0 = nothing yet */
     name_flow_t name;
+    uint32_t ended_at; /* policy_note_end(): the sequence number at which a rule ended the connection */
+    uint8_t ended;
+    uint16_t ended_when; /* in steps of 256 ms: starts again after 4 hours, long after the mark was cleared */
 } flow_entry_t;
 
 typedef struct flow_table flow_table_t;
@@ -113,10 +118,12 @@ flow_entry_t *flow_table_find(const flow_table_t *ft, const flow_key_t *key);
 int flow_table_evict_oldest(flow_table_t *ft);
 
 /*
- * Evict all active entries whose (now_ms - last_seen_ms) > idle_ms.
- * Performs ZERO heap allocations. Walks from LRU tail in O(swept) time
+ * Evict all active entries whose (now_ms - last_seen_ms) > idle_ms. One with an unfinished TLS or HTTP message stays
+ * FLOW_UNFINISHED_TIMES as long: some servers wait without a limit, and without its first part the rest says nothing.
+ * For lack of room it goes like the others. Performs ZERO heap allocations. Walks from LRU tail in O(idle) time
  * assuming monotonic timestamps. Returns the number of entries removed.
  */
+#define FLOW_UNFINISHED_TIMES 60u
 size_t flow_table_sweep_idle(flow_table_t *ft,
                              uint64_t now_ms,
                              uint64_t idle_ms);

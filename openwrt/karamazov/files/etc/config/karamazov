@@ -55,7 +55,8 @@ config karamazov 'main'
 	option include_opt_in '0'
 	#list disabled_feed 'spamhaus_drop_edrop'
 
-	# Never block these (the router, its DNS servers and gateways are added automatically).
+	# Never block these (the router, its DNS servers and gateways are added automatically). They may talk to any address,
+	# but a blocked address still cannot open a connection to a device of yours in this list.
 	#list protected_net '203.0.113.10/32'
 
 	# Findings database size in RAM, in MB.
@@ -75,7 +76,8 @@ config karamazov 'main'
 	option notify_details '0'
 
 # Zones: a mode (disabled, monitor or enforce) per part of your network. Anything not in a zone uses the
-# mode at the top, and that mode is also the most any zone can do.
+# mode at the top, and that mode is also the most any zone can do. A name has 1 to 16 letters, digits or underscores,
+# begins with a letter, and is used once.
 #config zone
 #	option name 'guests'
 #	option mode 'enforce'

@@ -191,7 +191,7 @@ class TestFeedUpdateApart(Isolated):
             base + "otx": json.dumps(otx).encode()})
         self.assertEqual((res.ok, res.errors), (True, []))
         self.assertEqual((out / "karamazov-blocklist.txt").read_text().split(), ["198.51.100.0/24", "203.0.113.9/32"])
-        self.assertEqual((out / "karamazov-domains.txt").read_text().split(), ["otx.example.org", "phish.example.org"])
+        self.assertCountEqual((out / "karamazov-domains.txt").read_text().split(), ["otx.example.org", "phish.example.org"])
         self.assertEqual((out / "karamazov-sha256.txt").read_text().split(), [digest])
         self.assertEqual((self.dir / "rules" / "karamazov-feeds.rules").read_text().strip(), RULE)
         with zipfile.ZipFile(zipped, "w") as zf:
@@ -218,7 +218,7 @@ class TestFeedUpdateApart(Isolated):
                   "parse_otx_json": (["127.0.0.1", "192.168.1.0/24", "x; y"], ["bad domain"], ["short"])}
         with mock.patch.multiple(update_feeds, **{n: mock.Mock(return_value=v) for n, v in forged.items()}):
             res, out = self.update(feeds, {base + n: b"x" for n in ("phish", "r.tar.gz", "otx")} | {base + "ips": b"203.0.113.0/24\n"})
-        self.assertEqual((out / "karamazov-domains.txt").read_text().split(), ["good.example.org"])
+        self.assertCountEqual((out / "karamazov-domains.txt").read_text().split(), ["good.example.org"])
         self.assertEqual((out / "karamazov-blocklist.txt").read_text().split(), ["203.0.113.0/24"])
         self.assertFalse((self.dir / "rules" / "karamazov-feeds.rules").exists())
         self.assertTrue(any("lua" in e for e in res.errors))

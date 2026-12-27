@@ -1,5 +1,5 @@
 //! Reads the headers of a captured frame: Ethernet or what other interfaces have in its place, up to two VLAN tags,
-//! PPPoE, IPv4 or IPv6 with up to eight extension headers, and TCP, UDP, ICMP or ICMPv6.
+//! PPPoE, IPv4 or IPv6 with extension headers, and TCP, UDP, ICMP or ICMPv6.
 //!
 //! The same rules as `daemon/karamazov-dpid/packet_parse.c`, which `tests/fuzz/fuzz_parity.c` compares with
 //! this crate. There is no `unsafe` code, no allocation and no dependency. A frame that ends too early, lies about
@@ -12,7 +12,15 @@ pub mod names;
 pub mod quic;
 
 pub const MAX_VLAN_DEPTH: usize = 2;
+/// With more, a packet is `FORM_ODD`.
 pub const MAX_IPV6_EXT_DEPTH: usize = 8;
+
+/// The first of several IP fragments: the rest of the payload is not seen.
+pub const FORM_CUT: u8 = 1;
+/// The same, but it ends inside the TCP header. Only its first 8 bytes can be read.
+pub const FORM_HEADER_CUT: u8 = 2;
+/// No system sends it, but servers may take it: UDP over IPv6 with a length of zero, too many extension headers.
+pub const FORM_ODD: u8 = 4;
 
 /// Offsets count from the start of the frame. IPv4 addresses use the first four bytes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,6 +39,8 @@ pub struct Packet {
     pub tcp_flags: u8,
     pub src_ip: [u8; 16],
     pub dst_ip: [u8; 16],
+    /// `FORM_`
+    pub form: u8,
 }
 
 fn be16(bytes: &[u8], at: usize) -> Option<u16> {
@@ -92,7 +102,7 @@ fn ipv6<'a>(data: &'a [u8], out: &mut Packet) -> Option<Network<'a>> {
     while matches!(proto, 0 | 43 | 44 | 60 | 135 | 139 | 140) {
         depth += 1;
         if depth > MAX_IPV6_EXT_DEPTH {
-            return None;
+            out.form = FORM_ODD; // each header has 8 bytes or more, so the packet ends the loop
         }
         let head = ip.get(at..at + 8)?;
         let len = if proto == 44 {
@@ -203,14 +213,31 @@ pub fn parse_link(link: i32, frame: &[u8]) -> Option<Packet> {
         _ => return None,
     };
     let l4 = net.ip.get(net.upper..)?;
+    if net.cut {
+        out.form |= FORM_CUT;
+    }
     let (header, end) = match net.proto {
         6 => {
-            let header = usize::from(*l4.get(12)? >> 4) * 4;
+            // A fragment may end after the ports and the sequence number.
+            let header = match l4.get(12) {
+                Some(size) => usize::from(size >> 4) * 4,
+                None => 60,
+            };
             if header < 20 {
                 return None;
             }
-            out.tcp_flags = *l4.get(13)?;
-            (header, l4.len())
+            if net.cut && l4.len() >= 8 && header > l4.len() {
+                out.form |= FORM_HEADER_CUT;
+                (l4.len(), l4.len())
+            } else {
+                out.tcp_flags = *l4.get(13)?;
+                (header, l4.len())
+            }
+        }
+        // RFC 2675. Linux takes it in small packets too.
+        17 if be16(l4, 4)? == 0 && out.ip_version == 6 => {
+            out.form |= FORM_ODD;
+            (8, l4.len())
         }
         17 if net.cut => (8, usize::from(be16(l4, 4)?).min(l4.len())),
         17 => (8, usize::from(be16(l4, 4)?)),
@@ -274,6 +301,44 @@ mod tests {
             f[at] = value;
             let want = if (at, value) == (17, 43) { Some(3) } else { None };
             assert_eq!(parse(&f).map(|p| p.payload_len), want, "{at} {value}");
+        }
+    }
+
+    #[test]
+    fn a_first_fragment_may_end_in_the_header() {
+        let mut f = TCP4;
+        f[20] = 0x20;
+        assert_eq!(parse(&f).map(|p| (p.form, p.payload_len)), Some((FORM_CUT, 4)));
+        for l4 in 0..20 {
+            f[17] = 20 + l4;
+            let want = (l4 >= 8).then_some((FORM_CUT | FORM_HEADER_CUT, 0, 443, 0));
+            let got = parse(&f[..34 + usize::from(l4)]);
+            assert_eq!(
+                got.map(|p| (p.form, p.payload_len, p.dst_port, p.tcp_flags)),
+                want,
+                "{l4}"
+            );
+        }
+    }
+
+    #[test]
+    fn odd_forms_of_ipv6_are_read_and_marked() {
+        for headers in [0, 8, 9, 30] {
+            for size in [0, 12] {
+                let mut f = [0; 14 + 40 + 30 * 8 + 12];
+                let udp = 54 + headers * 8;
+                f[12..15].copy_from_slice(&[0x86, 0xdd, 0x60]);
+                f[19] = (headers * 8 + 12) as u8;
+                f[18] = ((headers * 8 + 12) >> 8) as u8;
+                f[20] = if headers == 0 { 17 } else { 60 };
+                for i in 0..headers {
+                    f[54 + i * 8] = if i + 1 == headers { 17 } else { 60 };
+                }
+                f[udp + 5] = size;
+                let want = if size == 0 || headers > 8 { FORM_ODD } else { 0 };
+                let got = parse(&f[..udp + 12]).map(|p| (p.form, p.payload_len, p.l4_proto));
+                assert_eq!(got, Some((want, 4, 17)), "{headers} {size}");
+            }
         }
     }
 

@@ -48,11 +48,13 @@ var NOTES = {
 	engine_stopped: _('The behaviour engine is not running, so nothing new is found. The system log says why.'),
 	nothing_watched: _('Nothing is being watched. Turn on "Finished connections" under What to watch.'),
 	dpi_missing: _('Deep packet inspection is on, but the package karamazov-dpid is not installed.'),
+	dpi_rules_left_out: _('Lines of /etc/karamazov/dpi-policy.conf that are not used because they are no valid rule (how many, and the number of the first; the system log names each):'),
 	ips_missing: _('Intrusion prevention is on, but the package karamazov-ips is not installed.'),
 	ips_monitor: _('Intrusion prevention is set to Prevent, but it only detects while the mode is Monitor.'),
 	dns_log_off: _('DNS questions are to be watched, but dnsmasq does not log them. Turn on "Log queries" under Network > DHCP and DNS.'),
 	dns_monitor: _('DNS blocking does nothing while the mode is Monitor.'),
 	zone_monitor: _('A zone is set to Enforce, but it blocks nothing while the mode at the top is Monitor.'),
+	zone_names: _('Zones whose name cannot be used. Each keeps its mode, and findings show it under the name after the arrow. Give each zone a name of its own with 1 to 16 letters, digits or underscores:'),
 	scores_order: _('The score for a block is lower than the score before it, so the higher one is used for both. Correct the order under Blocking.'),
 	lists_left_out: _('Entries of your own block lists that are not used, because they are private, protected or misspelled:'),
 	protected_left_out: _('Entries under "Never block" that are not used, because they are no address or network:'),
@@ -64,7 +66,7 @@ var NOTES = {
 
 var BAN_ERRORS = {
 	blocked_protected: _('This address is protected: it belongs to the router, a DNS server, a gateway or your list of addresses that are never blocked.'),
-	blocked_internal_default: _('Only addresses on the internet can be blocked.'),
+	blocked_internal_default: _('Only addresses outside your network can be blocked.'),
 	invalid_target: _('This is not an address, or the network is too large (at most /24, or /64 for IPv6).'),
 	enforcer_unreachable: _('The blocking service is not running.')
 };
@@ -273,7 +275,8 @@ function threatsTable(data, names, onMark, onConfirm, onBlock) {
 	}
 	rows.forEach(function(r) {
 		var dst = (r.dst_port && String(r.dst_ip).indexOf(':') >= 0 ? '[' + r.dst_ip + ']' : r.dst_ip) + (r.dst_port ? ':' + r.dst_port : '');
-		var outside = [ r.dst_ip, r.src_ip ].filter(onInternet)[0];
+		// query_db.py knows which addresses are the owner's. Only a row without its answer is judged here.
+		var outside = r.block_target != null ? r.block_target : [ r.dst_ip, r.src_ip ].filter(onInternet)[0];
 		if (names && names[r.dst_ip])
 			dst += ' (' + names[r.dst_ip] + ')';
 		if (r.sni)
@@ -317,6 +320,9 @@ function threatsTable(data, names, onMark, onConfirm, onBlock) {
 			])
 		]));
 	});
+	if (data.total > rows.length)
+		return E('div', {}, [ table, E('p', { 'id': 'k-more' }, E('small', {}, [
+			_('Shown are %d of %d findings: the 50 newest, and older ones with a score of 70 or more, 50 at most.').format(rows.length, data.total) ])) ]);
 	return table;
 }
 
@@ -538,7 +544,9 @@ return view.extend({
 	unban: function(target) {
 		var self = this;
 		return callUnban(target).then(function(res) {
-			if (res && res.ok)
+			if (res && res.ok && res.still_blocked_by)
+				ui.addNotification(null, E('p', {}, _('%s is still blocked, because the network %s around it is.').format(target, res.still_blocked_by)), 'warning');
+			else if (res && res.ok)
 				ui.addNotification(null, E('p', {}, _('Unblocked %s.').format(target)), 'info');
 			else
 				ui.addNotification(null, E('p', {}, _('Could not unblock %s.').format(target)), 'warning');
